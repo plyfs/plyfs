@@ -4,13 +4,14 @@ param(
     [string] $MitInstallPrefix = '',
     [string] $FullBuildDir = '',
     [string] $OutDir = '',
-    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$')]
-    [string] $Version = '0.1.0',
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$')]
+    [string] $Version = '0.1.1',
     [string] $FullInstallPrefix = '',
     [string] $WinFspRoot = 'C:\Program Files (x86)\WinFsp',
     [switch] $WithArcfmt,
     [switch] $WithoutArcfmt,
     [switch] $MitOnly,
+    [switch] $FullOnly,
     [switch] $RequireSigned
 )
 
@@ -64,70 +65,73 @@ if ([string]::IsNullOrWhiteSpace($FullBuildDir)) {
     $FullBuildDir = Join-Path $repoRoot 'build'
 }
 
-$peVersion = if ($Version -match '^[0-9]+\.[0-9]+\.[0-9]+$') { "$Version.0" } else { $Version }
+$baseVersion = ($Version -split '-', 2)[0]
+$peVersion = if ($baseVersion -match '^[0-9]+\.[0-9]+\.[0-9]+$') { "$baseVersion.0" } else { $baseVersion }
 
 # ==============================================================================
 # 1. 纯 MIT 主包（plyfs-windows-x64-mit-<Version>.zip）
 # ==============================================================================
-$mitStage = $null
-$createdMitStage = $false
-if (-not [string]::IsNullOrWhiteSpace($MitInstallPrefix)) {
-    Assert-Condition (Test-Path -LiteralPath $MitInstallPrefix -PathType Container) "MitInstallPrefix 不存在: $MitInstallPrefix"
-    $mitStage = (Resolve-Path -LiteralPath $MitInstallPrefix).Path
-} elseif (-not [string]::IsNullOrWhiteSpace($MitBuildDir)) {
-    Assert-Condition (Test-Path -LiteralPath $MitBuildDir -PathType Container) "MitBuildDir 不存在: $MitBuildDir"
-    $mitStage = Join-Path $outRoot 'stage-mit'
-    if (Test-Path -LiteralPath $mitStage) {
+if (-not $FullOnly) {
+    $mitStage = $null
+    $createdMitStage = $false
+    if (-not [string]::IsNullOrWhiteSpace($MitInstallPrefix)) {
+        Assert-Condition (Test-Path -LiteralPath $MitInstallPrefix -PathType Container) "MitInstallPrefix 不存在: $MitInstallPrefix"
+        $mitStage = (Resolve-Path -LiteralPath $MitInstallPrefix).Path
+    } elseif (-not [string]::IsNullOrWhiteSpace($MitBuildDir)) {
+        Assert-Condition (Test-Path -LiteralPath $MitBuildDir -PathType Container) "MitBuildDir 不存在: $MitBuildDir"
+        $mitStage = Join-Path $outRoot 'stage-mit'
+        if (Test-Path -LiteralPath $mitStage) {
+            Remove-Item -LiteralPath $mitStage -Recurse -Force
+        }
+        & cmake --install $MitBuildDir --prefix $mitStage
+        Assert-Condition ($LASTEXITCODE -eq 0) "cmake --install $MitBuildDir 失败"
+        $createdMitStage = $true
+    } else {
+        throw "请至少提供 -MitBuildDir、-MitInstallPrefix 或 -FullOnly。"
+    }
+
+    $probeSource = Join-Path $repoRoot 'tests\fixtures\archive-random\test.squashfs'
+    $verifyParams = @{
+        Prefix = $mitStage
+        ExpectedVersion = $peVersion
+        WithoutArcfmt = [bool]$excludeArcfmt
+    }
+    if (Test-Path -LiteralPath $probeSource -PathType Leaf) {
+        $verifyParams['ProbeSource'] = $probeSource
+    }
+    if ($RequireSigned) {
+        $verifyParams['RequireSigned'] = $true
+    }
+    & (Join-Path $repoRoot 'tests\verify_fastfs_install.ps1') @verifyParams
+    Assert-Condition ($LASTEXITCODE -eq 0) "verify_fastfs_install.ps1 校验 MIT 安装前缀失败"
+
+    $writeManifestParams = @{
+        Prefix = $mitStage
+        PackageMode = 'mit-only'
+        ProductVersion = $peVersion
+    }
+    if ($excludeArcfmt) { $writeManifestParams['WithoutArcfmt'] = $true }
+    if ($RequireSigned) { $writeManifestParams['RequireSigned'] = $true }
+    & (Join-Path $repoRoot 'tools\release\write-fastfs-release-manifest.ps1') @writeManifestParams
+    Assert-Condition ($LASTEXITCODE -eq 0) "write-fastfs-release-manifest.ps1 失败"
+
+    $verifyManifestParams = @{ Prefix = $mitStage }
+    if ($RequireSigned) { $verifyManifestParams['RequireSigned'] = $true }
+    & (Join-Path $repoRoot 'tools\release\verify-fastfs-release-manifest.ps1') @verifyManifestParams
+    Assert-Condition ($LASTEXITCODE -eq 0) "verify-fastfs-release-manifest.ps1 失败"
+
+    $mitZipPath = Join-Path $outRoot "plyfs-windows-x64-mit-$Version.zip"
+    Compress-DirectoryDeterministic $mitStage $mitZipPath
+    $mitZipSha = Write-Sha256Sidecar $mitZipPath
+    Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
+
+    if ($createdMitStage -and (Test-Path -LiteralPath $mitStage)) {
         Remove-Item -LiteralPath $mitStage -Recurse -Force
     }
-    & cmake --install $MitBuildDir --prefix $mitStage
-    Assert-Condition ($LASTEXITCODE -eq 0) "cmake --install $MitBuildDir 失败"
-    $createdMitStage = $true
-} else {
-    throw "请至少提供 -MitBuildDir 或 -MitInstallPrefix。"
-}
 
-$probeSource = Join-Path $repoRoot 'tests\fixtures\archive-random\test.squashfs'
-$verifyParams = @{
-    Prefix = $mitStage
-    ExpectedVersion = $peVersion
-    WithoutArcfmt = [bool]$excludeArcfmt
-}
-if (Test-Path -LiteralPath $probeSource -PathType Leaf) {
-    $verifyParams['ProbeSource'] = $probeSource
-}
-if ($RequireSigned) {
-    $verifyParams['RequireSigned'] = $true
-}
-& (Join-Path $repoRoot 'tests\verify_fastfs_install.ps1') @verifyParams
-Assert-Condition ($LASTEXITCODE -eq 0) "verify_fastfs_install.ps1 校验 MIT 安装前缀失败"
-
-$writeManifestParams = @{
-    Prefix = $mitStage
-    PackageMode = 'mit-only'
-    ProductVersion = $peVersion
-}
-if ($excludeArcfmt) { $writeManifestParams['WithoutArcfmt'] = $true }
-if ($RequireSigned) { $writeManifestParams['RequireSigned'] = $true }
-& (Join-Path $repoRoot 'tools\release\write-fastfs-release-manifest.ps1') @writeManifestParams
-Assert-Condition ($LASTEXITCODE -eq 0) "write-fastfs-release-manifest.ps1 失败"
-
-$verifyManifestParams = @{ Prefix = $mitStage }
-if ($RequireSigned) { $verifyManifestParams['RequireSigned'] = $true }
-& (Join-Path $repoRoot 'tools\release\verify-fastfs-release-manifest.ps1') @verifyManifestParams
-Assert-Condition ($LASTEXITCODE -eq 0) "verify-fastfs-release-manifest.ps1 失败"
-
-$mitZipPath = Join-Path $outRoot "plyfs-windows-x64-mit-$Version.zip"
-Compress-DirectoryDeterministic $mitStage $mitZipPath
-$mitZipSha = Write-Sha256Sidecar $mitZipPath
-
-if ($createdMitStage -and (Test-Path -LiteralPath $mitStage)) {
-    Remove-Item -LiteralPath $mitStage -Recurse -Force
-}
-
-if ($MitOnly) {
-    Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
-    exit 0
+    if ($MitOnly) {
+        exit 0
+    }
 }
 
 # ==============================================================================

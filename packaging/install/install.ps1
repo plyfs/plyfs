@@ -111,7 +111,7 @@ if ($Uninstall) {
     return
 }
 
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$') {
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid Version format: $Version"
 }
 

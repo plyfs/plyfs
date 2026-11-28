@@ -1,0 +1,142 @@
+#!/bin/sh
+# Multi-distro Linux packaging via nfpm (.deb + .rpm for glibc, .apk for musl).
+# Usage:
+#   sh tools/posix/build_linux_packages.sh <stage_dir> <out_dir> <version> <glibc|musl> [nfpm_bin]
+
+set -eu
+
+if [ "$#" -lt 4 ]; then
+    echo "Usage: $0 <stage_dir> <out_dir> <version> <glibc|musl> [nfpm_bin]" >&2
+    exit 2
+fi
+
+STAGE_DIR=$(CDPATH= cd -- "$1" && pwd)
+OUT_DIR=$2
+RAW_VER=$3
+LIBC=$4
+NFPM_BIN=${5:-nfpm}
+
+case "$OUT_DIR" in
+    /*) ;;
+    *) OUT_DIR="$PWD/$OUT_DIR" ;;
+esac
+mkdir -p "$OUT_DIR"
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SELF_DIR/../.." && pwd)
+TEMPLATE="$REPO_ROOT/packaging/linux/nfpm.yaml.in"
+test -f "$TEMPLATE" || { echo "Missing nfpm template: $TEMPLATE" >&2; exit 1; }
+
+ARCH=$(uname -m)
+case "$ARCH" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    aarch64|arm64) ARCH="arm64" ;;
+esac
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/plyfs-nfpm.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+SERVICE_FILE="$WORK/plyfs-daemon.service"
+if [ -f "$STAGE_DIR/lib/systemd/user/plyfs-daemon.service" ]; then
+    sed 's|^ExecStart=.*/plyfs-daemon|ExecStart=/usr/bin/plyfs-daemon|' \
+        "$STAGE_DIR/lib/systemd/user/plyfs-daemon.service" > "$SERVICE_FILE"
+else
+    cat > "$SERVICE_FILE" <<'EOF'
+[Unit]
+Description=PlyFS FUSE3 Mount Control Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/plyfs-daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+EOF
+fi
+
+cat > "$WORK/postinst.sh" <<'EOF'
+#!/bin/sh
+set -e
+if command -v ldconfig >/dev/null 2>&1; then
+    ldconfig
+fi
+EOF
+cat > "$WORK/postrm.sh" <<'EOF'
+#!/bin/sh
+set -e
+if command -v ldconfig >/dev/null 2>&1; then
+    ldconfig
+fi
+EOF
+chmod 0755 "$WORK/postinst.sh" "$WORK/postrm.sh"
+
+render_and_build() {
+    fmt="$1"
+    pkg_arch="$2"
+    pkg_ver="$3"
+    out_name="$4"
+    depends_block="$5"
+    scripts_block="$6"
+
+    cfg="$WORK/nfpm-${fmt}.yaml"
+    export PLYFS_TPL="$TEMPLATE"
+    export PLYFS_CFG="$cfg"
+    export PLYFS_PKG_ARCH="$pkg_arch"
+    export PLYFS_PKG_VER="$pkg_ver"
+    export PLYFS_STAGE="$STAGE_DIR"
+    export PLYFS_SVC="$SERVICE_FILE"
+    export PLYFS_DEPENDS="$depends_block"
+    export PLYFS_SCRIPTS="$scripts_block"
+
+    awk '
+    {
+        gsub(/@PKG_ARCH@/, ENVIRON["PLYFS_PKG_ARCH"])
+        gsub(/@PKG_VER@/, ENVIRON["PLYFS_PKG_VER"])
+        gsub(/@STAGE_DIR@/, ENVIRON["PLYFS_STAGE"])
+        gsub(/@SERVICE_FILE@/, ENVIRON["PLYFS_SVC"])
+        if ($0 == "@DEPENDS_BLOCK@") {
+            printf "%s\n", ENVIRON["PLYFS_DEPENDS"]
+        } else if ($0 == "@SCRIPTS_BLOCK@") {
+            printf "%s\n", ENVIRON["PLYFS_SCRIPTS"]
+        } else {
+            print
+        }
+    }' "$PLYFS_TPL" > "$cfg"
+
+    target="$OUT_DIR/$out_name"
+    "$NFPM_BIN" package --config "$cfg" --packager "$fmt" --target "$target"
+    (
+        cd "$OUT_DIR"
+        sha256sum "$out_name" > "${out_name}.sha256"
+    )
+    echo "Packaged ($fmt): $target"
+    cat "${target}.sha256"
+}
+
+DEB_RPM_VER=$(printf '%s' "$RAW_VER" | sed 's/-/~/g')
+
+if [ "$LIBC" = "glibc" ]; then
+    DEB_ARCH="amd64"
+    RPM_ARCH="x86_64"
+    if [ "$ARCH" = "arm64" ]; then
+        DEB_ARCH="arm64"
+        RPM_ARCH="aarch64"
+    fi
+    SCRIPTS_GLIBC=$(printf "scripts:\n  postinstall: \"%s\"\n  postremove: \"%s\"" "$WORK/postinst.sh" "$WORK/postrm.sh")
+    DEB_DEPS=$(printf "depends:\n  - \"libc6\"\n  - \"libstdc++6\"\n  - \"libgcc-s1\"\n  - \"libfuse3-3 | libfuse3-4\"\n  - \"zlib1g\"")
+    RPM_DEPS=$(printf "depends:\n  - \"fuse3-libs\"\n  - \"libstdc++\"\n  - \"zlib\"")
+
+    render_and_build "deb" "$DEB_ARCH" "$DEB_RPM_VER" "plyfs_${RAW_VER}_${DEB_ARCH}.deb" "$DEB_DEPS" "$SCRIPTS_GLIBC"
+    render_and_build "rpm" "$RPM_ARCH" "$DEB_RPM_VER" "plyfs-${RAW_VER}-1.${RPM_ARCH}.rpm" "$RPM_DEPS" "$SCRIPTS_GLIBC"
+elif [ "$LIBC" = "musl" ]; then
+    APK_ARCH="$ARCH"
+    APK_VER=$(printf '%s' "$RAW_VER" | sed -E 's/-rc\.?([0-9]+)/_rc\1/g; s/-beta\.?([0-9]+)/_beta\1/g; s/-alpha\.?([0-9]+)/_alpha\1/g; s/-/./g')
+    APK_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"libstdc++\"\n  - \"libgcc\"\n  - \"zlib\"")
+
+    render_and_build "apk" "$APK_ARCH" "$APK_VER" "plyfs-${RAW_VER}-${APK_ARCH}.apk" "$APK_DEPS" ""
+else
+    echo "Unsupported libc '$LIBC' (expected glibc or musl)" >&2
+    exit 2
+fi

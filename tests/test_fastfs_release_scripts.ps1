@@ -43,10 +43,10 @@ Copy-Item -LiteralPath $FullPrefix -Destination $fullCopy -Recurse -Force
 Copy-Item -LiteralPath $MitOnlyPrefix -Destination $mitCopy -Recurse -Force
 
 # 2. 正向生成并校验 full 与 mit-only manifest
-& $writeScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.0.0
+& $writeScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0
 & $verifyScript -Prefix $fullCopy
 
-& $writeScript -Prefix $mitCopy -PackageMode mit-only -ProductVersion 0.1.0.0
+& $writeScript -Prefix $mitCopy -PackageMode mit-only -ProductVersion 0.1.1.0
 & $verifyScript -Prefix $mitCopy
 
 $fullManifest = Get-Content -LiteralPath (Join-Path $fullCopy 'release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -60,7 +60,7 @@ foreach ($rt in $runtimeEntries) {
 # 3. Dry-Run 签名与引脚校验
 $validSha1 = '1111111111111111111111111111111111111111'
 $validPin = '2222222222222222222222222222222222222222222222222222222222222222'
-$dryJson = (& $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.0.0 `
+$dryJson = (& $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0 `
     -CertificateSha1Thumbprint $validSha1 -SignerThumbprint $validPin -SpkiSha256 $validPin -DryRun | Out-String)
 $dryObj = $dryJson | ConvertFrom-Json
 $ownBinCount = @((Get-Content -LiteralPath (Join-Path $fullCopy 'licenses\package-licenses.json') -Raw -Encoding UTF8 | ConvertFrom-Json).own_bin_files).Count
@@ -70,7 +70,7 @@ Assert-Condition ($dryObj.excluded_third_party_count -eq 14) "排除不重签的
 
 $zeroPinFailed = $false
 try {
-    & $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.0.0 `
+    & $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0 `
         -CertificateSha1Thumbprint ('0' * 40) -SignerThumbprint $validPin -SpkiSha256 $validPin -DryRun 2>$null | Out-Null
 } catch {
     $zeroPinFailed = $true

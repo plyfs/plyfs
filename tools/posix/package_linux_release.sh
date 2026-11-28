@@ -9,6 +9,7 @@ set -eu
 NO_FUSE_MOUNT=0
 MIT_ONLY=0
 BUILD_DEB=0
+PKG_VER="0.1.1"
 OUT_DIR=""
 REPO=""
 
@@ -26,12 +27,16 @@ while [ "$#" -gt 0 ]; do
             BUILD_DEB=1
             shift
             ;;
+        --version)
+            PKG_VER="$2"
+            shift 2
+            ;;
         --out-dir)
             OUT_DIR="$2"
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--no-fuse-mount] [--mit-only] [--deb] [--out-dir <dir>] [repo_root]"
+            echo "Usage: $0 [--no-fuse-mount] [--mit-only] [--deb] [--version <ver>] [--out-dir <dir>] [repo_root]"
             exit 0
             ;;
         *)
@@ -59,7 +64,7 @@ if [ -z "${GENERATOR:-}" ]; then
     fi
 fi
 
-PKG_VER="0.1.0"
+PKG_BASE_VER=$(printf '%s' "$PKG_VER" | sed 's/-.*$//')
 PKG_ARCH=$(uname -m)
 if ldd --version 2>&1 | grep -qi musl; then
     PKG_LIBC="musl"
@@ -242,8 +247,9 @@ if [ "$BUILD_DEB" -eq 1 ]; then
         x86_64) DEB_ARCH="amd64" ;;
         aarch64|arm64) DEB_ARCH="arm64" ;;
     esac
+    DEB_VER=$(printf '%s' "$PKG_VER" | sed 's/-/~/g')
     DEB_OUT="$WORK/plyfs_${PKG_VER}_${DEB_ARCH}.deb"
-    sh "$SELF_DIR/build_linux_deb.sh" "$STAGE" "$DEB_OUT" "$PKG_VER" "plyfs"
+    sh "$SELF_DIR/build_linux_deb.sh" "$STAGE" "$DEB_OUT" "$DEB_VER" "plyfs"
 fi
 
 echo
@@ -273,8 +279,8 @@ for b in plyfs $LINUX_BINS; do
     env -u LD_LIBRARY_PATH "$UNPACKED/bin/$b" --help >/dev/null 2>&1
     echo "  relocated --help OK: $b"
 done
-env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" --version | grep -q "^plyfs ${PKG_VER}$"
-echo "  relocated --version OK: plyfs ${PKG_VER}"
+env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" --version | grep -q "^plyfs ${PKG_BASE_VER}$"
+echo "  relocated --version OK: plyfs ${PKG_BASE_VER}"
 
 if [ "$NO_FUSE_MOUNT" -eq 0 ]; then
     echo

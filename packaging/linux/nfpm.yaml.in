@@ -1,0 +1,54 @@
+name: "plyfs"
+arch: "@PKG_ARCH@"
+platform: "linux"
+version: "@PKG_VER@"
+section: "utils"
+priority: "optional"
+maintainer: "PlyFS Contributors <noreply@example.invalid>"
+description: |
+  Cross-platform multi-FS VFS & FUSE3 zero-extraction archive/disk-image mounter (MIT).
+  Provides unified plyfs CLI and rootless FUSE3 mounting for APFS, EROFS, Ext2/4,
+  exFAT, FAT32, ISO9660, SquashFS, UDF, WIM, F2FS, Btrfs, XFS, QCOW2, VHD/VHDX, DMG.
+homepage: "https://plyfs.github.io"
+license: "MIT"
+@DEPENDS_BLOCK@
+contents:
+  - src: "@STAGE_DIR@/bin/plyfs"
+    dst: "/usr/bin/plyfs"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/bin/plyfs-fuse-ro"
+    dst: "/usr/bin/plyfs-fuse-ro"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/bin/plyfs-fuse-overlay"
+    dst: "/usr/bin/plyfs-fuse-overlay"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/bin/plyfs-daemon"
+    dst: "/usr/bin/plyfs-daemon"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/bin/plyfs-ctl"
+    dst: "/usr/bin/plyfs-ctl"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/lib/libplyfs.so*"
+    dst: "/usr/lib/"
+  - src: "@SERVICE_FILE@"
+    dst: "/usr/lib/systemd/user/plyfs-daemon.service"
+    file_info:
+      mode: 0644
+  - src: "@STAGE_DIR@/share/plyfs-fuse/init/plyfs-daemon.openrc.example"
+    dst: "/usr/share/plyfs-fuse/init/plyfs-daemon.openrc.example"
+    file_info:
+      mode: 0644
+  - src: "@STAGE_DIR@/LICENSE"
+    dst: "/usr/share/doc/plyfs/LICENSE"
+    file_info:
+      mode: 0644
+  - src: "@STAGE_DIR@/THIRD_PARTY_NOTICES.txt"
+    dst: "/usr/share/doc/plyfs/THIRD_PARTY_NOTICES.txt"
+    file_info:
+      mode: 0644
+@SCRIPTS_BLOCK@

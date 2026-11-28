@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.1.0)
+        description: Release version (e.g. 0.1.1 or 0.1.1-rc.1)
         required: true
-        default: '0.1.0'
+        default: '0.1.1'
 jobs:
-  linux-mit:
+  linux-mit-glibc:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -18,23 +18,65 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
+          ref: ${{ github.ref }}
           path: backends
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ pkg-config zlib1g-dev libfuse3-dev fuse3 dpkg-dev
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ pkg-config zlib1g-dev libfuse3-dev fuse3 curl
       - run: |
-          mkdir -p merged
+          set -euo pipefail
+          VER="${{ inputs.version || '0.1.1' }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
+          mkdir -p merged dist stage-glibc
           cp -a plyfs/. merged/
           cp -a backends/src/backends/. merged/src/backends/
           mkdir -p merged/cmake/plyfs-backends-only merged/poc
           cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
           cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
           cp -a backends/poc/libsquash merged/poc/
-          sh merged/tools/posix/package_linux_release.sh --mit-only --deb --no-fuse-mount --out-dir "$PWD/dist" "$PWD/merged"
+          sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
+          tar -xzf "dist/plyfs-linux-mit-${VER}-x86_64-glibc.tar.gz" -C stage-glibc
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz" | tar -xz -C . nfpm
+          sh merged/tools/posix/build_linux_packages.sh "stage-glibc/plyfs-linux-mit-${VER}-x86_64-glibc" "$PWD/dist" "$VER" glibc ./nfpm
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-mit
+          name: release-linux-glibc
           path: |
             dist/*.tar.gz*
             dist/*.deb*
+            dist/*.rpm*
+  linux-mit-musl:
+    runs-on: ubuntu-24.04
+    container: alpine:3.21
+    steps:
+      - run: apk add --no-cache cmake ninja g++ pkgconf zlib-dev fuse3-dev git curl tar coreutils
+      - uses: actions/checkout@v4
+        with:
+          path: plyfs
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          ref: ${{ github.ref }}
+          path: backends
+      - run: |
+          set -eu
+          VER="${{ inputs.version || '0.1.1' }}"
+          case "${GITHUB_REF}" in refs/tags/v*) VER="${GITHUB_REF#refs/tags/v}" ;; esac
+          mkdir -p merged dist stage-musl
+          cp -a plyfs/. merged/
+          cp -a backends/src/backends/. merged/src/backends/
+          mkdir -p merged/cmake/plyfs-backends-only merged/poc
+          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
+          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
+          cp -a backends/poc/libsquash merged/poc/
+          sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
+          tar -xzf "dist/plyfs-linux-mit-${VER}-x86_64-musl.tar.gz" -C stage-musl
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz" | tar -xz -C . nfpm
+          sh merged/tools/posix/build_linux_packages.sh "stage-musl/plyfs-linux-mit-${VER}-x86_64-musl" "$PWD/dist" "$VER" musl ./nfpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-musl
+          path: |
+            dist/*.tar.gz*
+            dist/*.apk*
   windows-mit:
     runs-on: windows-latest
     steps:
@@ -44,6 +86,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
+          ref: ${{ github.ref }}
           path: backends
       - uses: msys2/setup-msys2@v2
         with:
@@ -64,13 +107,31 @@ jobs:
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } else { '0.1.0' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.1' }
+          $base = ($ver -split '-', 2)[0]
+          $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($p in @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe')) {
+              if (Test-Path -LiteralPath $p) { $iscc = $p; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyPeVersion=$peVer" "/DMyStageDir=$((Resolve-Path 'stage-mit').Path)" "/DMyOutDir=$((Resolve-Path 'dist').Path)" merged/packaging/windows/plyfs-setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exePath = "dist\plyfs-setup-$ver-x64.exe"
+          $sha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$exePath.sha256", "$sha *$(Split-Path -Leaf $exePath)`n", (New-Object System.Text.UTF8Encoding($false)))
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-mit
           path: |
-            dist/plyfs-windows-x64-mit-*.zip*
+            dist/*.zip*
+            dist/*.exe*
   windows-full-gpl:
     runs-on: windows-latest
     steps:
@@ -80,16 +141,55 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
+          ref: ${{ github.ref }}
           path: backends
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-plugins-gpl
+          ref: ${{ github.ref }}
           path: plugins-gpl
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-python mingw-w64-x86_64-libwinpthread mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 mingw-w64-x86_64-xz mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd
       - shell: pwsh
         run: |
-          Write-Host 'Full-GPL assembly: checkout plyfs + plyfs-backends + plyfs-plugins-gpl (no .gitmodules in plyfs)'
+          $exe = "$env:RUNNER_TEMP\winfsp.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" -OutFile $exe
+          $proc = Start-Process msiexec -ArgumentList "/i", $exe, "/qn", "INSTALLLEVEL=1000" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "WinFsp MSI install failed: $($proc.ExitCode)" }
+      - shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export PATH="/c/Program Files/Git/cmd:$PATH"
+          mkdir -p merged/scripts merged/third_party
+          cp -a plyfs/. merged/
+          cp merged/CMakeLists.runtime.txt merged/CMakeLists.txt
+          cp -a backends/src/backends/. merged/src/backends/
+          mkdir -p merged/cmake/plyfs-backends-only merged/poc
+          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
+          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
+          cp -a backends/poc/libsquash merged/poc/
+          cp -a plugins-gpl/src/. merged/src/
+          cp -a plugins-gpl/poc/. merged/poc/
+          cp -a plugins-gpl/scripts/. merged/scripts/
+          cp -a plugins-gpl/third_party/. merged/third_party/
+          cp -a plugins-gpl/cmake/. merged/cmake/
+          (cd merged && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
+          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF
+          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j
+          cmake --install bld-full --prefix stage-full
+      - shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.1' }
+          pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -OutDir dist -Version $ver -WithoutArcfmt -FullOnly
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-full-gpl
+          path: |
+            dist/*.zip*
   publish:
-    needs: [linux-mit, windows-mit]
+    needs: [linux-mit-glibc, linux-mit-musl, windows-mit, windows-full-gpl]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -100,11 +200,25 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - id: mode
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.mode.outputs.prerelease }}
+          draft: ${{ steps.mode.outputs.draft }}
           generate_release_notes: true
           files: |
             release-assets/*.tar.gz*
             release-assets/*.deb*
+            release-assets/*.rpm*
+            release-assets/*.apk*
             release-assets/*.zip*
+            release-assets/*.exe*
             assets/demo-qcow2-iso.qcow2
