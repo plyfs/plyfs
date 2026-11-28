@@ -267,7 +267,9 @@ Compress-DirectoryDeterministic $gplStage $gplZipPath
 $gplZipSha = Write-Sha256Sidecar $gplZipPath
 Remove-Item -LiteralPath $gplStage -Recurse -Force
 
-Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
+if (-not [string]::IsNullOrWhiteSpace($mitZipPath)) {
+    Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
+}
 Write-Host "PASS: Wave-1 GPL ZIP = $gplZipPath ($gplZipSha, plugins=$($bundledPlugins.Count))"
 
 if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {

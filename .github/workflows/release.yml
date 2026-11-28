@@ -102,7 +102,7 @@ jobs:
           cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
           cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
           cp -a backends/poc/libsquash merged/poc/
-          cmake -S merged -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
+          cmake -S merged -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_TESTS=OFF
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -176,7 +176,7 @@ jobs:
           cp -a plugins-gpl/third_party/. merged/third_party/
           cp -a plugins-gpl/cmake/. merged/cmake/
           (cd merged && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF
+          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_TESTS=OFF
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
