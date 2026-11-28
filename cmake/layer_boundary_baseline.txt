@@ -1,0 +1,43 @@
+# Layer boundary gate baseline (C0)
+#
+# Freezes the *known* boundary debt of the portable scope:
+#   layer candidate:       src/vfsbridge
+#   content-lib candidate: src/backends/archive
+#
+# The gate only reports these entries; any NEW violation of the same rule fails.
+# When a debt is paid (see FA11 portability decisions v2, items P-06 / P-07),
+# remove the matching line here; the gate then reports it as [stale].
+#
+# Rule descriptions live in cmake/check_layer_boundaries.cmake
+# Line format: <RULE>|<path-relative-to-repo-root>
+
+# R2 product path/constant convention inside portable scope.
+# Debt: NONE as of 2026-10-21 (FA11 C3 / P-07).
+#   Cache-root resolution (Windows Known Folder / public-dir fallback) moved to the
+#   product side (src/runtime/cache_root.cpp); the content library now receives the
+#   root through an injected provider. See FA11-layer-boundary-gate.md.
+
+# R4a public header includes <windows.h>.
+# Debt: platform IO / attribute access is not yet abstracted (P-05, P-06, P-09);
+#       headers must become platform-neutral before the content library splits.
+# Status: NO DEBT as of 2026-10-21 (FA11 C3) — every portable header of the
+# content library and of the layer compiles standalone on POSIX (Alpine/musl,
+# measured 25/25 + 9/9). Keep this section empty; add an entry only with an
+# explicit reason and a planned removal.
+# Paid (2026-10-21, C3):
+#   lz4_api.h / zstd_api.h      -> platform-neutral DynamicLibrary wrapper
+#   random_io_win32.{h,cpp}    -> moved into the platform adapter dir (platform/)
+#   rar5_header_scanner.h      -> callback-only scanner (no handle in the header)
+#   rar5_reader.h              -> handle hidden behind a pimpl (Platform)
+#   tar_file_random_reader.h   -> handle hidden behind a pimpl (Platform)
+#   sidecar_index.h           -> platform-neutral FileHandle (no <windows.h>)
+#   unionfs_cache.h           -> platform-neutral FileHandle (lease/mmap)
+#   zstd_decompress/           -> vendored third-party tree, exempt from R4a
+#                                 (third-party source must not be patched; its platform
+#                                  dependency is solved by swapping in the platform's own
+#                                  build of that library)
+
+# R6c external product code must not bypass public arcfmt headers to include platform/* directly.
+# Status: NO DEBT as of 2026-11-24 (FA11 A1) -- both legacy entries paid:
+#   src/backends/archive_backend.cpp -> SourceIdentity::capture_from_path / matches_path
+#   src/backends/git_pack.cpp        -> private pack_pread_some; removed file_io_win32.cpp from 3 product targets

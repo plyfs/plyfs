@@ -1,0 +1,260 @@
+cmake_minimum_required(VERSION 3.16)
+project(dwarfs-union
+    VERSION 0.1.0
+    DESCRIPTION "PlyFS / Windows Overlay Filesystem (vfsbridge + unionfs-win + plyfs)"
+    LANGUAGES CXX C
+)
+
+include(GNUInstallDirs)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# 发行包前置：所有安装的 EXE/DLL 必须带统一的 VERSIONINFO，供本地
+# 安装门禁、版本探针和后续签名/发布清单复核；签名状态仍由受保护发布环境决定。
+set(UNIONFS_FILE_VERSION
+    "${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0")
+set(UNIONFS_FILE_VERSION_STRING
+    "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
+set(UNIONFS_VERSION_RC_DIR "${CMAKE_CURRENT_BINARY_DIR}/fastfs-version")
+file(MAKE_DIRECTORY "${UNIONFS_VERSION_RC_DIR}")
+
+function(unionfs_add_version_resource target file_type original_filename internal_name description)
+    if(NOT TARGET "${target}")
+        return()
+    endif()
+    set(UNIONFS_FILE_TYPE "${file_type}")
+    set(UNIONFS_ORIGINAL_FILENAME "${original_filename}")
+    set(UNIONFS_INTERNAL_NAME "${internal_name}")
+    set(UNIONFS_FILE_DESCRIPTION "${description}")
+    set(_version_rc "${UNIONFS_VERSION_RC_DIR}/${target}.rc")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fastfs-version.rc.in"
+        "${_version_rc}"
+        @ONLY
+    )
+    target_sources("${target}" PRIVATE "${_version_rc}")
+endfunction()
+
+set(UNIONFS_PACKAGE_MODE "full" CACHE STRING
+    "发布包型：full 或 mit-only（默认 full，需按最终包内容审查许可证）")
+set_property(CACHE UNIONFS_PACKAGE_MODE PROPERTY STRINGS full mit-only)
+if(NOT UNIONFS_PACKAGE_MODE STREQUAL "full" AND
+   NOT UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
+    message(FATAL_ERROR
+        "UNIONFS_PACKAGE_MODE 必须是 full 或 mit-only，当前=${UNIONFS_PACKAGE_MODE}")
+endif()
+
+# FA07.02：独立轻量 Shell 闭包；不链接产品 CLI client、格式探测器或挂载实现。
+set(FASTFS_SHELL_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/fastfs-shell-generated")
+file(MAKE_DIRECTORY "${FASTFS_SHELL_GENERATED_DIR}")
+configure_file(src/vfsbridge/format_extensions.inc
+    "${FASTFS_SHELL_GENERATED_DIR}/fastfs_shell_extensions.inc" COPYONLY)
+add_library(fastfs-shell-client STATIC
+    src/shell/shell_client.cpp
+    src/runtime/manager/manager_instance.cpp)
+target_include_directories(fastfs-shell-client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(fastfs-shell-client PUBLIC _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(fastfs-shell-client PUBLIC fastfs-manager-open-mount-codec bcrypt advapi32)
+
+foreach(_shell_variant IN ITEMS product test)
+    if(_shell_variant STREQUAL "test")
+        set(_shell_suffix "-test")
+    else()
+        set(_shell_suffix "")
+    endif()
+    add_library(fastfs-shell-runtime${_shell_suffix} STATIC src/shell/shell_runtime.cpp)
+    target_include_directories(fastfs-shell-runtime${_shell_suffix} PRIVATE "${FASTFS_SHELL_GENERATED_DIR}")
+    target_link_libraries(fastfs-shell-runtime${_shell_suffix} PUBLIC fastfs-shell-client fastfs-plugin-manifest ole32 shell32 uuid)
+    add_library(fastfs-shell-command${_shell_suffix} SHARED
+        src/shell/shell_command.cpp src/shell/shell_command.def)
+    set_target_properties(fastfs-shell-command${_shell_suffix} PROPERTIES PREFIX "")
+    target_link_libraries(fastfs-shell-command${_shell_suffix} PRIVATE fastfs-shell-runtime${_shell_suffix})
+    add_executable(fastfs-shell-open${_shell_suffix} src/shell/shell_open_main.cpp)
+    target_link_options(fastfs-shell-open${_shell_suffix} PRIVATE -municode)
+    target_link_libraries(fastfs-shell-open${_shell_suffix} PRIVATE fastfs-shell-runtime${_shell_suffix})
+    if(_shell_variant STREQUAL "product")
+        set_target_properties(fastfs-shell-command PROPERTIES OUTPUT_NAME "plyfs-shell-command")
+        set_target_properties(fastfs-shell-open PROPERTIES OUTPUT_NAME "plyfs-shell-open")
+    endif()
+    if(_shell_variant STREQUAL "test")
+        target_compile_definitions(fastfs-shell-runtime-test PUBLIC FASTFS_SHELL_TEST_HOOKS=1)
+    endif()
+endforeach()
+
+# FA07.03：注册工具独立于 Shell/Manager IPC，只显式更新当前用户固定 COM 键。
+foreach(_registration_variant IN ITEMS product test)
+    if(_registration_variant STREQUAL "test")
+        set(_registration_suffix "-test")
+    else()
+        set(_registration_suffix "")
+    endif()
+    add_library(fastfs-shell-registration${_registration_suffix} STATIC
+        src/shell/shell_registration.cpp)
+    target_include_directories(fastfs-shell-registration${_registration_suffix} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(fastfs-shell-registration${_registration_suffix} PUBLIC _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_link_libraries(fastfs-shell-registration${_registration_suffix} PUBLIC ktmw32 advapi32)
+    if(_registration_variant STREQUAL "test")
+        target_compile_definitions(fastfs-shell-registration-test PUBLIC FASTFS_SHELL_REGISTRATION_TEST_HOOKS=1)
+    endif()
+endforeach()
+add_executable(fastfs-shell-register src/shell/shell_register_main.cpp)
+target_link_options(fastfs-shell-register PRIVATE -municode)
+target_link_libraries(fastfs-shell-register PRIVATE fastfs-shell-registration fastfs-plugin-manifest version shell32)
+set_target_properties(fastfs-shell-register PROPERTIES OUTPUT_NAME "plyfs-shell-register")
+
+option(UNIONFS_BUILD_WINFSP "构建 WinFsp GPL 前端与盘符集成测试" ON)
+option(UNIONFS_BUILD_DOKAN "构建 Dokany LGPL 前端" ON)
+option(UNIONFS_BUILD_DWARFS "构建 Dwarfs GPL-dependent backend/plugin" ON)
+option(UNIONFS_BUILD_NTFS3G "构建 ntfs-3g GPLv2+ backend/plugin (full 模式)" ON)
+option(UNIONFS_BUILD_FUSE2FS "构建 e2fsprogs/fuse2fs GPLv2+ backend/plugin (full 模式)" ON)
+option(UNIONFS_BUILD_BTRFS "构建 Btrfs 只读 backend/plugin" ON)
+option(UNIONFS_BUILD_XFS "构建 XFS 只读 backend/plugin" ON)
+option(UNIONFS_BUILD_INJECT "构建 Inject/Detours 前端与测试" ON)
+option(UNIONFS_ENABLE_ARCFMT "构建完整 arcfmt 随机读引擎（OFF 时使用纯 MIT archive-basic 插件，不依赖 src/backends/archive 与 libarchive）" ON)
+set(UNIONFS_DWARFS_SECTION_READER_DLL "" CACHE FILEPATH
+    "Optional section-capable dwarfs.dll to include in full FastFS packages")
+set(UNIONFS_DWARFS_SECTION_READER_RUNTIME_DIRS "" CACHE STRING
+    "Additional semicolon-separated directories used to resolve dwarfs.dll runtime dependencies")
+if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
+    # MIT-only 是显式构建选择，不改变默认 full 包；任何非 MIT 插件都
+    # 不进入产物目录，CLI 也会由 UNIONFS_PACKAGE_MIT_ONLY allowlist 排除。
+    # 只覆盖本次 configure 的普通变量，不改写用户 cache；切回 full
+    # 时仍恢复此前显式的构建选项。
+    set(UNIONFS_BUILD_WINFSP OFF)
+    set(UNIONFS_BUILD_DOKAN OFF)
+    set(UNIONFS_BUILD_DWARFS OFF)
+    set(UNIONFS_BUILD_NTFS3G OFF)
+    set(UNIONFS_BUILD_FUSE2FS OFF)
+endif()
+
+# FA15.01：未入库第三方 GPLv2+ 上游源码树存在性守卫；缺失时自动降级并给出拉取指引
+if(UNIONFS_BUILD_NTFS3G AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/libntfs-3g/volume.c")
+    message(WARNING
+        "未检测到 third_party/ntfs-3g 源码树，已自动关闭 UNIONFS_BUILD_NTFS3G（跳过 ntfs-backend）。"
+        "如需完整 full 构建，请运行：python3 scripts/fetch_third_party_full.py --only ntfs-3g")
+    set(UNIONFS_BUILD_NTFS3G OFF)
+endif()
+if(UNIONFS_BUILD_FUSE2FS AND NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib/ext2fs/openfs.c")
+    message(WARNING
+        "未检测到 third_party/e2fsprogs 源码树，已自动关闭 UNIONFS_BUILD_FUSE2FS（跳过 fuse2fs-backend）。"
+        "如需完整 full 构建，请运行：python3 scripts/fetch_third_party_full.py --only e2fsprogs")
+    set(UNIONFS_BUILD_FUSE2FS OFF)
+endif()
+if(UNIONFS_BUILD_INJECT AND
+   (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/frontends/inject/inject_frontend.cpp" OR
+    NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/detours/detours.cpp"))
+    message(STATUS "未检测到 inject/detours 源码树，已自动关闭 UNIONFS_BUILD_INJECT。")
+    set(UNIONFS_BUILD_INJECT OFF)
+endif()
+
+# ---- MinGW 工具链路径（从实际编译器推导，不绑定开发者机器） ----
+get_filename_component(UNIONFS_COMPILER_BIN
+    "${CMAKE_CXX_COMPILER}" DIRECTORY)
+if(NOT IS_ABSOLUTE "${UNIONFS_COMPILER_BIN}")
+    get_filename_component(UNIONFS_COMPILER_BIN
+        "${UNIONFS_COMPILER_BIN}" ABSOLUTE)
+endif()
+if(NOT EXISTS "${UNIONFS_COMPILER_BIN}")
+    message(FATAL_ERROR
+        "无法从 CMAKE_CXX_COMPILER 推导 MinGW bin 目录。\n"
+        "CMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}\n"
+        "推导路径=${UNIONFS_COMPILER_BIN}\n"
+        "请使用 MSYS2 MinGW64 编译器，或显式设置 CMAKE_CXX_COMPILER。")
+endif()
+get_filename_component(UNIONFS_MINGW_PREFIX
+    "${UNIONFS_COMPILER_BIN}" DIRECTORY)
+
+set(MSYS2_MINGW64_BIN_DIR "" CACHE PATH
+    "MSYS2 MinGW64 bin directory (默认从 CMAKE_CXX_COMPILER 推导)")
+if(NOT MSYS2_MINGW64_BIN_DIR)
+    set(MSYS2_MINGW64_BIN_DIR "${UNIONFS_COMPILER_BIN}" CACHE PATH
+        "MSYS2 MinGW64 bin directory (默认从 CMAKE_CXX_COMPILER 推导)" FORCE)
+endif()
+set(MSYS2_MINGW64_INCLUDE_DIR "" CACHE PATH
+    "MSYS2 MinGW64 include directory (默认从编译器 prefix 推导)")
+if(NOT MSYS2_MINGW64_INCLUDE_DIR)
+    set(MSYS2_MINGW64_INCLUDE_DIR "${UNIONFS_MINGW_PREFIX}/include" CACHE PATH
+        "MSYS2 MinGW64 include directory (默认从编译器 prefix 推导)" FORCE)
+endif()
+
+# ================================================================
+# 模块划分（依赖方向：vfsbridge ← unionfs ← backends ← frontends ← cli）
+#   vfsbridge  抽象层：接口 + 工厂 + 注册表（纯平台无关）
+#   unionfs    Overlay 核心：COW/whiteout/合并（依赖 vfsbridge）
+#   backends   存储后端：NtfsBackend/DwarfsBackend（依赖 vfsbridge；Dwarfs 为 GPL-dependent plugin）
+#   frontends  挂载前端：winfsp（GPL）/projfs（项目 MIT wrapper）/dokan（LGPL）
+#   cli        dwarfs-union 组合层
+# ================================================================
+
+# ---- WinFsp dependency（仅启用 WinFsp target 时检查） ----
+if(UNIONFS_BUILD_WINFSP)
+    set(WINFSP_ROOT "" CACHE PATH "WinFsp installation directory")
+    if(NOT WINFSP_ROOT)
+        set(_winfsp_candidates
+            "$ENV{ProgramFiles}/WinFsp"
+            "$ENV{PROGRAMFILES}/WinFsp"
+            "$ENV{ProgramW6432}/WinFsp")
+        # CMake 3.16 无法直接展开带括号的 ProgramFiles(x86) 变量；
+        # 从 ProgramFiles/PROGRAMFILES 的盘符/父目录推导标准 x86 安装位置，并补充标准回退。
+        if(DEFINED ENV{ProgramFiles})
+            get_filename_component(_program_files_parent
+                "$ENV{ProgramFiles}" DIRECTORY)
+            list(APPEND _winfsp_candidates
+                "${_program_files_parent}/Program Files (x86)/WinFsp")
+        elseif(DEFINED ENV{PROGRAMFILES})
+            get_filename_component(_program_files_parent
+                "$ENV{PROGRAMFILES}" DIRECTORY)
+            list(APPEND _winfsp_candidates
+                "${_program_files_parent}/Program Files (x86)/WinFsp")
+        endif()
+        list(APPEND _winfsp_candidates
+            "C:/Program Files (x86)/WinFsp"
+            "C:/Program Files/WinFsp")
+        foreach(_candidate IN LISTS _winfsp_candidates)
+            if(EXISTS "${_candidate}/inc/winfsp/winfsp.h" AND
+               EXISTS "${_candidate}/lib/winfsp-x64.lib")
+                set(WINFSP_ROOT "${_candidate}" CACHE PATH
+                    "WinFsp installation directory" FORCE)
+                break()
+            endif()
+        endforeach()
+    endif()
+    set(WINFSP_INCLUDE_DIR "${WINFSP_ROOT}/inc")
+    set(WINFSP_LIBRARY "${WINFSP_ROOT}/lib/winfsp-x64.lib")
+    if(NOT EXISTS "${WINFSP_INCLUDE_DIR}/winfsp/winfsp.h")
+        message(FATAL_ERROR
+            "缺少 WinFsp 头文件。\n"
+            "变量: WINFSP_ROOT\n"
+            "期望路径: ${WINFSP_INCLUDE_DIR}/winfsp/winfsp.h\n"
+            "安装提示: 安装 WinFsp x64，或用 -DWINFSP_ROOT=<安装目录> 指定。")
+    endif()
+    if(NOT EXISTS "${WINFSP_LIBRARY}")
+        message(FATAL_ERROR
+            "缺少 WinFsp import library。\n"
+            "变量: WINFSP_ROOT\n"
+            "期望路径: ${WINFSP_LIBRARY}\n"
+            "安装提示: 安装 WinFsp 开发文件，或用 -DWINFSP_ROOT=<安装目录> 指定。")
+    endif()
+endif()
+
+# ---- ProjectedFSLib import library ----
+set(PROJFS_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/poc/projfs/libprojectedfslib.a" CACHE PATH "ProjectedFSLib import library")
+if(NOT EXISTS "${PROJFS_LIBRARY}")
+    message(FATAL_ERROR
+        "缺少 ProjectedFSLib import library。\n"
+        "变量: PROJFS_LIBRARY\n"
+        "期望路径: ${PROJFS_LIBRARY}\n"
+        "安装提示: 检查仓库 poc/projfs 下的 Windows SDK 导入库。")
+endif()
+
+
+# ================================================================
+# 模块化子目录引入（FA15.12 拆分）
+# ================================================================
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/core_vfs.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/backends.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/frontends.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/apps_and_install.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/tests_targets.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/ctest_registration.cmake")

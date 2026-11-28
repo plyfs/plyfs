@@ -1,0 +1,450 @@
+# REL-4 安装期许可文本打包与 THIRD_PARTY_NOTICES.txt 生成脚本。
+# 由 CMake configure_file 实例化后通过 install(SCRIPT ...) 在核心文件、插件与
+# 可选 dwarfs.dll 闭包复制完成后、verify-fastfs-install.cmake 门禁运行前执行。
+
+if(POLICY CMP0207)
+    cmake_policy(SET CMP0207 NEW)
+endif()
+
+set(_rel4_src_root "@CMAKE_CURRENT_SOURCE_DIR@")
+file(TO_CMAKE_PATH "${_rel4_src_root}" _rel4_src_root)
+set(_rel4_mingw_bin "@MSYS2_MINGW64_BIN_DIR@")
+file(TO_CMAKE_PATH "${_rel4_mingw_bin}" _rel4_mingw_bin)
+get_filename_component(_rel4_mingw_prefix "${_rel4_mingw_bin}" DIRECTORY)
+set(_rel4_msys_licenses "${_rel4_mingw_prefix}/share/licenses")
+
+set(_rel4_package_mode "@UNIONFS_PACKAGE_MODE@")
+set(_rel4_project_version "@PROJECT_VERSION@")
+set(_rel4_enable_arcfmt "@UNIONFS_ENABLE_ARCFMT@")
+set(_rel4_build_winfsp "@UNIONFS_BUILD_WINFSP@")
+set(_rel4_build_dokan "@UNIONFS_BUILD_DOKAN@")
+set(_rel4_build_dwarfs "@UNIONFS_BUILD_DWARFS@")
+set(_rel4_build_ntfs3g "@UNIONFS_BUILD_NTFS3G@")
+set(_rel4_build_fuse2fs "@UNIONFS_BUILD_FUSE2FS@")
+set(_rel4_winfsp_root "@WINFSP_ROOT@")
+if(NOT _rel4_winfsp_root STREQUAL "")
+    file(TO_CMAKE_PATH "${_rel4_winfsp_root}" _rel4_winfsp_root)
+endif()
+set(_rel4_dwarfs_reader_dll "@UNIONFS_DWARFS_SECTION_READER_DLL@")
+set(_rel4_bindir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@")
+file(TO_CMAKE_PATH "${_rel4_bindir}" _rel4_bindir)
+
+set(_rel4_licenses_root "${CMAKE_INSTALL_PREFIX}/licenses")
+set(_rel4_runtime_root "${_rel4_licenses_root}/runtime")
+set(_rel4_embedded_root "${_rel4_licenses_root}/embedded")
+set(_rel4_plugins_root "${_rel4_licenses_root}/plugins")
+
+function(_rel4_install_exact src_file dst_file desc)
+    if(NOT EXISTS "${src_file}" OR IS_DIRECTORY "${src_file}")
+        message(FATAL_ERROR "REL-4 许可安装失败：缺少${desc}文本 ${src_file}")
+    endif()
+    get_filename_component(_dst_dir "${dst_file}" DIRECTORY)
+    file(MAKE_DIRECTORY "${_dst_dir}")
+    file(COPY_FILE "${src_file}" "${dst_file}")
+endfunction()
+
+function(_rel4_install_first_existing dst_file desc)
+    foreach(_cand IN LISTS ARGN)
+        if(EXISTS "${_cand}" AND NOT IS_DIRECTORY "${_cand}")
+            get_filename_component(_dst_dir "${dst_file}" DIRECTORY)
+            file(MAKE_DIRECTORY "${_dst_dir}")
+            file(COPY_FILE "${_cand}" "${dst_file}")
+            return()
+        endif()
+    endforeach()
+    message(FATAL_ERROR "REL-4 许可安装失败：缺少${desc}文本，已尝试候选路径：${ARGN}")
+endfunction()
+
+# 1. 项目自有根 LICENSE 与机器可读清单
+_rel4_install_exact(
+    "${_rel4_src_root}/LICENSE"
+    "${CMAKE_INSTALL_PREFIX}/LICENSE"
+    "项目根 LICENSE"
+)
+_rel4_install_exact(
+    "${_rel4_src_root}/cmake/package-licenses.json"
+    "${_rel4_licenses_root}/package-licenses.json"
+    "机器可读许可清单 package-licenses.json"
+)
+
+# 2. 运行时 DLL 许可文本（MSYS2 + 仓内 gcc-libs / lz4 补齐）
+_rel4_install_first_existing(
+    "${_rel4_runtime_root}/gcc-libs/COPYING3"
+    "MSYS2 运行时许可 (gcc-libs/COPYING3)"
+    "${_rel4_msys_licenses}/gcc-libs/COPYING3"
+    "${_rel4_msys_licenses}/libgcc/COPYING3"
+    "${_rel4_msys_licenses}/gcc/COPYING3"
+    "${_rel4_src_root}/third_party/licenses/gcc-libs-COPYING3.txt"
+)
+_rel4_install_first_existing(
+    "${_rel4_runtime_root}/gcc-libs/COPYING.RUNTIME"
+    "MSYS2 运行时许可 (gcc-libs/COPYING.RUNTIME)"
+    "${_rel4_msys_licenses}/gcc-libs/COPYING.RUNTIME"
+    "${_rel4_msys_licenses}/libgcc/COPYING.RUNTIME"
+    "${_rel4_msys_licenses}/gcc/COPYING.RUNTIME"
+    "${_rel4_src_root}/third_party/licenses/gcc-libs-COPYING.RUNTIME.txt"
+)
+_rel4_install_first_existing(
+    "${_rel4_runtime_root}/libwinpthread/COPYING"
+    "MSYS2 运行时许可 (libwinpthread/COPYING)"
+    "${_rel4_msys_licenses}/libwinpthread/COPYING"
+    "${_rel4_msys_licenses}/libwinpthread-git/COPYING"
+)
+
+set(_rel4_msys_runtime_files
+    "bzip2/LICENSE"
+    "xz/COPYING"
+    "xz/COPYING.0BSD"
+    "zlib/LICENSE"
+    "zstd/LICENSE"
+)
+if(_rel4_enable_arcfmt)
+    list(APPEND _rel4_msys_runtime_files
+        "libarchive/LICENSE"
+        "libb2/LICENSE"
+        "libiconv/COPYING.LIB"
+        "libiconv/README"
+        "expat/COPYING"
+        "brotli/LICENSE"
+    )
+endif()
+foreach(_rel IN LISTS _rel4_msys_runtime_files)
+    _rel4_install_exact(
+        "${_rel4_msys_licenses}/${_rel}"
+        "${_rel4_runtime_root}/${_rel}"
+        "MSYS2 运行时许可 (${_rel})"
+    )
+endforeach()
+
+_rel4_install_exact(
+    "${_rel4_src_root}/third_party/licenses/lz4-BSD-2-Clause.txt"
+    "${_rel4_runtime_root}/lz4/lz4-BSD-2-Clause.txt"
+    "仓内 lz4 BSD-2-Clause 许可"
+)
+
+# 3. 静态嵌入第三方代码许可文本（arcfmt 为 OFF 时仅含 libsquash）
+set(_rel4_embedded_files
+    "libsquash-BSD-2-Clause.txt"
+)
+if(_rel4_enable_arcfmt)
+    list(APPEND _rel4_embedded_files
+        "rar5-BSD-2-Clause.txt"
+        "blake2-CC0-Apache2.txt"
+        "ppmd7-PublicDomain.txt"
+        "zstd-embedded-BSD-3-Clause.txt"
+        "bcj-0BSD.txt"
+        "lizard-BSD-2-Clause.txt"
+    )
+endif()
+foreach(_fname IN LISTS _rel4_embedded_files)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/${_fname}"
+        "${_rel4_embedded_root}/${_fname}"
+        "静态嵌入第三方许可 (${_fname})"
+    )
+endforeach()
+
+# 4. 可选插件级许可文本（仅安装当前实际构建并随包落位的插件）
+# 清理可能从旧阶段增量覆盖安装留下的无关插件许可，确保目录与当前包型一致。
+file(REMOVE_RECURSE "${_rel4_plugins_root}")
+if(_rel4_build_winfsp)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/winfsp-NOTICE.txt"
+        "${_rel4_plugins_root}/winfsp-NOTICE.txt"
+        "WinFsp 插件 notice"
+    )
+    _rel4_install_exact(
+        "${_rel4_winfsp_root}/License.txt"
+        "${_rel4_plugins_root}/winfsp-License.txt"
+        "WinFsp SDK License.txt"
+    )
+endif()
+if(_rel4_build_dokan)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/dokany-NOTICE.txt"
+        "${_rel4_plugins_root}/dokany-NOTICE.txt"
+        "Dokany 插件 notice"
+    )
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/dokany-LGPL-3.0.txt"
+        "${_rel4_plugins_root}/dokany-LGPL-3.0.txt"
+        "Dokany LGPL-3.0 原文"
+    )
+endif()
+if(_rel4_build_dwarfs)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/dwarfs-NOTICE.txt"
+        "${_rel4_plugins_root}/dwarfs-NOTICE.txt"
+        "Dwarfs 插件 notice"
+    )
+endif()
+if(_rel4_build_ntfs3g)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/ntfs3g-GPL-2.0.txt"
+        "${_rel4_plugins_root}/ntfs3g-GPL-2.0.txt"
+        "ntfs-3g GPL-2.0 原文"
+    )
+endif()
+if(_rel4_build_fuse2fs)
+    _rel4_install_exact(
+        "${_rel4_src_root}/third_party/licenses/e2fsprogs-NOTICE.txt"
+        "${_rel4_plugins_root}/e2fsprogs-NOTICE.txt"
+        "e2fsprogs/fuse2fs NOTICE 与 GPL-2.0 原文"
+    )
+endif()
+
+# 5. 可选 dwarfs.dll 外部 reader 闭包盘点（超出已知自有/14个常规运行时 DLL 的项）
+set(_rel4_known_bin_dlls
+    "plyfs-control-sdk.dll"
+    "plyfs.dll"
+    "plyfs-overlay.dll"
+    "plyfs-shell-command.dll"
+    "libgcc_s_seh-1.dll"
+    "libstdc++-6.dll"
+    "libwinpthread-1.dll"
+    "libbz2-1.dll"
+    "liblzma-5.dll"
+    "libzstd.dll"
+    "zlib1.dll"
+    "liblz4.dll"
+)
+if(_rel4_enable_arcfmt)
+    list(APPEND _rel4_known_bin_dlls
+        "libarchive-13.dll"
+        "libb2-1.dll"
+        "libexpat-1.dll"
+        "libiconv-2.dll"
+        "libbrotlidec.dll"
+        "libbrotlicommon.dll"
+    )
+endif()
+set(_rel4_extra_reader_dlls)
+file(GLOB _rel4_installed_bin_dlls LIST_DIRECTORIES false "${_rel4_bindir}/*.dll")
+foreach(_dll_path IN LISTS _rel4_installed_bin_dlls)
+    get_filename_component(_dll_name "${_dll_path}" NAME)
+    list(FIND _rel4_known_bin_dlls "${_dll_name}" _known_idx)
+    if(_known_idx EQUAL -1)
+        list(APPEND _rel4_extra_reader_dlls "${_dll_name}")
+    endif()
+endforeach()
+list(SORT _rel4_extra_reader_dlls)
+
+# 6. 生成 THIRD_PARTY_NOTICES.txt（基于真实配置与安装前缀内容）
+set(_rel4_plugin_section "")
+if(_rel4_build_winfsp)
+    string(APPEND _rel4_plugin_section
+"  - plugins/winfsp-frontend.dll
+      License : GPL-3.0-only WITH WinFsp-FLOSS-exception OR Commercial License
+      Notice  : licenses/plugins/winfsp-NOTICE.txt
+      Text    : licenses/plugins/winfsp-License.txt
+      Source  : https://github.com/winfsp/winfsp (WinFsp runtime is NOT bundled)
+")
+endif()
+if(_rel4_build_dokan)
+    string(APPEND _rel4_plugin_section
+"  - plugins/dokany-frontend.dll
+      License : LGPL-3.0-or-later
+      Notice  : licenses/plugins/dokany-NOTICE.txt
+      Text    : licenses/plugins/dokany-LGPL-3.0.txt
+      Source  : https://github.com/dokan-dev/dokany (dokan2.dll is NOT bundled; dynamic relinking supported)
+")
+endif()
+if(_rel4_build_dwarfs)
+    string(APPEND _rel4_plugin_section
+"  - plugins/dwarfs-backend.dll
+      License : Project MIT code calling external GPL-3.0-or-later dwarfs.dll via C ABI
+      Notice  : licenses/plugins/dwarfs-NOTICE.txt
+      Source  : https://github.com/mhx/dwarfs
+")
+endif()
+if(_rel4_plugin_section STREQUAL "")
+    if(_rel4_enable_arcfmt)
+        set(_rel4_plugin_section
+"  No GPL/LGPL optional frontend or backend plugins (winfsp-frontend.dll,
+  dokany-frontend.dll, dwarfs-backend.dll) are included in this build.
+  IMPORTANT: As detailed in Section 2, both full and mit-only packages still
+  ship MinGW-w64 GCC runtime DLLs (GPL-3.0-or-later WITH GCC-exception-3.1)
+  and libiconv-2.dll (LGPL-2.1-or-later).
+")
+    else()
+        set(_rel4_plugin_section
+"  No GPL/LGPL optional frontend or backend plugins (winfsp-frontend.dll,
+  dokany-frontend.dll, dwarfs-backend.dll) are included in this build.
+  Pure-MIT archive-basic mode: libarchive-13.dll and libiconv-2.dll is NOT bundled.
+  IMPORTANT: As detailed in Section 2, this package still ships MinGW-w64
+  GCC runtime DLLs (GPL-3.0-or-later WITH GCC-exception-3.1).
+")
+    endif()
+endif()
+
+if(NOT _rel4_dwarfs_reader_dll STREQUAL "" OR _rel4_extra_reader_dlls)
+    set(_rel4_reader_section
+"Optional external section reader closure detected in bin/:
+  Enabled via UNIONFS_DWARFS_SECTION_READER_DLL=${_rel4_dwarfs_reader_dll}
+  External / extra DLLs installed alongside dwarfs.dll:\n")
+    foreach(_extra_dll IN LISTS _rel4_extra_reader_dlls)
+        string(APPEND _rel4_reader_section "    - bin/${_extra_dll}\n")
+    endforeach()
+    string(APPEND _rel4_reader_section
+"  Action required prior to public distribution: Verify upstream licenses,
+  copyrights, and corresponding source availability for dwarfs.dll and every
+  transitive DLL listed above.\n")
+else()
+    set(_rel4_reader_section
+"  No external dwarfs.dll section reader is bundled in this installation prefix.\n")
+endif()
+
+if(_rel4_enable_arcfmt)
+    set(_rel4_arcfmt_runtime_section
+"  - bin/libarchive-13.dll (mingw-w64-x86_64-libarchive)
+      License : BSD-3-Clause
+      Texts   : licenses/runtime/libarchive/LICENSE
+      Note    : Dynamically loaded via LoadLibraryW by archive-backend.dll.
+
+  - bin/libb2-1.dll (mingw-w64-x86_64-libb2)
+      License : CC0-1.0 (Universal)
+      Texts   : licenses/runtime/libb2/LICENSE
+
+  - bin/libexpat-1.dll (mingw-w64-x86_64-expat)
+      License : MIT
+      Texts   : licenses/runtime/expat/COPYING
+
+  - bin/libiconv-2.dll (mingw-w64-x86_64-libiconv)
+      License : LGPL-2.1-or-later (imported dynamically by libarchive-13.dll)
+      Texts   : licenses/runtime/libiconv/COPYING.LIB
+                licenses/runtime/libiconv/README
+      Notice  : Under LGPL-2.1, users may replace libiconv-2.dll with an
+                interface-compatible modified version. Corresponding source code
+                for GNU libiconv / MSYS2 package is available upstream at
+                https://ftp.gnu.org/pub/gnu/libiconv/ and
+                https://github.com/msys2/MINGW-packages (mingw-w64-libiconv).
+
+  - bin/libbrotlidec.dll, bin/libbrotlicommon.dll (mingw-w64-x86_64-brotli)
+      License : MIT
+      Texts   : licenses/runtime/brotli/LICENSE
+      Note    : Dynamically loaded by archive-backend.dll for 7z Brotli codec
+                (04f71102); libbrotlicommon.dll is imported by libbrotlidec.dll.
+")
+    set(_rel4_arcfmt_embedded_section
+"  - RAR5 Decoder (archive-backend.dll)
+      License : BSD-2-Clause
+      Texts   : licenses/embedded/rar5-BSD-2-Clause.txt
+
+  - BLAKE2 Reference Implementation (archive-backend.dll)
+      License : CC0-1.0 (chosen from CC0 / OpenSSL / Apache-2.0)
+      Texts   : licenses/embedded/blake2-CC0-Apache2.txt
+
+  - PPMd7 / PPMdH Codec (archive-backend.dll)
+      License : Public Domain
+      Texts   : licenses/embedded/ppmd7-PublicDomain.txt
+
+  - Zstandard Decompression Subset (archive-backend.dll)
+      License : BSD-3-Clause (chosen from BSD-3-Clause / GPL-2.0)
+      Texts   : licenses/embedded/zstd-embedded-BSD-3-Clause.txt
+
+  - BCJ Architecture Filters Decode Subset (archive-backend.dll)
+      License : 0BSD (ported from XZ Utils simple filters)
+      Texts   : licenses/embedded/bcj-0BSD.txt
+
+  - Lizard Decompression Subset & xxHash (archive-backend.dll)
+      License : BSD-2-Clause (only lib/ subset; no GPLv2 programs/)
+      Texts   : licenses/embedded/lizard-BSD-2-Clause.txt
+")
+    set(_rel4_archive_plugin_line
+        "  - plugins/archive-backend.dll   (MIT + embedded permissive codecs; runtime LoadLibrary)")
+else()
+    set(_rel4_arcfmt_runtime_section
+"  (Pure-MIT archive-basic build: libarchive-13.dll and libiconv-2.dll is NOT bundled.)
+")
+    set(_rel4_arcfmt_embedded_section "")
+    set(_rel4_archive_plugin_line
+        "  - plugins/archive-backend.dll   (MIT archive-basic placeholder: native ZIP/TAR via zlib1.dll; no libarchive/libiconv bundled)")
+endif()
+
+set(_rel4_notices_content
+"THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+==========================================
+Product      : dwarfs-union / FastFS
+Version      : ${_rel4_project_version}
+Package Mode : ${_rel4_package_mode}
+Manifest     : licenses/package-licenses.json
+
+ENGINEERING DISCLAIMER (NOT LEGAL ADVICE):
+This document records factual build, static embedding, dynamic linking, and
+runtime loading relationships for this installation prefix. It is an engineering
+inventory only, does NOT constitute legal advice, and does NOT substitute for
+formal legal review prior to public or commercial distribution.
+
+------------------------------------------------------------------------
+1. Project First-Party Code
+------------------------------------------------------------------------
+  Files  : LICENSE (root)
+  Scope  : bin/plyfs.exe, bin/plyfs-service.exe, bin/plyfs-manager.exe,
+           bin/plyfs-worker.exe, bin/plyfs-shell-command.dll,
+           bin/plyfs-shell-open.exe, bin/plyfs-shell-register.exe,
+           bin/plyfs-control-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
+           bin/plugins/projfs-frontend.dll, bin/plugins/archive-backend.dll,
+           bin/plugins/squashfs-backend.dll, bin/plugins/git-backend.dll
+  License: MIT License (see LICENSE in the installation root)
+
+------------------------------------------------------------------------
+2. Bundled Runtime DLLs (bin/*.dll)
+------------------------------------------------------------------------
+  - bin/libgcc_s_seh-1.dll, bin/libstdc++-6.dll (mingw-w64-x86_64-gcc-libs)
+      License : GPL-3.0-or-later WITH GCC-exception-3.1
+      Texts   : licenses/runtime/gcc-libs/COPYING3
+                licenses/runtime/gcc-libs/COPYING.RUNTIME
+      Note    : Shipped in both full and mit-only builds; GCC Runtime Library
+                Exception 3.1 applies to compiled executables/libraries.
+
+  - bin/libwinpthread-1.dll (mingw-w64-x86_64-libwinpthread)
+      License : MIT AND BSD-3-Clause-Clear
+      Texts   : licenses/runtime/libwinpthread/COPYING
+
+  - bin/libbz2-1.dll (mingw-w64-x86_64-bzip2)
+      License : bzip2-1.0.6
+      Texts   : licenses/runtime/bzip2/LICENSE
+
+  - bin/liblzma-5.dll (mingw-w64-x86_64-xz)
+      License : 0BSD
+      Texts   : licenses/runtime/xz/COPYING, licenses/runtime/xz/COPYING.0BSD
+
+  - bin/libzstd.dll (mingw-w64-x86_64-zstd)
+      License : BSD-3-Clause (selected from upstream BSD-3-Clause OR GPL-2.0)
+      Texts   : licenses/runtime/zstd/LICENSE
+
+  - bin/zlib1.dll (mingw-w64-x86_64-zlib)
+      License : Zlib
+      Texts   : licenses/runtime/zlib/LICENSE
+
+  - bin/liblz4.dll (mingw-w64-x86_64-lz4)
+      License : BSD-2-Clause
+      Texts   : licenses/runtime/lz4/lz4-BSD-2-Clause.txt
+
+${_rel4_arcfmt_runtime_section}
+------------------------------------------------------------------------
+3. Statically Embedded Third-Party Code (inside plugin DLLs)
+------------------------------------------------------------------------
+${_rel4_arcfmt_embedded_section}  - libsquash / squashfuse Core Subset (squashfs-backend.dll)
+      License : BSD-2-Clause AND Unlicense (tinfl.c)
+      Texts   : licenses/embedded/libsquash-BSD-2-Clause.txt
+
+------------------------------------------------------------------------
+4. Included Optional Plugins & Common Plugins (bin/plugins/)
+------------------------------------------------------------------------
+  Common plugins (full and mit-only):
+  - plugins/projfs-frontend.dll   (MIT + Windows ProjFS system API)
+${_rel4_archive_plugin_line}
+  - plugins/squashfs-backend.dll  (MIT + embedded libsquash)
+  - plugins/git-backend.dll       (MIT)
+
+  Optional plugins present in this installation:
+${_rel4_plugin_section}
+------------------------------------------------------------------------
+5. Optional External Section Reader (dwarfs.dll)
+------------------------------------------------------------------------
+${_rel4_reader_section}")
+
+file(WRITE "${CMAKE_INSTALL_PREFIX}/THIRD_PARTY_NOTICES.txt" "${_rel4_notices_content}")
+message(STATUS
+    "REL-4 许可与 notices 安装完成：mode=${_rel4_package_mode}，extra_reader_dlls=${_rel4_extra_reader_dlls}")

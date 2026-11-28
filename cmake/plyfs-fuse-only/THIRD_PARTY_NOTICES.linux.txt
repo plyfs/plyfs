@@ -1,0 +1,34 @@
+plyfs-fuse (Linux FUSE3 Package: linux-mit-fuse3)
+Third-Party Notices and License Boundary Summary
+==================================================
+
+Disclaimer: This file records factual build, link, and runtime loading relationships for
+the Linux FUSE3 distribution slice and does not constitute formal legal advice.
+
+1. First-Party Project Components (MIT License, see LICENSE)
+   - plyfs (src/vfsbridge/)
+   - arcfmt (src/backends/archive/, portable random-read/sidecar core)
+   - plyfs-fuse (src/frontends/fuse3/, including control plane, overlay store,
+     GitLowerSource, and plyfs-fastgit CLI)
+
+2. Statically Embedded Permissive Decoders in arcfmt
+   - zstd_decompress (Meta Platforms Zstandard decompression subset): BSD-3-Clause
+     (BSD-3-Clause selected under BSD/GPLv2 dual license) + xxHash (BSD-2-Clause)
+   - rar5 decoder (Grzegorz Antoniak, adapted from libarchive): BSD-2-Clause
+   - BLAKE2 reference implementation (Samuel Neves): CC0-1.0
+   - PPMd7 (Igor Pavlov / Dmitry Shkarin): Public-Domain
+   - BCJ architecture decode filters (from XZ Utils / liblzma): 0BSD
+   - Lizard decompression subset & xxHash: BSD-2-Clause
+
+3. System Dynamic Libraries (Linked by Binaries)
+   - libfuse3 (fuse3): LGPL-2.1-only
+     Binaries link dynamically against system libfuse3. Users remain able to replace
+     libfuse3 with an interface-compatible modified library.
+   - zlib (libz): Zlib License
+   - Standard C/C++ runtime & pthreads from host distribution (musl / glibc, libstdc++, libgcc_s).
+
+4. Explicitly Excluded Components (NOT Present in This Package)
+   - GPL DwarFS / libdwarfs / dwarfs-backend
+   - libarchive dynamic dependency
+   - Windows-only 7z adapter (sevenzip_archive.cpp)
+   - WinFsp (GPLv3+FLOSS) and Dokan (LGPLv3) Windows driver frontends

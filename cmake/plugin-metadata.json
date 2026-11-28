@@ -1,0 +1,430 @@
+{
+  "schema_version": 1,
+  "plugins": {
+    "projfs-frontend.dll": {
+      "kind": "frontend",
+      "license": "mit",
+      "frontend": "projfs"
+    },
+    "winfsp-frontend.dll": {
+      "kind": "frontend",
+      "license": "gpl",
+      "frontend": "winfsp"
+    },
+    "dokany-frontend.dll": {
+      "kind": "frontend",
+      "license": "lgpl",
+      "frontend": "dokan"
+    },
+    "archive-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "archive",
+          "caps": ["ro", "http", "shell"],
+          "tier": "fs",
+          "priority": 50,
+          "shell_visible": true,
+          "extensions": [
+            ".7z", ".ar", ".bz2", ".cab", ".cpio", ".gz", ".iso", ".lz4",
+            ".lzh", ".rar", ".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst",
+            ".xz", ".zip", ".zst", ".tar.gz", ".tar.bz2", ".tar.lz4",
+            ".tar.xz", ".tar.zst"
+          ]
+        }
+      ]
+    },
+    "squashfs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "squashfs",
+          "caps": ["ro", "shell"],
+          "tier": "fs",
+          "priority": 170,
+          "shell_visible": true,
+          "extensions": [".squashfs", ".sqsh"]
+        }
+      ]
+    },
+    "git-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "gitfs",
+          "caps": ["ro"],
+          "tier": "fs",
+          "priority": 190,
+          "shell_visible": false,
+          "extensions": []
+        }
+      ]
+    },
+    "dwarfs-backend.dll": {
+      "kind": "backend",
+      "license": "gpl",
+      "backends": [
+        {
+          "name": "dwarfs",
+          "caps": ["ro", "shell"],
+          "tier": "fs",
+          "priority": 200,
+          "shell_visible": true,
+          "extensions": [".dwarfs"]
+        }
+      ]
+    },
+    "fat-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "fat",
+          "caps": ["ro", "rw"],
+          "tier": "fs",
+          "priority": 140,
+          "shell_visible": false,
+          "extensions": [".fat", ".vfat", ".fat32"]
+        }
+      ]
+    },
+    "ext2-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "container_extensions": [".vhdx", ".vhd", ".qcow2"],
+      "backends": [
+        {
+          "name": "ext2",
+          "caps": ["ro", "rw", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 155,
+          "shell_visible": true,
+          "extensions": [".ext2"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            },
+            {
+              "name": "passphrase",
+              "type": "secret",
+              "description": "Optional LUKS2/VeraCrypt/BitLocker passphrase"
+            }
+          ]
+        },
+        {
+          "name": "ext4",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 165,
+          "shell_visible": true,
+          "extensions": [".ext4", ".ext3"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            },
+            {
+              "name": "slot",
+              "type": "integer",
+              "default": "0",
+              "min": 0,
+              "max": 7,
+              "description": "Android super.img metadata slot"
+            },
+            {
+              "name": "passphrase",
+              "type": "secret",
+              "description": "Optional LUKS2/VeraCrypt/BitLocker passphrase"
+            }
+          ]
+        }
+      ]
+    },
+    "exfat-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "exfat",
+          "caps": ["ro", "rw", "container"],
+          "tier": "fs",
+          "priority": 140,
+          "shell_visible": false,
+          "extensions": [".exfat"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "iso-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "iso",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 160,
+          "shell_visible": true,
+          "extensions": [".iso"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "udf-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "udf",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 180,
+          "shell_visible": true,
+          "extensions": [".udf", ".iso"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "erofs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "erofs",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 165,
+          "shell_visible": true,
+          "extensions": [".erofs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            },
+            {
+              "name": "slot",
+              "type": "integer",
+              "default": "0",
+              "min": 0,
+              "max": 7,
+              "description": "Android super.img metadata slot"
+            }
+          ]
+        }
+      ]
+    },
+    "asar-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "asar",
+          "caps": ["ro", "http", "shell"],
+          "tier": "fs",
+          "priority": 175,
+          "shell_visible": true,
+          "extensions": [".asar"]
+        }
+      ]
+    },
+    "f2fs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "f2fs",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 165,
+          "shell_visible": true,
+          "extensions": [".f2fs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            },
+            {
+              "name": "slot",
+              "type": "integer",
+              "default": "0",
+              "min": 0,
+              "max": 7,
+              "description": "Android super.img metadata slot"
+            }
+          ]
+        }
+      ]
+    },
+    "wim-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "wim",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 185,
+          "shell_visible": true,
+          "extensions": [".wim", ".esd", ".swm"],
+          "options": [
+            {
+              "name": "img",
+              "type": "integer",
+              "default": "1",
+              "min": 1,
+              "max": 1024,
+              "description": "1-based WIM/ESD image index"
+            },
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "btrfs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "btrfs",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 160,
+          "shell_visible": true,
+          "extensions": [".btrfs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "xfs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "xfs",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 160,
+          "shell_visible": true,
+          "extensions": [".xfs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "ntfs-backend.dll": {
+      "kind": "backend",
+      "license": "gpl",
+      "backends": [
+        {
+          "name": "ntfs-image",
+          "caps": ["ro", "rw", "container"],
+          "tier": "fs",
+          "priority": 130,
+          "shell_visible": false,
+          "extensions": [".ntfs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "fuse2fs-backend.dll": {
+      "kind": "backend",
+      "license": "gpl",
+      "backends": [
+        {
+          "name": "fuse2fs",
+          "caps": ["ro", "rw", "container"],
+          "tier": "fs",
+          "priority": 120,
+          "shell_visible": false,
+          "extensions": [],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
+        }
+      ]
+    },
+    "apfs-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "container_extensions": [".dmg"],
+      "backends": [
+        {
+          "name": "apfs",
+          "caps": ["ro", "container", "http", "shell"],
+          "tier": "fs",
+          "priority": 162,
+          "shell_visible": true,
+          "extensions": [".apfs"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            },
+            {
+              "name": "passphrase",
+              "type": "secret",
+              "description": "Optional LUKS2/VeraCrypt/BitLocker passphrase"
+            },
+            {
+              "name": "recovery_key",
+              "type": "secret",
+              "description": "Optional 48-digit BitLocker recovery password"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

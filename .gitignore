@@ -1,0 +1,121 @@
+# 编译输出
+/bin/
+
+# 构建中间产物
+*.o
+*.obj
+*.a
+*.dll.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# 可执行文件（根目录散落的）
+/*.exe
+
+# 测试用的临时目录
+/d0/
+/d1/
+/d2/
+
+# 日志与临时文件
+*.log
+*.pid
+
+# perfmon dump 数据（运行时生成，内容已记录在 docs/ 中）
+/*_perfmon.txt
+
+# CMake 构建目录
+/build/
+
+# IDE 与编辑器
+.vscode/
+.vs/
+.idea/
+.claude/
+.yep/
+*.user
+*.suo
+*.sln.docstates
+
+# AI 工具临时文件
+.zcode/
+
+# 操作系统
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+DOS?622?KERNEL?IMAGE?FILE
+
+# 安全：密码文件（绝不提交）
+password.txt
+
+# 提权辅助临时脚本
+.auto_projfs.ps1
+.enable_projfs.ps1
+.setup_admin.ps1
+.check_*.ps1
+.uac_*.txt
+.elevated_result.txt
+
+# 测试产物
+bench_workers_results/
+/tmp/
+
+# 子目录编译产物
+**/*.exe
+**/*.o
+**/__pycache__/
+**/*.pyc
+ufs_helper*.exe
+ufs_helper*.o
+
+# 豁免：ProjectedFSLib 导入库（手工生成，构建必需）
+!poc/projfs/libprojectedfslib.a
+
+# Dokan SDK 本地二进制（源码仓库只保留头文件；运行时由系统安装提供）
+/poc/dokany/bin/*.dll
+
+# 统一产物目录（测试结果/日志/基准数据）
+artifacts/
+
+# 根目录散落的日志与运行产物
+*.log
+*.pid
+*_perfmon.txt
+benchmark.exe
+
+# 构建产物目录（build_fresh 等）
+/build_fresh/
+/build*/
+
+# 本地测试现场与证据（不进入提交；证据文件保留在本机）
+/diag-service-root/
+/fa10a-*/
+/fa10a_*/
+/p0.*/
+/strict-*/
+/strict-*.squashfs
+/bigfile.bin/
+
+# 按需拉取的第三方外部上游源码目录（ntfs-3g 补丁保留在 third_party/patches/，btrfs-progs/xfsprogs 不再需要）
+/third_party/ntfs-3g/
+/third_party/e2fsprogs/
+/third_party/btrfs-progs/
+/third_party/xfsprogs/
+
+# M1.3：可由 python tests/gen_archive_fixtures.py --ensure-synthesizable 按需确定性生成的大体积夹具（~36.6 MB）
+tests/fixtures/archive-random/test_zip_ar32a.zip
+tests/fixtures/archive-random/test_zip_big.zip
+tests/fixtures/archive-random/test_archive.rar
+tests/fixtures/archive-random/test_archive.tar
+tests/fixtures/archive-random/test_zstd_patho.zst
+tests/fixtures/archive-random/test_zstd_seekable_ext.zst
+tests/fixtures/archive-random/test_zstd_multi.zst
+tests/fixtures/archive-random/test_zstd_seekable_checksum.zst
+tests/fixtures/archive-random/test_zstd_seekable.zst
+tests/fixtures/archive-random/test_zstd_4m.zst
+tests/fixtures/archive-random/test_gzip_4m.gz
+tests/fixtures/archive-random/test_lz4_multi.lz4

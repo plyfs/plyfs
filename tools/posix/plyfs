@@ -1,0 +1,125 @@
+#!/bin/sh
+# PlyFS Linux unified CLI dispatcher (MIT).
+# Dispatches subcommands cleanly to plyfs-fuse-overlay / plyfs-fuse-ro / plyfs-ctl / plyfs-daemon.
+
+set -eu
+
+SELF_PATH=$0
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED=$(readlink -f -- "$SELF_PATH" 2>/dev/null || printf '%s' "$SELF_PATH")
+else
+    RESOLVED=$SELF_PATH
+fi
+BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
+
+PLYFS_VERSION="0.1.0"
+
+print_help() {
+    cat <<'EOF'
+usage: plyfs <command> [args...]
+
+Commands:
+  mount <source> <mountpoint> [--upper <dir>] [--ro] [extra-args...]
+      Mount a local directory or disk/filesystem image via FUSE3.
+      Images auto-select overlay (using --upper or an ephemeral temp dir).
+  ctl <args...>
+      Forward subcommands to plyfs-ctl (runtime mount control).
+  daemon <args...>
+      Run plyfs-daemon control server.
+  version | --version
+      Print plyfs CLI version.
+  help | --help | -h
+      Show this help message.
+
+Examples:
+  plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
+  plyfs mount ./game-dir /tmp/game-mnt --ro
+EOF
+}
+
+if [ "$#" -eq 0 ]; then
+    print_help
+    exit 0
+fi
+
+CMD=$1
+shift
+
+case "$CMD" in
+    -h|--help|help)
+        print_help
+        exit 0
+        ;;
+    -V|--version|version)
+        printf 'plyfs %s\n' "$PLYFS_VERSION"
+        exit 0
+        ;;
+    mount)
+        if [ "$#" -lt 2 ]; then
+            echo "plyfs mount requires <source> <mountpoint>" >&2
+            print_help >&2
+            exit 2
+        fi
+        SRC=$1
+        MNT=$2
+        shift 2
+        UPPER=""
+        RO_ONLY=0
+        EXTRA_COUNT=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --upper)
+                    if [ "$#" -lt 2 ]; then
+                        echo "plyfs mount: --upper requires a directory argument" >&2
+                        exit 2
+                    fi
+                    UPPER=$2
+                    shift 2
+                    ;;
+                --ro|--readonly)
+                    RO_ONLY=1
+                    shift
+                    ;;
+                *)
+                    # Preserve remaining options after flags in positional fallback
+                    break
+                    ;;
+            esac
+        done
+
+        if [ "$RO_ONLY" -eq 1 ] && [ -d "$SRC" ]; then
+            exec "$BIN_DIR/plyfs-fuse-ro" --lower "$SRC" --mount "$MNT" "$@"
+        fi
+
+        if [ -d "$SRC" ]; then
+            LTYPE="dir"
+        else
+            LTYPE="image"
+        fi
+
+        AUTO_UPPER=""
+        if [ -z "$UPPER" ]; then
+            AUTO_UPPER=$(mktemp -d "${TMPDIR:-/tmp}/plyfs-upper.XXXXXX")
+            UPPER=$AUTO_UPPER
+            trap 'rm -rf "$AUTO_UPPER"' EXIT INT TERM
+        fi
+
+        "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --lower-type "$LTYPE" --upper "$UPPER" --mount "$MNT" "$@"
+        RC=$?
+        if [ -n "$AUTO_UPPER" ]; then
+            rm -rf "$AUTO_UPPER"
+        fi
+        exit "$RC"
+        ;;
+    ctl)
+        exec "$BIN_DIR/plyfs-ctl" "$@"
+        ;;
+    daemon)
+        exec "$BIN_DIR/plyfs-daemon" "$@"
+        ;;
+    *)
+        echo "plyfs: unknown command '$CMD'" >&2
+        print_help >&2
+        exit 2
+        ;;
+esac

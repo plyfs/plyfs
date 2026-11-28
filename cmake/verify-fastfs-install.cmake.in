@@ -1,0 +1,306 @@
+# FA06/FA07 安装期文件闭包门禁。
+# 该脚本由 configure_file 生成，并在所有 install(TARGETS/FILES) 完成后执行。
+
+set(_fastfs_install_bindir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@")
+set(_fastfs_install_expected_files
+    plyfs.exe
+    plyfs-service.exe
+    plyfs-manager.exe
+    plyfs-worker.exe
+    plyfs-shell-command.dll
+    plyfs-shell-open.exe
+    plyfs-shell-register.exe
+    plyfs-control-sdk.dll
+    plyfs-overlay.dll
+    plyfs.dll
+    @UNIONFS_PACKAGE_RUNTIME_DLLS@
+    @UNIONFS_PACKAGE_DWARFS_READER_FILES@
+)
+set(_fastfs_install_expected_plugins @UNIONFS_PLUGIN_MANIFEST_NAMES@)
+
+foreach(_name IN LISTS _fastfs_install_expected_files)
+    set(_path "${_fastfs_install_bindir}/${_name}")
+    if(NOT EXISTS "${_path}" OR IS_DIRECTORY "${_path}")
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：缺少普通文件 ${_path}")
+    endif()
+endforeach()
+
+# 隔离测试宿主和故障 hook 产物不得进入安装目录。
+file(GLOB _fastfs_installed_shell_tests
+    "${_fastfs_install_bindir}/fastfs-shell-*-test.*"
+    "${_fastfs_install_bindir}/test_fastfs_shell*")
+if(_fastfs_installed_shell_tests)
+    message(FATAL_ERROR "FA07 安装闭包混入测试产物：${_fastfs_installed_shell_tests}")
+endif()
+
+# 产品包只允许固定 FastFS SCM Service Host。隔离 SCM 验收二进制可以存在于
+# build/test-work，但不得被安装成第二个产品服务或按用户/挂载安装的服务。
+file(GLOB _fastfs_installed_service_hosts
+    LIST_DIRECTORIES false
+    "${_fastfs_install_bindir}/plyfs-service*.exe")
+list(LENGTH _fastfs_installed_service_hosts _fastfs_installed_service_host_count)
+if(NOT _fastfs_installed_service_host_count EQUAL 1)
+    message(FATAL_ERROR
+        "FA06 安装闭包门禁失败：产品包必须且只能包含一个 PlyFS Service Host，实际=${_fastfs_installed_service_hosts}")
+endif()
+list(GET _fastfs_installed_service_hosts 0 _fastfs_installed_service_host)
+get_filename_component(_fastfs_installed_service_host_name
+    "${_fastfs_installed_service_host}" NAME)
+if(NOT _fastfs_installed_service_host_name STREQUAL "plyfs-service.exe")
+    message(FATAL_ERROR
+        "FA06 安装闭包门禁失败：唯一 Service Host 必须是 plyfs-service.exe，实际=${_fastfs_installed_service_host_name}")
+endif()
+
+set(_fastfs_install_manifest
+    "${_fastfs_install_bindir}/plugins/plugins.manifest")
+if(NOT EXISTS "${_fastfs_install_manifest}")
+    message(FATAL_ERROR
+        "FA06 安装闭包门禁失败：缺少插件 manifest ${_fastfs_install_manifest}")
+endif()
+file(READ "${_fastfs_install_manifest}" _fastfs_manifest_text)
+string(FIND "${_fastfs_manifest_text}" "unionfs-plugin-manifest-v1" _fastfs_manifest_header_pos)
+if(NOT _fastfs_manifest_header_pos EQUAL 0)
+    message(FATAL_ERROR
+        "FA06 安装闭包门禁失败：插件 manifest 头部不匹配 ${_fastfs_install_manifest}")
+endif()
+
+foreach(_plugin IN LISTS _fastfs_install_expected_plugins)
+    set(_plugin_path "${_fastfs_install_bindir}/plugins/${_plugin}")
+    if(NOT EXISTS "${_plugin_path}" OR IS_DIRECTORY "${_plugin_path}")
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：缺少插件 ${_plugin_path}")
+    endif()
+    string(FIND "${_fastfs_manifest_text}" "${_plugin}\t" _fastfs_manifest_plugin_pos)
+    if(_fastfs_manifest_plugin_pos EQUAL -1)
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：manifest 未登记插件 ${_plugin}")
+    endif()
+endforeach()
+
+file(GLOB _fastfs_installed_plugins
+    LIST_DIRECTORIES false
+    "${_fastfs_install_bindir}/plugins/*.dll")
+foreach(_plugin_path IN LISTS _fastfs_installed_plugins)
+    get_filename_component(_plugin_name "${_plugin_path}" NAME)
+    list(FIND _fastfs_install_expected_plugins "${_plugin_name}" _plugin_index)
+    if(_plugin_index EQUAL -1)
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：安装目录含 allowlist 外插件 ${_plugin_path}")
+    endif()
+endforeach()
+
+set(_fastfs_manifest_plugins)
+file(STRINGS "${_fastfs_install_manifest}" _fastfs_manifest_lines)
+foreach(_manifest_line IN LISTS _fastfs_manifest_lines)
+    if(_manifest_line STREQUAL "unionfs-plugin-manifest-v1")
+        continue()
+    endif()
+    string(REPLACE "\t" ";" _manifest_fields "${_manifest_line}")
+    list(GET _manifest_fields 0 _manifest_plugin)
+    list(FIND _fastfs_install_expected_plugins "${_manifest_plugin}" _manifest_plugin_index)
+    if(_manifest_plugin_index EQUAL -1)
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：manifest 含 allowlist 外插件 ${_manifest_plugin}")
+    endif()
+    list(APPEND _fastfs_manifest_plugins "${_manifest_plugin}")
+endforeach()
+list(LENGTH _fastfs_manifest_plugins _fastfs_manifest_plugin_count)
+list(LENGTH _fastfs_install_expected_plugins _fastfs_expected_plugin_count)
+if(NOT _fastfs_manifest_plugin_count EQUAL _fastfs_expected_plugin_count)
+    message(FATAL_ERROR
+        "FA06 安装闭包门禁失败：manifest 插件记录数不匹配，实际=${_fastfs_manifest_plugin_count}，期望=${_fastfs_expected_plugin_count}")
+endif()
+
+# REL-4 安装期许可文本与 notices 门禁（L-08）
+function(_fastfs_require_nonempty_file path desc)
+    if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
+        message(FATAL_ERROR "REL-4 许可门禁失败：缺少${desc} ${path}")
+    endif()
+    file(SIZE "${path}" _file_size)
+    if(_file_size EQUAL 0)
+        message(FATAL_ERROR "REL-4 许可门禁失败：${desc}为空文件 ${path}")
+    endif()
+endfunction()
+
+set(_fastfs_root_license "${CMAKE_INSTALL_PREFIX}/LICENSE")
+set(_fastfs_notices_file "${CMAKE_INSTALL_PREFIX}/THIRD_PARTY_NOTICES.txt")
+set(_fastfs_license_manifest "${CMAKE_INSTALL_PREFIX}/licenses/package-licenses.json")
+_fastfs_require_nonempty_file("${_fastfs_root_license}" "根 LICENSE")
+_fastfs_require_nonempty_file("${_fastfs_notices_file}" "THIRD_PARTY_NOTICES.txt")
+_fastfs_require_nonempty_file("${_fastfs_license_manifest}" "licenses/package-licenses.json")
+
+file(READ "${_fastfs_license_manifest}" _lic_json)
+string(JSON _lic_err_test ERROR_VARIABLE _lic_json_err TYPE "${_lic_json}")
+if(_lic_json_err)
+    message(FATAL_ERROR "REL-4 许可门禁失败：package-licenses.json 解析失败：${_lic_json_err}")
+endif()
+
+set(_fastfs_allowed_bin_dlls)
+string(JSON _own_len ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "own_bin_files")
+if(_lic_json_err)
+    message(FATAL_ERROR "REL-4 许可门禁失败：无法读取 own_bin_files：${_lic_json_err}")
+endif()
+if(_own_len GREATER 0)
+    math(EXPR _own_last "${_own_len} - 1")
+    foreach(_i RANGE 0 ${_own_last})
+        string(JSON _own_name ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "own_bin_files" ${_i})
+        if(_lic_json_err)
+            message(FATAL_ERROR "REL-4 许可门禁失败：读取 own_bin_files[${_i}] 失败：${_lic_json_err}")
+        endif()
+        if(_own_name MATCHES "\\.dll$")
+            list(APPEND _fastfs_allowed_bin_dlls "${_own_name}")
+        endif()
+    endforeach()
+endif()
+
+set(_fastfs_enable_arcfmt "@UNIONFS_ENABLE_ARCFMT@")
+set(_fastfs_arcfmt_only_runtime_dlls
+    "libarchive-13.dll" "libb2-1.dll" "libexpat-1.dll"
+    "libiconv-2.dll" "libbrotlidec.dll" "libbrotlicommon.dll")
+set(_fastfs_arcfmt_only_embedded_ids
+    "rar5" "blake2" "ppmd7" "zstd_decompress" "bcj_filters" "lizard")
+
+if(NOT _fastfs_enable_arcfmt)
+    foreach(_forbidden_dll IN ITEMS "libarchive-13.dll" "libiconv-2.dll")
+        if(EXISTS "${_fastfs_install_bindir}/${_forbidden_dll}")
+            message(FATAL_ERROR
+                "REL-4 纯 MIT 门禁失败：UNIONFS_ENABLE_ARCFMT=OFF 时禁止存在 ${_forbidden_dll}")
+        endif()
+    endforeach()
+endif()
+
+string(JSON _rt_len ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "runtime_dlls")
+if(_lic_json_err OR NOT _rt_len GREATER 0)
+    message(FATAL_ERROR "REL-4 许可门禁失败：runtime_dlls 清单无效：${_lic_json_err}")
+endif()
+math(EXPR _rt_last "${_rt_len} - 1")
+foreach(_i RANGE 0 ${_rt_last})
+    string(JSON _dll_name ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "runtime_dlls" ${_i} "dll")
+    if(_lic_json_err)
+        message(FATAL_ERROR "REL-4 许可门禁失败：读取 runtime_dlls[${_i}].dll 失败：${_lic_json_err}")
+    endif()
+    list(FIND _fastfs_arcfmt_only_runtime_dlls "${_dll_name}" _arcfmt_rt_idx)
+    if(NOT _fastfs_enable_arcfmt AND NOT _arcfmt_rt_idx EQUAL -1)
+        continue()
+    endif()
+    list(APPEND _fastfs_allowed_bin_dlls "${_dll_name}")
+    string(JSON _lic_cnt ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "runtime_dlls" ${_i} "installed_licenses")
+    if(_lic_json_err OR NOT _lic_cnt GREATER 0)
+        message(FATAL_ERROR "REL-4 许可门禁失败：${_dll_name} 缺少 installed_licenses：${_lic_json_err}")
+    endif()
+    math(EXPR _lic_last "${_lic_cnt} - 1")
+    foreach(_j RANGE 0 ${_lic_last})
+        string(JSON _lic_rel ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "runtime_dlls" ${_i} "installed_licenses" ${_j})
+        if(_lic_json_err)
+            message(FATAL_ERROR "REL-4 许可门禁失败：读取 ${_dll_name} 许可路径失败：${_lic_json_err}")
+        endif()
+        _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/${_lic_rel}" "${_dll_name} 许可文件")
+    endforeach()
+endforeach()
+
+string(JSON _emb_len ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "static_embedded")
+if(_lic_json_err OR NOT _emb_len GREATER 0)
+    message(FATAL_ERROR "REL-4 许可门禁失败：static_embedded 清单无效：${_lic_json_err}")
+endif()
+math(EXPR _emb_last "${_emb_len} - 1")
+foreach(_i RANGE 0 ${_emb_last})
+    string(JSON _emb_id ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "static_embedded" ${_i} "id")
+    list(FIND _fastfs_arcfmt_only_embedded_ids "${_emb_id}" _arcfmt_emb_idx)
+    if(NOT _fastfs_enable_arcfmt AND NOT _arcfmt_emb_idx EQUAL -1)
+        continue()
+    endif()
+    string(JSON _emb_lic_cnt ERROR_VARIABLE _lic_json_err LENGTH "${_lic_json}" "static_embedded" ${_i} "installed_licenses")
+    if(_lic_json_err OR NOT _emb_lic_cnt GREATER 0)
+        message(FATAL_ERROR "REL-4 许可门禁失败：${_emb_id} 缺少 installed_licenses：${_lic_json_err}")
+    endif()
+    math(EXPR _emb_lic_last "${_emb_lic_cnt} - 1")
+    foreach(_j RANGE 0 ${_emb_lic_last})
+        string(JSON _lic_rel ERROR_VARIABLE _lic_json_err GET "${_lic_json}" "static_embedded" ${_i} "installed_licenses" ${_j})
+        if(_lic_json_err)
+            message(FATAL_ERROR "REL-4 许可门禁失败：读取 ${_emb_id} 许可路径失败：${_lic_json_err}")
+        endif()
+        _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/${_lic_rel}" "${_emb_id} 静态嵌入许可文件")
+    endforeach()
+endforeach()
+
+if("@UNIONFS_DWARFS_SECTION_READER_DLL@" STREQUAL "")
+    file(GLOB _fastfs_installed_bin_dlls LIST_DIRECTORIES false "${_fastfs_install_bindir}/*.dll")
+    foreach(_bin_dll_path IN LISTS _fastfs_installed_bin_dlls)
+        get_filename_component(_bin_dll_name "${_bin_dll_path}" NAME)
+        list(FIND _fastfs_allowed_bin_dlls "${_bin_dll_name}" _allowed_idx)
+        if(_allowed_idx EQUAL -1)
+            message(FATAL_ERROR
+                "REL-4 许可门禁失败：安装目录含未登记第三方 DLL ${_bin_dll_name}")
+        endif()
+    endforeach()
+endif()
+
+file(READ "${_fastfs_notices_file}" _notices_text)
+if(_fastfs_enable_arcfmt)
+    set(_fastfs_expected_anchors
+        "Package Mode : @UNIONFS_PACKAGE_MODE@"
+        "GCC-exception-3.1"
+        "libiconv-2.dll"
+        "LGPL-2.1"
+        "does NOT constitute legal advice"
+    )
+else()
+    set(_fastfs_expected_anchors
+        "Package Mode : @UNIONFS_PACKAGE_MODE@"
+        "GCC-exception-3.1"
+        "archive-basic"
+        "libiconv-2.dll is NOT bundled"
+        "does NOT constitute legal advice"
+    )
+endif()
+foreach(_anchor IN LISTS _fastfs_expected_anchors)
+    string(FIND "${_notices_text}" "${_anchor}" _anchor_pos)
+    if(_anchor_pos EQUAL -1)
+        message(FATAL_ERROR
+            "REL-4 许可门禁失败：THIRD_PARTY_NOTICES.txt 缺少关键声明锚点 '${_anchor}'")
+    endif()
+endforeach()
+
+if(@UNIONFS_BUILD_WINFSP@)
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/winfsp-NOTICE.txt" "WinFsp notice")
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/winfsp-License.txt" "WinFsp License.txt")
+    string(FIND "${_notices_text}" "winfsp-frontend.dll" _wf_pos)
+    if(_wf_pos EQUAL -1)
+        message(FATAL_ERROR "REL-4 许可门禁失败：notices 未包含 winfsp-frontend.dll")
+    endif()
+else()
+    if(EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/winfsp-NOTICE.txt" OR
+       EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/winfsp-License.txt")
+        message(FATAL_ERROR "REL-4 许可门禁失败：未启用 WinFsp 时禁止残留 WinFsp 许可文件")
+    endif()
+endif()
+
+if(@UNIONFS_BUILD_DOKAN@)
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/dokany-NOTICE.txt" "Dokany notice")
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/dokany-LGPL-3.0.txt" "Dokany LGPL-3.0")
+    string(FIND "${_notices_text}" "dokany-frontend.dll" _dk_pos)
+    if(_dk_pos EQUAL -1)
+        message(FATAL_ERROR "REL-4 许可门禁失败：notices 未包含 dokany-frontend.dll")
+    endif()
+else()
+    if(EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/dokany-NOTICE.txt" OR
+       EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/dokany-LGPL-3.0.txt")
+        message(FATAL_ERROR "REL-4 许可门禁失败：未启用 Dokan 时禁止残留 Dokany 许可文件")
+    endif()
+endif()
+
+if(@UNIONFS_BUILD_DWARFS@)
+    _fastfs_require_nonempty_file("${CMAKE_INSTALL_PREFIX}/licenses/plugins/dwarfs-NOTICE.txt" "Dwarfs notice")
+    string(FIND "${_notices_text}" "dwarfs-backend.dll" _dw_pos)
+    if(_dw_pos EQUAL -1)
+        message(FATAL_ERROR "REL-4 许可门禁失败：notices 未包含 dwarfs-backend.dll")
+    endif()
+else()
+    if(EXISTS "${CMAKE_INSTALL_PREFIX}/licenses/plugins/dwarfs-NOTICE.txt")
+        message(FATAL_ERROR "REL-4 许可门禁失败：未启用 Dwarfs 时禁止残留 Dwarfs 许可文件")
+    endif()
+endif()
+
+message(STATUS
+    "FA06/REL-4 安装闭包与许可门禁通过：${_fastfs_install_bindir}（${_fastfs_install_expected_plugins}）")

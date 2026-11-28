@@ -1,0 +1,273 @@
+/**
+ * @file vfsbridge.cpp
+ *
+ * VFS Frontend 工厂 — 注册表 + 实例创建（MIT 纯净核心）。
+ *
+ * 插件化设计（许可证隔离）：
+ *   - 本 DLL **零 GPL 接触**：不链接 WinFsp、不 LoadLibrary WinFsp、
+ *     不调用任何 WinFsp API。WinFsp 支持完全在独立插件 DLL 中。
+ *   - 插件 DLL（如 winfsp-frontend.dll）导出 vfsbridge_plugin_init()，
+ *     内部调用 vfsbridge_register() 注册自己 + 自带可用性检测。
+ *   - 宿主程序（dwarfs-union.exe）加载插件 DLL 并调用其 init。
+ *
+ * 运行时选择逻辑（Auto）：
+ *   1. ProjFS（若 prjflt.sys 已安装且已注册插件）
+ *   2. WinFsp（若插件可用性检测通过且已注册）
+ *
+ * 许可证：MIT（可被任意闭源商业软件链接）
+ */
+
+#include "vfsbridge.h"
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// ------------------------------------------------------------------
+// 注册表（函数内静态 = 延迟初始化，避免跨翻译单元静态初始化顺序问题）
+// ------------------------------------------------------------------
+struct FrontendReg {
+    VfsFrontendCreator creator;
+    VfsFrontendAvailable available;
+};
+
+static auto &registry() {
+    static std::map<FrontendType, FrontendReg> r;
+    return r;
+}
+
+void vfsbridge_register(
+    FrontendType type,
+    VfsFrontendCreator creator,
+    VfsFrontendAvailable available_fn)
+{
+    registry()[type] = {creator, available_fn};
+}
+
+// ------------------------------------------------------------------
+// Backend 注册表
+// ------------------------------------------------------------------
+static std::string normalize_backend_name(const std::string &name) {
+    std::string out = name;
+    for (char &ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+const char *vfsbridge_backend_type_name(BackendType type) {
+    switch (type) {
+    case BackendType::Ntfs:     return "ntfs";
+    case BackendType::Dwarfs:   return "dwarfs";
+    case BackendType::Archive:  return "archive";
+    case BackendType::SquashFS: return "squashfs";
+    case BackendType::GitFs:    return "gitfs";
+    default:                    return "unknown";
+    }
+}
+
+static auto &backend_registry() {
+    static std::map<BackendType, BackendCreator> r;
+    return r;
+}
+
+static auto &backend_desc_registry() {
+    static std::map<std::string, BackendDescriptor> r;
+    return r;
+}
+
+void vfsbridge_register_backend_desc(const BackendDescriptor &desc) {
+    if (desc.name.empty() || !desc.creator)
+        return;
+    BackendDescriptor copy = desc;
+    copy.name = normalize_backend_name(desc.name);
+    backend_desc_registry()[copy.name] = std::move(copy);
+}
+
+void vfsbridge_register_backend(BackendType type, BackendCreator creator) {
+    backend_registry()[type] = creator;
+    if (!creator)
+        return;
+    BackendDescriptor desc;
+    desc.name = vfsbridge_backend_type_name(type);
+    desc.creator = creator;
+    desc.probe_tier = ProbeTier::FileSystem;
+    switch (type) {
+    case BackendType::Ntfs:
+        desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE;
+        desc.probe_priority = 100;
+        break;
+    case BackendType::Dwarfs:
+        desc.plugin_dll = L"dwarfs-backend.dll";
+        desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_SHELL_VISIBLE;
+        desc.extensions = {".dwarfs"};
+        desc.probe_priority = 200;
+        break;
+    case BackendType::Archive:
+        desc.plugin_dll = L"archive-backend.dll";
+        desc.capabilities =
+            BACKEND_CAP_READONLY | BACKEND_CAP_REMOTE_HTTP | BACKEND_CAP_SHELL_VISIBLE;
+        desc.extensions = {
+            ".7z",   ".ar",      ".bz2",     ".cab",      ".cpio",     ".gz",
+            ".iso",  ".lz4",     ".lzh",     ".rar",      ".tar",      ".tgz",
+            ".tbz",  ".tbz2",    ".txz",     ".tzst",     ".xz",       ".zip",
+            ".zst",  ".tar.gz",  ".tar.bz2", ".tar.lz4",  ".tar.xz",   ".tar.zst",
+        };
+        desc.probe_priority = 50;
+        break;
+    case BackendType::SquashFS:
+        desc.plugin_dll = L"squashfs-backend.dll";
+        desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_SHELL_VISIBLE;
+        desc.extensions = {".squashfs", ".sqsh"};
+        desc.probe_priority = 170;
+        break;
+    case BackendType::GitFs:
+        desc.plugin_dll = L"git-backend.dll";
+        desc.capabilities = BACKEND_CAP_READONLY;
+        desc.probe_priority = 190;
+        break;
+    default:
+        desc.capabilities = BACKEND_CAP_READONLY;
+        break;
+    }
+    vfsbridge_register_backend_desc(desc);
+}
+
+std::unique_ptr<Backend> vfsbridge_create_backend(
+    BackendType type, const std::wstring &path)
+{
+    auto it = backend_registry().find(type);
+    if (it == backend_registry().end())
+        return nullptr;
+    return it->second(path);
+}
+
+bool vfsbridge_backend_registered(BackendType type) {
+    return backend_registry().count(type) > 0;
+}
+
+std::unique_ptr<Backend> vfsbridge_create_backend_by_name(
+    const std::string &name, const std::wstring &path)
+{
+    const std::string key = normalize_backend_name(name);
+    auto it = backend_desc_registry().find(key);
+    if (it == backend_desc_registry().end() || !it->second.creator)
+        return nullptr;
+    return it->second.creator(path);
+}
+
+bool vfsbridge_backend_registered_by_name(const std::string &name) {
+    const std::string key = normalize_backend_name(name);
+    auto it = backend_desc_registry().find(key);
+    return it != backend_desc_registry().end() && it->second.creator != nullptr;
+}
+
+bool vfsbridge_find_backend_desc(
+    const std::string &name, BackendDescriptor *out)
+{
+    const std::string key = normalize_backend_name(name);
+    auto it = backend_desc_registry().find(key);
+    if (it == backend_desc_registry().end())
+        return false;
+    if (out)
+        *out = it->second;
+    return true;
+}
+
+std::vector<BackendDescriptor> vfsbridge_list_backends() {
+    std::vector<BackendDescriptor> out;
+    out.reserve(backend_desc_registry().size());
+    for (const auto &kv : backend_desc_registry()) {
+        out.push_back(kv.second);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------
+// 可用性检测（仅系统组件探测，无任何 GPL 接触）
+// ------------------------------------------------------------------
+
+// 前端可用性：优先用插件提供的检测；无检测则视为可用
+static bool frontend_available(FrontendType type) {
+    auto it = registry().find(type);
+    if (it == registry().end())
+        return false;
+    if (it->second.available)
+        return it->second.available();
+    return true;
+}
+
+// ------------------------------------------------------------------
+// 工厂
+// ------------------------------------------------------------------
+
+bool vfsbridge_available(FrontendType type) {
+    switch (type) {
+    case FrontendType::WinFsp: return frontend_available(FrontendType::WinFsp);
+    case FrontendType::ProjFs: return frontend_available(FrontendType::ProjFs);
+    case FrontendType::Dokan: return frontend_available(FrontendType::Dokan);
+    case FrontendType::Auto:
+        return frontend_available(FrontendType::ProjFs) ||
+               frontend_available(FrontendType::WinFsp) ||
+               frontend_available(FrontendType::Dokan);
+    default: return false;
+    }
+}
+
+const char *vfsbridge_type_name(FrontendType type) {
+    switch (type) {
+    case FrontendType::Auto:   return "auto";
+    case FrontendType::WinFsp: return "winfsp";
+    case FrontendType::ProjFs: return "projfs";
+    case FrontendType::Dokan:  return "dokan";
+    default:                   return "unknown";
+    }
+}
+
+std::unique_ptr<VfsFrontend> create_vfsbridge(
+    FrontendType type,
+    const FrontendConfig &config,
+    std::string *error_out)
+{
+    auto fail = [&](const char *msg) {
+        if (error_out) *error_out = msg;
+        return std::unique_ptr<VfsFrontend>(nullptr);
+    };
+
+    // Auto：按优先级选择可用的前端
+    // ProjFS 优先级最高（MIT 纯净、内核原生 COW/tombstone），
+    // 但单层可写或自定义 upper 后端只能由 WinFsp/Dokan 承载。
+    const bool needs_writable_backend_frontend =
+        config.single_layer_writable ||
+        (!config.upper_backend_name.empty() &&
+         normalize_backend_name(config.upper_backend_name) != "ntfs");
+
+    FrontendType resolved = type;
+    if (type == FrontendType::Auto) {
+        if (!needs_writable_backend_frontend &&
+            frontend_available(FrontendType::ProjFs))
+            resolved = FrontendType::ProjFs;
+        else if (frontend_available(FrontendType::WinFsp))
+            resolved = FrontendType::WinFsp;
+        else if (frontend_available(FrontendType::Dokan))
+            resolved = FrontendType::Dokan;
+        else
+            return fail("no filesystem frontend available");
+    }
+
+    if (needs_writable_backend_frontend && resolved == FrontendType::ProjFs)
+        return fail("single-layer writable backend is not supported by ProjFS");
+
+    if (config.preopened_readonly_lower && resolved != FrontendType::ProjFs)
+        return fail("preopened readonly lower requires ProjFS");
+
+    auto it = registry().find(resolved);
+    if (it == registry().end()) {
+        if (error_out) *error_out = std::string("frontend not registered: ") +
+                                     vfsbridge_type_name(resolved);
+        return nullptr;
+    }
+    return it->second.creator(config);
+}

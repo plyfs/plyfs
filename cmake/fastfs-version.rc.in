@@ -1,0 +1,28 @@
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @UNIONFS_FILE_VERSION@
+ PRODUCTVERSION @UNIONFS_FILE_VERSION@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS__WINDOWS32
+ FILETYPE @UNIONFS_FILE_TYPE@
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "unionfs-win\0"
+            VALUE "FileDescription", "@UNIONFS_FILE_DESCRIPTION@\0"
+            VALUE "FileVersion", "@UNIONFS_FILE_VERSION_STRING@\0"
+            VALUE "ProductVersion", "@UNIONFS_FILE_VERSION_STRING@\0"
+            VALUE "OriginalFilename", "@UNIONFS_ORIGINAL_FILENAME@\0"
+            VALUE "InternalName", "@UNIONFS_INTERNAL_NAME@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

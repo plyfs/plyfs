@@ -1,0 +1,2302 @@
+/**
+ * @file fastfsctl_main.cpp
+ *
+ * FA06 的公共 CLI 入口。当前发布 probe、受限 readonly ProjFS mount、只读 list、
+ * 基于 immutable mount plan/outbox 的 mount status/unmount、outbox-keyed operation status，
+ * 以及受控 readonly ProjFS run。
+ */
+
+#include "../backends/common/io_diagnostics.h"
+#include "../runtime/mount_plan/format_probe.h"
+#include "../runtime/mount_plan/container_inspect.h"
+#include "../runtime/manifest/plugin_manifest.h"
+#include "../control_sdk/fastfs_control_sdk.h"
+#include "../runtime/manager/manager_client.h"
+#include "../runtime/manager/caller_mount_outbox.h"
+#include "../runtime/security/mount_policy.h"
+#include "../runtime/security/projfs_preflight.h"
+#include "../runtime/manager/manager_instance.h"
+#include "../runtime/worker/mount_plan_codec.h"
+#ifdef PLYFS_CLI_BRAND
+#include "../runtime/plugin/plugin_loader.h"
+#include "../vfsbridge/vfsbridge.h"
+#endif
+
+#include <windows.h>
+
+#include <cctype>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+#ifdef PLYFS_CLI_BRAND
+constexpr const char *kCliName = "plyfs";
+#else
+constexpr const char *kCliName = "fastfsctl";
+#endif
+
+enum class ExitCode : int {
+    Ok = 0,
+    Usage = 2,
+    SourceRejected = 4,
+    ManagerRejected = 5,
+};
+
+#ifdef PLYFS_CLI_BRAND
+int run_direct_mount_inprocess(const std::wstring &source,
+                               const std::wstring &mount_point,
+                               FormatProbeOptions probe_options)
+{
+    probe_options.is_projfs = false;
+    BackendPlan plan;
+    std::string probe_error;
+    if (!fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error)) {
+        std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
+                     kCliName, probe_error.c_str());
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    const std::wstring plugin_dir = probe_options.plugins_dir.empty()
+        ? fastfs::runtime::PluginLoader::executable_plugin_directory()
+        : probe_options.plugins_dir;
+    if (plugin_dir.empty()) {
+        std::fprintf(stderr, "%s: mount --direct 无法定位 plugins 目录\n", kCliName);
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+
+    fastfs::runtime::PluginLoader loader(plugin_dir);
+    std::vector<std::wstring> plugin_names;
+    fastfs::runtime::PluginLoader::append_allowed_name(&plugin_names, L"projfs-frontend.dll");
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
+    fastfs::runtime::PluginLoader::append_allowed_name(&plugin_names, L"winfsp-frontend.dll");
+    fastfs::runtime::PluginLoader::append_allowed_name(&plugin_names, L"dokany-frontend.dll");
+#endif
+    const wchar_t *backend_plugin = !plan.plugin_dll.empty()
+        ? plan.plugin_dll.c_str()
+        : vfsbridge_backend_plugin_name(plan.backend);
+    if (backend_plugin != nullptr && backend_plugin[0] != L'\0') {
+        fastfs::runtime::PluginLoader::append_allowed_name(&plugin_names, backend_plugin);
+    }
+    for (const std::wstring &name : plugin_names) {
+        fastfs::runtime::PluginLoadResult load_res{};
+        std::string load_err;
+        const bool allow_missing = (name == L"winfsp-frontend.dll" || name == L"dokany-frontend.dll");
+        if (!loader.load_fixed(name, allow_missing, &load_res, &load_err)) {
+            std::fprintf(stderr, "%s: mount --direct 插件加载失败 (%ls): %s\n",
+                         kCliName, name.c_str(), load_err.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+    }
+
+    std::wstring effective_spec = source;
+    if (!probe_options.backend_override.empty() &&
+        effective_spec.find(L"#backend=") == std::wstring::npos) {
+        effective_spec += L"#backend=";
+        effective_spec.append(probe_options.backend_override.begin(),
+                              probe_options.backend_override.end());
+    }
+
+    FrontendConfig cfg;
+    cfg.upper_path = mount_point;
+    cfg.mount_point = mount_point;
+    cfg.lower_path = effective_spec;
+
+    std::string bridge_err;
+    auto frontend = create_vfsbridge(FrontendType::Auto, cfg, &bridge_err);
+    if (!frontend) {
+        std::fprintf(stderr, "%s: mount --direct 创建前端失败: %s\n",
+                     kCliName, bridge_err.c_str());
+        const auto pf = fastfs::security::probe_projfs_environment();
+        if (!pf.ready()) {
+            std::fprintf(stderr, "%s\n",
+                         fastfs::security::format_projfs_remediation_hint(pf).c_str());
+        }
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+    std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct)\n",
+                 kCliName, source.c_str(), mount_point.c_str(), frontend->name());
+    if (frontend->mount() != 0) {
+        std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
+                     kCliName, frontend->last_error().c_str());
+        const auto pf = fastfs::security::probe_projfs_environment();
+        if (!pf.ready()) {
+            std::fprintf(stderr, "%s\n",
+                         fastfs::security::format_projfs_remediation_hint(pf).c_str());
+        }
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+    const int rc = frontend->run();
+    frontend->unmount();
+    frontend.reset();
+    return rc == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
+}
+#endif
+
+// 只用于受控测试，产品默认空；所有 Manager 命令共用同一已启动实例。
+std::wstring g_test_manager_namespace;
+
+bool read_environment(const wchar_t *name, std::wstring *value, bool *present)
+{
+    wchar_t buffer[32768]{};
+    SetLastError(ERROR_SUCCESS);
+    const DWORD size = GetEnvironmentVariableW(name, buffer, 32768);
+    *present = size != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    if (size >= 32768) return false;
+    value->assign(buffer, size);
+    return true;
+}
+
+bool configure_test_manager_namespace()
+{
+    bool present = false;
+    if (!read_environment(L"FASTFS_MANAGER_TEST_NAMESPACE", &g_test_manager_namespace,
+                          &present)) return false;
+    if (!present) return true;
+    if (g_test_manager_namespace.empty() ||
+        !fastfs::manager::manager_instance_namespace_suffix_is_valid(
+            g_test_manager_namespace)) return false;
+    std::wstring root;
+    if (!read_environment(L"FASTFS_MANAGER_RUNTIME_ROOT", &root, &present) || !present ||
+        root.size() < 3 ||
+        !((root[0] >= L'A' && root[0] <= L'Z') || (root[0] >= L'a' && root[0] <= L'z')) ||
+        root[1] != L':' || (root[2] != L'\\' && root[2] != L'/')) return false;
+    // 测试根只接受普通 drive-absolute 路径，拒绝 device/UNC、NUL、通配符和控制字符。
+    for (wchar_t ch : root)
+        if (ch < 0x20 || ch == L'*' || ch == L'?' || ch == L'"') return false;
+    return true;
+}
+
+const char *mount_state_name(uint32_t state)
+{
+    switch (state) {
+    case FASTFS_MOUNT_STATE_CREATED: return "created";
+    case FASTFS_MOUNT_STATE_STARTING: return "starting";
+    case FASTFS_MOUNT_STATE_READY: return "ready";
+    case FASTFS_MOUNT_STATE_DRAINING: return "draining";
+    case FASTFS_MOUNT_STATE_STOPPED: return "stopped";
+    case FASTFS_MOUNT_STATE_FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+const char *run_state_name(uint32_t state)
+{
+    switch (state) {
+    case FASTFS_MANAGER_RUN_STATE_STARTING: return "starting";
+    case FASTFS_MANAGER_RUN_STATE_RUNNING: return "running";
+    case FASTFS_MANAGER_RUN_STATE_STOPPED: return "stopped";
+    case FASTFS_MANAGER_RUN_STATE_FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+const char *operation_state_name(uint32_t state)
+{
+    switch (state) {
+    case FASTFS_MANAGER_OPERATION_ACCEPTED: return "accepted";
+    case FASTFS_MANAGER_OPERATION_IN_PROGRESS: return "in_progress";
+    case FASTFS_MANAGER_OPERATION_READY: return "ready";
+    case FASTFS_MANAGER_OPERATION_RECOVERY_PENDING: return "recovery_pending";
+    case FASTFS_MANAGER_OPERATION_CANCELLED: return "cancelled";
+    case FASTFS_MANAGER_OPERATION_REMOVING: return "removing";
+    case FASTFS_MANAGER_OPERATION_REMOVED: return "removed";
+    }
+    return "unknown";
+}
+
+std::string runtime_id_hex(const fastfs_runtime_id &value)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(sizeof(value.bytes) * 2);
+    for (uint8_t byte : value.bytes) {
+        result.push_back(hex[(byte >> 4) & 0x0f]);
+        result.push_back(hex[byte & 0x0f]);
+    }
+    return result;
+}
+
+int hex_digit(wchar_t value)
+{
+    if (value >= L'0' && value <= L'9') return static_cast<int>(value - L'0');
+    if (value >= L'a' && value <= L'f') {
+        return static_cast<int>(value - L'a') + 10;
+    }
+    if (value >= L'A' && value <= L'F') {
+        return static_cast<int>(value - L'A') + 10;
+    }
+    return -1;
+}
+
+bool parse_mount_id(const std::wstring &text, fastfs_mount_id *mount_id)
+{
+    if (mount_id == nullptr || text.size() != sizeof(mount_id->bytes) * 2) {
+        return false;
+    }
+    fastfs_runtime_id_init(mount_id);
+    for (size_t index = 0; index != sizeof(mount_id->bytes); ++index) {
+        const int high = hex_digit(text[index * 2]);
+        const int low = hex_digit(text[index * 2 + 1]);
+        if (high < 0 || low < 0) return false;
+        mount_id->bytes[index] = static_cast<uint8_t>((high << 4) | low);
+    }
+    return fastfs_runtime_id_is_valid(mount_id) &&
+           !fastfs_runtime_id_is_zero(mount_id);
+}
+
+const char *observation_name(uint32_t observation)
+{
+    switch (observation) {
+    case FASTFS_MANAGER_MOUNT_OBSERVATION_UNTRUSTED: return "untrusted";
+    case FASTFS_MANAGER_MOUNT_OBSERVATION_RUNNING: return "running";
+    case FASTFS_MANAGER_MOUNT_OBSERVATION_DEAD: return "dead";
+    case FASTFS_MANAGER_MOUNT_OBSERVATION_TERMINAL: return "terminal";
+    case FASTFS_MANAGER_MOUNT_OBSERVATION_ORPHANED: return "orphaned";
+    }
+    return "unknown";
+}
+
+std::string optional_runtime_id_hex(uint32_t valid,
+                                    const fastfs_runtime_id &value)
+{
+    if (valid == 0) return {};
+    return runtime_id_hex(value);
+}
+
+const char *backend_name(BackendType backend)
+{
+    switch (backend) {
+    case BackendType::Ntfs: return "ntfs";
+    case BackendType::Dwarfs: return "dwarfs";
+    case BackendType::Archive: return "archive";
+    case BackendType::SquashFS: return "squashfs";
+    case BackendType::GitFs: return "gitfs";
+    }
+    return "unknown";
+}
+
+const char *confidence_name(FormatProbeConfidence confidence)
+{
+    switch (confidence) {
+    case FormatProbeConfidence::Directory: return "directory";
+    case FormatProbeConfidence::Signature: return "signature";
+    case FormatProbeConfidence::ExtensionHint: return "extension_hint";
+    case FormatProbeConfidence::Explicit: return "explicit";
+    }
+    return "unknown";
+}
+
+bool ascii_wide_to_lower_string(const std::wstring &value, std::string *out)
+{
+    out->clear();
+    out->reserve(value.size());
+    for (wchar_t ch : value) {
+        if (ch < 0x20 || ch > 0x7e) return false;
+        out->push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return !out->empty();
+}
+
+bool parse_opt_kv(const std::wstring &arg,
+                  std::pair<std::string, std::string> *out)
+{
+    std::string utf8;
+    if (![&]() -> bool {
+            if (arg.empty()) return false;
+            const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                              arg.data(), static_cast<int>(arg.size()),
+                                              nullptr, 0, nullptr, nullptr);
+            if (n <= 0) return false;
+            utf8.assign(static_cast<size_t>(n), '\0');
+            return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                       arg.data(), static_cast<int>(arg.size()),
+                                       utf8.data(), n, nullptr, nullptr) == n;
+        }()) {
+        return false;
+    }
+    const size_t eq = utf8.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 >= utf8.size()) return false;
+    std::string key = utf8.substr(0, eq);
+    for (char &ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    *out = {key, utf8.substr(eq + 1)};
+    return true;
+}
+
+std::string caps_to_json_array(uint32_t caps)
+{
+    std::vector<const char *> items;
+    if ((caps & BACKEND_CAP_READONLY) != 0) items.push_back("readonly");
+    if ((caps & BACKEND_CAP_WRITABLE) != 0) items.push_back("writable");
+    if ((caps & BACKEND_CAP_BLOCK_CONTAINER) != 0) items.push_back("block_container");
+    if ((caps & BACKEND_CAP_REMOTE_HTTP) != 0) items.push_back("remote_http");
+    if ((caps & BACKEND_CAP_SHELL_VISIBLE) != 0) items.push_back("shell_visible");
+    std::string json = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) json.push_back(',');
+        json.push_back('"');
+        json += items[i];
+        json.push_back('"');
+    }
+    json.push_back(']');
+    return json;
+}
+
+bool to_utf8(const std::wstring &value, std::string *output)
+{
+    if (output == nullptr || value.size() > static_cast<size_t>(INT_MAX)) {
+        return false;
+    }
+    if (value.empty()) {
+        output->clear();
+        return true;
+    }
+    const int source_length = static_cast<int>(value.size());
+    const int byte_count = WideCharToMultiByte(CP_UTF8,
+                                               WC_ERR_INVALID_CHARS,
+                                               value.data(),
+                                               source_length,
+                                               nullptr,
+                                               0,
+                                               nullptr,
+                                               nullptr);
+    if (byte_count <= 0) return false;
+    output->assign(static_cast<size_t>(byte_count), '\0');
+    return WideCharToMultiByte(CP_UTF8,
+                               WC_ERR_INVALID_CHARS,
+                               value.data(),
+                               source_length,
+                               output->data(),
+                               byte_count,
+                               nullptr,
+                               nullptr) == byte_count;
+}
+
+std::string json_escape(const std::string &value)
+{
+    std::string escaped;
+    escaped.reserve(value.size() + 8);
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char byte : value) {
+        switch (byte) {
+        case '"': escaped += "\\\""; break;
+        case '\\': escaped += "\\\\"; break;
+        case '\b': escaped += "\\b"; break;
+        case '\f': escaped += "\\f"; break;
+        case '\n': escaped += "\\n"; break;
+        case '\r': escaped += "\\r"; break;
+        case '\t': escaped += "\\t"; break;
+        default:
+            if (byte < 0x20) {
+                escaped += "\\u00";
+                escaped.push_back(hex[(byte >> 4) & 0x0f]);
+                escaped.push_back(hex[byte & 0x0f]);
+            } else {
+                escaped.push_back(static_cast<char>(byte));
+            }
+            break;
+        }
+    }
+    return escaped;
+}
+
+void print_usage(FILE *stream)
+{
+#ifdef PLYFS_CLI_BRAND
+    std::fputs(
+        "usage: plyfs inspect <source> [--slot <N>] [--allow-remote] [--plugins-dir <directory>] [--stats] [--json]\n"
+        "       plyfs mount <source> [<mount-point>|--mount-point <directory>] [--direct] [--backend <name>] [--opt <k=v>]... [--mode readonly] [--wait-ready] [--persistent --operation-id <32-hex>] [--json]\n"
+        "       plyfs probe <source> [--backend <name>] [--opt <k=v>]... [--rw] [--allow-remote] [--plugins-dir <directory>] [--json]\n"
+        "       plyfs doctor [--json]\n"
+        "       plyfs cleanup-shadow <directory> [--dry-run] [--json]\n"
+        "       plyfs backends [--plugins-dir <directory>] [--json]\n"
+        "       plyfs stats [--mount-id <32-hex>] [--plugins-dir <directory>] [--json]\n"
+        "       plyfs system-dirs [--plugins-dir <directory>] [--json]\n"
+        "       plyfs list [--json]\n"
+        "       plyfs status <mount-id> [--json]\n"
+        "       plyfs status --operation-id <32-hex> [--json]\n"
+        "       plyfs cancel --operation-id <32-hex> [--json]\n"
+        "       plyfs unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
+        "       plyfs run <source> --mount-point <directory> --mode readonly --wait-ready [--json] -- <absolute-exe> [arg]\n"
+        "       plyfs --version | --help\n"
+        "\n"
+        "常用命令:\n"
+        "  inspect <source>        零驱动/零特权只读穿透容器/分区/WIM 镜像层级，输出结构树与挂载建议\n"
+        "  mount <source> [<dir>] [--direct]\n"
+        "                          挂载只读 ProjFS 视图；传 --direct 可免 Windows 服务在前台直接挂载\n"
+        "  doctor [--json]         检查 Client-ProjFS 运行前提并输出一键启用引导\n"
+        "  cleanup-shadow <dir>    清理异常退出残留的未水合 ProjFS placeholder 与根重解析标记\n"
+        "  probe <source>          四级分层探测目录或镜像格式，不启动 Manager/Service\n"
+        "  backends / list / status / unmount / run / --version\n",
+        stream);
+#else
+    std::fputs(
+        "usage: fastfsctl probe <source> [--backend <name>] [--opt <k=v>]..."
+        " [--rw] [--allow-remote] [--plugins-dir <directory>] [--json]\n"
+        "       fastfsctl inspect <source> [--slot <N>] [--allow-remote]"
+        " [--plugins-dir <directory>] [--stats] [--json]\n"
+        "       fastfsctl mount <source> [--mount-point <directory>]"
+        " [--backend <name>] [--opt <k=v>]..."
+        " [--mode readonly] [--wait-ready] [--persistent --operation-id <32-hex>] [--json]\n"
+        "       fastfsctl backends [--plugins-dir <directory>] [--json]\n"
+        "       fastfsctl stats [--mount-id <32-hex>] [--plugins-dir <directory>] [--json]\n"
+        "       fastfsctl system-dirs [--plugins-dir <directory>] [--json]\n"
+        "       fastfsctl list [--json]\n"
+        "       fastfsctl status <mount-id> [--json]\n"
+        "       fastfsctl status --operation-id <32-hex> [--json]\n"
+        "       fastfsctl cancel --operation-id <32-hex> [--json]\n"
+        "       fastfsctl unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
+        "       fastfsctl run <source> --mount-point <directory>"
+        " --mode readonly --wait-ready [--json] -- <absolute-exe> [arg]\n"
+        "       fastfsctl doctor [--json]\n"
+        "       fastfsctl cleanup-shadow <directory> [--dry-run] [--json]\n"
+        "       fastfsctl --help\n"
+        "\n"
+        "当前已发布命令:\n"
+        "  inspect <source> [--slot <N>] [--allow-remote] [--plugins-dir <directory>] [--stats] [--json]\n"
+        "                          零驱动/零特权只读穿透容器/分区/WIM 镜像层级，输出结构树与挂载命令模板\n"
+        "  doctor [--json]         检查 Client-ProjFS 运行前提并输出一键启用引导\n"
+        "  cleanup-shadow <dir> [--dry-run] [--json]\n"
+        "                          清理异常退出残留的未水合 ProjFS placeholder 与根重解析标记\n"
+        "  backends [--plugins-dir <directory>] [--json]\n"
+        "                          零加载读取 plugins.manifest 声明式后端与 OptionSpec Schema\n"
+        "  probe <source> [options] [--json]\n"
+        "                          四级分层探测目录或镜像格式，不启动 Manager/Service\n"
+        "  mount <source> [--mount-point <directory>] [--mode readonly] [--wait-ready]\n"
+        "      （默认 readonly + wait-ready；省略 mount-point 时使用 temporary 自动目录）\n"
+        "                          创建 readonly ProjFS 挂载并等待 READY\n"
+        "      [--persistent --operation-id <32-hex>]\n"
+        "                          保存可恢复 intent；当前能力关闭时不会报告挂载成功\n"
+        "  list [--json]          列出当前用户 Manager 的只读挂载投影\n"
+        "  status <mount-id> [--json]\n"
+        "                          查询一个挂载的状态事实\n"
+        "  unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
+        "                          卸载一个挂载并等待 STOPPED\n"
+        "  run <source> --mount-point <directory> --mode readonly\n"
+        "      --wait-ready [--json] -- <absolute-exe> [arg]\n"
+        "                          在 readonly ProjFS 视图中运行一个进程\n"
+        "\n"
+        "run 当前固定 WAIT_FOR_EXIT，最多接受一个进程参数。\n",
+        stream);
+#endif
+}
+
+void print_human_probe(const std::string &source, const BackendPlan &plan)
+{
+    const auto &policy = fastfs::security::mount_audit_policy();
+    const char *effective_backend = !plan.backend_name.empty()
+        ? plan.backend_name.c_str()
+        : backend_name(plan.backend);
+    std::string plugin_utf8;
+    if (!plan.plugin_dll.empty()) to_utf8(plan.plugin_dll, &plugin_utf8);
+    std::printf("source: %s\n", source.c_str());
+    std::printf("backend: %s\n", effective_backend);
+    std::printf("format: %s\n", plan.format_id.c_str());
+    std::printf("confidence: %s\n", confidence_name(plan.confidence));
+    std::printf("is_directory: %s\n", plan.is_directory ? "true" : "false");
+    std::printf("plugin_dll: %s\n", plugin_utf8.empty() ? "(builtin)" : plugin_utf8.c_str());
+    std::printf("transport: %s\n", plan.transport.c_str());
+    std::printf("block_container: %s\n", plan.block_container.c_str());
+    std::printf("volume_layer: %s\n", plan.volume_layer.c_str());
+    if (!plan.selected_partition.empty()) {
+        std::printf("selected_partition: %s\n", plan.selected_partition.c_str());
+    }
+    if (!plan.selected_slot.empty()) {
+        std::printf("selected_slot: %s\n", plan.selected_slot.c_str());
+    }
+    if (!plan.selected_image.empty()) {
+        std::printf("selected_image: %s\n", plan.selected_image.c_str());
+    }
+    // 生效的机器级挂载审计策略（第 1 票：只读 ProgramData 默认，不改 wire）。
+    std::printf("reparse_policy: %s\n",
+        fastfs::security::reparse_policy_name(policy.reparse));
+    std::printf("max_existing_entries: %llu\n",
+        static_cast<unsigned long long>(policy.max_existing_entries));
+    std::printf("max_scan_depth: %u\n", policy.max_scan_depth);
+    std::printf("warn_entry_threshold: %llu\n",
+        static_cast<unsigned long long>(policy.warn_entry_threshold));
+}
+
+void print_json_probe(const std::string &source,
+                      const BackendPlan &plan,
+                      const fastfs::manifest::ManifestBackendEntry *manifest_entry)
+{
+    const auto &policy = fastfs::security::mount_audit_policy();
+    const char *effective_backend = !plan.backend_name.empty()
+        ? plan.backend_name.c_str()
+        : backend_name(plan.backend);
+    std::string plugin_utf8;
+    if (!plan.plugin_dll.empty()) to_utf8(plan.plugin_dll, &plugin_utf8);
+    std::string eff_utf8;
+    if (!plan.effective_source_path.empty()) to_utf8(plan.effective_source_path, &eff_utf8);
+
+    std::string opts_json = "{";
+    for (size_t i = 0; i < plan.validated_options.size(); ++i) {
+        if (i > 0) opts_json.push_back(',');
+        const auto &kv = plan.validated_options[i];
+        const bool is_secret = manifest_entry != nullptr &&
+            fastfs::manifest::option_is_sensitive(*manifest_entry, kv.first);
+        opts_json += "\"";
+        opts_json += json_escape(kv.first);
+        opts_json += "\":\"";
+        opts_json += is_secret ? std::string("<redacted>") : json_escape(kv.second);
+        opts_json += "\"";
+    }
+    opts_json.push_back('}');
+
+    std::printf(
+        "{\"ok\":true,\"command\":\"probe\",\"source\":\"%s\","
+        "\"backend\":\"%s\",\"format\":\"%s\",\"confidence\":\"%s\","
+        "\"is_directory\":%s,\"plugin_dll\":\"%s\",\"license\":\"%s\","
+        "\"transport\":\"%s\",\"block_container\":\"%s\",\"volume_layer\":\"%s\","
+        "\"selected_partition\":\"%s\",\"selected_slot\":\"%s\",\"selected_image\":\"%s\","
+        "\"effective_source\":\"%s\",\"capabilities\":%s,\"options\":%s,"
+        "\"mount_policy\":{\"reparse\":\"%s\",\"max_existing_entries\":%llu,"
+        "\"max_scan_depth\":%u,\"warn_entry_threshold\":%llu}}\n",
+        json_escape(source).c_str(),
+        json_escape(effective_backend).c_str(),
+        json_escape(plan.format_id).c_str(),
+        confidence_name(plan.confidence),
+        plan.is_directory ? "true" : "false",
+        json_escape(plugin_utf8).c_str(),
+        json_escape(plan.license).c_str(),
+        json_escape(plan.transport).c_str(),
+        json_escape(plan.block_container).c_str(),
+        json_escape(plan.volume_layer).c_str(),
+        json_escape(plan.selected_partition).c_str(),
+        json_escape(plan.selected_slot).c_str(),
+        json_escape(plan.selected_image).c_str(),
+        json_escape(eff_utf8).c_str(),
+        caps_to_json_array(plan.capabilities).c_str(),
+        opts_json.c_str(),
+        fastfs::security::reparse_policy_name(policy.reparse),
+        static_cast<unsigned long long>(policy.max_existing_entries),
+        policy.max_scan_depth,
+        static_cast<unsigned long long>(policy.warn_entry_threshold));
+}
+
+int run_backends(int argc, wchar_t **argv)
+{
+    bool json = false;
+    std::wstring plugins_dir;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--plugins-dir") == 0 && index + 1 < argc) {
+            plugins_dir = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: backends 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    if (plugins_dir.empty()) {
+        plugins_dir = fastfs::manifest::executable_plugins_directory();
+    }
+
+    if (json) {
+        std::string plugins_utf8;
+        if (!to_utf8(plugins_dir, &plugins_utf8)) {
+            std::printf("{\"ok\":false,\"command\":\"backends\",\"error\":\"invalid_utf8\",\"message\":\"plugins_dir UTF-8 conversion failed\"}\n");
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
+        fastfs_ctrl_client_config cfg;
+        fastfs_ctrl_client_config_init(&cfg);
+        cfg.plugins_dir_utf8 = plugins_utf8.empty() ? nullptr : plugins_utf8.c_str();
+        fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+        if (!client) {
+            std::printf("{\"ok\":false,\"command\":\"backends\",\"error\":\"sdk_init_failed\",\"message\":\"failed to create control client\"}\n");
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
+        char *sdk_json = nullptr;
+        const fastfs_ctrl_status_t st = fastfs_ctrl_list_backends(client, &sdk_json);
+        fastfs_ctrl_client_destroy(client);
+        if (st == FASTFS_CTRL_OK && sdk_json) {
+            std::printf("%s\n", sdk_json);
+            fastfs_ctrl_string_free(sdk_json);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (sdk_json) {
+            std::printf("%s\n", sdk_json);
+            fastfs_ctrl_string_free(sdk_json);
+        } else {
+            std::printf("{\"ok\":false,\"command\":\"backends\",\"error\":\"manifest_unreadable\",\"message\":\"failed to load plugins.manifest\"}\n");
+        }
+        std::fprintf(stderr, "fastfsctl: backends 读取 plugins.manifest 失败\n");
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    fastfs::manifest::PluginManifest manifest;
+    std::string error;
+    if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, &error)) {
+        std::fprintf(stderr, "fastfsctl: backends 读取 plugins.manifest 失败: %s\n",
+                     error.c_str());
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    const auto entries = fastfs::manifest::list_backends(manifest, true, false);
+    for (const auto &entry : entries) {
+        std::string dll_utf8;
+        to_utf8(entry.plugin_dll, &dll_utf8);
+        std::printf("%s\tdll=%s\tlicense=%s\tpriority=%d\tshell=%s\texts=%zu\topts=%zu\n",
+                    entry.name.c_str(),
+                    dll_utf8.empty() ? "(builtin)" : dll_utf8.c_str(),
+                    entry.license.c_str(),
+                    entry.probe_priority,
+                    entry.shell_visible ? "true" : "false",
+                    entry.extensions.size(),
+                    entry.options.size());
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int print_probe_error(bool json,
+                      const std::string &source,
+                      const std::string &message)
+{
+    const std::string safe_source = json_escape(source);
+    const std::string safe_message = json_escape(
+        message.empty() ? "source rejected" : message);
+    if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"probe\","
+            "\"error\":\"source_rejected\",\"source\":\"%s\","
+            "\"message\":\"%s\"}\n",
+            safe_source.c_str(),
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: probe rejected '%s': %s\n",
+                 source.c_str(),
+                 message.empty() ? "source rejected" : message.c_str());
+    return static_cast<int>(ExitCode::SourceRejected);
+}
+
+int run_probe(int argc, wchar_t **argv)
+{
+    bool json = false;
+    FormatProbeOptions probe_options;
+    std::wstring source;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--rw") == 0) {
+            probe_options.want_writable = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--allow-remote") == 0) {
+            probe_options.allow_remote_http = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--backend") == 0) {
+            if (index + 1 >= argc ||
+                !ascii_wide_to_lower_string(argv[++index], &probe_options.backend_override)) {
+                std::fprintf(stderr, "fastfsctl: probe --backend 参数无效\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--opt") == 0) {
+            std::pair<std::string, std::string> kv;
+            if (index + 1 >= argc || !parse_opt_kv(argv[++index], &kv)) {
+                std::fprintf(stderr, "fastfsctl: probe --opt 需为 key=value 格式\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            probe_options.options.push_back(std::move(kv));
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--plugins-dir") == 0) {
+            if (index + 1 >= argc) {
+                std::fprintf(stderr, "fastfsctl: probe --plugins-dir 缺少目录参数\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            probe_options.plugins_dir = argv[++index];
+            continue;
+        }
+        if (source.empty()) {
+            source = argv[index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: probe 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (source.empty()) {
+        std::fprintf(stderr, "fastfsctl: probe 缺少 source\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string source_utf8;
+    if (!to_utf8(source, &source_utf8)) {
+        return print_probe_error(json, "<invalid-utf16>", "source UTF-8 编码失败");
+    }
+
+    BackendPlan plan;
+    std::string error;
+    if (!fastfs_resolve_backend_ex(source, probe_options, &plan, &error)) {
+        return print_probe_error(json, source_utf8, error);
+    }
+
+    fastfs::manifest::ManifestBackendEntry manifest_entry;
+    const fastfs::manifest::ManifestBackendEntry *entry_ptr = nullptr;
+    const std::wstring pdir = probe_options.plugins_dir.empty()
+        ? fastfs::manifest::executable_plugins_directory()
+        : probe_options.plugins_dir;
+    fastfs::manifest::PluginManifest manifest;
+    std::string merr;
+    if (!pdir.empty() &&
+        fastfs::manifest::load_plugin_manifest(pdir, &manifest, &merr) &&
+        fastfs::manifest::find_backend(manifest, plan.backend_name, &manifest_entry, true)) {
+        entry_ptr = &manifest_entry;
+    }
+
+    if (json) {
+        print_json_probe(source_utf8, plan, entry_ptr);
+    } else {
+        print_human_probe(source_utf8, plan);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int print_inspect_error(bool json,
+                        const std::string &source,
+                        const std::string &message)
+{
+    const std::string safe_source = json_escape(source);
+    const std::string safe_message = json_escape(
+        message.empty() ? "inspect failed" : message);
+    if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"inspect\","
+            "\"error\":\"inspect_failed\",\"source\":\"%s\","
+            "\"message\":\"%s\"}\n",
+            safe_source.c_str(),
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: inspect failed '%s': %s\n",
+                 source.c_str(),
+                 message.empty() ? "inspect failed" : message.c_str());
+    return static_cast<int>(ExitCode::SourceRejected);
+}
+
+int run_inspect(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool show_stats = false;
+    InspectOptions opts;
+    std::wstring source;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0 ||
+            std::wcscmp(argv[index], L"-h") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--allow-remote") == 0) {
+            opts.allow_remote_http = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--slot") == 0) {
+            if (index + 1 >= argc || opts.has_slot_override) {
+                std::fprintf(stderr, "fastfsctl: inspect --slot 参数无效或重复\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            const wchar_t *sv = argv[++index];
+            if (!sv[0]) {
+                std::fprintf(stderr, "fastfsctl: inspect --slot 不能为空\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            unsigned long long acc = 0;
+            for (const wchar_t *p = sv; *p; ++p) {
+                if (*p < L'0' || *p > L'9') {
+                    std::fprintf(stderr, "fastfsctl: inspect --slot 必须为非负整数\n");
+                    return static_cast<int>(ExitCode::Usage);
+                }
+                acc = acc * 10ULL + static_cast<unsigned long long>(*p - L'0');
+                if (acc > 0x7FFFFFFFULL) {
+                    std::fprintf(stderr, "fastfsctl: inspect --slot 超出整数范围\n");
+                    return static_cast<int>(ExitCode::Usage);
+                }
+            }
+            opts.slot_override = static_cast<int>(acc);
+            opts.has_slot_override = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--plugins-dir") == 0) {
+            if (index + 1 >= argc) {
+                std::fprintf(stderr, "fastfsctl: inspect --plugins-dir 缺少目录参数\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            opts.plugins_dir = argv[++index];
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--stats") == 0) {
+            show_stats = true;
+            continue;
+        }
+        if (argv[index][0] != L'-' && source.empty()) {
+            source = argv[index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: inspect 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (source.empty()) {
+        std::fprintf(stderr, "fastfsctl: inspect 缺少 source\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string source_utf8;
+    if (!to_utf8(source, &source_utf8)) {
+        return print_inspect_error(json, "<invalid-utf16>", "source UTF-8 编码失败");
+    }
+
+    if (json) {
+        std::string plugins_utf8;
+        if (!opts.plugins_dir.empty() && !to_utf8(opts.plugins_dir, &plugins_utf8)) {
+            return print_inspect_error(json, source_utf8, "plugins_dir UTF-8 编码失败");
+        }
+        fastfs_ctrl_client_config cfg;
+        fastfs_ctrl_client_config_init(&cfg);
+        cfg.plugins_dir_utf8 = plugins_utf8.empty() ? nullptr : plugins_utf8.c_str();
+        fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+        if (!client) {
+            return print_inspect_error(json, source_utf8, "failed to create control SDK client");
+        }
+        fastfs_ctrl_inspect_options c_opts;
+        fastfs_ctrl_inspect_options_init(&c_opts);
+        c_opts.slot_override = opts.slot_override;
+        c_opts.has_slot_override = opts.has_slot_override ? 1u : 0u;
+        c_opts.allow_remote_http = opts.allow_remote_http ? 1u : 0u;
+        char *sdk_json = nullptr;
+        const fastfs_ctrl_status_t st = fastfs_ctrl_inspect(
+            client, source_utf8.c_str(), &c_opts, &sdk_json);
+        fastfs_ctrl_client_destroy(client);
+        if (st == FASTFS_CTRL_OK && sdk_json) {
+            std::string out_json(sdk_json);
+            if (show_stats && !out_json.empty() && out_json.back() == '}') {
+                const auto snap = unionfs_backends::global_io_diagnostics().snapshot();
+                out_json.pop_back();
+                out_json += ",\"io_counters\":" + unionfs_backends::format_io_diagnostics_json(snap) + "}";
+            }
+            std::printf("%s\n", out_json.c_str());
+            fastfs_ctrl_string_free(sdk_json);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        std::string msg = sdk_json ? std::string(sdk_json) : std::string("inspect failed");
+        if (sdk_json) fastfs_ctrl_string_free(sdk_json);
+        return print_inspect_error(json, source_utf8, msg);
+    }
+
+    InspectResult result;
+    std::string error;
+    if (!fastfs_inspect_source(source, opts, &result, &error)) {
+        return print_inspect_error(json, source_utf8, error);
+    }
+
+    const std::string out = fastfs_format_inspect_text(result);
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    if (show_stats) {
+        const auto snap = unionfs_backends::global_io_diagnostics().snapshot();
+        const std::string stats_txt = unionfs_backends::format_io_diagnostics_summary(snap);
+        std::putchar('\n');
+        std::fwrite(stats_txt.data(), 1, stats_txt.size(), stdout);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int run_stats(int argc, wchar_t **argv)
+{
+    bool json = false;
+    std::wstring mount_id;
+    std::wstring plugins_dir;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--mount-id") == 0 && index + 1 < argc) {
+            mount_id = argv[++index];
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--plugins-dir") == 0 && index + 1 < argc) {
+            plugins_dir = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: stats 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string mid_utf8, plugins_utf8;
+    if ((!mount_id.empty() && !to_utf8(mount_id, &mid_utf8)) ||
+        (!plugins_dir.empty() && !to_utf8(plugins_dir, &plugins_utf8))) {
+        std::fprintf(stderr, "fastfsctl: stats 参数 UTF-8 编码失败\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs_ctrl_client_config cfg;
+    fastfs_ctrl_client_config_init(&cfg);
+    cfg.plugins_dir_utf8 = plugins_utf8.empty() ? nullptr : plugins_utf8.c_str();
+    fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+    if (!client) {
+        std::fprintf(stderr, "fastfsctl: 初始化 control SDK 失败\n");
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    char *sdk_json = nullptr;
+    const fastfs_ctrl_status_t st = fastfs_ctrl_stats(
+        client, mid_utf8.empty() ? nullptr : mid_utf8.c_str(), &sdk_json);
+    fastfs_ctrl_client_destroy(client);
+
+    if (st != FASTFS_CTRL_OK) {
+        if (json && sdk_json) std::printf("%s\n", sdk_json);
+        if (sdk_json) fastfs_ctrl_string_free(sdk_json);
+        std::fprintf(stderr, "fastfsctl: stats 查询失败\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    if (json) {
+        std::printf("%s\n", sdk_json);
+    } else {
+        const auto snap = unionfs_backends::global_io_diagnostics().snapshot();
+        const std::string summary = unionfs_backends::format_io_diagnostics_summary(snap);
+        std::printf("%s\n", sdk_json);
+        std::fwrite(summary.data(), 1, summary.size(), stdout);
+    }
+    fastfs_ctrl_string_free(sdk_json);
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int run_system_dirs(int argc, wchar_t **argv)
+{
+    bool json = false;
+    std::wstring plugins_dir;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--plugins-dir") == 0 && index + 1 < argc) {
+            plugins_dir = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: system-dirs 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string plugins_utf8;
+    if (!plugins_dir.empty() && !to_utf8(plugins_dir, &plugins_utf8)) {
+        std::fprintf(stderr, "fastfsctl: system-dirs 参数 UTF-8 编码失败\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs_ctrl_client_config cfg;
+    fastfs_ctrl_client_config_init(&cfg);
+    cfg.plugins_dir_utf8 = plugins_utf8.empty() ? nullptr : plugins_utf8.c_str();
+    fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+    if (!client) {
+        std::fprintf(stderr, "fastfsctl: 初始化 control SDK 失败\n");
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    char *dirs_json = nullptr;
+    char *contract_json = nullptr;
+    const fastfs_ctrl_status_t st1 = fastfs_ctrl_get_system_directories(client, &dirs_json);
+    const fastfs_ctrl_status_t st2 = fastfs_ctrl_get_domain_contract(client, &contract_json);
+    fastfs_ctrl_client_destroy(client);
+
+    if (st1 != FASTFS_CTRL_OK || st2 != FASTFS_CTRL_OK || !dirs_json || !contract_json) {
+        if (dirs_json) fastfs_ctrl_string_free(dirs_json);
+        if (contract_json) fastfs_ctrl_string_free(contract_json);
+        std::fprintf(stderr, "fastfsctl: system-dirs 查询失败\n");
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    if (json) {
+        std::printf("{\"ok\":true,\"command\":\"system-dirs\",\"directories\":%s,\"domain_contract\":%s}\n",
+                    dirs_json, contract_json);
+    } else {
+        std::printf("System Directories:\n%s\n\nDomain Contract:\n%s\n",
+                    dirs_json, contract_json);
+    }
+    fastfs_ctrl_string_free(dirs_json);
+    fastfs_ctrl_string_free(contract_json);
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int print_mount_error(bool json,
+                      const std::string &source,
+                      const std::string &mount_point,
+                      const std::string &message,
+                      const fastfs::manager::ProductManagerMountResult *result = nullptr)
+{
+    const std::string safe_source = json_escape(source);
+    const std::string safe_mount_point = json_escape(mount_point);
+    const std::string safe_message = json_escape(
+        message.empty() ? "manager rejected" : message);
+    if (json && result != nullptr && result->open_accepted) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"mount\",\"error\":\"manager_rejected\","
+            "\"accepted\":true,\"source\":\"%s\",\"mount_point\":\"%s\","
+            "\"mount_id\":\"%s\",\"mount_state\":\"%s\",\"message\":\"%s\"}\n",
+            safe_source.c_str(), safe_mount_point.c_str(),
+            runtime_id_hex(result->mount_reply.mount_id).c_str(),
+            mount_state_name(result->mount_reply.mount_state), safe_message.c_str());
+    } else if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"mount\","
+            "\"error\":\"manager_rejected\",\"source\":\"%s\","
+            "\"mount_point\":\"%s\",\"message\":\"%s\"}\n",
+            safe_source.c_str(),
+            safe_mount_point.c_str(),
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: mount rejected source='%s' mount_point='%s': %s\n",
+                 source.c_str(),
+                 mount_point.c_str(),
+                 message.empty() ? "manager rejected" : message.c_str());
+    if (result != nullptr && result->open_accepted) {
+        std::fprintf(stderr, "fastfsctl: OPEN accepted mount_id='%s' mount_state='%s'\n",
+                     runtime_id_hex(result->mount_reply.mount_id).c_str(),
+                     mount_state_name(result->mount_reply.mount_state));
+    }
+    const auto pf = fastfs::security::probe_projfs_environment();
+    if (!pf.ready()) {
+        std::fprintf(stderr, "%s\n", fastfs::security::format_projfs_remediation_hint(pf).c_str());
+    } else if (message.find("reparse") != std::string::npos ||
+               message.find("placeholder") != std::string::npos ||
+               message.find("Prj") != std::string::npos) {
+        std::fprintf(stderr, "fastfsctl: 提示：如目录存在上次异常退出的虚拟化残影，可先运行 `fastfsctl cleanup-shadow <目录>`。\n");
+    }
+    return static_cast<int>(ExitCode::ManagerRejected);
+}
+
+void print_human_mount(const std::string &source,
+                       const std::string &mount_point,
+                       const fastfs::manager::ProductManagerMountResult &result)
+{
+    std::printf("source: %s\n", source.c_str());
+    std::printf("mount_point: %s\n", mount_point.c_str());
+    std::printf("mount_id: %s\n",
+                runtime_id_hex(result.mount_reply.mount_id).c_str());
+    std::printf("mount_state: %s\n",
+                mount_state_name(result.mount_reply.mount_state));
+    std::printf("frontend: projfs\n");
+    std::printf("mode: readonly\n");
+    std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
+}
+
+void print_json_mount(const std::string &source,
+                      const std::string &mount_point,
+                      const fastfs::manager::ProductManagerMountResult &result)
+{
+    std::printf(
+        "{\"ok\":true,\"command\":\"mount\",\"source\":\"%s\","
+        "\"mount_point\":\"%s\",\"mount_id\":\"%s\","
+        "\"mount_state\":\"%s\",\"frontend\":\"projfs\","
+        "\"mode\":\"readonly\",\"manager\":\"%s\"}\n",
+        json_escape(source).c_str(),
+        json_escape(mount_point).c_str(),
+        runtime_id_hex(result.mount_reply.mount_id).c_str(),
+        mount_state_name(result.mount_reply.mount_state),
+        result.manager_started ? "started" : "reused");
+}
+
+int run_mount(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool wait_ready = true;
+    bool have_mode = true;
+    bool direct = false;
+    bool persistent = false;
+    bool have_reparse_policy = false;
+    // FA10 第 2 票：per-mount reparse 策略覆盖（0 = 未指定，用机器级默认）。
+    uint64_t reparse_policy_flags = 0;
+    std::wstring operation_id_text;
+    std::wstring source;
+    std::wstring mount_point;
+    bool have_mount_point = false;
+    std::vector<std::wstring> positional;
+    FormatProbeOptions mount_probe_options;
+    mount_probe_options.is_projfs = true;
+    bool has_explicit_probe_flags = false;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+        } else if (std::wcscmp(argv[index], L"--wait-ready") == 0) {
+            wait_ready = true;
+        } else if (std::wcscmp(argv[index], L"--direct") == 0) {
+            direct = true;
+        } else if (std::wcscmp(argv[index], L"--rw") == 0) {
+            std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        } else if (std::wcscmp(argv[index], L"--backend") == 0 &&
+                   index + 1 < argc) {
+            if (!ascii_wide_to_lower_string(argv[++index], &mount_probe_options.backend_override)) {
+                std::fprintf(stderr, "%s: mount --backend 参数无效\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            has_explicit_probe_flags = true;
+        } else if (std::wcscmp(argv[index], L"--opt") == 0 &&
+                   index + 1 < argc) {
+            std::pair<std::string, std::string> kv;
+            if (!parse_opt_kv(argv[++index], &kv)) {
+                std::fprintf(stderr, "%s: mount --opt 需为 key=value 格式\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            mount_probe_options.options.push_back(std::move(kv));
+            has_explicit_probe_flags = true;
+        } else if (std::wcscmp(argv[index], L"--plugins-dir") == 0 &&
+                   index + 1 < argc) {
+            mount_probe_options.plugins_dir = argv[++index];
+        } else if (std::wcscmp(argv[index], L"--mode") == 0 &&
+                   index + 1 < argc) {
+            const std::wstring mode = argv[++index];
+            if (mode != L"readonly") {
+                std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_mode = true;
+        } else if (std::wcscmp(argv[index], L"--mount-point") == 0 &&
+                   index + 1 < argc) {
+            if (have_mount_point) {
+                std::fprintf(stderr, "%s: mount 重复指定 --mount-point\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_mount_point = true;
+            mount_point = argv[++index];
+        } else if (std::wcscmp(argv[index], L"--reparse-policy") == 0 &&
+                   index + 1 < argc) {
+            if (have_reparse_policy) {
+                std::fprintf(stderr, "%s: mount 重复指定 --reparse-policy\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            const std::wstring policy = argv[++index];
+            if (policy == L"fail") {
+                reparse_policy_flags = FASTFS_MOUNT_FLAG_REPARSE_POLICY_FAIL;
+            } else if (policy == L"warn") {
+                reparse_policy_flags = FASTFS_MOUNT_FLAG_REPARSE_POLICY_WARN;
+            } else if (policy == L"ignore") {
+                reparse_policy_flags = FASTFS_MOUNT_FLAG_REPARSE_POLICY_IGNORE;
+            } else {
+                std::fprintf(stderr,
+                             "%s: mount --reparse-policy 只接受 fail|warn|ignore\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_reparse_policy = true;
+        } else if (std::wcscmp(argv[index], L"--persistent") == 0) {
+            if (persistent) {
+                std::fprintf(stderr, "%s: mount 重复指定 --persistent\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            persistent = true;
+        } else if (std::wcscmp(argv[index], L"--operation-id") == 0 &&
+                   index + 1 < argc) {
+            if (!operation_id_text.empty()) {
+                std::fprintf(stderr, "%s: mount 重复指定 --operation-id\n", kCliName);
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            operation_id_text = argv[++index];
+        } else if (argv[index][0] != L'-' && positional.size() < 2) {
+            positional.push_back(argv[index]);
+        } else {
+            std::fprintf(stderr, "%s: mount 参数无效\n", kCliName);
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+    }
+    if (!positional.empty()) source = positional[0];
+    if (positional.size() >= 2) {
+        if (!direct || have_mount_point) {
+            std::fprintf(stderr, "%s: mount 参数无效\n", kCliName);
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        have_mount_point = true;
+        mount_point = positional[1];
+    }
+    if (direct) {
+        if (source.empty() || !have_mount_point || mount_point.empty() || persistent || have_reparse_policy || !operation_id_text.empty()) {
+            std::fprintf(stderr, "%s: mount --direct 需要 <source> 与挂载目录（<mount-point> 或 --mount-point <dir>），不支持 --persistent/--reparse-policy\n", kCliName);
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+#ifdef PLYFS_CLI_BRAND
+        return run_direct_mount_inprocess(source, mount_point, mount_probe_options);
+#else
+        std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
+        return static_cast<int>(ExitCode::Usage);
+#endif
+    }
+    if (source.empty() || !have_mode || !wait_ready ||
+        (have_mount_point && mount_point.empty())) {
+        std::fprintf(stderr,
+                     "fastfsctl: mount 需要有效 source；"
+                     "显式目录使用 --mount-point，--persistent/--reparse-policy/--operation-id 也要求它\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (!have_mount_point && (persistent || have_reparse_policy || !operation_id_text.empty())) {
+        std::fprintf(stderr, "fastfsctl: --persistent、--reparse-policy、--operation-id 要求显式 --mount-point；"
+                             "自动目录只支持 temporary\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs_runtime_id operation_id{};
+    fastfs_runtime_id_init(&operation_id);
+    if (persistent) {
+        std::string operation_id_utf8;
+        std::string parse_error;
+        if (operation_id_text.empty() ||
+            !to_utf8(operation_id_text, &operation_id_utf8) ||
+            !fastfs::manager::parse_caller_mount_operation_id(
+                operation_id_utf8, &operation_id, &parse_error)) {
+            std::fprintf(stderr,
+                         "fastfsctl: --persistent 必须配合非零 32 位十六进制 --operation-id\n");
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+    } else if (!operation_id_text.empty()) {
+        std::fprintf(stderr,
+                     "fastfsctl: --operation-id 只能与 --persistent 一起使用\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string source_utf8;
+    std::string mount_point_utf8;
+    if (!to_utf8(source, &source_utf8) || !to_utf8(mount_point, &mount_point_utf8)) {
+        return print_mount_error(json,
+                                 "<invalid-utf16>",
+                                 "<invalid-utf16>",
+                                 "mount 路径 UTF-8 编码失败");
+    }
+
+    if (has_explicit_probe_flags) {
+        BackendPlan pre_plan;
+        std::string pre_error;
+        if (!fastfs_resolve_backend_ex(source, mount_probe_options, &pre_plan, &pre_error)) {
+            return print_mount_error(json, source_utf8, mount_point_utf8, pre_error);
+        }
+        if (!pre_plan.effective_source_path.empty()) {
+            source = pre_plan.effective_source_path;
+        }
+        if (!mount_probe_options.backend_override.empty() &&
+            source.rfind(L"#backend=") == std::wstring::npos) {
+            source += L"#backend=" + std::wstring(
+                mount_probe_options.backend_override.begin(),
+                mount_probe_options.backend_override.end());
+        }
+    }
+
+    fastfs::manager::ProductManagerMountConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    config.source = source;
+    config.mount_point = mount_point;
+    config.mount_flags = reparse_policy_flags;
+    if (persistent) {
+        config.lifetime_mode = FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT;
+        config.operation_id = operation_id;
+    }
+    fastfs::manager::ProductManagerMountResult result;
+    std::string error;
+    if (!fastfs::manager::mount_product_manager_entry(config, &result, &error)) {
+        if (result.persistent_intent_saved) {
+            const std::string operation_hex =
+                fastfs::manager::caller_mount_operation_id_hex(
+                    result.operation_id);
+            const std::string mount_hex = runtime_id_hex(
+                result.persistent_mount_id);
+            const bool explicitly_unsupported =
+                result.mount_reply.status == FASTFS_STATUS_UNSUPPORTED;
+            const char *accepted = explicitly_unsupported ? "false" : "null";
+            const char *failure = explicitly_unsupported ? "unsupported" :
+                                  "submission_outcome_unknown";
+            if (json) {
+                std::printf(
+                    "{\"ok\":false,\"command\":\"mount\",\"error\":\"%s\","
+                    "\"intent_saved\":true,\"accepted\":%s,"
+                    "\"operation_id\":\"%s\",\"persistent_mount_id\":\"%s\","
+                    "\"message\":\"%s\"}\n",
+                    failure, accepted, operation_hex.c_str(), mount_hex.c_str(),
+                    json_escape(error).c_str());
+            }
+            std::fprintf(stderr,
+                         "fastfsctl: persistent MOUNT %s; intent saved operation_id='%s' "
+                         "persistent_mount_id='%s'; retry with the same operation-id: %s\n",
+                         explicitly_unsupported ? "not accepted (UNSUPPORTED)" :
+                                                  "outcome unknown",
+                         operation_hex.c_str(), mount_hex.c_str(),
+                         error.empty() ? "Manager rejected" : error.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+        const std::string actual_mount_point = result.mount_point.empty()
+            ? mount_point_utf8 : result.mount_point;
+        return print_mount_error(json, source_utf8, actual_mount_point, error, &result);
+    }
+    if (mount_point_utf8.empty()) mount_point_utf8 = result.mount_point;
+    if (json) {
+        print_json_mount(source_utf8, mount_point_utf8, result);
+    } else {
+        print_human_mount(source_utf8, mount_point_utf8, result);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int print_run_error(bool json,
+                    const std::string &source,
+                    const std::string &mount_point,
+                    const std::string &message)
+{
+    const std::string safe_message = json_escape(
+        message.empty() ? "manager rejected" : message);
+    if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"run\","
+            "\"error\":\"manager_rejected\",\"source\":\"%s\","
+            "\"mount_point\":\"%s\",\"message\":\"%s\"}\n",
+            json_escape(source).c_str(),
+            json_escape(mount_point).c_str(),
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: run rejected source='%s' mount_point='%s': %s\n",
+                 source.c_str(),
+                 mount_point.c_str(),
+                 message.empty() ? "manager rejected" : message.c_str());
+    const auto pf = fastfs::security::probe_projfs_environment();
+    if (!pf.ready()) {
+        std::fprintf(stderr, "%s\n", fastfs::security::format_projfs_remediation_hint(pf).c_str());
+    } else if (message.find("reparse") != std::string::npos ||
+               message.find("placeholder") != std::string::npos ||
+               message.find("Prj") != std::string::npos) {
+        std::fprintf(stderr, "fastfsctl: 提示：如目录存在上次异常退出的虚拟化残影，可先运行 `fastfsctl cleanup-shadow <目录>`。\n");
+    }
+    return static_cast<int>(ExitCode::ManagerRejected);
+}
+
+void print_human_run(const std::string &source,
+                     const std::string &mount_point,
+                     const std::string &executable,
+                     const fastfs::manager::ProductManagerRunResult &result)
+{
+    std::printf("source: %s\n", source.c_str());
+    std::printf("mount_point: %s\n", mount_point.c_str());
+    std::printf("mount_id: %s\n",
+                runtime_id_hex(result.mount_reply.mount_id).c_str());
+    std::printf("mount_state: %s\n",
+                mount_state_name(result.mount_reply.mount_state));
+    std::printf("frontend: projfs\n");
+    std::printf("mode: readonly\n");
+    std::printf("wait_for_exit: true\n");
+    std::printf("executable: %s\n", executable.c_str());
+    std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
+    std::printf("reconnected: %s\n", result.reconnected ? "true" : "false");
+    std::printf("process_state: %s\n",
+                run_state_name(result.run_reply.process_state));
+    std::printf("exit_code: %lu\n",
+                static_cast<unsigned long>(result.run_reply.exit_code));
+    std::printf("exit_code_valid: %s\n",
+                result.run_reply.exit_code_valid != 0 ? "true" : "false");
+}
+
+void print_json_run(const std::string &source,
+                    const std::string &mount_point,
+                    const std::string &executable,
+                    const fastfs::manager::ProductManagerRunResult &result)
+{
+    std::printf(
+        "{\"ok\":true,\"command\":\"run\",\"source\":\"%s\","
+        "\"mount_point\":\"%s\",\"mount_id\":\"%s\","
+        "\"mount_state\":\"%s\",\"frontend\":\"projfs\","
+        "\"mode\":\"readonly\",\"wait_for_exit\":true,"
+        "\"executable\":\"%s\",\"manager\":\"%s\","
+        "\"reconnected\":%s,\"process_state\":\"%s\","
+        "\"exit_code\":%lu,\"exit_code_valid\":%s}\n",
+        json_escape(source).c_str(),
+        json_escape(mount_point).c_str(),
+        runtime_id_hex(result.mount_reply.mount_id).c_str(),
+        mount_state_name(result.mount_reply.mount_state),
+        json_escape(executable).c_str(),
+        result.manager_started ? "started" : "reused",
+        result.reconnected ? "true" : "false",
+        run_state_name(result.run_reply.process_state),
+        static_cast<unsigned long>(result.run_reply.exit_code),
+        result.run_reply.exit_code_valid != 0 ? "true" : "false");
+}
+
+int run_run(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool separator = false;
+    bool wait_ready = false;
+    bool have_mode = false;
+    std::wstring source;
+    std::wstring mount_point;
+    std::wstring executable;
+    std::wstring argument;
+    unsigned int program_count = 0;
+
+    for (int index = 0; index < argc; ++index) {
+        if (!separator) {
+            if (std::wcscmp(argv[index], L"--help") == 0) {
+                print_usage(stdout);
+                return static_cast<int>(ExitCode::Ok);
+            }
+            if (std::wcscmp(argv[index], L"--") == 0) {
+                separator = true;
+                continue;
+            }
+            if (std::wcscmp(argv[index], L"--json") == 0) {
+                json = true;
+                continue;
+            }
+            if (std::wcscmp(argv[index], L"--wait-ready") == 0) {
+                wait_ready = true;
+                continue;
+            }
+            if (std::wcscmp(argv[index], L"--mode") == 0) {
+                if (have_mode || index + 1 >= argc ||
+                    std::wcscmp(argv[index + 1], L"readonly") != 0) {
+                    std::fprintf(stderr,
+                                 "fastfsctl: run 当前只支持 --mode readonly\n");
+                    print_usage(stderr);
+                    return static_cast<int>(ExitCode::Usage);
+                }
+                ++index;
+                have_mode = true;
+                continue;
+            }
+            if (std::wcscmp(argv[index], L"--mount-point") == 0) {
+                if (!mount_point.empty() || index + 1 >= argc) {
+                    std::fprintf(stderr,
+                                 "fastfsctl: run --mount-point 参数无效\n");
+                    print_usage(stderr);
+                    return static_cast<int>(ExitCode::Usage);
+                }
+                mount_point = argv[++index];
+                continue;
+            }
+            if (source.empty()) {
+                source = argv[index];
+                continue;
+            }
+            std::fprintf(stderr, "fastfsctl: run 参数无效\n");
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+
+        if (program_count == 0) {
+            executable = argv[index];
+        } else if (program_count == 1) {
+            argument = argv[index];
+        } else {
+            std::fprintf(stderr,
+                         "fastfsctl: run 当前最多接受一个进程参数\n");
+            print_usage(stderr);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        ++program_count;
+    }
+
+    if (source.empty() || mount_point.empty() || !have_mode || !wait_ready ||
+        !separator || executable.empty()) {
+        std::fprintf(stderr,
+                     "fastfsctl: run 需要 source、--mount-point、--mode readonly、"
+                     "--wait-ready、-- 和绝对可执行文件\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string source_utf8;
+    std::string mount_point_utf8;
+    std::string executable_utf8;
+    if (!to_utf8(source, &source_utf8) ||
+        !to_utf8(mount_point, &mount_point_utf8) ||
+        !to_utf8(executable, &executable_utf8)) {
+        return print_run_error(json,
+                               "<invalid-utf16>",
+                               "<invalid-utf16>",
+                               "run 路径 UTF-8 编码失败");
+    }
+
+    fastfs::manager::ProductManagerRunConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    config.source = source;
+    config.mount_point = mount_point;
+    config.executable_path = executable;
+    config.argument = argument;
+    fastfs::manager::ProductManagerRunResult result;
+    std::string error;
+    if (!fastfs::manager::run_product_manager_entry(config, &result, &error)) {
+        return print_run_error(json, source_utf8, mount_point_utf8, error);
+    }
+    if (json) {
+        print_json_run(source_utf8, mount_point_utf8, executable_utf8, result);
+    } else {
+        print_human_run(source_utf8, mount_point_utf8, executable_utf8, result);
+    }
+    return static_cast<int>(result.run_reply.exit_code);
+}
+
+int print_list_error(bool json, const std::string &message)
+{
+    const std::string safe_message = json_escape(
+        message.empty() ? "manager rejected" : message);
+    if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"list\","
+            "\"error\":\"manager_rejected\",\"message\":\"%s\"}\n",
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: list rejected: %s\n",
+                 message.empty() ? "manager rejected" : message.c_str());
+    return static_cast<int>(ExitCode::ManagerRejected);
+}
+
+bool worker_observed(const fastfs_manager_mount_record &record)
+{
+    return record.worker_id_valid != 0 &&
+        record.observation != FASTFS_MANAGER_MOUNT_OBSERVATION_UNTRUSTED;
+}
+
+void print_human_list(const fastfs::manager::ProductManagerListResult &result)
+{
+    std::printf("manager_state: %u\n", result.list_reply.manager_state);
+    std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
+    std::printf("record_count: %u\n", result.list_reply.record_count);
+    for (size_t index = 0; index != result.records.size(); ++index) {
+        const auto &record = result.records[index];
+        const std::string mount_id = optional_runtime_id_hex(
+            record.mount_id_valid, record.mount_id);
+        const std::string worker_id = optional_runtime_id_hex(
+            record.worker_id_valid, record.worker_id);
+        std::printf(
+            "record[%zu]: mount_id=%s mount_state=%s observation=%s "
+            "worker_id=%s worker_state=%s worker_observed=%s worker_phase=%u worker_status=%u "
+            "registration_valid=%s process_id=%u\n",
+            index,
+            mount_id.c_str(),
+            mount_state_name(record.mount_state),
+            observation_name(record.observation),
+            worker_id.c_str(),
+            worker_observed(record) ? fastfs::worker::worker_state_name(record.worker_state) : "not_observed",
+            worker_observed(record) ? "true" : "false",
+            record.worker_phase,
+            record.worker_status,
+            record.registration_valid != 0 ? "true" : "false",
+            record.process_id);
+    }
+}
+
+void print_json_list(const fastfs::manager::ProductManagerListResult &result)
+{
+    std::printf(
+        "{\"ok\":true,\"command\":\"list\",\"manager_state\":%u,"
+        "\"manager\":\"%s\",\"record_count\":%u,\"records\":[",
+        result.list_reply.manager_state,
+        result.manager_started ? "started" : "reused",
+        result.list_reply.record_count);
+    for (size_t index = 0; index != result.records.size(); ++index) {
+        if (index != 0) std::putchar(',');
+        const auto &record = result.records[index];
+        const std::string mount_id = optional_runtime_id_hex(
+            record.mount_id_valid, record.mount_id);
+        const std::string worker_id = optional_runtime_id_hex(
+            record.worker_id_valid, record.worker_id);
+        const std::string view_id = optional_runtime_id_hex(
+            record.view_id_valid, record.view_id);
+        const std::string generation_id = optional_runtime_id_hex(
+            record.generation_id_valid, record.generation_id);
+        std::printf(
+            "{\"mount_id\":\"%s\",\"mount_state\":\"%s\","
+            "\"observation\":\"%s\",\"worker_id\":\"%s\","
+            "\"worker_state\":\"%s\",\"worker_observed\":%s,\"worker_phase\":%u,"
+            "\"worker_status\":%u,\"registration_valid\":%s,"
+            "\"process_id\":%u,\"view_id\":\"%s\","
+            "\"generation_id\":\"%s\"}",
+            json_escape(mount_id).c_str(),
+            mount_state_name(record.mount_state),
+            observation_name(record.observation),
+            json_escape(worker_id).c_str(),
+            fastfs::worker::worker_state_name(record.worker_state),
+            worker_observed(record) ? "true" : "false",
+            record.worker_phase,
+            record.worker_status,
+            record.registration_valid != 0 ? "true" : "false",
+            record.process_id,
+            json_escape(view_id).c_str(),
+            json_escape(generation_id).c_str());
+    }
+    std::printf("]}\n");
+}
+
+int run_list(int argc, wchar_t **argv)
+{
+    bool json = false;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: list 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs::manager::ProductManagerListConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    fastfs::manager::ProductManagerListResult result;
+    std::string error;
+    if (!fastfs::manager::list_product_manager_entry(config, &result, &error)) {
+        return print_list_error(json, error);
+    }
+    if (json) {
+        print_json_list(result);
+    } else {
+        print_human_list(result);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int print_control_error(const char *command,
+                        const std::string &mount_id,
+                        bool json,
+                        const std::string &message)
+{
+    const std::string safe_command = json_escape(command == nullptr ? "" : command);
+    const std::string safe_mount_id = json_escape(mount_id);
+    const std::string safe_message = json_escape(
+        message.empty() ? "manager rejected" : message);
+    if (json) {
+        std::printf(
+            "{\"ok\":false,\"command\":\"%s\","
+            "\"error\":\"manager_rejected\",\"mount_id\":\"%s\","
+            "\"message\":\"%s\"}\n",
+            safe_command.c_str(),
+            safe_mount_id.c_str(),
+            safe_message.c_str());
+    }
+    std::fprintf(stderr,
+                 "fastfsctl: %s rejected mount_id='%s': %s\n",
+                 command == nullptr ? "control" : command,
+                 mount_id.c_str(),
+                 message.empty() ? "manager rejected" : message.c_str());
+    return static_cast<int>(ExitCode::ManagerRejected);
+}
+
+void print_human_status(const std::string &mount_id,
+                        const fastfs::manager::ProductManagerMountControlResult &result)
+{
+    const auto &reply = result.status_reply;
+    const auto &record = reply.record;
+    std::printf("mount_id: %s\n", mount_id.c_str());
+    std::printf("mount_state: %s\n", mount_state_name(record.mount_state));
+    std::printf("observation: %s\n", observation_name(record.observation));
+    std::printf("worker_state: %s\n",
+                worker_observed(record) ? fastfs::worker::worker_state_name(record.worker_state) : "not_observed");
+    std::printf("worker_observed: %s\n", worker_observed(record) ? "true" : "false");
+    std::printf("worker_phase: %u\n", record.worker_phase);
+    std::printf("worker_status: %u\n", record.worker_status);
+    std::printf("registration_valid: %s\n",
+                record.registration_valid != 0 ? "true" : "false");
+    std::printf("view_id: %s\n",
+                optional_runtime_id_hex(record.view_id_valid,
+                                        record.view_id).c_str());
+    std::printf("generation_id: %s\n",
+                optional_runtime_id_hex(record.generation_id_valid,
+                                        record.generation_id).c_str());
+    std::printf("manager_state: %u\n", reply.manager_state);
+    std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
+}
+
+void print_json_status(const std::string &mount_id,
+                       const fastfs::manager::ProductManagerMountControlResult &result)
+{
+    const auto &reply = result.status_reply;
+    const auto &record = reply.record;
+    const std::string view_id = optional_runtime_id_hex(record.view_id_valid,
+                                                        record.view_id);
+    const std::string generation_id =
+        optional_runtime_id_hex(record.generation_id_valid,
+                                record.generation_id);
+    std::printf(
+        "{\"ok\":true,\"command\":\"status\",\"mount_id\":\"%s\","
+        "\"mount_state\":\"%s\",\"observation\":\"%s\","
+        "\"worker_state\":\"%s\",\"worker_observed\":%s,\"worker_phase\":%u,"
+        "\"worker_status\":%u,\"registration_valid\":%s,"
+        "\"view_id\":\"%s\",\"generation_id\":\"%s\","
+        "\"manager_state\":%u,\"manager\":\"%s\"}\n",
+        json_escape(mount_id).c_str(),
+        mount_state_name(record.mount_state),
+        observation_name(record.observation),
+        fastfs::worker::worker_state_name(record.worker_state),
+        worker_observed(record) ? "true" : "false",
+        record.worker_phase,
+        record.worker_status,
+        record.registration_valid != 0 ? "true" : "false",
+        view_id.c_str(),
+        generation_id.c_str(),
+        reply.manager_state,
+        result.manager_started ? "started" : "reused");
+}
+
+void print_human_unmount(const std::string &mount_id,
+                         const fastfs::manager::ProductManagerMountControlResult &result)
+{
+    const auto &reply = result.unmount_reply;
+    std::printf("mount_id: %s\n", mount_id.c_str());
+    std::printf("mount_state: %s\n", mount_state_name(reply.mount_state));
+    std::printf("manager_state: %u\n", reply.manager_state);
+    std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
+}
+
+void print_json_unmount(const std::string &mount_id,
+                        const fastfs::manager::ProductManagerMountControlResult &result)
+{
+    const auto &reply = result.unmount_reply;
+    std::printf(
+        "{\"ok\":true,\"command\":\"unmount\",\"mount_id\":\"%s\","
+        "\"mount_state\":\"%s\",\"manager_state\":%u,"
+        "\"manager\":\"%s\"}\n",
+        json_escape(mount_id).c_str(),
+        mount_state_name(reply.mount_state),
+        reply.manager_state,
+        result.manager_started ? "started" : "reused");
+}
+
+int run_mount_control(const char *command, int argc, wchar_t **argv)
+{
+    bool json = false;
+    std::wstring mount_id_text;
+    std::wstring operation_id_text;
+    bool have_operation_id = false;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::strcmp(command, "unmount") == 0 &&
+            std::wcscmp(argv[index], L"--operation-id") == 0) {
+            if (have_operation_id || index + 1 >= argc) {
+                std::fprintf(stderr,
+                             "fastfsctl: unmount --operation-id 需要且只接受一个 ID\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_operation_id = true;
+            operation_id_text = argv[++index];
+            continue;
+        }
+        if (mount_id_text.empty()) {
+            mount_id_text = argv[index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: %s 参数无效\n", command);
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (mount_id_text.empty()) {
+        std::fprintf(stderr, "fastfsctl: %s 缺少 mount-id\n", command);
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs_mount_id mount_id{};
+    if (!parse_mount_id(mount_id_text, &mount_id)) {
+        std::fprintf(stderr,
+                     "fastfsctl: %s mount-id 必须是非零的 32 个十六进制字符\n",
+                     command);
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    std::string mount_id_utf8;
+    if (!to_utf8(mount_id_text, &mount_id_utf8)) {
+        std::fprintf(stderr, "fastfsctl: %s mount-id UTF-8 编码失败\n", command);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs::manager::ProductManagerMountControlConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    config.mount_id = mount_id;
+    if (have_operation_id) {
+        std::string operation_id_utf8;
+        if (!to_utf8(operation_id_text, &operation_id_utf8)) {
+            std::fprintf(stderr,
+                         "fastfsctl: unmount operation-id UTF-8 编码失败\n");
+            return static_cast<int>(ExitCode::Usage);
+        }
+        std::string parse_error;
+        if (!fastfs::manager::parse_caller_mount_operation_id(
+                operation_id_utf8, &config.operation_id, &parse_error)) {
+            std::fprintf(stderr,
+                         "fastfsctl: unmount operation-id 无效: %s\n",
+                         parse_error.empty() ? "必须是 32 位十六进制字符"
+                                             : parse_error.c_str());
+            return static_cast<int>(ExitCode::Usage);
+        }
+    }
+    fastfs::manager::ProductManagerMountControlResult result;
+    std::string error;
+    const bool succeeded = std::strcmp(command, "status") == 0
+        ? fastfs::manager::status_product_manager_entry(config, &result, &error)
+        : fastfs::manager::unmount_product_manager_entry(config, &result, &error);
+    if (!succeeded) {
+        return print_control_error(command, mount_id_utf8, json, error);
+    }
+    if (std::strcmp(command, "status") == 0) {
+        if (json) {
+            print_json_status(mount_id_utf8, result);
+        } else {
+            print_human_status(mount_id_utf8, result);
+        }
+    } else if (json) {
+        print_json_unmount(mount_id_utf8, result);
+    } else {
+        print_human_unmount(mount_id_utf8, result);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int run_operation_status(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool have_operation_id = false;
+    std::wstring operation_id_text;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(argv[index], L"--operation-id") == 0) {
+            if (have_operation_id || index + 1 >= argc) {
+                std::fprintf(stderr,
+                             "fastfsctl: status --operation-id 需要且只接受一个 ID\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_operation_id = true;
+            operation_id_text = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr,
+                     "fastfsctl: operation-id status 不接受额外位置参数\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (!have_operation_id || operation_id_text.empty()) {
+        std::fprintf(stderr,
+                     "fastfsctl: status 缺少 --operation-id <32-hex>\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    std::string operation_id_utf8;
+    fastfs_runtime_id operation_id{};
+    std::string parse_error;
+    if (!to_utf8(operation_id_text, &operation_id_utf8) ||
+        !fastfs::manager::parse_caller_mount_operation_id(
+            operation_id_utf8, &operation_id, &parse_error)) {
+        std::fprintf(stderr,
+                     "fastfsctl: operation-id 必须是非零的 32 个十六进制字符\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    fastfs::manager::ProductManagerOperationStatusConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    config.operation_id = operation_id;
+    fastfs::manager::ProductManagerOperationStatusResult result;
+    std::string error;
+    if (!fastfs::manager::operation_status_product_manager_entry(
+            config, &result, &error)) {
+        const bool not_found = result.status_reply.status == FASTFS_STATUS_NOT_FOUND;
+        const bool no_remote_reply =
+            result.status_reply.status == FASTFS_STATUS_OK &&
+            result.status_reply.operation_state == 0 &&
+            result.status_reply.journal_revision == 0 &&
+            result.status_reply.target_revision == 0;
+        const char *error_code = not_found ? "operation_not_found" :
+            (no_remote_reply ? "operation_status_unavailable" :
+             (result.status_reply.status == FASTFS_STATUS_UNSUPPORTED
+                  ? "unsupported" : "manager_rejected"));
+        const std::string message = not_found
+            ? "persistent operation not found"
+            : (error.empty() ? "operation STATUS failed" : error);
+        if (json) {
+            std::printf(
+                "{\"ok\":false,\"command\":\"status\","
+                "\"error\":\"%s\",\"operation_id\":\"%s\","
+                "\"message\":\"%s\"}\n",
+                error_code,
+                fastfs::manager::caller_mount_operation_id_hex(
+                    operation_id).c_str(),
+                json_escape(message).c_str());
+        }
+        std::fprintf(stderr, "fastfsctl: operation STATUS failed: %s\n",
+                     message.c_str());
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+
+    const auto &reply = result.status_reply;
+    const std::string persistent_mount_id = runtime_id_hex(reply.mount_id);
+    const std::string operation_id_hex =
+        fastfs::manager::caller_mount_operation_id_hex(operation_id);
+    if (json) {
+        std::printf(
+            "{\"ok\":true,\"command\":\"status\","
+            "\"operation_id\":\"%s\",\"operation_state\":\"%s\","
+            "\"journal_revision\":%llu,\"target_revision\":%llu,"
+            "\"persistent_mount_id\":\"%s\",\"manager_state\":%u,"
+            "\"manager\":\"%s\"}\n",
+            operation_id_hex.c_str(), operation_state_name(reply.operation_state),
+            static_cast<unsigned long long>(reply.journal_revision),
+            static_cast<unsigned long long>(reply.target_revision),
+            persistent_mount_id.c_str(), reply.manager_state,
+            result.manager_started ? "started" : "reused");
+    } else {
+        std::printf("operation_id: %s\n", operation_id_hex.c_str());
+        std::printf("operation_state: %s\n",
+                    operation_state_name(reply.operation_state));
+        std::printf("journal_revision: %llu\n",
+                    static_cast<unsigned long long>(reply.journal_revision));
+        std::printf("target_revision: %llu\n",
+                    static_cast<unsigned long long>(reply.target_revision));
+        std::printf("persistent_mount_id: %s\n", persistent_mount_id.c_str());
+        std::printf("manager_state: %u\n", reply.manager_state);
+        std::printf("manager: %s\n",
+                    result.manager_started ? "started" : "reused");
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int run_operation_cancel(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool have_operation_id = false;
+    std::wstring operation_id_text;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) { json = true; continue; }
+        if (std::wcscmp(argv[index], L"--operation-id") == 0) {
+            if (have_operation_id || index + 1 >= argc) {
+                std::fprintf(stderr, "fastfsctl: cancel --operation-id 需要且只接受一个 ID\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            have_operation_id = true;
+            operation_id_text = argv[++index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: cancel 不接受额外位置参数\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (!have_operation_id || operation_id_text.empty()) {
+        std::fprintf(stderr, "fastfsctl: cancel 缺少 --operation-id <32-hex>\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    std::string operation_id_utf8;
+    fastfs_runtime_id operation_id{};
+    std::string parse_error;
+    if (!to_utf8(operation_id_text, &operation_id_utf8) ||
+        !fastfs::manager::parse_caller_mount_operation_id(operation_id_utf8,
+                                                          &operation_id,
+                                                          &parse_error)) {
+        std::fprintf(stderr, "fastfsctl: operation-id 必须是非零的 32 个十六进制字符\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    fastfs::manager::ProductManagerOperationCancelConfig config;
+    config.manager_namespace_suffix = g_test_manager_namespace;
+    config.operation_id = operation_id;
+    fastfs::manager::ProductManagerOperationCancelResult result;
+    std::string error;
+    const bool ok = fastfs::manager::operation_cancel_product_manager_entry(
+        config, &result, &error);
+    const auto &reply = result.cancel_reply;
+    const std::string id = fastfs::manager::caller_mount_operation_id_hex(operation_id);
+    const bool busy = reply.status == FASTFS_STATUS_BUSY;
+    const bool not_found = reply.status == FASTFS_STATUS_NOT_FOUND;
+    const bool uncertain = result.cancel_request_attempted &&
+        (reply.status == FASTFS_STATUS_IO ||
+        reply.status == FASTFS_STATUS_INTERNAL ||
+        reply.status == FASTFS_STATUS_PROTOCOL ||
+        (reply.status == FASTFS_STATUS_OK && reply.operation_state == 0));
+    if (!ok) {
+        const char *code = busy ? "busy" : not_found ? "operation_not_found" :
+                           uncertain ? "outcome_unknown" :
+                           !result.cancel_request_attempted ? "cancel_not_sent" :
+                                                              "manager_rejected";
+        const std::string message = uncertain
+            ? "CANCEL outcome is unknown; reconcile with operation STATUS"
+            : (error.empty() ? (busy ? "operation is no longer cancellable" :
+                                not_found ? "persistent operation not found" :
+                                            "operation CANCEL rejected") : error);
+        if (json) std::printf("{\"ok\":false,\"command\":\"cancel\",\"error\":\"%s\",\"operation_id\":\"%s\",\"message\":\"%s\"}\n", code, id.c_str(), json_escape(message).c_str());
+        std::fprintf(stderr, "fastfsctl: operation CANCEL %s: %s\n", uncertain ? "outcome unknown" : "failed", message.c_str());
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+    if (json) std::printf("{\"ok\":true,\"command\":\"cancel\",\"operation_id\":\"%s\",\"operation_state\":\"cancelled\",\"journal_revision\":%llu,\"target_revision\":%llu}\n", id.c_str(), static_cast<unsigned long long>(reply.journal_revision), static_cast<unsigned long long>(reply.target_revision));
+    else std::printf("operation_id: %s\noperation_state: cancelled\njournal_revision: %llu\ntarget_revision: %llu\n", id.c_str(), static_cast<unsigned long long>(reply.journal_revision), static_cast<unsigned long long>(reply.target_revision));
+    return static_cast<int>(ExitCode::Ok);
+}
+
+int run_doctor(int argc, wchar_t **argv)
+{
+    bool json = false;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) {
+            json = true;
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: doctor 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    const auto rep = fastfs::security::probe_projfs_environment();
+    const std::string hint = fastfs::security::format_projfs_remediation_hint(rep);
+    if (json) {
+        std::printf(
+            "{\"ok\":%s,\"command\":\"doctor\",\"projfs_ready\":%s,"
+            "\"dll_present\":%s,\"driver_present\":%s,"
+            "\"service_registered\":%s,\"service_running\":%s,"
+            "\"service_state_unknown\":%s,\"service_state\":%lu,"
+            "\"remediation\":\"%s\"}\n",
+            rep.ready() ? "true" : "false",
+            rep.ready() ? "true" : "false",
+            rep.dll_present ? "true" : "false",
+            rep.driver_present ? "true" : "false",
+            rep.service_registered ? "true" : "false",
+            rep.service_running ? "true" : "false",
+            rep.service_state_unknown ? "true" : "false",
+            static_cast<unsigned long>(rep.service_current_state),
+            json_escape(hint).c_str());
+    } else {
+        std::printf("projfs_ready: %s\ndll_present: %s\ndriver_present: %s\n"
+                    "service_registered: %s\nservice_running: %s\n%s\n",
+                    rep.ready() ? "true" : "false",
+                    rep.dll_present ? "true" : "false",
+                    rep.driver_present ? "true" : "false",
+                    rep.service_registered ? "true" : "false",
+                    rep.service_running ? "true" : "false",
+                    hint.c_str());
+    }
+    return rep.ready() ? static_cast<int>(ExitCode::Ok) : 1;
+}
+
+int run_cleanup_shadow(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool dry_run = false;
+    std::wstring target_dir;
+    for (int index = 0; index < argc; ++index) {
+        if (std::wcscmp(argv[index], L"--help") == 0) {
+            print_usage(stdout);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (std::wcscmp(argv[index], L"--json") == 0) { json = true; continue; }
+        if (std::wcscmp(argv[index], L"--dry-run") == 0) { dry_run = true; continue; }
+        if (argv[index][0] != L'-' && target_dir.empty()) {
+            target_dir = argv[index];
+            continue;
+        }
+        std::fprintf(stderr, "fastfsctl: cleanup-shadow 参数无效\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (target_dir.empty()) {
+        std::fprintf(stderr, "fastfsctl: cleanup-shadow 缺少 <directory>\n");
+        print_usage(stderr);
+        return static_cast<int>(ExitCode::Usage);
+    }
+    fastfs::security::ProjFsShadowCleanupReport rep{};
+    std::string err;
+    if (!fastfs::security::cleanup_stale_projfs_shadow(target_dir, dry_run, &rep, &err)) {
+        if (json) {
+            std::printf("{\"ok\":false,\"command\":\"cleanup-shadow\",\"error\":\"cleanup_failed\",\"message\":\"%s\"}\n",
+                        json_escape(err).c_str());
+        }
+        std::fprintf(stderr, "fastfsctl: cleanup-shadow failed: %s\n", err.c_str());
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+    if (json) {
+        std::printf(
+            "{\"ok\":true,\"command\":\"cleanup-shadow\",\"dry_run\":%s,"
+            "\"root_had_projfs_reparse\":%s,\"root_reparse_cleared\":%s,"
+            "\"scanned_entries\":%zu,\"removed_placeholders\":%zu,"
+            "\"removed_tombstones\":%zu,\"removed_empty_virtual_dirs\":%zu,"
+            "\"preserved_full_files\":%zu,\"skipped_nonempty_dirs\":%zu}\n",
+            rep.dry_run ? "true" : "false",
+            rep.root_had_projfs_reparse ? "true" : "false",
+            rep.root_reparse_cleared ? "true" : "false",
+            rep.scanned_entries, rep.removed_placeholders, rep.removed_tombstones,
+            rep.removed_empty_virtual_dirs, rep.preserved_full_files, rep.skipped_nonempty_dirs);
+    } else {
+        std::printf("cleanup-shadow ok (%s): placeholders=%zu tombstones=%zu virtual_dirs=%zu "
+                    "root_reparse_cleared=%s preserved_user_files=%zu\n",
+                    rep.dry_run ? "dry-run" : "applied",
+                    rep.removed_placeholders, rep.removed_tombstones,
+                    rep.removed_empty_virtual_dirs,
+                    rep.root_reparse_cleared ? "true" : "false",
+                    rep.preserved_full_files);
+    }
+    return static_cast<int>(ExitCode::Ok);
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t **argv)
+{
+    if (argc == 2 && (std::wcscmp(argv[1], L"--help") == 0 || std::wcscmp(argv[1], L"-h") == 0)) {
+        print_usage(stdout);
+        return static_cast<int>(ExitCode::Ok);
+    }
+    if (argc == 2 && (std::wcscmp(argv[1], L"--version") == 0 || std::wcscmp(argv[1], L"-V") == 0)) {
+        std::printf("%s 0.1.0\n", kCliName);
+        return static_cast<int>(ExitCode::Ok);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"doctor") == 0) {
+        return run_doctor(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"cleanup-shadow") == 0) {
+        return run_cleanup_shadow(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"backends") == 0) {
+        return run_backends(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"inspect") == 0) {
+        return run_inspect(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"stats") == 0) {
+        return run_stats(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"system-dirs") == 0) {
+        return run_system_dirs(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"probe") == 0) {
+        return run_probe(argc - 2, argv + 2);
+    }
+    const bool manager_command = argc >= 2 &&
+        (std::wcscmp(argv[1], L"mount") == 0 || std::wcscmp(argv[1], L"run") == 0 ||
+         std::wcscmp(argv[1], L"list") == 0 || std::wcscmp(argv[1], L"status") == 0 ||
+         std::wcscmp(argv[1], L"cancel") == 0 || std::wcscmp(argv[1], L"unmount") == 0);
+    if (manager_command && !configure_test_manager_namespace()) {
+        for (int index = 2; index < argc; ++index) {
+            if (std::wcscmp(argv[index], L"--json") == 0) {
+                std::printf("{\"ok\":false,\"error\":\"invalid_test_namespace\"}\n");
+                break;
+            }
+        }
+        std::fprintf(stderr, "fastfsctl: 测试 namespace 需要合法非空 suffix 和显式 drive-absolute runtime root\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"mount") == 0) {
+        return run_mount(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"run") == 0) {
+        return run_run(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"list") == 0) {
+        return run_list(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"status") == 0) {
+        for (int index = 2; index < argc; ++index) {
+            if (std::wcscmp(argv[index], L"--operation-id") == 0) {
+                return run_operation_status(argc - 2, argv + 2);
+            }
+        }
+        return run_mount_control("status", argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"cancel") == 0) {
+        return run_operation_cancel(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"unmount") == 0) {
+        return run_mount_control("unmount", argc - 2, argv + 2);
+    }
+    if (argc < 2) {
+        std::fprintf(stderr,
+                     "%s: 缺少命令\n", kCliName);
+    } else {
+        std::fprintf(stderr,
+                     "%s: 当前只支持 probe、readonly mount、list、status 和 unmount；该命令尚未开放\n", kCliName);
+    }
+    print_usage(stderr);
+    return static_cast<int>(ExitCode::Usage);
+}

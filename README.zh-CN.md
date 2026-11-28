@@ -1,0 +1,89 @@
+# plyfs（中文文档）
+
+> 轻量跨平台 VFS 抽象层、统一 CLI（`plyfs`）与 28+ 免解压只读文件系统/镜像引擎
+
+[官网](https://plyfs.github.io) | [English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
+
+> **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
+> - Windows（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux（FUSE3 一行安装）：`curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
+> - Ubuntu / Debian：`sudo apt install ./plyfs_0.1.0_amd64.deb`
+
+![plyfs Wave-1 实机命令行演示](assets/demo-wave1.gif)
+
+`plyfs` 提供跨平台的纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行入口（`plyfs` / `plyfs.exe`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
+
+## 三类发行版边界说明
+
+| 发行版 | 许可证 | 发布渠道 | 核心定位 |
+|---|---|---|---|
+| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`-mit-0.1.0`）、Scoop、WinGet（*Pending PR*）、`.deb` | 纯 MIT SDK + 统一 CLI（`plyfs`）+ ProjFS / FUSE3 + 25+ 纯 MIT 引擎 |
+| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.1.0` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` |
+| **`PlyFS Official`（Free / Pro）** *(后续官网发布)* | 闭源商业 / 原位激活 | 官网 / Microsoft Store（不放 GitHub 开源 Releases） | 数字签名桌面 GUI + 终端增强 CLI 共享同一 License，解锁 `arcfmt` 大固实包极速随机读 |
+
+## 28+ 格式与生态支持矩阵
+
+| 格式 / 协议 | 所属仓 / 引擎 | 许可证 | 支持平台 | 成熟度 |
+|---|---|---|---|---|
+| VFS 路径净化与边界校验 | `plyfs` | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Apple APFS | `plyfs-backends`（`apfs`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Linux EROFS | `plyfs-backends`（`erofs`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Linux F2FS | `plyfs-backends`（`f2fs`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Linux Btrfs | `plyfs-backends`（`btrfs`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Linux XFS | `plyfs-backends`（`xfs`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Linux Ext2 / Ext3 / Ext4 只读 | `plyfs-backends`（`ext2`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| exFAT | `plyfs-backends`（`exfat`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| ISO 9660 / Joliet / Rock Ridge | `plyfs-backends`（`iso`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| UDF 1.02–2.60 | `plyfs-backends`（`udf`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Windows WIM | `plyfs-backends`（`wim`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Electron ASAR | `plyfs-backends`（`asar`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Apple UDIF DMG | `plyfs-backends`（`dmg_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| QEMU QCOW2 | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| VHD Fixed / Dynamic | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（2×1M libFuzzer） |
+| VHDX | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| GPT / MBR 分区表 | `plyfs-backends`（`partition_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Android Sparse 镜像 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Android `super` 动态分区 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Win / Linux / macOS | Beta |
+| SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
+| 基础 ZIP / TAR | `plyfs-backends`（`archive_basic`） | MIT | Win / Linux / macOS | Beta |
+| HTTP/HTTPS Range 远程块设备 | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
+| LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Win / Linux / macOS | Experimental |
+| Git 对象/Pack 虚拟树 | `plyfs-backends`（`git-backend`） | MIT | Win / Linux | Beta |
+| DwarFS（`.dwarfs`） | `plyfs-plugins-gpl`（`dwarfs-backend`） | MIT 桥接 + GPL-3.0 `dwarfs.dll` | Windows | Beta |
+| NTFS（`ntfs-3g`） | `plyfs-plugins-gpl`（`ntfs-backend`） | GPL-2.0-or-later | Windows | Beta |
+| Ext4（`fuse2fs`） | `plyfs-plugins-gpl`（`fuse2fs-backend`） | GPL-2.0-or-later | Windows | Beta |
+| WinFsp / Dokan 挂载前端 | `plyfs-plugins-gpl` | GPL-3.0+FLOSS / LGPL-3.0 | Windows | Beta |
+
+> **成熟度说明**：**Fuzzed** 仅授予实际完成 1,000,000 次 Clang 19 `libFuzzer + ASan/UBSan` 变异且 0 崩溃/0 UB 的解析器；其余按实测覆盖标为 `Beta` 或 `Experimental`。
+
+## 构建与安装
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build && ctest --test-dir build --output-on-failure
+cmake --install build --prefix /usr/local
+```
+
+完整运行时安装（[**Releases**](https://github.com/plyfs/plyfs/releases) 同页提供 MIT 与 Full-GPL 版）：
+- **Windows（纯 MIT）**：PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）、便携包 `plyfs-windows-x64-mit-0.1.0.zip` 或 `winget install PlyFS.PlyFS`（*Pending winget-pkgs PR*）；
+- **Windows（Full GPLv3 全能版）**：`plyfs-windows-x64-full-gpl-0.1.0.zip`（或另配独立扩展 `plyfs-plugins-gpl-windows-x64-0.1.0.zip`）；
+- **Linux（纯 MIT）**：下载 `.tar.gz` 可重定位包，或在 Ubuntu/Debian 执行 `sudo apt install ./plyfs_0.1.0_amd64.deb`。
+
+## 两行命令体验复合镜像（仅 14 KB 示例包）
+
+仓库自带 [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2)（`QCOW2 v3 -> GPT -> ISO9660` 复合镜像），安装 `plyfs` 后即可零门槛试玩：
+
+```bash
+plyfs inspect assets/demo-qcow2-iso.qcow2                     # Windows 免驱动穿透（无需管理员）
+plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt # Linux FUSE3 零拷贝挂载
+```
+
+## 50 行接入自定义只读文件系统
+
+只需继承 `plyfs::PosixFsOps`（UTF-8 `/` 路径，无需 Win32 类型）并交由 `plyfs::PosixBackendAdapter` 适配即可。完整可独立构建示例见 [`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)。
+
+## 投票决定 Wave-2 优先方向
+
+下一波你最希望优先落地 **PlyFS 桌面端（GUI + Pro CLI）**，还是 **CowGit（基于 `plyfs` 的 AI Agent 零拷贝 APFS/ProjFS/OverlayFS 工作区 + MCP Server）**？欢迎在 GitHub Discussions 置顶投票中表态！

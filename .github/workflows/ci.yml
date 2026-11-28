@@ -1,0 +1,36 @@
+name: plyfs-ci
+on: [push, pull_request]
+jobs:
+  posix:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
+          cmake -G "$GEN" -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/plyfs-stg
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build
+          cmake -G "$GEN" -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/plyfs-stg
+          cmake --build build-ex --parallel
+          ctest --test-dir build-ex --output-on-failure
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+      - shell: msys2 {0}
+        run: |
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/inst"
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+          cmake --install build
+          cmake -G Ninja -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/inst"
+          cmake --build build-ex --parallel
+          PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure

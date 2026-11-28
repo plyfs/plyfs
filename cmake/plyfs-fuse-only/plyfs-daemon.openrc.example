@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# Example OpenRC user/session service template for plyfs-daemon.
+# Adjust command_user and runtime directory before installing into /etc/init.d.
+
+name="plyfs-daemon"
+description="plyfs-fuse FUSE3 control daemon (same-uid-single-ns)"
+command="/usr/local/bin/plyfs-daemon"
+command_args="--runtime-dir ${XDG_RUNTIME_DIR:-/run/user/$(id -u)/plyfs}"
+command_background="yes"
+pidfile="/run/plyfs-daemon.pid"
+
+depend() {
+    need localmount
+}

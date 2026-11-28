@@ -1,0 +1,27 @@
+{
+  "version": "0.1.0",
+  "description": "Portable VFS abstraction, 25+ read-only filesystem/container backends & Windows ProjFS / Linux FUSE3 CLI (pure MIT).",
+  "homepage": "https://github.com/plyfs/plyfs",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/plyfs/plyfs/releases/download/v0.1.0/plyfs-windows-x64-mit-0.1.0.zip",
+      "hash": "REPLACE_WITH_RELEASE_ZIP_SHA256"
+    }
+  },
+  "bin": [
+    "bin/plyfs.exe"
+  ],
+  "notes": "Run 'plyfs doctor' to verify Client-ProjFS readiness. Full GPL build (plyfs-windows-x64-full-gpl-0.1.0.zip) and optional copyleft plugins (plyfs-plugins-gpl-windows-x64-0.1.0.zip) are published separately.",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/plyfs/plyfs/releases/download/v$version/plyfs-windows-x64-mit-$version.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=plyfs-fuse per-user FUSE3 control daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/plyfs-daemon --runtime-dir %t/plyfs
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
