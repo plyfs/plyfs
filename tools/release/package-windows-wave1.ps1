@@ -67,6 +67,10 @@ if ([string]::IsNullOrWhiteSpace($FullBuildDir)) {
 
 $baseVersion = ($Version -split '-', 2)[0]
 $peVersion = if ($baseVersion -match '^[0-9]+\.[0-9]+\.[0-9]+$') { "$baseVersion.0" } else { $baseVersion }
+$mitZipPath = ''
+$mitZipSha = ''
+$gplZipPath = ''
+$gplZipSha = ''
 
 # ==============================================================================
 # 1. 纯 MIT 主包（plyfs-windows-x64-mit-<Version>.zip）
