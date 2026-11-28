@@ -46,6 +46,10 @@ if [ -z "$REPO" ]; then
     REPO=$(CDPATH= cd -- "$SELF_DIR/../.." && pwd)
 fi
 WORK="${OUT_DIR:-${FA12_PKG_WORK:-/tmp/fa12-linux-pkg}}"
+case "$WORK" in
+    /*) ;;
+    *) WORK="$PWD/$WORK" ;;
+esac
 
 if [ -z "${GENERATOR:-}" ]; then
     if command -v ninja >/dev/null 2>&1; then
@@ -227,7 +231,7 @@ rm -f "$WORK/manifest-entries.tmp"
 tar -C "$WORK" -czf "$TARBALL" "$PKG_NAME"
 (
     cd "$WORK"
-    sha256sum "${PKG_NAME}.tar.gz" > "$SHAFILE"
+    sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
 )
 echo "Packaged: $TARBALL"
 cat "$SHAFILE"

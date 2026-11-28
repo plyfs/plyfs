@@ -1,6 +1,6 @@
 # plyfs（中文文档）
 
-> 轻量跨平台 VFS 抽象层、统一 CLI（`plyfs`）与 28+ 免解压只读文件系统/镜像引擎
+> 全平台多文件系统 VFS、Windows FUSE（`ProjFS` / `WinFsp` / `Dokany`）与 Linux `FUSE3` 统一入口 —— 压缩包、磁盘镜像与 28+ 文件系统免解压直接挂载
 
 [官网](https://plyfs.github.io) | [English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
@@ -12,7 +12,7 @@
 
 ![plyfs Wave-1 实机命令行演示](assets/demo-wave1.gif)
 
-`plyfs` 提供跨平台的纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行入口（`plyfs` / `plyfs.exe`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
+`plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行（`plyfs` / `plyfs.exe`，支持 Windows FUSE `ProjFS`/可选 `WinFsp`/`Dokany` 与 Linux `FUSE3` 挂载压缩包及磁盘镜像如 `ZIP`/`TAR`/`ISO`/`DMG`/`QCOW2`/`VHDX`/`APFS`/`Ext4`/`SquashFS`/可选 `DwarFS`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
 
 ## 三类发行版边界说明
 

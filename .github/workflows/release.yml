@@ -28,7 +28,7 @@ jobs:
           cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
           cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
           cp -a backends/poc/libsquash merged/poc/
-          sh merged/tools/posix/package_linux_release.sh --mit-only --deb --no-fuse-mount --out-dir dist "$PWD/merged"
+          sh merged/tools/posix/package_linux_release.sh --mit-only --deb --no-fuse-mount --out-dir "$PWD/dist" "$PWD/merged"
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-mit

@@ -1,6 +1,6 @@
 # plyfs
 
-> **Unified CLI, Portable VFS Abstraction & 28+ Zero-Extraction Filesystem/Container Engines (MIT Core + Optional Full-GPL Releases)**
+> **Cross-platform multi-FS VFS, Windows FUSE (`ProjFS` / `WinFsp` / `Dokany`) & Linux `FUSE3` CLI — mount archives, disk images, and 28+ filesystems without extracting (MIT Core + Optional Full-GPL Releases)**
 
 [Website](https://plyfs.github.io) | [中文文档](README.zh-CN.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
@@ -12,7 +12,7 @@
 
 ![plyfs Wave-1 Live Demo](assets/demo-wave1.gif)
 
-`plyfs` provides the pure-MIT VFS abstraction layer (`plyfs::plyfs`), unified cross-platform CLI (`plyfs` / `plyfs.exe`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
+`plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`), unified Windows FUSE (`ProjFS` / optional `WinFsp` / `Dokany`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`) for archive and disk-image mounting (`ZIP`, `TAR`, `ISO`, `DMG`, `QCOW2`, `VHDX`, `APFS`, `Ext4`, `SquashFS`, optional `DwarFS`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
 
 ## Three Editions (Clean License Boundaries)
 
