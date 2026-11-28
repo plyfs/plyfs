@@ -14,6 +14,25 @@
 
 `plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行（`plyfs` / `plyfs.exe`，支持 Windows FUSE `ProjFS`/可选 `WinFsp`/`Dokany` 与 Linux `FUSE3` 挂载压缩包及磁盘镜像如 `ZIP`/`TAR`/`ISO`/`DMG`/`QCOW2`/`VHDX`/`APFS`/`Ext4`/`SquashFS`/可选 `DwarFS`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
 
+## 架构分层与同类方案对比
+
+```mermaid
+flowchart LR
+    App["应用 / 资源管理器 / plyfs CLI"] --> Core["PlyFS VFS 抽象层 + COW Overlay"]
+    Core --> Win["Windows: ProjFS (MIT) / WinFsp (GPL) / Dokany 2 (LGPL)"]
+    Core --> Posix["Linux FUSE3 + macOS 原生核心"]
+    Core --> Chain["级联容器解析: HTTP Range -> QCOW2 / VHDX / DMG -> GPT / MBR"]
+    Chain --> FS["28+ 引擎: APFS / Ext2-4 / EROFS / Btrfs / XFS / WIM / ISO / SquashFS / ZIP"]
+```
+
+| 方案 | 免解压直挂 | 内置 28+ 格式引擎 | 容器 + 分区级联穿透 | 许可物理隔离 | 支持平台 |
+|---|---|---|---|---|---|
+| **`plyfs`** | 是（按块/文件按需读） | **是**（`APFS` / `QCOW2` / `DMG` / `WIM` / `EROFS` / `SquashFS` / `ZIP`…） | **是**（`HTTP -> QCOW2 -> GPT -> FS`） | **是**（`MIT` 核心 vs 独立 `GPL` 插件） | Win / Linux / macOS |
+| `7-Zip` / `WinRAR` | 否（依赖解包到临时盘） | 仅解压浏览 | 仅部分支持且需手工步进 | 闭源 / LGPL | Windows / CLI |
+| 原生 `WinFsp` / `Dokany` | 仅驱动与 SDK（需自研 FS） | 否 | 否 | `GPLv3+FLOSS` / `LGPLv3` | 仅 Windows |
+| `WSL2` / `libguestfs` | 需重型 VM 或 root loopback | 依赖 Linux 内核驱动 | 需手工拼 `qemu-nbd` + `losetup` | 混合（`GPLv2` VM） | Linux / WSL2 |
+| `DwarFS` | 是（仅限 `.dwarfs` 格式） | 单一自定义压缩格式 | 否 | `GPLv3` | Linux / Win / macOS |
+
 ## 三类发行版边界说明
 
 | 发行版 | 许可证 | 发布渠道 | 核心定位 |
@@ -80,9 +99,68 @@ plyfs inspect assets/demo-qcow2-iso.qcow2                     # Windows 免驱�
 plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt # Linux FUSE3 零拷贝挂载
 ```
 
-## 50 行接入自定义只读文件系统
+## 二次开发指引（3 种接入方式）
 
-只需继承 `plyfs::PosixFsOps`（UTF-8 `/` 路径，无需 Win32 类型）并交由 `plyfs::PosixBackendAdapter` 适配即可。完整可独立构建示例见 [`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)。
+### 1. 50 行接入自定义只读文件系统（C++17）
+
+继承 `plyfs::PosixFsOps`（仅用 UTF-8 `/` 路径，无需任何 Win32 类型），交给 `plyfs::PosixBackendAdapter` 适配并用 `find_package(plyfs REQUIRED)` 链接 `plyfs::plyfs`（完整可编译示例见 [`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)）：
+
+```cpp
+#include <vfsbridge/posix_backend_adapter.h>
+
+class MyRoFs final : public plyfs::PosixFsOps {
+public:
+    int stat(const char *path, plyfs::PosixStat *out) override;
+    int open(const char *path, bool writable, void **fh) override;
+    int read(void *fh, void *buf, size_t n, uint64_t off, size_t *got) override;
+    int close(void *fh) override;
+    int readdir(const char *path, std::vector<plyfs::PosixDirEntry> *out) override;
+    // 其余写接口返回 EROFS；is_readonly() 返回 true
+};
+
+plyfs::PosixBackendAdapter adapter(std::make_unique<MyRoFs>());
+```
+
+```cmake
+find_package(plyfs REQUIRED CONFIG)
+add_executable(my_vfs_plugin minimal_fs_plugin.cpp)
+target_link_libraries(my_vfs_plugin PRIVATE plyfs::plyfs)
+```
+
+### 2. 纯 C11 / Rust / Go / Python FFI 嵌入（`<vfsbridge/plyfs_c.h>`）
+
+零 C++ / `<windows.h>` 依赖，使用 `struct_size` + 版本协商安全打开注册实现：
+
+```c
+#include <vfsbridge/plyfs_c.h>
+
+uint32_t abi = plyfs_abi_version();
+plyfs_open_request_t req = {sizeof(req), abi, "my_impl", 0u, 0u, NULL};
+plyfs_instance_t *inst = NULL;
+if (plyfs_open_instance(&req, &inst) == PLYFS_OK) {
+    /* 调用已协商能力的实例 */
+    plyfs_instance_close(inst);
+    plyfs_instance_release(inst);
+}
+```
+
+### 3. 外部 GUI / Agent 控制面 SDK（`fastfs_control_sdk.h`）
+
+链接 `plyfs-control-sdk.dll` 使用纯 C ABI 探测镜像层级或编排挂载生命周期：
+
+```c
+#include "control_sdk/fastfs_control_sdk.h"
+
+fastfs_ctrl_client_config cfg;
+fastfs_ctrl_client_config_init(&cfg);
+fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+char *json = NULL;
+if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == FASTFS_CTRL_OK) {
+    /* 解析 inspect JSON */
+    fastfs_ctrl_string_free(json);
+}
+fastfs_ctrl_client_destroy(client);
+```
 
 ## 投票决定 Wave-2 优先方向
 

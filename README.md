@@ -14,6 +14,25 @@
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`), unified Windows FUSE (`ProjFS` / optional `WinFsp` / `Dokany`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`) for archive and disk-image mounting (`ZIP`, `TAR`, `ISO`, `DMG`, `QCOW2`, `VHDX`, `APFS`, `Ext4`, `SquashFS`, optional `DwarFS`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
 
+## Architecture & Comparison
+
+```mermaid
+flowchart LR
+    App["App / Explorer / plyfs CLI"] --> Core["PlyFS VFS Layer + COW Overlay"]
+    Core --> Win["Windows: ProjFS (MIT) / WinFsp (GPL) / Dokany 2 (LGPL)"]
+    Core --> Posix["Linux FUSE3 + macOS Native Core"]
+    Core --> Chain["Chained Containers: HTTP Range -> QCOW2 / VHDX / DMG -> GPT / MBR"]
+    Chain --> FS["28+ Engines: APFS / Ext2-4 / EROFS / Btrfs / XFS / WIM / ISO / SquashFS / ZIP"]
+```
+
+| Solution | Zero-Extract Mount | Built-in Formats (28+) | Chained Disk + Partition | License Separation | Platforms |
+|---|---|---|---|---|---|
+| **`plyfs`** | Yes (on-demand block/file reads) | **Yes** (`APFS`, `QCOW2`, `DMG`, `WIM`, `EROFS`, `SquashFS`, `ZIP`, …) | **Yes** (`HTTP -> QCOW2 -> GPT -> FS`) | **Yes** (`MIT` core vs isolated `GPL` plugins) | Win / Linux / macOS |
+| `7-Zip` / `WinRAR` | No (must extract to temp files) | Archive/image unpack only | Partial (manual steps) | Proprietary / LGPL | Windows / CLI |
+| Raw `WinFsp` / `Dokany` | SDK only (you write each FS) | No | No | `GPLv3+FLOSS` / `LGPLv3` | Windows only |
+| `WSL2` / `libguestfs` | Heavy VM / root loopback needed | Linux kernel dependent | Manual `qemu-nbd` + `losetup` | Mixed (`GPLv2` VM) | Linux / WSL2 |
+| `DwarFS` | Yes (`.dwarfs` only) | Single custom archive format | No | `GPLv3` | Linux / Win / macOS |
+
 ## Three Editions (Clean License Boundaries)
 
 | Edition | License | Distribution Channel | Highlights |
@@ -83,9 +102,68 @@ plyfs inspect assets/demo-qcow2-iso.qcow2                     # Windows (no driv
 plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt # Linux FUSE3
 ```
 
-## Write a 50-Line Custom VFS Backend
+## Developer Guide (3 Ways to Embed or Extend)
 
-Implement `plyfs::PosixFsOps` (UTF-8 `/` paths, zero platform boilerplate) and wrap it in `plyfs::PosixBackendAdapter`. See the complete standalone CMake example in [`examples/custom-fs-plugin/`](examples/custom-fs-plugin/minimal_fs_plugin.cpp).
+### 1. Custom Read-Only Filesystem in ~50 Lines (C++17)
+
+Implement `plyfs::PosixFsOps` (UTF-8 `/` paths, zero Win32 boilerplate), wrap it with `plyfs::PosixBackendAdapter`, and link `plyfs::plyfs` via `find_package(plyfs REQUIRED)` (full runnable template: [`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)):
+
+```cpp
+#include <vfsbridge/posix_backend_adapter.h>
+
+class MyRoFs final : public plyfs::PosixFsOps {
+public:
+    int stat(const char *path, plyfs::PosixStat *out) override;
+    int open(const char *path, bool writable, void **fh) override;
+    int read(void *fh, void *buf, size_t n, uint64_t off, size_t *got) override;
+    int close(void *fh) override;
+    int readdir(const char *path, std::vector<plyfs::PosixDirEntry> *out) override;
+    // ... create/write/mkdir/unlink/rmdir/rename return EROFS; is_readonly() -> true
+};
+
+plyfs::PosixBackendAdapter adapter(std::make_unique<MyRoFs>());
+```
+
+```cmake
+find_package(plyfs REQUIRED CONFIG)
+add_executable(my_vfs_plugin minimal_fs_plugin.cpp)
+target_link_libraries(my_vfs_plugin PRIVATE plyfs::plyfs)
+```
+
+### 2. Pure C11 / Rust / Go / Python FFI (`<vfsbridge/plyfs_c.h>`)
+
+Zero C++ or `<windows.h>` dependency — open registered implementations cleanly with struct-size & ABI negotiation:
+
+```c
+#include <vfsbridge/plyfs_c.h>
+
+uint32_t abi = plyfs_abi_version();
+plyfs_open_request_t req = {sizeof(req), abi, "my_impl", 0u, 0u, NULL};
+plyfs_instance_t *inst = NULL;
+if (plyfs_open_instance(&req, &inst) == PLYFS_OK) {
+    /* use negotiated instance ... */
+    plyfs_instance_close(inst);
+    plyfs_instance_release(inst);
+}
+```
+
+### 3. Control Plane SDK for GUIs & Agents (`fastfs_control_sdk.h`)
+
+Inspect containers/images and drive mounts via `plyfs-control-sdk.dll` (`fastfs_ctrl_*` C ABI):
+
+```c
+#include "control_sdk/fastfs_control_sdk.h"
+
+fastfs_ctrl_client_config cfg;
+fastfs_ctrl_client_config_init(&cfg);
+fastfs_ctrl_client *client = fastfs_ctrl_client_create(&cfg);
+char *json = NULL;
+if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == FASTFS_CTRL_OK) {
+    /* parse inspect JSON */
+    fastfs_ctrl_string_free(json);
+}
+fastfs_ctrl_client_destroy(client);
+```
 
 ## Vote on the Wave-2 Roadmap
 
