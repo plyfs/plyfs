@@ -226,7 +226,7 @@ endif()
 
 # FA10-OBS-01：只读、无挂载的跨进程 DwarFS 观测；手工运行，不注册 CTest。
 # DwarfsBackend 与动态 dwarfs.dll 属于 GPL-dependent 可选闭包，mit-only 不构建。
-if(UNIONFS_BUILD_DWARFS)
+if(UNIONFS_BUILD_DWARFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fastfs_shared_base.cpp")
     add_executable(bench_fastfs_shared_base
         tests/bench_fastfs_shared_base.cpp
         src/backends/dwarfs_backend.cpp
@@ -310,7 +310,7 @@ target_link_libraries(bench_gitfs PRIVATE ole32 advapi32 shlwapi z)
 unionfs_copy_runtime_dlls(bench_gitfs)
 endif()
 
-if(UNIONFS_BUILD_WINFSP)
+if(UNIONFS_BUILD_WINFSP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_winfsp_parameter_errors.cpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mount.cpp")
     # SL-8：只验证无效参数，不调用 run、不启动服务或挂载。
     add_executable(test_winfsp_parameter_errors tests/test_winfsp_parameter_errors.cpp)
     target_link_libraries(test_winfsp_parameter_errors PRIVATE vfsbridge)
@@ -942,7 +942,7 @@ target_link_libraries(test_fa14_08 PRIVATE
 )
 endif()
 
-if(UNIONFS_BUILD_NTFS3G)
+if(UNIONFS_BUILD_NTFS3G AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ntfs_mkntfs_bridge.c" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ntfs_backend.cpp")
     add_executable(test_mkntfs
         ${NTFS3G_LIB_SOURCES}
         src/backends/ntfs/ntfs_block_io.cpp
@@ -985,7 +985,7 @@ if(UNIONFS_BUILD_NTFS3G)
     add_dependencies(test_ntfs_backend ntfs-backend test_mkntfs)
 endif()
 
-if(UNIONFS_BUILD_FUSE2FS)
+if(UNIONFS_BUILD_FUSE2FS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fuse2fs_backend.cpp")
     add_executable(test_fuse2fs_backend
         tests/test_fuse2fs_backend.cpp
         $<TARGET_OBJECTS:e2fsprogs_port_objs>
@@ -2363,31 +2363,35 @@ target_link_libraries(test_fastfs_owner_pin_journal PRIVATE
 target_link_options(test_fastfs_owner_pin_journal PRIVATE -municode)
 if(UNIONFS_BUILD_DWARFS)
     # GPL-dependent 后端专项不进入 MIT-only 目标闭包。
-    add_executable(test_fastfs_dwarfs_section_reader
-        tests/test_fastfs_dwarfs_section_reader.cpp
-        src/backends/dwarfs_backend.cpp
-    )
-    target_include_directories(test_fastfs_dwarfs_section_reader PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-    )
-    target_link_libraries(test_fastfs_dwarfs_section_reader PRIVATE
-        fastfs-shared-content-store bcrypt
-    )
-    target_link_options(test_fastfs_dwarfs_section_reader PRIVATE -municode)
-    target_compile_definitions(test_fastfs_dwarfs_section_reader PRIVATE
-        FASTFS_TEST_DWARFS_BACKEND=1
-    )
-    add_executable(test_fastfs_projfs_acl_probe
-        tests/test_fastfs_projfs_acl_probe.cpp
-        src/runtime/plugin/plugin_loader.cpp
-        src/runtime/resources/shared_content_store/machine_store_root.cpp
-    )
-    target_include_directories(test_fastfs_projfs_acl_probe PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-    )
-    target_link_libraries(test_fastfs_projfs_acl_probe PRIVATE
-        vfsbridge fastfs-shared-content-store advapi32 bcrypt)
-    target_link_options(test_fastfs_projfs_acl_probe PRIVATE -municode)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fastfs_dwarfs_section_reader.cpp")
+        add_executable(test_fastfs_dwarfs_section_reader
+            tests/test_fastfs_dwarfs_section_reader.cpp
+            src/backends/dwarfs_backend.cpp
+        )
+        target_include_directories(test_fastfs_dwarfs_section_reader PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_link_libraries(test_fastfs_dwarfs_section_reader PRIVATE
+            fastfs-shared-content-store bcrypt
+        )
+        target_link_options(test_fastfs_dwarfs_section_reader PRIVATE -municode)
+        target_compile_definitions(test_fastfs_dwarfs_section_reader PRIVATE
+            FASTFS_TEST_DWARFS_BACKEND=1
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fastfs_projfs_acl_probe.cpp")
+        add_executable(test_fastfs_projfs_acl_probe
+            tests/test_fastfs_projfs_acl_probe.cpp
+            src/runtime/plugin/plugin_loader.cpp
+            src/runtime/resources/shared_content_store/machine_store_root.cpp
+        )
+        target_include_directories(test_fastfs_projfs_acl_probe PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_link_libraries(test_fastfs_projfs_acl_probe PRIVATE
+            vfsbridge fastfs-shared-content-store advapi32 bcrypt)
+        target_link_options(test_fastfs_projfs_acl_probe PRIVATE -municode)
+    endif()
 endif()
 target_compile_definitions(test_fastfs_shared_content_store_mapping PRIVATE
     FASTFS_TEST_STORE_PATH_HOOK=1
