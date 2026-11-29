@@ -163,6 +163,14 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
+## Code signing policy（代码签名策略）
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) *（正在对接 SignPath Foundation 免费开源 HSM 签名，当前 `v0.1.1` 附带 `.sha256` 校验文件）*。
+
+- **Committers and reviewers**: [PlyFS Members](https://github.com/orgs/plyfs/people)（`@nieyuanhong`）
+- **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner)（`@nieyuanhong`）
+- **Privacy policy**：本程序不会向任何其他网络系统传输任何信息，除非由用户或安装/操作人员明确主动发起（例如用户显式传入 `http(s)://` 远程镜像地址，或在安装向导中主动勾选联网下载可选 GPL 插件）。完整策略见 [SECURITY.md#code-signing-policy](SECURITY.md#code-signing-policy)。
+
 ## 投票决定 Wave-2 优先方向
 
 下一波你最希望优先落地 **PlyFS 桌面端（GUI + Pro CLI）**，还是 **CowGit（基于 `plyfs` 的 AI Agent 零拷贝 APFS/ProjFS/OverlayFS 工作区 + MCP Server）**？欢迎在 GitHub Discussions 置顶投票中表态！

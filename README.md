@@ -166,6 +166,14 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(SignPath Foundation enrollment in progress for upcoming signed MIT Windows releases; existing `v0.1.1` builds include `.sha256` sidecars)*.
+
+- **Committers and reviewers**: [PlyFS Members](https://github.com/orgs/plyfs/people) (`@nieyuanhong`)
+- **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner) (`@nieyuanhong`)
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Full policy: [SECURITY.md#code-signing-policy](SECURITY.md#code-signing-policy).
+
 ## Vote on the Wave-2 Roadmap
 
 Should we prioritize **PlyFS Desktop (GUI + Pro CLI)** or **CowGit (zero-copy APFS `clonefile` / ProjFS / OverlayFS workspaces + MCP Server)**? Join the pinned poll in GitHub Discussions!

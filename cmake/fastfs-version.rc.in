@@ -13,7 +13,8 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "unionfs-win\0"
+            VALUE "CompanyName", "PlyFS Contributors\0"
+            VALUE "ProductName", "PlyFS\0"
             VALUE "FileDescription", "@UNIONFS_FILE_DESCRIPTION@\0"
             VALUE "FileVersion", "@UNIONFS_FILE_VERSION_STRING@\0"
             VALUE "ProductVersion", "@UNIONFS_FILE_VERSION_STRING@\0"
