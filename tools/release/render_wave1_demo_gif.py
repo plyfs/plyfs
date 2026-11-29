@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-M2.3：基于真实本机 CLI 采集与 50 行插件模板源码，
-渲染高可读性、结构化、节奏舒缓的 Wave-1 / v0.1.1 演示 GIF（~28s，4 大场景卡片）。
+M2.3：基于真实本机 CLI 采集（纯 MIT archive-basic ZIP + QCOW2->GPT->ISO9660 + ProjFS）与 50 行插件模板，
+渲染高可读性、慢节奏（~40s，每幕停留 9s）的 Animated WebP + GIF 回退演示图。
 
 用法示例：
-  python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif
-  python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif --dump-keyframes /tmp/gif-preview
+  python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif --out-webp assets/demo-wave1.webp
+  python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif --out-webp assets/demo-wave1.webp --dump-keyframes /tmp/webp-preview
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable, Sequence
+import zipfile
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -113,6 +115,11 @@ def draw_pill(
     return w
 
 
+def draw_arrow(draw: ImageDraw.ImageDraw, x0: int, y: int, x1: int) -> None:
+    draw.line([(x0, y), (x1 - 2, y)], fill=BLUE_BDR, width=2)
+    draw.polygon([(x1, y), (x1 - 6, y - 4), (x1 - 6, y + 4)], fill=BLUE_BDR)
+
+
 def draw_chrome(
     draw: ImageDraw.ImageDraw,
     fonts,
@@ -120,7 +127,7 @@ def draw_chrome(
     progress: float,
     step_label: str,
 ) -> None:
-    _, f_bold, _, f_small, f_small_b = fonts
+    _, _, _, f_small, f_small_b = fonts
     draw.rounded_rectangle([14, 14, WIDTH - 14, HEIGHT - 14], radius=12, fill=WIN_BG, outline=BORDER, width=2)
     draw.rounded_rectangle([14, 14, WIDTH - 14, 54], radius=12, fill=WIN_BAR)
     draw.rectangle([14, 42, WIDTH - 14, 54], fill=WIN_BAR)
@@ -130,10 +137,10 @@ def draw_chrome(
         cx = 34 + idx * 20
         draw.ellipse([cx - 6, 28, cx + 6, 40], fill=col)
 
-    draw.text((104, 26), "PlyFS v0.1.1 — Zero-Extract Multi-FS VFS & Mounter (MIT + Full-GPL)", fill=TEXT, font=f_small_b)
+    draw.text((104, 26), "PlyFS v0.1.1 — Zero-Extract Archives, Disk Images & Multi-FS VFS", fill=TEXT, font=f_small_b)
 
     tabs = [
-        "1. Zero-Extract Mount",
+        "1. ZIP & Disk Mount",
         "2. 28+ Engines & FUSE",
         "3. 50-Line MIT SDK",
         "4. Install in 10s",
@@ -154,7 +161,7 @@ def draw_chrome(
         draw.text((x0 + (tab_w - tw) // 2, tab_y + (tab_h - th) // 2 - 1), label, fill=fg, font=f_small_b if is_active else f_small)
 
     draw.line([(30, 524), (WIDTH - 30, 524)], fill=BORDER, width=1)
-    draw.text((30, 532), "plyfs.github.io  |  github.com/plyfs/plyfs  |  20M libFuzzer Clean", fill=MUTED, font=f_small)
+    draw.text((30, 532), "plyfs.github.io  |  github.com/plyfs/plyfs  |  MIT Core + Opt GPL", fill=MUTED, font=f_small)
     sw, _ = measure_text(draw, step_label, f_small_b)
     draw.text((WIDTH - 30 - sw, 532), step_label, fill=CMD, font=f_small_b)
 
@@ -183,6 +190,16 @@ def collect_captures() -> dict:
     ins = json.loads(out_ins)
     assert rc_ins == 0 and ins.get("ok") is True
 
+    with tempfile.TemporaryDirectory() as td:
+        zp = Path(td) / "game-assets.zip"
+        with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("README.txt", "Mounted directly from ZIP via pure-MIT archive-basic!\n")
+            zf.writestr("data/config.json", '{"engine":"plyfs","zero_extract":true}\n')
+        rc_zip, out_zip, ms_zip = run_capture([str(plyfs_bin), "inspect", str(zp), "--json"])
+    zins = json.loads(out_zip)
+    assert rc_zip == 0 and zins.get("ok") is True
+    z_root = zins["root_filesystem"]
+
     rc_doc, out_doc, ms_doc = run_capture([str(plyfs_bin), "doctor", "--json"])
     doc = json.loads(out_doc)
     assert rc_doc == 0 and doc.get("projfs_ready") is True
@@ -197,68 +214,80 @@ def collect_captures() -> dict:
         "volume_layer": ins["volume_layer"],
         "part_name": part["name"],
         "part_fs": part["filesystem"]["format_id"],
+        "zip_bytes": zins["physical_bytes"],
+        "zip_fmt": z_root["format_id"],
+        "zip_backend": z_root["backend"],
+        "zip_license": z_root["license"].upper(),
+        "ms_zip": ms_zip,
         "doc_ok": doc["ok"],
         "projfs_ready": doc["projfs_ready"],
         "driver_present": doc["driver_present"],
         "ms_doc": ms_doc,
         "snippet": [
-            plugin_lines[8],   # class HelloRoFs ...
-            plugin_lines[11],  # int stat(...)
-            plugin_lines[23],  # int read(...)
-            plugin_lines[32],  # int readdir(...)
-            plugin_lines[46],  # plyfs::PosixBackendAdapter ...
+            plugin_lines[8],
+            plugin_lines[11],
+            plugin_lines[23],
+            plugin_lines[32],
+            plugin_lines[46],
         ],
     }
 
 
 def render_scene_1(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
     f_main, f_bold, f_h2, f_small, f_small_b = fonts
-    draw.text((30, 114), "Mount QCOW2 -> GPT -> ISO9660 with ZERO disk extraction", fill=TEXT, font=f_h2)
-    draw.text((30, 140), "Unlike 7-Zip/WinRAR (extract-to-temp) or WSL2 (heavy VM), plyfs streams blocks on demand.", fill=MUTED, font=f_small)
+    draw.text((30, 112), "Mount ZIP/TAR Archives & Chained Disk Images with ZERO Extraction", fill=TEXT, font=f_h2)
+    draw.text((30, 136), "Standard ZIP/TAR/ISO work out of the box (pure MIT); optional Pro adds arcfmt solid-7z/RAR acceleration.", fill=MUTED, font=f_small)
 
-    # Pipeline diagram
-    nodes = [
-        ("assets/demo.qcow2", f"{cap['phys_kib']:.1f} KiB compressed", CARD_ALT, BORDER),
-        ("QCOW2 v3 -> GPT", "Chained container", PURPLE_FILL, PURPLE_BDR),
-        (f"Part #1 ({cap['part_fs']})", f"{cap['virt_kib']:.0f} KiB virtual", BLUE_FILL, BLUE_BDR),
-        ("Explorer / /tmp/mnt", "Instant read/write COW", GREEN_FILL, GREEN_BDR),
+    # Two concise horizontal pipelines (Track A: ZIP archive, Track B: Chained Disk)
+    track_rows = [
+        (
+            158,
+            [
+                ("game-assets.zip / .tar", f"{cap['zip_bytes']} B compressed", CARD_ALT, BORDER),
+                (f"archive-basic ({cap['zip_license']})", "Open-source ZIP/TAR/ISO", BLUE_FILL, BLUE_BDR),
+                ("C:\\mnt\\zip  /  /tmp/mnt", "Read files directly (0 unpacked)", GREEN_FILL, GREEN_BDR),
+            ],
+        ),
+        (
+            210,
+            [
+                ("demo-qcow2-iso.qcow2", f"{cap['phys_kib']:.1f} KiB -> {cap['virt_kib']:.0f} KiB", CARD_ALT, BORDER),
+                (f"QCOW2 -> GPT -> {cap['part_fs']}", "Chained parser (MIT)", PURPLE_FILL, PURPLE_BDR),
+                ("Explorer + COW Upper", "Edits stay isolated in upper/", GREEN_FILL, GREEN_BDR),
+            ],
+        ),
     ]
-    nx = 30
-    ny = 166
-    nw = 204
-    nh = 56
-    for idx, (title, sub, fill, bdr) in enumerate(nodes):
-        x0 = nx + idx * (nw + 34)
-        draw.rounded_rectangle([x0, ny, x0 + nw, ny + nh], radius=8, fill=fill, outline=bdr, width=1)
-        draw.text((x0 + 12, ny + 10), title, fill=TEXT, font=f_small_b)
-        draw.text((x0 + 12, ny + 32), sub, fill=MUTED, font=f_small)
-        if idx < len(nodes) - 1:
-            ax = x0 + nw + 8
-            ay = ny + nh // 2
-            draw.line([(ax, ay), (ax + 16, ay)], fill=BLUE_BDR, width=2)
-            draw.polygon([(ax + 18, ay), (ax + 12, ay - 5), (ax + 12, ay + 5)], fill=BLUE_BDR)
+    box_w = 276
+    box_h = 44
+    gap = 36
+    for row_y, boxes in track_rows:
+        for idx, (title, sub, fill, bdr) in enumerate(boxes):
+            x0 = 30 + idx * (box_w + gap)
+            draw.rounded_rectangle([x0, row_y, x0 + box_w, row_y + box_h], radius=7, fill=fill, outline=bdr, width=1)
+            draw.text((x0 + 12, row_y + 6), title, fill=TEXT, font=f_small_b)
+            draw.text((x0 + 12, row_y + 24), sub, fill=MUTED, font=f_small)
+            if idx < len(boxes) - 1:
+                draw_arrow(draw, x0 + box_w + 6, row_y + box_h // 2, x0 + box_w + gap - 6)
 
-    # Terminal box
-    draw.rounded_rectangle([30, 236, WIDTH - 30, 506], radius=10, fill=CARD_BG, outline=BORDER, width=1)
-    draw_terminal_prompt(draw, fonts, 48, 252, cmd_shown, cursor=not show_output)
+    # Terminal box capturing BOTH ZIP and Disk Image mounts
+    draw.rounded_rectangle([30, 266, WIDTH - 30, 512], radius=10, fill=CARD_BG, outline=BORDER, width=1)
+    draw_terminal_prompt(draw, fonts, 46, 278, cmd_shown, cursor=not show_output)
     if show_output:
         lines = [
-            (f"Size       : {cap['phys_kib']:.1f} KiB on disk -> {cap['virt_kib']:.0f} KiB virtual   ({cap['ms_ins']:.1f} ms)", OK),
-            (f"Chain      : {cap['containers']} -> {cap['volume_layer']} -> part #1 \"{cap['part_name']}\" ({cap['part_fs']})", TEXT),
+            (f"format={cap['zip_fmt']}  backend={cap['zip_backend']}  license={cap['zip_license']}  ({cap['ms_zip']:.1f} ms) -> cat mnt/README.txt / config.json", OK),
             ("", TEXT),
-            ("$ plyfs mount \"assets/demo-qcow2-iso.qcow2#part=1\" C:\\mnt\\demo --direct", CMD),
-            ("  [Win ProjFS / Linux FUSE3] Mounted read-write COW view in < 50 ms", OK),
-            ("  > cat HELLO.TXT  ->  Hello from plyfs QCOW2 -> GPT -> ISO9660 live demo!", OK),
+            ("$ plyfs mount \"assets/demo-qcow2-iso.qcow2#part=1\" C:\\mnt\\iso --direct", CMD),
+            (f"Chain: {cap['containers']} -> {cap['volume_layer']} -> part #1 \"{cap['part_name']}\" ({cap['part_fs']}, {cap['ms_ins']:.1f} ms)", TEXT),
+            ("> cat C:\\mnt\\iso\\HELLO.TXT  ->  Hello from plyfs QCOW2 -> GPT -> ISO9660 live demo!", OK),
         ]
-        y = 286
+        y = 306
         for text, col in lines:
             if text:
-                draw.text((48, y), text, fill=col, font=f_bold if text.startswith("$ ") else f_main)
+                draw.text((46, y), text, fill=col, font=f_bold if text.startswith("$ ") else f_main)
             y += 28
 
-        # Bottom highlight banner inside box
-        draw.rounded_rectangle([48, 458, WIDTH - 48, 492], radius=6, fill=GREEN_FILL, outline=GREEN_BDR, width=1)
-        draw.text((64, 467), "RESULT: 0 bytes extracted to temp disk  |  No WinFsp driver/admin needed with Windows ProjFS", fill=TEXT, font=f_small_b)
+        draw.rounded_rectangle([46, 464, WIDTH - 46, 498], radius=6, fill=GREEN_FILL, outline=GREEN_BDR, width=1)
+        draw.text((62, 473), "0 bytes extracted to temp disk  |  ZIP/TAR/ISO open instantly with built-in MIT engines (no admin/driver)", fill=TEXT, font=f_small_b)
 
 
 def render_scene_2(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
@@ -345,7 +374,6 @@ def render_scene_3(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, 
     draw.text((30, 114), "Build a Cross-Platform Filesystem Plugin in ~50 Lines of Pure MIT C++17", fill=TEXT, font=f_h2)
     draw.text((30, 140), "Implement PosixFsOps with UTF-8 `/` paths once -> works on Windows ProjFS/WinFsp & Linux FUSE3.", fill=MUTED, font=f_small)
 
-    # Left card: code
     draw.rounded_rectangle([30, 168, 594, 434], radius=10, fill=CARD_BG, outline=BORDER, width=1)
     draw.text((46, 180), "examples/custom-fs-plugin/minimal_fs_plugin.cpp", fill=ACCENT, font=f_small_b)
     code_lines = [
@@ -366,7 +394,6 @@ def render_scene_3(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, 
         draw.text((46, cy), line, fill=col, font=f_small)
         cy += 20
 
-    # Right card: Security & Licensing
     draw.rounded_rectangle([610, 168, WIDTH - 30, 434], radius=10, fill=CARD_BG, outline=BORDER, width=1)
     draw.text((626, 180), "Security & Open-Core Guarantees", fill=ACCENT, font=f_small_b)
     badges = [
@@ -382,7 +409,6 @@ def render_scene_3(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, 
         draw.text((638, by + 26), desc, fill=MUTED, font=f_small)
         by += 54
 
-    # Bottom command strip
     draw.rounded_rectangle([30, 446, WIDTH - 30, 508], radius=8, fill=CARD_BG, outline=BORDER, width=1)
     draw_terminal_prompt(draw, fonts, 46, 456, cmd_shown, cursor=not show_output)
     if show_output:
@@ -414,8 +440,8 @@ def render_scene_4(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, 
     draw.rounded_rectangle([30, 412, WIDTH - 30, 508], radius=10, fill=CARD_BG, outline=BORDER, width=1)
     draw_terminal_prompt(draw, fonts, 46, 424, cmd_shown, cursor=not show_output)
     if show_output:
-        draw.text((46, 452), "plyfs v0.1.1 Latest  |  Try 14 KB compound image: plyfs inspect demo-qcow2-iso.qcow2", fill=OK, font=f_main)
-        draw.text((46, 478), "Docs & Editions: https://plyfs.github.io   |   Vote Wave-2 Roadmap in GitHub Discussions!", fill=ACCENT, font=f_main)
+        draw.text((46, 452), "plyfs v0.1.1 Latest  |  Try ZIP or 14 KB image: plyfs inspect demo-qcow2-iso.qcow2", fill=OK, font=f_main)
+        draw.text((46, 478), "Docs & Editions: https://plyfs.github.io   |   Vote Wave-2 & New-FS Polls in Discussions!", fill=ACCENT, font=f_main)
 
 
 def render_frame_fn(
@@ -437,13 +463,13 @@ def render_frame_fn(
 
 def build_timeline(cap: dict, fonts) -> tuple[list[Image.Image], list[int], list[Image.Image]]:
     specs = [
-        (0, "Scene 1/4", render_scene_1, "plyfs inspect assets/demo-qcow2-iso.qcow2", 5200),
-        (1, "Scene 2/4", render_scene_2, "plyfs doctor --json", 5600),
-        (2, "Scene 3/4", render_scene_3, "cmake --build build && ctest --test-dir build", 5600),
-        (3, "Scene 4/4", render_scene_4, "plyfs --version   # WinGet / Scoop / .deb / .rpm / .apk ready", 6200),
+        (0, "Scene 1/4 · 9s", render_scene_1, "plyfs mount game-assets.zip C:\\mnt\\zip --direct", 9000),
+        (1, "Scene 2/4 · 9s", render_scene_2, "plyfs doctor --json", 9000),
+        (2, "Scene 3/4 · 9s", render_scene_3, "cmake --build build && ctest --test-dir build", 9000),
+        (3, "Scene 4/4 · 9.5s", render_scene_4, "plyfs --version   # WinGet / Scoop / .deb / .rpm / .apk ready", 9500),
     ]
 
-    frames: list[Image.Image] = []
+    rgb_frames: list[Image.Image] = []
     durations: list[int] = []
     keyframes: list[Image.Image] = []
 
@@ -451,7 +477,7 @@ def build_timeline(cap: dict, fonts) -> tuple[list[Image.Image], list[int], list
     for tab_idx, label, fn, cmd, hold_ms in specs:
         cuts = sorted({max(2, (len(cmd) * i) // 6) for i in range(1, 7)})
         for k in cuts:
-            raw_steps.append((tab_idx, label, fn, cmd[:k], False, 130))
+            raw_steps.append((tab_idx, label, fn, cmd[:k], False, 150))
         raw_steps.append((tab_idx, label, fn, cmd, True, hold_ms))
 
     total_ms = sum(d for *_, d in raw_steps)
@@ -459,16 +485,17 @@ def build_timeline(cap: dict, fonts) -> tuple[list[Image.Image], list[int], list
     for tab_idx, label, fn, cmd_part, show_out, dur in raw_steps:
         elapsed += dur
         im = render_frame_fn(fonts, cap, tab_idx, label, elapsed / total_ms, fn, cmd_part, show_out)
-        frames.append(im.quantize(colors=96, method=Image.Quantize.MEDIANCUT))
+        rgb_frames.append(im)
         durations.append(dur)
         if show_out:
             keyframes.append(im)
-    return frames, durations, keyframes
+    return rgb_frames, durations, keyframes
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render v0.1.1 demo GIF from real CLI captures")
+    ap = argparse.ArgumentParser(description="Render v0.1.1 demo Animated WebP + GIF from real CLI captures")
     ap.add_argument("--out", default="assets/demo-wave1.gif", help="Output GIF path relative to repo root")
+    ap.add_argument("--out-webp", default="", help="Optional output Animated WebP path relative to repo root")
     ap.add_argument("--dump-keyframes", default="", help="Optional directory to save the 4 completed scene PNGs")
     args = ap.parse_args()
 
@@ -479,25 +506,54 @@ def main() -> int:
 
     fonts = load_fonts()
     cap = collect_captures()
-    frames, durations, keyframes = build_timeline(cap, fonts)
+    rgb_frames, durations, keyframes = build_timeline(cap, fonts)
 
-    frames[0].save(
+    gif_frames = [im.quantize(colors=96, method=Image.Quantize.MEDIANCUT) for im in rgb_frames]
+    gif_frames[0].save(
         out_path,
         save_all=True,
-        append_images=frames[1:],
+        append_images=gif_frames[1:],
         duration=durations,
         loop=0,
         optimize=True,
     )
+    total_ms = sum(durations)
+    print(f"Rendered {out_path.relative_to(ROOT).as_posix()}: {len(gif_frames)} frames, {total_ms / 1000.0:.2f}s, {out_path.stat().st_size} bytes")
+
+    if args.out_webp:
+        wp = Path(args.out_webp)
+        if not wp.is_absolute():
+            wp = ROOT / wp
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        rgb_frames[0].save(
+            wp,
+            format="WEBP",
+            save_all=True,
+            append_images=rgb_frames[1:],
+            duration=durations,
+            loop=0,
+            lossless=True,
+            method=6,
+        )
+        if wp.stat().st_size > 480 * 1024:
+            rgb_frames[0].save(
+                wp,
+                format="WEBP",
+                save_all=True,
+                append_images=rgb_frames[1:],
+                duration=durations,
+                loop=0,
+                quality=92,
+                method=6,
+            )
+        print(f"Rendered {wp.relative_to(ROOT).as_posix()}: {len(rgb_frames)} frames, {total_ms / 1000.0:.2f}s, {wp.stat().st_size} bytes")
+
     if args.dump_keyframes:
         kd = Path(args.dump_keyframes)
         kd.mkdir(parents=True, exist_ok=True)
         for idx, kf in enumerate(keyframes, start=1):
             kf.save(kd / f"scene_{idx}.png")
 
-    total_ms = sum(durations)
-    size_bytes = out_path.stat().st_size
-    print(f"Rendered {out_path.relative_to(ROOT).as_posix()}: {len(frames)} frames, {total_ms / 1000.0:.2f}s, {size_bytes} bytes")
     return 0
 
 

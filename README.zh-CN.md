@@ -11,7 +11,7 @@
 > - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.1.1-x64.exe`
 > - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.1.1_amd64.deb` / `sudo dnf install ./plyfs-0.1.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk`
 
-![plyfs Wave-1 实机命令行演示](assets/demo-wave1.gif)
+![plyfs 实机演示（Animated WebP）](assets/demo-wave1.webp)
 
 `plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行（`plyfs` / `plyfs.exe`，支持 Windows FUSE `ProjFS`/可选 `WinFsp`/`Dokany` 与 Linux `FUSE3` 挂载压缩包及磁盘镜像如 `ZIP`/`TAR`/`ISO`/`DMG`/`QCOW2`/`VHDX`/`APFS`/`Ext4`/`SquashFS`/可选 `DwarFS`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
 

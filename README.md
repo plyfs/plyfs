@@ -11,7 +11,7 @@
 > - Windows (Installer): download `plyfs-setup-0.1.1-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.1_amd64.deb` / `sudo dnf install ./plyfs-0.1.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk`
 
-![plyfs Wave-1 Live Demo](assets/demo-wave1.gif)
+![plyfs Live Demo (Animated WebP)](assets/demo-wave1.webp)
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`), unified Windows FUSE (`ProjFS` / optional `WinFsp` / `Dokany`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`) for archive and disk-image mounting (`ZIP`, `TAR`, `ISO`, `DMG`, `QCOW2`, `VHDX`, `APFS`, `Ext4`, `SquashFS`, optional `DwarFS`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
 
