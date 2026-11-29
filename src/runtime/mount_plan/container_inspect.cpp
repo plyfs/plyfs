@@ -215,7 +215,7 @@ std::string build_mount_command(const std::string &effective_source,
                                 bool is_http,
                                 const std::vector<std::string> &required_opts)
 {
-    std::string cmd = "fastfsctl mount " + quote_cli_arg(effective_source) +
+    std::string cmd = "plyfs mount " + quote_cli_arg(effective_source) +
                       " --mount-point <mount_dir> --mode readonly --wait-ready";
     if (!backend_name.empty()) {
         cmd += " --backend " + backend_name;

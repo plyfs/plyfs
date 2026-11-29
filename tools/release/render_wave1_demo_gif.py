@@ -236,7 +236,7 @@ def collect_captures() -> dict:
 def render_scene_1(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
     f_main, f_bold, f_h2, f_small, f_small_b = fonts
     draw.text((30, 112), "Mount ZIP/TAR Archives & Chained Disk Images with ZERO Extraction", fill=TEXT, font=f_h2)
-    draw.text((30, 136), "Standard ZIP/TAR/ISO work out of the box (pure MIT); optional Pro adds arcfmt solid-7z/RAR acceleration.", fill=MUTED, font=f_small)
+    draw.text((30, 136), "ZIP/TAR/ISO work out of the box (pure MIT); solid-archive random read is in active development.", fill=MUTED, font=f_small)
 
     # Two concise horizontal pipelines (Track A: ZIP archive, Track B: Chained Disk)
     track_rows = [

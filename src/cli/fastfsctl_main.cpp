@@ -2114,6 +2114,39 @@ int run_operation_cancel(int argc, wchar_t **argv)
     return static_cast<int>(ExitCode::Ok);
 }
 
+bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs) {
+    wchar_t buf[MAX_PATH + 1]{};
+    if (SearchPathW(nullptr, dll_name, nullptr, MAX_PATH, buf, nullptr) > 0) {
+        DWORD attr = GetFileAttributesW(buf);
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return true;
+        }
+    }
+    wchar_t sys_dir[MAX_PATH + 1]{};
+    UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (sys_len > 0 && sys_len < MAX_PATH) {
+        std::wstring p = std::wstring(sys_dir) + L"\\" + dll_name;
+        DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            return true;
+        }
+    }
+    if (check_winfsp_dirs) {
+        for (const wchar_t *env_var : {L"ProgramFiles(x86)", L"ProgramFiles"}) {
+            wchar_t env_buf[MAX_PATH + 1]{};
+            DWORD len = GetEnvironmentVariableW(env_var, env_buf, MAX_PATH);
+            if (len > 0 && len < MAX_PATH) {
+                std::wstring p = std::wstring(env_buf) + L"\\WinFsp\\bin\\" + dll_name;
+                DWORD attr = GetFileAttributesW(p.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 int run_doctor(int argc, wchar_t **argv)
 {
     bool json = false;
@@ -2126,11 +2159,13 @@ int run_doctor(int argc, wchar_t **argv)
             json = true;
             continue;
         }
-        std::fprintf(stderr, "fastfsctl: doctor 参数无效\n");
+        std::fprintf(stderr, "%s: doctor 参数无效\n", kCliName);
         print_usage(stderr);
         return static_cast<int>(ExitCode::Usage);
     }
     const auto rep = fastfs::security::probe_projfs_environment();
+    const bool winfsp_present = probe_optional_driver_dll(L"winfsp-x64.dll", true);
+    const bool dokany_present = probe_optional_driver_dll(L"dokan2.dll", false);
     const std::string hint = fastfs::security::format_projfs_remediation_hint(rep);
     if (json) {
         std::printf(
@@ -2138,6 +2173,7 @@ int run_doctor(int argc, wchar_t **argv)
             "\"dll_present\":%s,\"driver_present\":%s,"
             "\"service_registered\":%s,\"service_running\":%s,"
             "\"service_state_unknown\":%s,\"service_state\":%lu,"
+            "\"winfsp_present\":%s,\"dokany_present\":%s,"
             "\"remediation\":\"%s\"}\n",
             rep.ready() ? "true" : "false",
             rep.ready() ? "true" : "false",
@@ -2147,16 +2183,30 @@ int run_doctor(int argc, wchar_t **argv)
             rep.service_running ? "true" : "false",
             rep.service_state_unknown ? "true" : "false",
             static_cast<unsigned long>(rep.service_current_state),
+            winfsp_present ? "true" : "false",
+            dokany_present ? "true" : "false",
             json_escape(hint).c_str());
     } else {
         std::printf("projfs_ready: %s\ndll_present: %s\ndriver_present: %s\n"
-                    "service_registered: %s\nservice_running: %s\n%s\n",
+                    "service_registered: %s\nservice_running: %s\n"
+                    "winfsp_present: %s\ndokany_present: %s\n%s\n",
                     rep.ready() ? "true" : "false",
                     rep.dll_present ? "true" : "false",
                     rep.driver_present ? "true" : "false",
                     rep.service_registered ? "true" : "false",
                     rep.service_running ? "true" : "false",
+                    winfsp_present ? "true" : "false",
+                    dokany_present ? "true" : "false",
                     hint.c_str());
+        if (!winfsp_present || !dokany_present) {
+            std::printf("optional_drive_letter_hints:\n");
+            if (!winfsp_present) {
+                std::printf("  WinFsp (optional, M:\\ drive letter): winget install WinFsp.WinFsp\n");
+            }
+            if (!dokany_present) {
+                std::printf("  Dokany 2 (optional, LGPL alternative): winget install Dokan-dev.Dokany\n");
+            }
+        }
     }
     return rep.ready() ? static_cast<int>(ExitCode::Ok) : 1;
 }

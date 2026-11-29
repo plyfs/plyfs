@@ -40,7 +40,7 @@ flowchart LR
 |---|---|---|---|
 | **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.1.1`）、Scoop、WinGet（*Pending PR*）、`.deb`/`.rpm`/`.apk` | 纯 MIT SDK + 统一 CLI（`plyfs`）+ ProjFS / FUSE3 + 25+ 纯 MIT 引擎 |
 | **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.1.1` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` |
-| **`PlyFS Official`（Free / Pro）** *(后续官网发布)* | 闭源商业 / 原位激活 | 官网 / Microsoft Store（不放 GitHub 开源 Releases） | 数字签名桌面 GUI + 终端增强 CLI 共享同一 License，解锁 `arcfmt` 大固实包极速随机读 |
+| **桌面管理界面与固实归档随机读** *(内部开发中)* | 路线规划 | 即将推出 | 图形化挂载管理及面向大体积固实压缩包（7z / RAR5 / Zstd seekable）的高速随机读引擎，正在开发中 |
 
 ## 28+ 格式与生态支持矩阵
 
@@ -173,4 +173,4 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## 投票决定 Wave-2 优先方向
 
-下一波你最希望优先落地 **PlyFS 桌面端（GUI + Pro CLI）**，还是 **CowGit（基于 `plyfs` 的 AI Agent 零拷贝 APFS/ProjFS/OverlayFS 工作区 + MCP Server）**？欢迎在 GitHub Discussions 置顶投票中表态！
+下一波你最希望优先落地 **PlyFS 桌面端 GUI**、**CowGit（AI Agent 零拷贝工作区 + MCP Server）**、**免驱动 SFTP 挂载**，还是更多文件系统写支持？欢迎在 GitHub Discussions 置顶投票中表态！

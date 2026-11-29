@@ -40,7 +40,7 @@ flowchart LR
 |---|---|---|---|
 | **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.1.1`), Scoop, WinGet (*Pending PR*), `.deb`/`.rpm`/`.apk` | Pure-MIT SDK + CLI (`plyfs`) + Windows ProjFS / Linux FUSE3 + 25+ MIT engines (`plyfs-backends`) |
 | **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.1.1` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, DwarFS, `ntfs-3g`, `fuse2fs` |
-| **`PlyFS Official` (Free / Pro)** *(Coming in Wave-3)* | Proprietary Commercial | Official Website / Microsoft Store *(never in OSS Releases)* | Signed GUI + enhanced `plyfs` CLI sharing one license key, unlocking `arcfmt` solid-archive acceleration |
+| **Desktop GUI & Solid-Archive Engine** *(In Development)* | Roadmap | Website / Releases *(upcoming)* | Visual mount manager and fast random-read engine for large solid archives (7z / RAR5 / Zstd seekable) |
 
 ## 28+ Format & Plugin Ecosystem Overview
 
@@ -176,4 +176,4 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Vote on the Wave-2 Roadmap
 
-Should we prioritize **PlyFS Desktop (GUI + Pro CLI)** or **CowGit (zero-copy APFS `clonefile` / ProjFS / OverlayFS workspaces + MCP Server)**? Join the pinned poll in GitHub Discussions!
+Should we prioritize **PlyFS Desktop GUI**, **CowGit (zero-copy APFS `clonefile` / ProjFS / OverlayFS workspaces + MCP Server)**, **SFTP / SSHFS**, or new filesystems & write support? Join the pinned polls in GitHub Discussions!

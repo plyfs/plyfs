@@ -41,16 +41,21 @@ Name: "addpath"; Description: "Add plyfs CLI (bin\) to PATH"; Flags: checkedonce
 Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS)"; Flags: checkedonce
 Name: "installservice"; Description: "Install and start PlyFS Windows Service (requires Administrator install)"; Flags: unchecked
 Name: "gplplugins"; Description: "Optional: Download GPL/LGPL plugins (WinFsp, Dokany 2, DwarFS, ntfs-3g, fuse2fs) from GitHub Releases"; Flags: unchecked
+Name: "installwinfsp"; Description: "Optional: Download & install official WinFsp driver (for M:\ drive-letter mounts)"; Flags: unchecked
+Name: "installdokany"; Description: "Optional: Download & install official Dokany 2 driver (LGPL drive-letter alternative)"; Flags: unchecked
 
 [Files]
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "download-gpl-plugins.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "install-driver-prereq.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Run]
 Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "register --product-dir ""{app}\bin"""; Tasks: registershell; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--install"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--start"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\download-gpl-plugins.ps1"" -InstallDir ""{app}"" -Version ""{#MyAppVersion}"""; Tasks: gplplugins; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver winfsp"; Tasks: installwinfsp; Flags: waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver dokany"; Tasks: installdokany; Flags: waituntilterminated
 Filename: "cmd.exe"; Parameters: "/k """"{app}\bin\plyfs.exe"" doctor"""; Description: "Run plyfs doctor to verify Windows ProjFS readiness"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
