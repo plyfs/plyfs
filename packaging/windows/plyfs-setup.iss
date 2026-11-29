@@ -69,8 +69,8 @@ Type: files; Name: "{app}\release-manifest.json.sha256"
 
 [Code]
 const
-  FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
-  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  PLYFS_ATTR_REPARSE_POINT = $00000400;
+  PLYFS_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
   APP_UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6B5E2E-2E3D-4B21-A53F-98C47B6B7C11}_is1';
 
 function GetFileAttributesW(lpFileName: string): Cardinal;
@@ -124,7 +124,7 @@ end;
 
 function HasReparsePointAncestor(Path: string; var OffendingPath: string): Boolean;
 var
-  Cur: string;
+  Cur, Prev: string;
   Attr: Cardinal;
 begin
   Result := False;
@@ -132,12 +132,15 @@ begin
   Cur := RemoveBackslashUnlessRoot(Trim(Path));
   while Length(Cur) > 3 do begin
     Attr := GetFileAttributesW(Cur);
-    if (Attr <> INVALID_FILE_ATTRIBUTES) and ((Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then begin
+    if (Attr <> PLYFS_INVALID_FILE_ATTRIBUTES) and ((Attr and PLYFS_ATTR_REPARSE_POINT) <> 0) then begin
       OffendingPath := Cur;
       Result := True;
       Exit;
     end;
+    Prev := Cur;
     Cur := RemoveBackslashUnlessRoot(ExtractFileDir(Cur));
+    if Cur = Prev then
+      Break;
   end;
 end;
 

@@ -132,10 +132,14 @@ if [ "$LIBC" = "glibc" ]; then
     render_and_build "rpm" "$RPM_ARCH" "$DEB_RPM_VER" "plyfs-${RAW_VER}-1.${RPM_ARCH}.rpm" "$RPM_DEPS" "$SCRIPTS_GLIBC"
 elif [ "$LIBC" = "musl" ]; then
     APK_ARCH="$ARCH"
+    APK_OUT_ARCH="$ARCH"
+    if [ "$ARCH" = "arm64" ]; then
+        APK_OUT_ARCH="aarch64"
+    fi
     APK_VER=$(printf '%s' "$RAW_VER" | sed -E 's/-rc\.?([0-9]+)/_rc\1/g; s/-beta\.?([0-9]+)/_beta\1/g; s/-alpha\.?([0-9]+)/_alpha\1/g; s/-/./g')
     APK_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"libstdc++\"\n  - \"libgcc\"\n  - \"zlib\"")
 
-    render_and_build "apk" "$APK_ARCH" "$APK_VER" "plyfs-${RAW_VER}-${APK_ARCH}.apk" "$APK_DEPS" ""
+    render_and_build "apk" "$APK_ARCH" "$APK_VER" "plyfs-${RAW_VER}-${APK_OUT_ARCH}.apk" "$APK_DEPS" ""
 else
     echo "Unsupported libc '$LIBC' (expected glibc or musl)" >&2
     exit 2

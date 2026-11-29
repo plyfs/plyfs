@@ -96,17 +96,21 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 OS=$(uname -s)
-ARCH=$(uname -m)
+RAW_ARCH=$(uname -m)
 if [ "$OS" != "Linux" ]; then
-    echo "plyfs-install: prebuilt packages currently target Linux; on $OS build from source:" >&2
+    echo "plyfs-install: prebuilt CLI packages currently target Linux (x86_64/aarch64); on $OS see Releases or build from source:" >&2
     echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
     exit 1
 fi
-if [ "$ARCH" != "x86_64" ]; then
-    echo "plyfs-install: unsupported architecture '$ARCH' (x86_64 prebuilt only); build from source:" >&2
-    echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
-    exit 1
-fi
+case "$RAW_ARCH" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    aarch64|arm64) ARCH="aarch64" ;;
+    *)
+        echo "plyfs-install: unsupported architecture '$RAW_ARCH' (x86_64/aarch64 prebuilt supported); build from source:" >&2
+        echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
+        exit 1
+        ;;
+esac
 
 LIBC="glibc"
 if ldd --version 2>&1 | grep -qi musl; then
@@ -159,9 +163,9 @@ if [ -n "$LOCAL_TARBALL" ]; then
         cp -f "${LOCAL_TARBALL}.sha256" "$SHA_PATH"
     fi
 else
-    PKG_NAME="plyfs-linux-mit-${VERSION}-x86_64-${LIBC}.tar.gz"
+    PKG_NAME="plyfs-linux-mit-${VERSION}-${ARCH}-${LIBC}.tar.gz"
     BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${VERSION}"
-    echo "Downloading PlyFS v${VERSION} (${LIBC} x86_64) ..."
+    echo "Downloading PlyFS v${VERSION} (${LIBC} ${ARCH}) ..."
     download_file "${BASE_URL}/${PKG_NAME}" "$TAR_PATH"
     download_file "${BASE_URL}/${PKG_NAME}.sha256" "$SHA_PATH"
 fi

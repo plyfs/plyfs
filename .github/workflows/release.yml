@@ -10,7 +10,17 @@ on:
         default: '0.1.2'
 jobs:
   linux-mit-glibc:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            nfpm_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            nfpm_arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,18 +43,28 @@ jobs:
           cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
           cp -a backends/poc/libsquash merged/poc/
           sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
-          tar -xzf "dist/plyfs-linux-mit-${VER}-x86_64-glibc.tar.gz" -C stage-glibc
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz" | tar -xz -C . nfpm
-          sh merged/tools/posix/build_linux_packages.sh "stage-glibc/plyfs-linux-mit-${VER}-x86_64-glibc" "$PWD/dist" "$VER" glibc ./nfpm
+          tar -xzf "dist/plyfs-linux-mit-${VER}-${{ matrix.arch }}-glibc.tar.gz" -C stage-glibc
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${{ matrix.nfpm_arch }}.tar.gz" | tar -xz -C . nfpm
+          sh merged/tools/posix/build_linux_packages.sh "stage-glibc/plyfs-linux-mit-${VER}-${{ matrix.arch }}-glibc" "$PWD/dist" "$VER" glibc ./nfpm
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-glibc
+          name: release-linux-glibc-${{ matrix.arch }}
           path: |
             dist/*.tar.gz*
             dist/*.deb*
             dist/*.rpm*
   linux-mit-musl:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            nfpm_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            nfpm_arch: arm64
+    runs-on: ${{ matrix.runner }}
     container: alpine:3.21
     steps:
       - run: apk add --no-cache cmake ninja g++ pkgconf zlib-dev fuse3-dev git curl tar coreutils
@@ -68,15 +88,50 @@ jobs:
           cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
           cp -a backends/poc/libsquash merged/poc/
           sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
-          tar -xzf "dist/plyfs-linux-mit-${VER}-x86_64-musl.tar.gz" -C stage-musl
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz" | tar -xz -C . nfpm
-          sh merged/tools/posix/build_linux_packages.sh "stage-musl/plyfs-linux-mit-${VER}-x86_64-musl" "$PWD/dist" "$VER" musl ./nfpm
+          tar -xzf "dist/plyfs-linux-mit-${VER}-${{ matrix.arch }}-musl.tar.gz" -C stage-musl
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${{ matrix.nfpm_arch }}.tar.gz" | tar -xz -C . nfpm
+          sh merged/tools/posix/build_linux_packages.sh "stage-musl/plyfs-linux-mit-${VER}-${{ matrix.arch }}-musl" "$PWD/dist" "$VER" musl ./nfpm
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-musl
+          name: release-linux-musl-${{ matrix.arch }}
           path: |
             dist/*.tar.gz*
             dist/*.apk*
+  macos-mit-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plyfs
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          ref: ${{ github.ref }}
+          path: backends
+      - run: |
+          set -euo pipefail
+          VER="${{ inputs.version || '0.1.2' }}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
+          GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
+          PKG_NAME="plyfs-macos-mit-${VER}-arm64"
+          STAGE="$PWD/stage-macos/$PKG_NAME"
+          mkdir -p "$STAGE" "$PWD/dist"
+          cmake -G "$GEN" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_SHARED=ON -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$STAGE"
+          cmake --build bld-plyfs --parallel
+          ctest --test-dir bld-plyfs --output-on-failure
+          cmake --install bld-plyfs
+          cmake -G "$GEN" -S backends -B bld-backends -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$STAGE" -DPLYFS_BACKENDS_INSTALL=ON
+          cmake --build bld-backends --parallel
+          DYLD_LIBRARY_PATH="$STAGE/lib" ctest --test-dir bld-backends --output-on-failure
+          cmake --install bld-backends
+          cp plyfs/LICENSE "$STAGE/LICENSE"
+          tar -C "$PWD/stage-macos" -czf "$PWD/dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
+          (cd "$PWD/dist" && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/*.tar.gz*
   windows-mit:
     runs-on: windows-latest
     steps:
@@ -189,7 +244,7 @@ jobs:
           path: |
             dist/*.zip*
   publish:
-    needs: [linux-mit-glibc, linux-mit-musl, windows-mit, windows-full-gpl]
+    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-arm64, windows-mit, windows-full-gpl]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
