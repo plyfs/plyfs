@@ -65,9 +65,7 @@ jobs:
             arch: aarch64
             nfpm_arch: arm64
     runs-on: ${{ matrix.runner }}
-    container: alpine:3.21
     steps:
-      - run: apk add --no-cache cmake ninja g++ pkgconf zlib-dev fuse3-dev git curl tar coreutils
       - uses: actions/checkout@v4
         with:
           path: plyfs
@@ -77,20 +75,27 @@ jobs:
           ref: ${{ github.ref }}
           path: backends
       - run: |
-          set -eu
+          set -euo pipefail
           VER="${{ inputs.version || '0.1.2' }}"
-          case "${GITHUB_REF}" in refs/tags/v*) VER="${GITHUB_REF#refs/tags/v}" ;; esac
-          mkdir -p merged dist stage-musl
-          cp -a plyfs/. merged/
-          cp -a backends/src/backends/. merged/src/backends/
-          mkdir -p merged/cmake/plyfs-backends-only merged/poc
-          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
-          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
-          cp -a backends/poc/libsquash merged/poc/
-          sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
-          tar -xzf "dist/plyfs-linux-mit-${VER}-${{ matrix.arch }}-musl.tar.gz" -C stage-musl
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${{ matrix.nfpm_arch }}.tar.gz" | tar -xz -C . nfpm
-          sh merged/tools/posix/build_linux_packages.sh "stage-musl/plyfs-linux-mit-${VER}-${{ matrix.arch }}-musl" "$PWD/dist" "$VER" musl ./nfpm
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
+          mkdir -p dist
+          docker run --rm -v "$PWD:/work" -w /work \
+            -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
+            alpine:3.21 sh -eu -c '
+              apk add --no-cache cmake ninja g++ pkgconf zlib-dev fuse3-dev git curl tar coreutils
+              mkdir -p /tmp/merged /tmp/stage-musl
+              cp -a /work/plyfs/. /tmp/merged/
+              cp -a /work/backends/src/backends/. /tmp/merged/src/backends/
+              mkdir -p /tmp/merged/cmake/plyfs-backends-only /tmp/merged/poc
+              cp -a /work/backends/CMakeLists.txt /tmp/merged/cmake/plyfs-backends-only/CMakeLists.txt
+              cp -a /work/backends/plyfs_backendsConfig.cmake.in /tmp/merged/cmake/plyfs-backends-only/
+              cp -a /work/backends/poc/libsquash /tmp/merged/poc/
+              sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
+              tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-musl.tar.gz" -C /tmp/stage-musl
+              curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
+              sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-musl/plyfs-linux-mit-${VER}-${ARCH}-musl" /work/dist "$VER" musl /tmp/nfpm
+              chmod -R a+rwX /work/dist
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-musl-${{ matrix.arch }}
