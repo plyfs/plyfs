@@ -13,7 +13,7 @@ fi
 
 STAGE=$(CDPATH= cd -- "$1" && pwd)
 OUT_DEB="$2"
-PKG_VER="${3:-0.1.0}"
+PKG_VER="${3:-0.1.1}"
 PKG_NAME="${4:-plyfs}"
 
 command -v dpkg-deb >/dev/null 2>&1 || {
