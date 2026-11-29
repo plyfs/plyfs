@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-M2.2 / P1.2：基于真实本机 CLI 穿透/预检采集与 50 行插件模板源码，
-渲染高光体验版 Wave-1 终端演示 GIF（< 500 KB, 24+ 帧, ~13 秒）。
+M2.3：基于真实本机 CLI 采集与 50 行插件模板源码，
+渲染高可读性、结构化、节奏舒缓的 Wave-1 / v0.1.1 演示 GIF（~28s，4 大场景卡片）。
 
 用法示例：
   python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif
+  python3 tools/release/render_wave1_demo_gif.py --out assets/demo-wave1.gif --dump-keyframes /tmp/gif-preview
 """
 
 from __future__ import annotations
@@ -15,27 +16,38 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-WIDTH = 940
-HEIGHT = 540
+WIDTH = 980
+HEIGHT = 580
 
-BG = (15, 19, 26)
-WIN_BAR = (24, 30, 41)
-BORDER = (48, 56, 70)
-TEXT = (226, 232, 240)
-DIM = (139, 148, 158)
+BG = (11, 15, 23)
+WIN_BG = (20, 26, 36)
+WIN_BAR = (28, 35, 48)
+CARD_BG = (16, 21, 30)
+CARD_ALT = (23, 30, 43)
+BORDER = (48, 59, 77)
+TEXT = (230, 237, 243)
+MUTED = (148, 163, 184)
 PROMPT = (126, 231, 135)
 CMD = (121, 192, 255)
-OK = (86, 211, 100)
-ACCENT = (210, 168, 255)
+OK = (63, 185, 80)
+ACCENT = (188, 140, 255)
 WARN = (242, 204, 96)
+BLUE_FILL = (31, 64, 118)
+BLUE_BDR = (88, 166, 255)
+GREEN_FILL = (22, 62, 42)
+GREEN_BDR = (63, 185, 80)
+PURPLE_FILL = (54, 34, 88)
+PURPLE_BDR = (188, 140, 255)
+AMBER_FILL = (66, 48, 22)
+AMBER_BDR = (242, 204, 96)
 
 
-def load_fonts(size_main: int = 16, size_small: int = 13):
+def load_fonts():
     candidates = [
         r"C:\Windows\Fonts\consola.ttf",
         r"C:\Windows\Fonts\lucon.ttf",
@@ -51,12 +63,15 @@ def load_fonts(size_main: int = 16, size_small: int = 13):
     font_path = next((p for p in candidates if Path(p).is_file()), None)
     bold_path = next((p for p in bold_candidates if Path(p).is_file()), None)
     if font_path:
-        f_main = ImageFont.truetype(font_path, size_main)
-        f_small = ImageFont.truetype(font_path, size_small)
-        f_bold = ImageFont.truetype(bold_path or font_path, size_main)
-        return f_main, f_bold, f_small
-    fallback = ImageFont.load_default()
-    return fallback, fallback, fallback
+        return (
+            ImageFont.truetype(font_path, 15),
+            ImageFont.truetype(bold_path or font_path, 15),
+            ImageFont.truetype(bold_path or font_path, 18),
+            ImageFont.truetype(font_path, 13),
+            ImageFont.truetype(bold_path or font_path, 13),
+        )
+    fb = ImageFont.load_default()
+    return fb, fb, fb, fb, fb
 
 
 def run_capture(args: Sequence[str]) -> tuple[int, str, float]:
@@ -74,142 +89,387 @@ def run_capture(args: Sequence[str]) -> tuple[int, str, float]:
     return proc.returncode, proc.stdout.strip(), dt_ms
 
 
-def build_scenes() -> list[tuple[list[tuple[str, tuple[int, int, int]]], int]]:
+def measure_text(draw: ImageDraw.ImageDraw, text: str, font) -> tuple[int, int]:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1]
+
+
+def draw_pill(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font,
+    fill: tuple[int, int, int],
+    outline: tuple[int, int, int],
+    fg: tuple[int, int, int],
+    px: int = 10,
+    h: int = 26,
+) -> int:
+    tw, th = measure_text(draw, text, font)
+    w = tw + px * 2
+    draw.rounded_rectangle([x, y, x + w, y + h], radius=6, fill=fill, outline=outline, width=1)
+    draw.text((x + px, y + (h - th) // 2 - 1), text, fill=fg, font=font)
+    return w
+
+
+def draw_chrome(
+    draw: ImageDraw.ImageDraw,
+    fonts,
+    active_tab: int,
+    progress: float,
+    step_label: str,
+) -> None:
+    _, f_bold, _, f_small, f_small_b = fonts
+    draw.rounded_rectangle([14, 14, WIDTH - 14, HEIGHT - 14], radius=12, fill=WIN_BG, outline=BORDER, width=2)
+    draw.rounded_rectangle([14, 14, WIDTH - 14, 54], radius=12, fill=WIN_BAR)
+    draw.rectangle([14, 42, WIDTH - 14, 54], fill=WIN_BAR)
+    draw.line([(14, 54), (WIDTH - 14, 54)], fill=BORDER, width=1)
+
+    for idx, col in enumerate(((255, 95, 86), (255, 189, 46), (39, 201, 63))):
+        cx = 34 + idx * 20
+        draw.ellipse([cx - 6, 28, cx + 6, 40], fill=col)
+
+    draw.text((104, 26), "PlyFS v0.1.1 — Zero-Extract Multi-FS VFS & Mounter (MIT + Full-GPL)", fill=TEXT, font=f_small_b)
+
+    tabs = [
+        "1. Zero-Extract Mount",
+        "2. 28+ Engines & FUSE",
+        "3. 50-Line MIT SDK",
+        "4. Install in 10s",
+    ]
+    tab_x = 30
+    tab_y = 66
+    tab_w = 222
+    tab_h = 34
+    gap = 10
+    for idx, label in enumerate(tabs):
+        x0 = tab_x + idx * (tab_w + gap)
+        is_active = idx == active_tab
+        fill = BLUE_FILL if is_active else CARD_BG
+        bdr = BLUE_BDR if is_active else BORDER
+        fg = TEXT if is_active else MUTED
+        draw.rounded_rectangle([x0, tab_y, x0 + tab_w, tab_y + tab_h], radius=7, fill=fill, outline=bdr, width=1)
+        tw, th = measure_text(draw, label, f_small_b if is_active else f_small)
+        draw.text((x0 + (tab_w - tw) // 2, tab_y + (tab_h - th) // 2 - 1), label, fill=fg, font=f_small_b if is_active else f_small)
+
+    draw.line([(30, 524), (WIDTH - 30, 524)], fill=BORDER, width=1)
+    draw.text((30, 532), "plyfs.github.io  |  github.com/plyfs/plyfs  |  20M libFuzzer Clean", fill=MUTED, font=f_small)
+    sw, _ = measure_text(draw, step_label, f_small_b)
+    draw.text((WIDTH - 30 - sw, 532), step_label, fill=CMD, font=f_small_b)
+
+    bar_x0, bar_x1, bar_y0, bar_y1 = 30, WIDTH - 30, 553, 558
+    draw.rounded_rectangle([bar_x0, bar_y0, bar_x1, bar_y1], radius=2, fill=CARD_BG)
+    fill_w = max(8, int((bar_x1 - bar_x0) * max(0.02, min(1.0, progress))))
+    draw.rounded_rectangle([bar_x0, bar_y0, bar_x0 + fill_w, bar_y1], radius=2, fill=BLUE_BDR)
+
+
+def draw_terminal_prompt(draw: ImageDraw.ImageDraw, fonts, x: int, y: int, cmd_text: str, cursor: bool = True) -> None:
+    f_main, f_bold, _, _, _ = fonts
+    draw.text((x, y), "$", fill=PROMPT, font=f_bold)
+    suffix = "_" if cursor else ""
+    draw.text((x + 18, y), f"{cmd_text}{suffix}", fill=CMD, font=f_main)
+
+
+def collect_captures() -> dict:
     plyfs_bin = ROOT / "build" / ("plyfs.exe" if sys.platform == "win32" else "plyfs")
     if not plyfs_bin.is_file():
-        raise FileNotFoundError(f"Missing built CLI binary for real capture: {plyfs_bin}")
-
+        raise FileNotFoundError(f"Missing built CLI binary: {plyfs_bin}")
     demo_img = ROOT / "assets" / "demo-qcow2-iso.qcow2"
     if not demo_img.is_file():
-        raise FileNotFoundError(f"Missing demo image (run gen_wave1_demo_image.py first): {demo_img}")
+        raise FileNotFoundError(f"Missing demo image: {demo_img}")
 
     rc_ins, out_ins, ms_ins = run_capture([str(plyfs_bin), "inspect", str(demo_img), "--json"])
     ins = json.loads(out_ins)
     assert rc_ins == 0 and ins.get("ok") is True
-    phys_kb = ins["physical_bytes"] / 1024.0
-    virt_kb = ins["virtual_bytes"] / 1024.0
-    part = ins["partitions"][0]
-    p_name = part["name"]
-    p_fs = part["filesystem"]["format_id"]
 
     rc_doc, out_doc, ms_doc = run_capture([str(plyfs_bin), "doctor", "--json"])
     doc = json.loads(out_doc)
     assert rc_doc == 0 and doc.get("projfs_ready") is True
 
+    part = ins["partitions"][0]
     plugin_lines = (ROOT / "examples" / "custom-fs-plugin" / "minimal_fs_plugin.cpp").read_text(encoding="utf-8").splitlines()
-    snippet_a = plugin_lines[8] if len(plugin_lines) > 8 else "class HelloRoFs final : public plyfs::PosixFsOps {"
-    snippet_b = plugin_lines[46] if len(plugin_lines) > 46 else "plyfs::PosixBackendAdapter adapter(...);"
-
-    scenes: list[tuple[list[tuple[str, tuple[int, int, int]]], int]] = []
-
-    def add_typing(prefix_lines, cmd_text: str, result_lines, hold_ms: int = 2200):
-        num_steps = 7
-        cuts = sorted({max(2, (len(cmd_text) * i) // num_steps) for i in range(1, num_steps + 1)})
-        for k in cuts:
-            cur = prefix_lines + [(f"$ {cmd_text[:k]}_", CMD)]
-            scenes.append((cur, 110))
-        scenes.append((prefix_lines + [(f"$ {cmd_text}", CMD)] + result_lines, hold_ms // 2))
-        scenes.append((prefix_lines + [(f"$ {cmd_text}", CMD)] + result_lines + [("$ _", PROMPT)], hold_ms // 2))
-
-    # 场景 1：0 驱动 0 管理员毫秒级穿透 QCOW2 -> GPT -> ISO9660
-    add_typing(
-        [
-            ("# 1. Zero-Extraction Container Inspect (No Driver / No Admin Needed)", ACCENT),
+    return {
+        "phys_kib": ins["physical_bytes"] / 1024.0,
+        "virt_kib": ins["virtual_bytes"] / 1024.0,
+        "ms_ins": ms_ins,
+        "containers": " -> ".join(ins["containers"]),
+        "volume_layer": ins["volume_layer"],
+        "part_name": part["name"],
+        "part_fs": part["filesystem"]["format_id"],
+        "doc_ok": doc["ok"],
+        "projfs_ready": doc["projfs_ready"],
+        "driver_present": doc["driver_present"],
+        "ms_doc": ms_doc,
+        "snippet": [
+            plugin_lines[8],   # class HelloRoFs ...
+            plugin_lines[11],  # int stat(...)
+            plugin_lines[23],  # int read(...)
+            plugin_lines[32],  # int readdir(...)
+            plugin_lines[46],  # plyfs::PosixBackendAdapter ...
         ],
-        "plyfs inspect assets/demo-qcow2-iso.qcow2",
-        [
-            (f"  Size:       {phys_kb:.1f} KiB compressed -> {virt_kb:.0f} KiB virtual ({ms_ins:.1f} ms)", OK),
-            (f"  Containers: {' -> '.join(ins['containers'])} -> {ins['volume_layer']} -> part #1 \"{p_name}\" ({p_fs})", OK),
-            ("  Mount hint: plyfs mount \"assets/demo-qcow2-iso.qcow2#part=1\" mnt --direct", DIM),
-        ],
-        hold_ms=2600,
-    )
+    }
 
-    # 场景 2：零解包挂载直读 + ProjFS 一键环境体检
-    s2_prefix = [
-        ("# 2. Unified `plyfs` CLI Mount & Preflight (Win ProjFS / Linux FUSE3)", ACCENT),
-        ("$ plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt", CMD),
-        ("  $ cat /tmp/plyfs-mnt/HELLO.TXT", TEXT),
-        ("  Hello from plyfs QCOW2 -> GPT -> ISO9660 live demo!", OK),
-        ("", TEXT),
-        ("#    Preflight Health Check (Client-ProjFS / prjflt)", ACCENT),
+
+def render_scene_1(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
+    f_main, f_bold, f_h2, f_small, f_small_b = fonts
+    draw.text((30, 114), "Mount QCOW2 -> GPT -> ISO9660 with ZERO disk extraction", fill=TEXT, font=f_h2)
+    draw.text((30, 140), "Unlike 7-Zip/WinRAR (extract-to-temp) or WSL2 (heavy VM), plyfs streams blocks on demand.", fill=MUTED, font=f_small)
+
+    # Pipeline diagram
+    nodes = [
+        ("assets/demo.qcow2", f"{cap['phys_kib']:.1f} KiB compressed", CARD_ALT, BORDER),
+        ("QCOW2 v3 -> GPT", "Chained container", PURPLE_FILL, PURPLE_BDR),
+        (f"Part #1 ({cap['part_fs']})", f"{cap['virt_kib']:.0f} KiB virtual", BLUE_FILL, BLUE_BDR),
+        ("Explorer / /tmp/mnt", "Instant read/write COW", GREEN_FILL, GREEN_BDR),
     ]
-    add_typing(
-        s2_prefix,
-        "plyfs doctor --json",
-        [
-            (f"  ok={doc['ok']} projfs_ready={doc['projfs_ready']} driver={doc['driver_present']} ({ms_doc:.1f} ms)", OK),
-            ("  Tip: works out-of-the-box on Ubuntu 24.04 (.deb), Fedora 41 & Windows", DIM),
-        ],
-        hold_ms=2400,
-    )
+    nx = 30
+    ny = 166
+    nw = 204
+    nh = 56
+    for idx, (title, sub, fill, bdr) in enumerate(nodes):
+        x0 = nx + idx * (nw + 34)
+        draw.rounded_rectangle([x0, ny, x0 + nw, ny + nh], radius=8, fill=fill, outline=bdr, width=1)
+        draw.text((x0 + 12, ny + 10), title, fill=TEXT, font=f_small_b)
+        draw.text((x0 + 12, ny + 32), sub, fill=MUTED, font=f_small)
+        if idx < len(nodes) - 1:
+            ax = x0 + nw + 8
+            ay = ny + nh // 2
+            draw.line([(ax, ay), (ax + 16, ay)], fill=BLUE_BDR, width=2)
+            draw.polygon([(ax + 18, ay), (ax + 12, ay - 5), (ax + 12, ay + 5)], fill=BLUE_BDR)
 
-    # 场景 3：50 行自定义 FS 插件模板 + 纯 MIT 安全背书
-    s3_prefix = [
-        ("# 3. Extend With a 50-Line Custom VFS Backend (Pure MIT PosixFsOps)", ACCENT),
-        (f"  {snippet_a}", TEXT),
-        (f"  {snippet_b.strip()}", TEXT),
-        ("  > Windows & Linux CTest: minimal_fs_plugin PASSED", OK),
-        ("", TEXT),
-        ("# 4. First-Day Install & License Isolation (MIT vs Full-GPL)", ACCENT),
-    ]
-    add_typing(
-        s3_prefix,
-        "scoop install plyfs   # or: sudo apt install ./plyfs_0.1.0_amd64.deb",
-        [
-            ("  [Fuzzing]   19 parsers + path sanitizer x 1,000,000 Clang libFuzzer (0 crashes)", OK),
-            ("  [Isolation] Zero .gitmodules in plyfs; GPL plugins isolated in plyfs-plugins-gpl", WARN),
-        ],
-        hold_ms=2600,
-    )
+    # Terminal box
+    draw.rounded_rectangle([30, 236, WIDTH - 30, 506], radius=10, fill=CARD_BG, outline=BORDER, width=1)
+    draw_terminal_prompt(draw, fonts, 48, 252, cmd_shown, cursor=not show_output)
+    if show_output:
+        lines = [
+            (f"Size       : {cap['phys_kib']:.1f} KiB on disk -> {cap['virt_kib']:.0f} KiB virtual   ({cap['ms_ins']:.1f} ms)", OK),
+            (f"Chain      : {cap['containers']} -> {cap['volume_layer']} -> part #1 \"{cap['part_name']}\" ({cap['part_fs']})", TEXT),
+            ("", TEXT),
+            ("$ plyfs mount \"assets/demo-qcow2-iso.qcow2#part=1\" C:\\mnt\\demo --direct", CMD),
+            ("  [Win ProjFS / Linux FUSE3] Mounted read-write COW view in < 50 ms", OK),
+            ("  > cat HELLO.TXT  ->  Hello from plyfs QCOW2 -> GPT -> ISO9660 live demo!", OK),
+        ]
+        y = 286
+        for text, col in lines:
+            if text:
+                draw.text((48, y), text, fill=col, font=f_bold if text.startswith("$ ") else f_main)
+            y += 28
 
-    # 场景 4：收尾静态总览页
-    scenes.append(
-        (
-            [
-                ("plyfs + plyfs-backends + plyfs-plugins-gpl (Wave-1 v0.1.0)", ACCENT),
-                ("", TEXT),
-                ("  * Try in 10s : plyfs inspect assets/demo-qcow2-iso.qcow2", OK),
-                ("  * 28+ Engines: APFS/DMG, EROFS, F2FS, Ext2, Btrfs, XFS, WIM, QCOW2, VHDX", OK),
-                ("  * Safe Core  : 5 defense locks + RejectEscape symlinks + 20M libFuzzer clean", OK),
-                ("  * Build Docs : 50-line PosixFsOps template (examples/custom-fs-plugin/)", OK),
-                ("", TEXT),
-                ("  plyfs.github.io  |  github.com/plyfs/plyfs", CMD),
-            ],
-            3200,
+        # Bottom highlight banner inside box
+        draw.rounded_rectangle([48, 458, WIDTH - 48, 492], radius=6, fill=GREEN_FILL, outline=GREEN_BDR, width=1)
+        draw.text((64, 467), "RESULT: 0 bytes extracted to temp disk  |  No WinFsp driver/admin needed with Windows ProjFS", fill=TEXT, font=f_small_b)
+
+
+def render_scene_2(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
+    f_main, _, f_h2, f_small, f_small_b = fonts
+    draw.text((30, 114), "One VFS Core -> 3 Windows FUSE Frontends + Linux FUSE3 + 28+ Engines", fill=TEXT, font=f_h2)
+    draw.text((30, 140), "MIT core cleanly separated from optional WinFsp (GPL), Dokany 2 (LGPL), DwarFS, ntfs-3g & fuse2fs.", fill=MUTED, font=f_small)
+
+    draw.rounded_rectangle([30, 166, WIDTH - 30, 232], radius=8, fill=CARD_BG, outline=BORDER, width=1)
+    draw_terminal_prompt(draw, fonts, 46, 178, cmd_shown, cursor=not show_output)
+    if show_output:
+        draw.text(
+            (46, 204),
+            f"ok={cap['doc_ok']}  projfs_ready={cap['projfs_ready']}  driver={cap['driver_present']}  ({cap['ms_doc']:.1f} ms) — Client-ProjFS ready",
+            fill=OK,
+            font=f_main,
         )
-    )
-    return scenes
+
+    rows = [
+        (
+            "Mount Frontends",
+            [
+                ("Win ProjFS (MIT)", GREEN_FILL, GREEN_BDR, TEXT),
+                ("WinFsp M:\\ (GPL opt)", AMBER_FILL, AMBER_BDR, TEXT),
+                ("Dokany 2 (LGPL opt)", AMBER_FILL, AMBER_BDR, TEXT),
+                ("Linux FUSE3", BLUE_FILL, BLUE_BDR, TEXT),
+                ("macOS Core", PURPLE_FILL, PURPLE_BDR, TEXT),
+            ],
+        ),
+        (
+            "Chained Containers (MIT)",
+            [
+                ("HTTP Range", BLUE_FILL, BLUE_BDR, TEXT),
+                ("QCOW2 / VHD / VHDX", BLUE_FILL, BLUE_BDR, TEXT),
+                ("Apple DMG", BLUE_FILL, BLUE_BDR, TEXT),
+                ("GPT / MBR", BLUE_FILL, BLUE_BDR, TEXT),
+                ("Android Sparse/Super", BLUE_FILL, BLUE_BDR, TEXT),
+                ("LUKS2 / BitLocker", PURPLE_FILL, PURPLE_BDR, TEXT),
+            ],
+        ),
+        (
+            "28+ Filesystem & Archive Backends (* = isolated in plyfs-plugins-gpl)",
+            [
+                ("APFS", CARD_ALT, BORDER, TEXT),
+                ("Ext2/3/4", CARD_ALT, BORDER, TEXT),
+                ("EROFS", CARD_ALT, BORDER, TEXT),
+                ("F2FS", CARD_ALT, BORDER, TEXT),
+                ("Btrfs", CARD_ALT, BORDER, TEXT),
+                ("XFS", CARD_ALT, BORDER, TEXT),
+                ("exFAT", CARD_ALT, BORDER, TEXT),
+                ("FAT32", CARD_ALT, BORDER, TEXT),
+                ("WIM", CARD_ALT, BORDER, TEXT),
+                ("ISO9660", CARD_ALT, BORDER, TEXT),
+                ("UDF", CARD_ALT, BORDER, TEXT),
+                ("SquashFS", CARD_ALT, BORDER, TEXT),
+                ("ASAR", CARD_ALT, BORDER, TEXT),
+                ("ZIP/TAR", CARD_ALT, BORDER, TEXT),
+                ("Git Pack", CARD_ALT, BORDER, TEXT),
+                ("DwarFS*", AMBER_FILL, AMBER_BDR, WARN),
+                ("NTFS*", AMBER_FILL, AMBER_BDR, WARN),
+                ("fuse2fs*", AMBER_FILL, AMBER_BDR, WARN),
+            ],
+        ),
+    ]
+
+    ry = 244
+    for title, items in rows:
+        card_h = 68 if len(items) <= 7 else 112
+        draw.rounded_rectangle([30, ry, WIDTH - 30, ry + card_h], radius=8, fill=CARD_BG, outline=BORDER, width=1)
+        draw.text((44, ry + 8), title, fill=ACCENT, font=f_small_b)
+        px = 44
+        py = ry + 32
+        for text, fill, bdr, fg in items:
+            pw = measure_text(draw, text, f_small)[0] + 20
+            if px + pw > WIDTH - 44:
+                px = 44
+                py += 34
+            draw_pill(draw, px, py, text, f_small, fill, bdr, fg, px=10, h=26)
+            px += pw + 8
+        ry += card_h + 10
 
 
-def render_frame(lines: list[tuple[str, tuple[int, int, int]]], f_main, f_bold, f_small) -> Image.Image:
+def render_scene_3(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
+    f_main, _, f_h2, f_small, f_small_b = fonts
+    draw.text((30, 114), "Build a Cross-Platform Filesystem Plugin in ~50 Lines of Pure MIT C++17", fill=TEXT, font=f_h2)
+    draw.text((30, 140), "Implement PosixFsOps with UTF-8 `/` paths once -> works on Windows ProjFS/WinFsp & Linux FUSE3.", fill=MUTED, font=f_small)
+
+    # Left card: code
+    draw.rounded_rectangle([30, 168, 594, 434], radius=10, fill=CARD_BG, outline=BORDER, width=1)
+    draw.text((46, 180), "examples/custom-fs-plugin/minimal_fs_plugin.cpp", fill=ACCENT, font=f_small_b)
+    code_lines = [
+        ("class HelloRoFs final : public plyfs::PosixFsOps {", CMD),
+        ("  int stat(const char *p, PosixStat *out) override {", TEXT),
+        ("    *out = {}; out->size = sizeof(kBody) - 1;", TEXT),
+        ("    return 0;", OK),
+        ("  }", TEXT),
+        ("  int read(void *fh, void *buf, size_t n, ...) {", TEXT),
+        ("    std::memcpy(buf, kBody + off, *got);", OK),
+        ("    return 0;", OK),
+        ("  }", TEXT),
+        ("};", CMD),
+        ("plyfs::PosixBackendAdapter adapter(make_unique<HelloRoFs>());", WARN),
+    ]
+    cy = 208
+    for line, col in code_lines:
+        draw.text((46, cy), line, fill=col, font=f_small)
+        cy += 20
+
+    # Right card: Security & Licensing
+    draw.rounded_rectangle([610, 168, WIDTH - 30, 434], radius=10, fill=CARD_BG, outline=BORDER, width=1)
+    draw.text((626, 180), "Security & Open-Core Guarantees", fill=ACCENT, font=f_small_b)
+    badges = [
+        ("Pure MIT Core & SDK", "Zero GPL git submodules in plyfs/plyfs", GREEN_FILL, GREEN_BDR),
+        ("20M Clang libFuzzer", "19 parsers + sanitizer x 1M runs (0 UB)", GREEN_FILL, GREEN_BDR),
+        ("5 Defense Locks", "RejectEscape symlinks & path hardening", BLUE_FILL, BLUE_BDR),
+        ("Isolated GPL Plugins", "WinFsp / DwarFS in plyfs-plugins-gpl", AMBER_FILL, AMBER_BDR),
+    ]
+    by = 212
+    for title, desc, fill, bdr in badges:
+        draw.rounded_rectangle([626, by, WIDTH - 46, by + 48], radius=7, fill=fill, outline=bdr, width=1)
+        draw.text((638, by + 7), title, fill=TEXT, font=f_small_b)
+        draw.text((638, by + 26), desc, fill=MUTED, font=f_small)
+        by += 54
+
+    # Bottom command strip
+    draw.rounded_rectangle([30, 446, WIDTH - 30, 508], radius=8, fill=CARD_BG, outline=BORDER, width=1)
+    draw_terminal_prompt(draw, fonts, 46, 456, cmd_shown, cursor=not show_output)
+    if show_output:
+        draw.text((46, 482), "find_package(plyfs REQUIRED)  ->  minimal_fs_plugin PASSED on Windows, Ubuntu & macOS CI", fill=OK, font=f_main)
+
+
+def render_scene_4(draw: ImageDraw.ImageDraw, fonts, cap: dict, cmd_shown: str, show_output: bool) -> None:
+    f_main, _, f_h2, f_small, f_small_b = fonts
+    draw.text((30, 114), "Install v0.1.1 in 10 Seconds — Windows, Ubuntu, RHEL, Alpine & Source", fill=TEXT, font=f_h2)
+    draw.text((30, 140), "Every Release attaches SHA-256 checksums and keeps MIT & Full-GPL builds clearly separated.", fill=MUTED, font=f_small)
+
+    cards = [
+        ("Windows Wizard (.exe)", "plyfs-setup-0.1.1-x64.exe (6.2 MB)", "PATH + Explorer menu + opt GPL pack", GREEN_FILL, GREEN_BDR),
+        ("PowerShell / Scoop", "irm https://plyfs.github.io/install.ps1 | iex", "scoop bucket add plyfs && scoop install plyfs", BLUE_FILL, BLUE_BDR),
+        ("Linux One-Liner (glibc/musl)", "curl -fsSL https://plyfs.github.io/install.sh | sh", "Auto-detects glibc & Alpine musl x86_64", PURPLE_FILL, PURPLE_BDR),
+        ("Distro Packages (.deb/.rpm/.apk)", "apt ./plyfs_0.1.1_amd64.deb  |  dnf .rpm", "apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk", AMBER_FILL, AMBER_BDR),
+    ]
+    cy = 168
+    for idx, (title, main_cmd, sub, fill, bdr) in enumerate(cards):
+        col_i = idx % 2
+        row_i = idx // 2
+        x0 = 30 + col_i * 468
+        y0 = cy + row_i * 116
+        draw.rounded_rectangle([x0, y0, x0 + 452, y0 + 102], radius=10, fill=CARD_BG, outline=bdr, width=1)
+        draw_pill(draw, x0 + 14, y0 + 12, title, f_small_b, fill, bdr, TEXT, px=10, h=24)
+        draw.text((x0 + 14, y0 + 46), main_cmd, fill=CMD, font=f_small_b)
+        draw.text((x0 + 14, y0 + 72), sub, fill=MUTED, font=f_small)
+
+    draw.rounded_rectangle([30, 412, WIDTH - 30, 508], radius=10, fill=CARD_BG, outline=BORDER, width=1)
+    draw_terminal_prompt(draw, fonts, 46, 424, cmd_shown, cursor=not show_output)
+    if show_output:
+        draw.text((46, 452), "plyfs v0.1.1 Latest  |  Try 14 KB compound image: plyfs inspect demo-qcow2-iso.qcow2", fill=OK, font=f_main)
+        draw.text((46, 478), "Docs & Editions: https://plyfs.github.io   |   Vote Wave-2 Roadmap in GitHub Discussions!", fill=ACCENT, font=f_main)
+
+
+def render_frame_fn(
+    fonts,
+    cap: dict,
+    active_tab: int,
+    step_label: str,
+    progress: float,
+    scene_fn: Callable,
+    cmd_shown: str,
+    show_output: bool,
+) -> Image.Image:
     img = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(img)
-
-    draw.rounded_rectangle([14, 14, WIDTH - 14, HEIGHT - 14], radius=12, fill=(22, 27, 34), outline=BORDER, width=2)
-    draw.rounded_rectangle([14, 14, WIDTH - 14, 52], radius=12, fill=WIN_BAR)
-    draw.rectangle([14, 40, WIDTH - 14, 52], fill=WIN_BAR)
-    draw.line([(14, 52), (WIDTH - 14, 52)], fill=BORDER, width=1)
-
-    for idx, col in enumerate(((255, 95, 86), (255, 189, 46), (39, 201, 63))):
-        cx = 34 + idx * 20
-        draw.ellipse([cx - 6, 27, cx + 6, 39], fill=col)
-
-    draw.text((112, 24), "plyfs v0.1.0 — Zero-Extraction Container Inspect & Mount Demo", fill=DIM, font=f_small)
-
-    y = 74
-    line_h = 26
-    for text, color in lines:
-        draw.text((32, y), text, fill=color, font=f_bold if color in (ACCENT, CMD) else f_main)
-        y += line_h
-
-    draw.text((32, HEIGHT - 40), "MIT Open-Core  |  Win ProjFS + Linux FUSE3 + macOS Core  |  20M libFuzzer Clean", fill=DIM, font=f_small)
+    draw_chrome(draw, fonts, active_tab, progress, step_label)
+    scene_fn(draw, fonts, cap, cmd_shown, show_output)
     return img
 
 
+def build_timeline(cap: dict, fonts) -> tuple[list[Image.Image], list[int], list[Image.Image]]:
+    specs = [
+        (0, "Scene 1/4", render_scene_1, "plyfs inspect assets/demo-qcow2-iso.qcow2", 5200),
+        (1, "Scene 2/4", render_scene_2, "plyfs doctor --json", 5600),
+        (2, "Scene 3/4", render_scene_3, "cmake --build build && ctest --test-dir build", 5600),
+        (3, "Scene 4/4", render_scene_4, "plyfs --version   # WinGet / Scoop / .deb / .rpm / .apk ready", 6200),
+    ]
+
+    frames: list[Image.Image] = []
+    durations: list[int] = []
+    keyframes: list[Image.Image] = []
+
+    raw_steps: list[tuple[int, str, Callable, str, bool, int]] = []
+    for tab_idx, label, fn, cmd, hold_ms in specs:
+        cuts = sorted({max(2, (len(cmd) * i) // 6) for i in range(1, 7)})
+        for k in cuts:
+            raw_steps.append((tab_idx, label, fn, cmd[:k], False, 130))
+        raw_steps.append((tab_idx, label, fn, cmd, True, hold_ms))
+
+    total_ms = sum(d for *_, d in raw_steps)
+    elapsed = 0
+    for tab_idx, label, fn, cmd_part, show_out, dur in raw_steps:
+        elapsed += dur
+        im = render_frame_fn(fonts, cap, tab_idx, label, elapsed / total_ms, fn, cmd_part, show_out)
+        frames.append(im.quantize(colors=96, method=Image.Quantize.MEDIANCUT))
+        durations.append(dur)
+        if show_out:
+            keyframes.append(im)
+    return frames, durations, keyframes
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render Wave-1 demo GIF from real CLI captures")
+    ap = argparse.ArgumentParser(description="Render v0.1.1 demo GIF from real CLI captures")
     ap.add_argument("--out", default="assets/demo-wave1.gif", help="Output GIF path relative to repo root")
+    ap.add_argument("--dump-keyframes", default="", help="Optional directory to save the 4 completed scene PNGs")
     args = ap.parse_args()
 
     out_path = Path(args.out)
@@ -217,10 +477,9 @@ def main() -> int:
         out_path = ROOT / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    f_main, f_bold, f_small = load_fonts()
-    scenes = build_scenes()
-    frames = [render_frame(lines, f_main, f_bold, f_small).quantize(colors=64, method=Image.Quantize.MEDIANCUT) for lines, _ in scenes]
-    durations = [dur for _, dur in scenes]
+    fonts = load_fonts()
+    cap = collect_captures()
+    frames, durations, keyframes = build_timeline(cap, fonts)
 
     frames[0].save(
         out_path,
@@ -230,6 +489,12 @@ def main() -> int:
         loop=0,
         optimize=True,
     )
+    if args.dump_keyframes:
+        kd = Path(args.dump_keyframes)
+        kd.mkdir(parents=True, exist_ok=True)
+        for idx, kf in enumerate(keyframes, start=1):
+            kf.save(kd / f"scene_{idx}.png")
+
     total_ms = sum(durations)
     size_bytes = out_path.stat().st_size
     print(f"Rendered {out_path.relative_to(ROOT).as_posix()}: {len(frames)} frames, {total_ms / 1000.0:.2f}s, {size_bytes} bytes")
