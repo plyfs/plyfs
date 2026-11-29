@@ -1217,8 +1217,8 @@ int convert_repo(const std::string &repo_path,
     }
 
     const std::string state_json =
-        std::string("{\"version\":1,\"mount_point\":\"") + canon_repo +
-        "\",\"data_root\":\"" + data_root + "\"}\n";
+        std::string("{\"version\":1,\"mount_point\":\"") + json_escape(canon_repo) +
+        "\",\"data_root\":\"" + json_escape(data_root) + "\"}\n";
     if (!write_file_atomic(data_root + "/meta/state.json", state_json, 0600,
                            err_out)) {
         return -EIO;
@@ -1349,8 +1349,8 @@ int mount_repo(const std::string &repo_path,
     }
 
     const std::string mjson =
-        std::string("{\"mount_point\":\"") + st.repo_path +
-        "\",\"data_root\":\"" + st.data_root +
+        std::string("{\"mount_point\":\"") + json_escape(st.repo_path) +
+        "\",\"data_root\":\"" + json_escape(st.data_root) +
         "\",\"pid\":" + std::to_string(child) +
         ",\"starttime\":" + std::to_string(starttime) + "}\n";
     if (!write_file_atomic(meta_dir + "/mounted.json", mjson, 0600, err_out)) {
@@ -2051,15 +2051,11 @@ int sandbox_reset(const std::string &sandbox_path,
     }
 
     const std::string cow_dir = st.data_root + "/cow";
-    if (!remove_tree_recursive(cow_dir) || !ensure_dir_mode(cow_dir, 0755)) {
-        if (err_out) *err_out = "failed resetting cow directory";
-        return -EIO;
-    }
 
     if (!reset_base && is_safe_snap_or_branch(reset_to, false) &&
         is_real_dir(st.data_root + "/snapshots/" + reset_to)) {
         const std::string sdir = st.data_root + "/snapshots/" + reset_to;
-        if (!remove_tree_recursive(cow_dir) ||
+        if (!remove_tree_recursive(cow_dir) || !ensure_dir_mode(cow_dir, 0755) ||
             !copy_tree_recursive(sdir + "/cow", cow_dir, err_out) ||
             !replace_file_or_dir_from_snap(sdir, st.data_root, "refs", true, err_out) ||
             !replace_file_or_dir_from_snap(sdir, st.data_root, "HEAD", false, err_out) ||
@@ -2071,6 +2067,7 @@ int sandbox_reset(const std::string &sandbox_path,
         return 0;
     }
 
+    // 先验证目标 ref 合法，再清理 cow/，避免错误 ref 销毁用户未提交修改
     std::string target_commit;
     if (reset_base) {
         target_commit = sb.base_commit;
@@ -2083,6 +2080,11 @@ int sandbox_reset(const std::string &sandbox_path,
             return -EINVAL;
         }
         target_commit = trim_ws(r_out);
+    }
+
+    if (!remove_tree_recursive(cow_dir) || !ensure_dir_mode(cow_dir, 0755)) {
+        if (err_out) *err_out = "failed resetting cow directory";
+        return -EIO;
     }
 
     if (!sb.branch.empty()) {

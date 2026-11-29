@@ -125,8 +125,8 @@ if [ "$LIBC" = "glibc" ]; then
         RPM_ARCH="aarch64"
     fi
     SCRIPTS_GLIBC=$(printf "scripts:\n  postinstall: \"%s\"\n  postremove: \"%s\"" "$WORK/postinst.sh" "$WORK/postrm.sh")
-    DEB_DEPS=$(printf "depends:\n  - \"libc6\"\n  - \"libstdc++6\"\n  - \"libgcc-s1\"\n  - \"libfuse3-3 | libfuse3-4\"\n  - \"zlib1g\"")
-    RPM_DEPS=$(printf "depends:\n  - \"fuse3-libs\"\n  - \"libstdc++\"\n  - \"zlib\"")
+    DEB_DEPS=$(printf "depends:\n  - \"libc6\"\n  - \"libstdc++6\"\n  - \"libgcc-s1\"\n  - \"fuse3\"\n  - \"libfuse3-3 | libfuse3-4\"\n  - \"zlib1g\"")
+    RPM_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"fuse3-libs\"\n  - \"libstdc++\"\n  - \"zlib\"")
 
     render_and_build "deb" "$DEB_ARCH" "$DEB_RPM_VER" "plyfs_${RAW_VER}_${DEB_ARCH}.deb" "$DEB_DEPS" "$SCRIPTS_GLIBC"
     render_and_build "rpm" "$RPM_ARCH" "$DEB_RPM_VER" "plyfs-${RAW_VER}-1.${RPM_ARCH}.rpm" "$RPM_DEPS" "$SCRIPTS_GLIBC"

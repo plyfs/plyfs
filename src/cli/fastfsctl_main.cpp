@@ -22,11 +22,14 @@
 #include "../vfsbridge/vfsbridge.h"
 #endif
 
+#include "plyfs_cli_help.h"
+
 #include <windows.h>
 
 #include <atomic>
 #include <cctype>
 #include <climits>
+#include <clocale>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -38,8 +41,10 @@ namespace {
 
 #ifdef PLYFS_CLI_BRAND
 constexpr const char *kCliName = "plyfs";
+constexpr bool kIsPlyfs = true;
 #else
 constexpr const char *kCliName = "fastfsctl";
+constexpr bool kIsPlyfs = false;
 #endif
 
 enum class ExitCode : int {
@@ -146,7 +151,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
         const auto pf = fastfs::security::probe_projfs_environment();
         if (!pf.ready()) {
             std::fprintf(stderr, "%s\n",
-                         fastfs::security::format_projfs_remediation_hint(pf).c_str());
+                         fastfs::security::format_projfs_remediation_hint(
+                             pf, plyfs_cli::is_zh()).c_str());
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
@@ -158,7 +164,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
         const auto pf = fastfs::security::probe_projfs_environment();
         if (!pf.ready()) {
             std::fprintf(stderr, "%s\n",
-                         fastfs::security::format_projfs_remediation_hint(pf).c_str());
+                         fastfs::security::format_projfs_remediation_hint(
+                             pf, plyfs_cli::is_zh()).c_str());
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
@@ -442,83 +449,15 @@ std::string json_escape(const std::string &value)
 
 void print_usage(FILE *stream)
 {
-#ifdef PLYFS_CLI_BRAND
-    std::fputs(
-        "usage: plyfs inspect <source> [--slot <N>] [--allow-remote] [--plugins-dir <directory>] [--stats] [--json]\n"
-        "       plyfs mount <source> [<mount-point>|--mount-point <directory>] [--direct] [--backend <name>] [--opt <k=v>]... [--mode readonly] [--wait-ready] [--persistent --operation-id <32-hex>] [--json]\n"
-        "       plyfs probe <source> [--backend <name>] [--opt <k=v>]... [--rw] [--allow-remote] [--plugins-dir <directory>] [--json]\n"
-        "       plyfs doctor [--json]\n"
-        "       plyfs cleanup-shadow <directory> [--dry-run] [--json]\n"
-        "       plyfs backends [--plugins-dir <directory>] [--json]\n"
-        "       plyfs stats [--mount-id <32-hex>] [--plugins-dir <directory>] [--json]\n"
-        "       plyfs system-dirs [--plugins-dir <directory>] [--json]\n"
-        "       plyfs list [--json]\n"
-        "       plyfs status <mount-id> [--json]\n"
-        "       plyfs status --operation-id <32-hex> [--json]\n"
-        "       plyfs cancel --operation-id <32-hex> [--json]\n"
-        "       plyfs unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
-        "       plyfs run <source> --mount-point <directory> --mode readonly --wait-ready [--json] -- <absolute-exe> [arg]\n"
-        "       plyfs --version | --help\n"
-        "\n"
-        "常用命令:\n"
-        "  inspect <source>        零驱动/零特权只读穿透容器/分区/WIM 镜像层级，输出结构树与挂载建议\n"
-        "  mount <source> [<dir>] [--direct]\n"
-        "                          挂载只读 ProjFS 视图；传 --direct 可免 Windows 服务在前台直接挂载\n"
-        "  doctor [--json]         检查 Client-ProjFS 运行前提并输出一键启用引导\n"
-        "  cleanup-shadow <dir>    清理异常退出残留的未水合 ProjFS placeholder 与根重解析标记\n"
-        "  probe <source>          四级分层探测目录或镜像格式，不启动 Manager/Service\n"
-        "  backends / list / status / unmount / run / --version\n",
-        stream);
-#else
-    std::fputs(
-        "usage: fastfsctl probe <source> [--backend <name>] [--opt <k=v>]..."
-        " [--rw] [--allow-remote] [--plugins-dir <directory>] [--json]\n"
-        "       fastfsctl inspect <source> [--slot <N>] [--allow-remote]"
-        " [--plugins-dir <directory>] [--stats] [--json]\n"
-        "       fastfsctl mount <source> [--mount-point <directory>]"
-        " [--backend <name>] [--opt <k=v>]..."
-        " [--mode readonly] [--wait-ready] [--persistent --operation-id <32-hex>] [--json]\n"
-        "       fastfsctl backends [--plugins-dir <directory>] [--json]\n"
-        "       fastfsctl stats [--mount-id <32-hex>] [--plugins-dir <directory>] [--json]\n"
-        "       fastfsctl system-dirs [--plugins-dir <directory>] [--json]\n"
-        "       fastfsctl list [--json]\n"
-        "       fastfsctl status <mount-id> [--json]\n"
-        "       fastfsctl status --operation-id <32-hex> [--json]\n"
-        "       fastfsctl cancel --operation-id <32-hex> [--json]\n"
-        "       fastfsctl unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
-        "       fastfsctl run <source> --mount-point <directory>"
-        " --mode readonly --wait-ready [--json] -- <absolute-exe> [arg]\n"
-        "       fastfsctl doctor [--json]\n"
-        "       fastfsctl cleanup-shadow <directory> [--dry-run] [--json]\n"
-        "       fastfsctl --help\n"
-        "\n"
-        "当前已发布命令:\n"
-        "  inspect <source> [--slot <N>] [--allow-remote] [--plugins-dir <directory>] [--stats] [--json]\n"
-        "                          零驱动/零特权只读穿透容器/分区/WIM 镜像层级，输出结构树与挂载命令模板\n"
-        "  doctor [--json]         检查 Client-ProjFS 运行前提并输出一键启用引导\n"
-        "  cleanup-shadow <dir> [--dry-run] [--json]\n"
-        "                          清理异常退出残留的未水合 ProjFS placeholder 与根重解析标记\n"
-        "  backends [--plugins-dir <directory>] [--json]\n"
-        "                          零加载读取 plugins.manifest 声明式后端与 OptionSpec Schema\n"
-        "  probe <source> [options] [--json]\n"
-        "                          四级分层探测目录或镜像格式，不启动 Manager/Service\n"
-        "  mount <source> [--mount-point <directory>] [--mode readonly] [--wait-ready]\n"
-        "      （默认 readonly + wait-ready；省略 mount-point 时使用 temporary 自动目录）\n"
-        "                          创建 readonly ProjFS 挂载并等待 READY\n"
-        "      [--persistent --operation-id <32-hex>]\n"
-        "                          保存可恢复 intent；当前能力关闭时不会报告挂载成功\n"
-        "  list [--json]          列出当前用户 Manager 的只读挂载投影\n"
-        "  status <mount-id> [--json]\n"
-        "                          查询一个挂载的状态事实\n"
-        "  unmount <mount-id> [--operation-id <32-hex>] [--json]\n"
-        "                          卸载一个挂载并等待 STOPPED\n"
-        "  run <source> --mount-point <directory> --mode readonly\n"
-        "      --wait-ready [--json] -- <absolute-exe> [arg]\n"
-        "                          在 readonly ProjFS 视图中运行一个进程\n"
-        "\n"
-        "run 当前固定 WAIT_FOR_EXIT，最多接受一个进程参数。\n",
-        stream);
-#endif
+    plyfs_cli::print_level1_usage(stream, kIsPlyfs, plyfs_cli::is_zh());
+}
+
+void print_subcommand_help(FILE *stream, const wchar_t *command)
+{
+    if (!plyfs_cli::print_command_or_topic_help(
+            stream, command ? command : L"", L"", kIsPlyfs, plyfs_cli::is_zh())) {
+        print_usage(stream);
+    }
 }
 
 void print_human_probe(const std::string &source, const BackendPlan &plan)
@@ -620,11 +559,11 @@ int run_backends(int argc, wchar_t **argv)
     bool json = false;
     std::wstring plugins_dir;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"backends");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -725,11 +664,11 @@ int run_probe(int argc, wchar_t **argv)
     FormatProbeOptions probe_options;
     std::wstring source;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"probe");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -741,7 +680,8 @@ int run_probe(int argc, wchar_t **argv)
             probe_options.allow_remote_http = true;
             continue;
         }
-        if (std::wcscmp(argv[index], L"--backend") == 0) {
+        if (std::wcscmp(argv[index], L"--backend") == 0 ||
+            std::wcscmp(argv[index], L"-b") == 0) {
             if (index + 1 >= argc ||
                 !ascii_wide_to_lower_string(argv[++index], &probe_options.backend_override)) {
                 std::fprintf(stderr, "fastfsctl: probe --backend 参数无效\n");
@@ -750,7 +690,8 @@ int run_probe(int argc, wchar_t **argv)
             }
             continue;
         }
-        if (std::wcscmp(argv[index], L"--opt") == 0) {
+        if (std::wcscmp(argv[index], L"--opt") == 0 ||
+            std::wcscmp(argv[index], L"-o") == 0) {
             std::pair<std::string, std::string> kv;
             if (index + 1 >= argc || !parse_opt_kv(argv[++index], &kv)) {
                 std::fprintf(stderr, "fastfsctl: probe --opt 需为 key=value 格式\n");
@@ -844,12 +785,11 @@ int run_inspect(int argc, wchar_t **argv)
     InspectOptions opts;
     std::wstring source;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0 ||
-            std::wcscmp(argv[index], L"-h") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"inspect");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -857,7 +797,8 @@ int run_inspect(int argc, wchar_t **argv)
             opts.allow_remote_http = true;
             continue;
         }
-        if (std::wcscmp(argv[index], L"--slot") == 0) {
+        if (std::wcscmp(argv[index], L"--slot") == 0 ||
+            std::wcscmp(argv[index], L"-s") == 0) {
             if (index + 1 >= argc || opts.has_slot_override) {
                 std::fprintf(stderr, "fastfsctl: inspect --slot 参数无效或重复\n");
                 print_usage(stderr);
@@ -977,11 +918,11 @@ int run_stats(int argc, wchar_t **argv)
     std::wstring mount_id;
     std::wstring plugins_dir;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"stats");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -1043,11 +984,11 @@ int run_system_dirs(int argc, wchar_t **argv)
     bool json = false;
     std::wstring plugins_dir;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"system-dirs");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -1137,13 +1078,27 @@ int print_mount_error(bool json,
                      runtime_id_hex(result->mount_reply.mount_id).c_str(),
                      mount_state_name(result->mount_reply.mount_state));
     }
+    const bool zh = plyfs_cli::is_zh();
     const auto pf = fastfs::security::probe_projfs_environment();
     if (!pf.ready()) {
-        std::fprintf(stderr, "%s\n", fastfs::security::format_projfs_remediation_hint(pf).c_str());
+        std::fprintf(stderr, "%s\n",
+                     fastfs::security::format_projfs_remediation_hint(pf, zh).c_str());
     } else if (message.find("reparse") != std::string::npos ||
                message.find("placeholder") != std::string::npos ||
                message.find("Prj") != std::string::npos) {
-        std::fprintf(stderr, "fastfsctl: 提示：如目录存在上次异常退出的虚拟化残影，可先运行 `fastfsctl cleanup-shadow <目录>`。\n");
+        std::fprintf(stderr, "%s: %s\n", kCliName,
+                     zh ? "提示：如目录存在上次异常退出的虚拟化残影，可先运行 `plyfs cleanup-shadow <目录>`。"
+                        : "Tip: if the directory has stale virtualization placeholders, run `plyfs cleanup-shadow <dir>` first.");
+    } else if (kIsPlyfs &&
+               (message.find("service") != std::string::npos ||
+                message.find("Service") != std::string::npos ||
+                message.find("pipe") != std::string::npos ||
+                message.find("manager") != std::string::npos ||
+                message.find("Manager") != std::string::npos ||
+                message.find("connect") != std::string::npos)) {
+        std::fprintf(stderr, "%s: %s\n", kCliName,
+                     zh ? "提示：若未安装 PlyFS Windows 服务，可使用前台免服务直挂：`plyfs mount -d <源路径> <空目录>`（详见 `plyfs help mount direct`）。"
+                        : "Tip: without the PlyFS Windows Service, use service-free direct mount: `plyfs mount -d <source> <empty-dir>` (see `plyfs help mount direct`).");
     }
     return static_cast<int>(ExitCode::ManagerRejected);
 }
@@ -1199,21 +1154,23 @@ int run_mount(int argc, wchar_t **argv)
     mount_probe_options.is_projfs = true;
     bool has_explicit_probe_flags = false;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"mount");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
         } else if (std::wcscmp(argv[index], L"--wait-ready") == 0) {
             wait_ready = true;
-        } else if (std::wcscmp(argv[index], L"--direct") == 0) {
+        } else if (std::wcscmp(argv[index], L"--direct") == 0 ||
+                   std::wcscmp(argv[index], L"-d") == 0) {
             direct = true;
         } else if (std::wcscmp(argv[index], L"--rw") == 0) {
             std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
             print_usage(stderr);
             return static_cast<int>(ExitCode::Usage);
-        } else if (std::wcscmp(argv[index], L"--backend") == 0 &&
+        } else if ((std::wcscmp(argv[index], L"--backend") == 0 ||
+                    std::wcscmp(argv[index], L"-b") == 0) &&
                    index + 1 < argc) {
             if (!ascii_wide_to_lower_string(argv[++index], &mount_probe_options.backend_override)) {
                 std::fprintf(stderr, "%s: mount --backend 参数无效\n", kCliName);
@@ -1221,7 +1178,8 @@ int run_mount(int argc, wchar_t **argv)
                 return static_cast<int>(ExitCode::Usage);
             }
             has_explicit_probe_flags = true;
-        } else if (std::wcscmp(argv[index], L"--opt") == 0 &&
+        } else if ((std::wcscmp(argv[index], L"--opt") == 0 ||
+                    std::wcscmp(argv[index], L"-o") == 0) &&
                    index + 1 < argc) {
             std::pair<std::string, std::string> kv;
             if (!parse_opt_kv(argv[++index], &kv)) {
@@ -1244,7 +1202,8 @@ int run_mount(int argc, wchar_t **argv)
             }
             have_mode = true;
             explicit_readonly_mode = true;
-        } else if (std::wcscmp(argv[index], L"--mount-point") == 0 &&
+        } else if ((std::wcscmp(argv[index], L"--mount-point") == 0 ||
+                    std::wcscmp(argv[index], L"-m") == 0) &&
                    index + 1 < argc) {
             if (have_mount_point) {
                 std::fprintf(stderr, "%s: mount 重复指定 --mount-point\n", kCliName);
@@ -1299,7 +1258,7 @@ int run_mount(int argc, wchar_t **argv)
     }
     if (!positional.empty()) source = positional[0];
     if (positional.size() >= 2) {
-        if (!direct || have_mount_point) {
+        if ((!direct && !kIsPlyfs) || have_mount_point) {
             std::fprintf(stderr, "%s: mount 参数无效\n", kCliName);
             print_usage(stderr);
             return static_cast<int>(ExitCode::Usage);
@@ -1531,15 +1490,15 @@ int run_run(int argc, wchar_t **argv)
 
     for (int index = 0; index < argc; ++index) {
         if (!separator) {
-            if (std::wcscmp(argv[index], L"--help") == 0) {
-                print_usage(stdout);
+            if (plyfs_cli::is_help_flag(argv[index])) {
+                print_subcommand_help(stdout, L"run");
                 return static_cast<int>(ExitCode::Ok);
             }
             if (std::wcscmp(argv[index], L"--") == 0) {
                 separator = true;
                 continue;
             }
-            if (std::wcscmp(argv[index], L"--json") == 0) {
+            if (plyfs_cli::is_json_flag(argv[index])) {
                 json = true;
                 continue;
             }
@@ -1559,7 +1518,8 @@ int run_run(int argc, wchar_t **argv)
                 have_mode = true;
                 continue;
             }
-            if (std::wcscmp(argv[index], L"--mount-point") == 0) {
+            if (std::wcscmp(argv[index], L"--mount-point") == 0 ||
+                std::wcscmp(argv[index], L"-m") == 0) {
                 if (!mount_point.empty() || index + 1 >= argc) {
                     std::fprintf(stderr,
                                  "fastfsctl: run --mount-point 参数无效\n");
@@ -1728,11 +1688,11 @@ int run_list(int argc, wchar_t **argv)
 {
     bool json = false;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"list");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -1869,11 +1829,15 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
     std::wstring operation_id_text;
     bool have_operation_id = false;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(
+                stdout,
+                (command != nullptr && std::strcmp(command, "status") == 0)
+                    ? L"status"
+                    : L"unmount");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -1965,11 +1929,11 @@ int run_operation_status(int argc, wchar_t **argv)
     bool have_operation_id = false;
     std::wstring operation_id_text;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"status");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
@@ -2081,11 +2045,11 @@ int run_operation_cancel(int argc, wchar_t **argv)
     bool have_operation_id = false;
     std::wstring operation_id_text;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"cancel");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) { json = true; continue; }
+        if (plyfs_cli::is_json_flag(argv[index])) { json = true; continue; }
         if (std::wcscmp(argv[index], L"--operation-id") == 0) {
             if (have_operation_id || index + 1 >= argc) {
                 std::fprintf(stderr, "fastfsctl: cancel --operation-id 需要且只接受一个 ID\n");
@@ -2184,26 +2148,147 @@ bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs) 
     return false;
 }
 
+bool is_process_elevated()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD ret_len = 0;
+    const BOOL ok = GetTokenInformation(
+        token, TokenElevation, &elevation, sizeof(elevation), &ret_len);
+    CloseHandle(token);
+    return ok && elevation.TokenIsElevated != 0;
+}
+
+bool run_dism_enable_projfs(DWORD *exit_code)
+{
+    if (exit_code) *exit_code = ERROR_GEN_FAILURE;
+    wchar_t sys_dir[MAX_PATH + 1]{};
+    const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    std::wstring dism_path = (sys_len > 0 && sys_len < MAX_PATH)
+        ? (std::wstring(sys_dir) + L"\\dism.exe")
+        : L"dism.exe";
+    std::wstring cmd = L"\"" + dism_path +
+        L"\" /Online /Enable-Feature /FeatureName:Client-ProjFS /NoRestart";
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(dism_path.c_str(), cmd_buf.data(),
+                        nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        if (exit_code) *exit_code = GetLastError();
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (exit_code) *exit_code = code;
+    return code == 0 || code == ERROR_SUCCESS_REBOOT_REQUIRED;
+}
+
 int run_doctor(int argc, wchar_t **argv)
 {
     bool json = false;
+    bool fix = false;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"doctor");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) {
+        if (plyfs_cli::is_json_flag(argv[index])) {
             json = true;
             continue;
         }
-        std::fprintf(stderr, "%s: doctor 参数无效\n", kCliName);
-        print_usage(stderr);
+        if (std::wcscmp(argv[index], L"--fix") == 0) {
+            fix = true;
+            continue;
+        }
+        std::fprintf(stderr, "%s: %s\n", kCliName,
+                     plyfs_cli::is_zh() ? "doctor 参数无效" : "invalid doctor arguments");
+        print_subcommand_help(stderr, L"doctor");
         return static_cast<int>(ExitCode::Usage);
     }
-    const auto rep = fastfs::security::probe_projfs_environment();
+
+    const bool zh = plyfs_cli::is_zh();
+    auto rep = fastfs::security::probe_projfs_environment();
+
+    if (fix) {
+        if (rep.ready()) {
+            if (json) {
+                std::printf("{\"ok\":true,\"command\":\"doctor\",\"fix\":true,\"already_ready\":true}\n");
+            } else {
+                std::printf("%s\n", zh
+                    ? "ProjFS (Client-ProjFS / prjflt) 已就绪，无需修复。"
+                    : "ProjFS (Client-ProjFS / prjflt) is already ready; no action needed.");
+            }
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (!is_process_elevated()) {
+            const char *msg = zh
+                ? "启用 Windows 内置 ProjFS 需要管理员权限；请以管理员打开终端后运行:\n"
+                  "  plyfs doctor --fix\n"
+                  "或执行:\n"
+                  "  Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart"
+                : "Enabling built-in Windows ProjFS requires an Administrator terminal. Run:\n"
+                  "  plyfs doctor --fix\n"
+                  "or in Admin PowerShell:\n"
+                  "  Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart";
+            if (json) {
+                std::printf("{\"ok\":false,\"command\":\"doctor\",\"fix\":true,\"error\":\"elevation_required\",\"message\":\"%s\"}\n",
+                            json_escape(msg).c_str());
+            } else {
+                std::fprintf(stderr, "%s: %s\n", kCliName, msg);
+            }
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+        if (!json) {
+            std::printf("%s\n", zh
+                ? "正在调用 DISM 启用 Windows 内置 ProjFS (Client-ProjFS)..."
+                : "Enabling built-in Windows ProjFS (Client-ProjFS) via DISM...");
+        }
+        DWORD dism_code = 0;
+        const bool dism_ok = run_dism_enable_projfs(&dism_code);
+        rep = fastfs::security::probe_projfs_environment();
+        if (dism_ok) {
+            const bool reboot_req = (dism_code == ERROR_SUCCESS_REBOOT_REQUIRED);
+            if (json) {
+                std::printf("{\"ok\":true,\"command\":\"doctor\",\"fix\":true,\"dism_exit_code\":%lu,\"reboot_required\":%s,\"projfs_ready\":%s}\n",
+                            static_cast<unsigned long>(dism_code),
+                            reboot_req ? "true" : "false",
+                            rep.ready() ? "true" : "false");
+            } else if (reboot_req) {
+                std::printf("%s\n", zh
+                    ? "Client-ProjFS 已启用，重启 Windows 后生效。"
+                    : "Client-ProjFS enabled; please reboot Windows to complete activation.");
+            } else {
+                std::printf("%s\n", zh
+                    ? "Client-ProjFS 启用成功，ProjFS 已就绪。"
+                    : "Client-ProjFS enabled successfully; ProjFS is ready.");
+            }
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (json) {
+            std::printf("{\"ok\":false,\"command\":\"doctor\",\"fix\":true,\"dism_exit_code\":%lu,\"projfs_ready\":%s}\n",
+                        static_cast<unsigned long>(dism_code),
+                        rep.ready() ? "true" : "false");
+        } else {
+            std::fprintf(stderr, zh
+                ? "%s: DISM 启用 Client-ProjFS 失败 (exit=%lu)。若当前系统版本不包含 ProjFS，可改用 WinFsp 或 Dokany 2 作为替代驱动。\n"
+                : "%s: DISM failed to enable Client-ProjFS (exit=%lu). If your Windows edition lacks ProjFS, install WinFsp or Dokany 2 as a fallback driver.\n",
+                kCliName, static_cast<unsigned long>(dism_code));
+        }
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+
     const bool winfsp_present = probe_optional_driver_dll(L"winfsp-x64.dll", true);
     const bool dokany_present = probe_optional_driver_dll(L"dokan2.dll", false);
-    const std::string hint = fastfs::security::format_projfs_remediation_hint(rep);
+    const std::string hint = fastfs::security::format_projfs_remediation_hint(rep, zh);
     if (json) {
         std::printf(
             "{\"ok\":%s,\"command\":\"doctor\",\"projfs_ready\":%s,"
@@ -2235,14 +2320,18 @@ int run_doctor(int argc, wchar_t **argv)
                     winfsp_present ? "true" : "false",
                     dokany_present ? "true" : "false",
                     hint.c_str());
-        if (!winfsp_present || !dokany_present) {
-            std::printf("optional_drive_letter_hints:\n");
-            if (!winfsp_present) {
-                std::printf("  WinFsp (optional, M:\\ drive letter): winget install WinFsp.WinFsp\n");
-            }
-            if (!dokany_present) {
-                std::printf("  Dokany 2 (optional, LGPL alternative): winget install Dokan-dev.Dokany\n");
-            }
+        if (rep.ready()) {
+            std::printf("%s\n", zh
+                ? "提示: ProjFS 已就绪，无需额外驱动；如需盘符访问可使用 `subst M: <挂载目录>`（详见 `plyfs help drive-letter`）。"
+                : "Tip: ProjFS is ready — no third-party driver is required. For a drive letter use `subst M: <mount-dir>` (see `plyfs help drive-letter`).");
+        } else if (!winfsp_present && !dokany_present) {
+            std::printf("%s\n", zh
+                ? "备选驱动（仅当系统无法启用 ProjFS 时）:\n"
+                  "  WinFsp   : winget install WinFsp.WinFsp\n"
+                  "  Dokany 2 : winget install Dokan-dev.Dokany"
+                : "Fallback drivers (only if Windows ProjFS is unavailable on your edition):\n"
+                  "  WinFsp   : winget install WinFsp.WinFsp\n"
+                  "  Dokany 2 : winget install Dokan-dev.Dokany");
         }
     }
     return rep.ready() ? static_cast<int>(ExitCode::Ok) : 1;
@@ -2254,12 +2343,13 @@ int run_cleanup_shadow(int argc, wchar_t **argv)
     bool dry_run = false;
     std::wstring target_dir;
     for (int index = 0; index < argc; ++index) {
-        if (std::wcscmp(argv[index], L"--help") == 0) {
-            print_usage(stdout);
+        if (plyfs_cli::is_help_flag(argv[index])) {
+            print_subcommand_help(stdout, L"cleanup-shadow");
             return static_cast<int>(ExitCode::Ok);
         }
-        if (std::wcscmp(argv[index], L"--json") == 0) { json = true; continue; }
-        if (std::wcscmp(argv[index], L"--dry-run") == 0) { dry_run = true; continue; }
+        if (plyfs_cli::is_json_flag(argv[index])) { json = true; continue; }
+        if (std::wcscmp(argv[index], L"--dry-run") == 0 ||
+            std::wcscmp(argv[index], L"-n") == 0) { dry_run = true; continue; }
         if (argv[index][0] != L'-' && target_dir.empty()) {
             target_dir = argv[index];
             continue;
@@ -2311,13 +2401,35 @@ int run_cleanup_shadow(int argc, wchar_t **argv)
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc == 2 && (std::wcscmp(argv[1], L"--help") == 0 || std::wcscmp(argv[1], L"-h") == 0)) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    std::setlocale(LC_ALL, ".UTF8");
+
+    if (argc == 2 && plyfs_cli::is_help_flag(argv[1])) {
         print_usage(stdout);
         return static_cast<int>(ExitCode::Ok);
     }
-    if (argc == 2 && (std::wcscmp(argv[1], L"--version") == 0 || std::wcscmp(argv[1], L"-V") == 0)) {
+    if (argc == 2 && (std::wcscmp(argv[1], L"--version") == 0 ||
+                      std::wcscmp(argv[1], L"-V") == 0 ||
+                      std::wcscmp(argv[1], L"-v") == 0)) {
         std::printf("%s 0.1.2\n", kCliName);
         return static_cast<int>(ExitCode::Ok);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"help") == 0) {
+        const std::wstring cmd = (argc >= 3) ? std::wstring(argv[2]) : std::wstring();
+        const std::wstring topic = (argc >= 4) ? std::wstring(argv[3]) : std::wstring();
+        if (plyfs_cli::print_command_or_topic_help(
+                stdout, cmd, topic, kIsPlyfs, plyfs_cli::is_zh())) {
+            return static_cast<int>(ExitCode::Ok);
+        }
+        std::string cmd_utf8;
+        to_utf8(cmd, &cmd_utf8);
+        std::fprintf(stderr,
+                     plyfs_cli::is_zh()
+                         ? "%s: 未知的帮助主题或命令 '%s'；运行 `%s help` 查看总览。\n"
+                         : "%s: unknown help topic or command '%s'; run `%s help` for an overview.\n",
+                     kCliName, cmd_utf8.c_str(), kCliName);
+        return static_cast<int>(ExitCode::Usage);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"doctor") == 0) {
         return run_doctor(argc - 2, argv + 2);
@@ -2342,11 +2454,12 @@ int wmain(int argc, wchar_t **argv)
     }
     const bool manager_command = argc >= 2 &&
         (std::wcscmp(argv[1], L"mount") == 0 || std::wcscmp(argv[1], L"run") == 0 ||
-         std::wcscmp(argv[1], L"list") == 0 || std::wcscmp(argv[1], L"status") == 0 ||
-         std::wcscmp(argv[1], L"cancel") == 0 || std::wcscmp(argv[1], L"unmount") == 0);
+         std::wcscmp(argv[1], L"list") == 0 || std::wcscmp(argv[1], L"ls") == 0 ||
+         std::wcscmp(argv[1], L"status") == 0 || std::wcscmp(argv[1], L"cancel") == 0 ||
+         std::wcscmp(argv[1], L"unmount") == 0 || std::wcscmp(argv[1], L"umount") == 0);
     if (manager_command && !configure_test_manager_namespace()) {
         for (int index = 2; index < argc; ++index) {
-            if (std::wcscmp(argv[index], L"--json") == 0) {
+            if (plyfs_cli::is_json_flag(argv[index])) {
                 std::printf("{\"ok\":false,\"error\":\"invalid_test_namespace\"}\n");
                 break;
             }
@@ -2360,7 +2473,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc >= 2 && std::wcscmp(argv[1], L"run") == 0) {
         return run_run(argc - 2, argv + 2);
     }
-    if (argc >= 2 && std::wcscmp(argv[1], L"list") == 0) {
+    if (argc >= 2 && (std::wcscmp(argv[1], L"list") == 0 || std::wcscmp(argv[1], L"ls") == 0)) {
         return run_list(argc - 2, argv + 2);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"status") == 0) {
@@ -2374,15 +2487,27 @@ int wmain(int argc, wchar_t **argv)
     if (argc >= 2 && std::wcscmp(argv[1], L"cancel") == 0) {
         return run_operation_cancel(argc - 2, argv + 2);
     }
-    if (argc >= 2 && std::wcscmp(argv[1], L"unmount") == 0) {
+    if (argc >= 2 && (std::wcscmp(argv[1], L"unmount") == 0 || std::wcscmp(argv[1], L"umount") == 0)) {
         return run_mount_control("unmount", argc - 2, argv + 2);
     }
     if (argc < 2) {
         std::fprintf(stderr,
-                     "%s: 缺少命令\n", kCliName);
+                     plyfs_cli::is_zh() ? "%s: 缺少命令\n" : "%s: missing command\n",
+                     kCliName);
     } else {
-        std::fprintf(stderr,
-                     "%s: 当前只支持 probe、readonly mount、list、status 和 unmount；该命令尚未开放\n", kCliName);
+        std::string cmd_utf8;
+        to_utf8(argv[1], &cmd_utf8);
+        if (!kIsPlyfs) {
+            std::fprintf(stderr,
+                         "%s: 未知命令 '%s'（该命令尚未开放）；运行 `%s help` 查看可用命令。\n",
+                         kCliName, cmd_utf8.c_str(), kCliName);
+        } else {
+            std::fprintf(stderr,
+                         plyfs_cli::is_zh()
+                             ? "%s: 未知命令 '%s'；运行 `%s help` 查看可用命令与专题帮助。\n"
+                             : "%s: unknown command '%s'; run `%s help` for available commands and topics.\n",
+                         kCliName, cmd_utf8.c_str(), kCliName);
+        }
     }
     print_usage(stderr);
     return static_cast<int>(ExitCode::Usage);

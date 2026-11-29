@@ -725,7 +725,13 @@ int GitLowerSource::read_loose_from_dir(const std::string &objects_dir,
             break;
         }
         buf.insert(buf.end(), out.data(), out.data() + produced);
-        if (zret == Z_BUF_ERROR && strm.avail_in == 0) continue;
+        if (zret == Z_BUF_ERROR) {
+            if (strm.avail_in == 0) continue;
+            if (produced == 0) {
+                err = -EIO;
+                break;
+            }
+        }
     }
 
     inflateEnd(&strm);
@@ -1089,7 +1095,13 @@ int GitLowerSource::read_pack_object_at_locked(std::vector<PackFileEntry> &packs
                 break;
             }
             out->insert(out->end(), tmp.data(), tmp.data() + produced);
-            if (zret == Z_BUF_ERROR && strm.avail_in == 0) continue;
+            if (zret == Z_BUF_ERROR) {
+                if (strm.avail_in == 0) continue;
+                if (produced == 0) {
+                    err = -EIO;
+                    break;
+                }
+            }
         }
         inflateEnd(&strm);
         if (err != 0) return err;
@@ -1282,6 +1294,10 @@ int GitLowerSource::stat_pack_object_at_locked(std::vector<PackFileEntry> &packs
             }
             const std::size_t produced = sizeof(out) - strm.avail_out;
             prefix.insert(prefix.end(), out, out + produced);
+            if (zret == Z_BUF_ERROR && strm.avail_in > 0 && produced == 0) {
+                err = -EIO;
+                break;
+            }
         }
         inflateEnd(&strm);
         if (err != 0 || prefix.empty()) return err ? err : -EIO;
@@ -1291,7 +1307,8 @@ int GitLowerSource::stat_pack_object_at_locked(std::vector<PackFileEntry> &packs
         uint64_t src_sz = 0;
         uint64_t dst_sz = 0;
         if (!read_delta_hdr(&dp, de, &src_sz) ||
-            !read_delta_hdr(&dp, de, &dst_sz)) {
+            !read_delta_hdr(&dp, de, &dst_sz) ||
+            dst_sz > kMaxObjectSize) {
             return -EIO;
         }
         if (type_out) *type_out = GitObjType::Blob;

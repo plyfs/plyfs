@@ -275,6 +275,9 @@ public:
 
     ~ProjFsFrontend() override {
         unmount();
+        if (g_self == this) {
+            g_self = nullptr;
+        }
         if (stop_event_) {
             CloseHandle(stop_event_);
             stop_event_ = nullptr;
@@ -493,8 +496,7 @@ public:
                     },
                     [this](const std::wstring &path, void *buffer, size_t size,
                            uint64_t offset, size_t *bytes_read) {
-                        return read_merged(path, buffer,
-                                           static_cast<uint32_t>(size),
+                        return read_merged(path, buffer, size,
                                            offset, bytes_read);
                     });
             }
@@ -846,7 +848,7 @@ private:
     }
 
     // 从第一个存在该文件的 lower 读取（线程安全带 handle 缓存）
-    int read_merged(const std::wstring &path, void *buf, uint32_t size,
+    int read_merged(const std::wstring &path, void *buf, size_t size,
                     uint64_t offset, size_t *bytes_read) {
         int li = -1;
         const int lookup_rc = find_lower(path, &li);
@@ -877,6 +879,8 @@ private:
     struct EnumSession {
         std::vector<EnumEntry> entries;
         size_t cursor = 0;
+        std::wstring search_expression;
+        bool search_captured = false;
     };
 
     std::map<GUID, EnumSession, bool(*)(const GUID&, const GUID&)> sessions_{
@@ -954,15 +958,37 @@ private:
             return E_INVALIDARG;
         EnumSession &sess = it->second;
 
-        if (cb->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN)
+        const bool restart = (cb->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN) != 0;
+        if (restart) {
             sess.cursor = 0;
+            sess.search_captured = false;
+        }
+        if (!sess.search_captured) {
+            if (searchExpression && searchExpression[0] != L'\0') {
+                sess.search_expression = searchExpression;
+            } else {
+                sess.search_expression.clear();
+            }
+            sess.search_captured = true;
+        }
 
+        const bool single_entry =
+            (cb->Flags & PRJ_CB_DATA_FLAG_ENUM_RETURN_SINGLE_ENTRY) != 0;
+        size_t added = 0;
         while (sess.cursor < sess.entries.size()) {
             EnumEntry &e = sess.entries[sess.cursor];
+            if (!sess.search_expression.empty() &&
+                !PrjFileNameMatch(e.name.c_str(), sess.search_expression.c_str())) {
+                sess.cursor++;
+                continue;
+            }
             HRESULT hr = PrjFillDirEntryBuffer(e.name.c_str(), &e.info, buffer);
-            if (hr != S_OK)
-                break;
+            if (hr != S_OK) {
+                return (added == 0) ? hr : S_OK;
+            }
             sess.cursor++;
+            added++;
+            if (single_entry) break;
         }
         return S_OK;
     }
@@ -1322,13 +1348,19 @@ private:
             size_t prefetched = 0;
             std::vector<char> buf(1024 * 1024);
 
+            auto is_stopping = [this]() -> bool {
+                return stop_event_ &&
+                       WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0;
+            };
+
             // 1. 依赖链优先：找根目录第一个 *.exe，解析其导入表（2 层递归），
             //    把依赖 DLL 先读入缓存（应用启动阶段最关键的文件）
             auto read_file_cached = [&](const std::wstring &rel,
                                         uint64_t fsize) -> bool {
+                if (is_stopping()) return false;
                 if (fsize == 0 || fsize > 1024 * 1024) return false;
                 size_t rd = 0;
-                return read_merged(rel, buf.data(), (uint32_t)fsize, 0, &rd) == 0
+                return read_merged(rel, buf.data(), static_cast<size_t>(fsize), 0, &rd) == 0
                        && rd > 0;
             };
 
@@ -1391,6 +1423,7 @@ private:
 
             // 预取依赖链（顺序：exe → 直接依赖 → 传递依赖）
             for (auto &rel : dep_paths) {
+                if (is_stopping()) break;
                 auto it = root_files.find(rel);
                 if (it != root_files.end() && read_file_cached(rel, it->second))
                     prefetched++;
@@ -1398,6 +1431,7 @@ private:
 
             // 2. 其余小文件（<=1MB）
             for (auto &kv : root_files) {
+                if (is_stopping()) break;
                 if (kv.first.size() > 4 &&
                     _wcsicmp(kv.first.substr(kv.first.size() - 4).c_str(),
                              L".exe") == 0)

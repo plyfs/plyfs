@@ -4,14 +4,14 @@
 
 [English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-[Website](https://plyfs.github.io) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
 > - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.1.1-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.1_amd64.deb` / `sudo dnf install ./plyfs-0.1.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk`
+> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.1.2-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.2_amd64.deb` / `sudo dnf install ./plyfs-0.1.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.2-x86_64.apk`
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)
 

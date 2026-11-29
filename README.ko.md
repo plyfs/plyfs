@@ -4,14 +4,14 @@
 
 [English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-[Website](https://plyfs.github.io) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10초 빠른 설치** ([**Releases**](https://github.com/plyfs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
 > - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.1.1-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.1_amd64.deb` / `sudo dnf install ./plyfs-0.1.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk`
+> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.1.2-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.2_amd64.deb` / `sudo dnf install ./plyfs-0.1.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.2-x86_64.apk`
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
 

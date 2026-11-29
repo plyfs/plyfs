@@ -156,6 +156,9 @@ bool read_proc_starttime(pid_t pid, uint64_t *starttime_out) {
         if (*p == '\0') return false;
         const char *tok_start = p;
         while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+        if (idx == 0 && (*tok_start == 'Z' || *tok_start == 'X' || *tok_start == 'x')) {
+            return false;
+        }
         if (idx == 19) {
             const std::string tok(tok_start, static_cast<std::size_t>(p - tok_start));
             char *end = nullptr;

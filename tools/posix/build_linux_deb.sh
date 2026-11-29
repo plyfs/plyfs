@@ -100,7 +100,7 @@ Section: utils
 Priority: optional
 Architecture: $DEB_ARCH
 Installed-Size: $INSTALLED_KB
-Depends: libc6, libstdc++6, libgcc-s1, $FUSE_DEP, zlib1g
+Depends: libc6, libstdc++6, libgcc-s1, fuse3, $FUSE_DEP, zlib1g
 Maintainer: plyfs Contributors <noreply@example.invalid>
 Description: Unified FUSE3 virtual filesystem & universal image mounter (MIT)
  Provides the unified `plyfs` CLI and rootless FUSE3 mounting tools for

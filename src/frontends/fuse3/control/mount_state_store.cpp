@@ -27,7 +27,29 @@ std::string normalize_mount_path(const std::string &p) {
     while (end > 1 && p[end - 1] == '/') {
         --end;
     }
-    return p.substr(0, end);
+    std::string trimmed = p.substr(0, end);
+    // 解析父目录或自身中的 symlink（如 /var/run -> /run），对齐 /proc/mounts 中的规范路径
+    char *resolved = ::realpath(trimmed.c_str(), nullptr);
+    if (resolved) {
+        std::string out(resolved);
+        std::free(resolved);
+        while (out.size() > 1 && out.back() == '/') out.pop_back();
+        return out;
+    }
+    // 端点若处于 ENOTCONN 失效挂载态，realpath 自身会失败；退化为对父目录 realpath + basename
+    const std::size_t slash = trimmed.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+        const std::string parent = trimmed.substr(0, slash);
+        const std::string base = trimmed.substr(slash + 1);
+        char *rp = ::realpath(parent.c_str(), nullptr);
+        if (rp) {
+            std::string out(rp);
+            std::free(rp);
+            while (out.size() > 1 && out.back() == '/') out.pop_back();
+            return (out == "/" ? "/" : out + "/") + base;
+        }
+    }
+    return trimmed;
 }
 
 std::string unescape_proc_mounts_field(const std::string &raw) {

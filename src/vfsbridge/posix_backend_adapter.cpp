@@ -2,6 +2,7 @@
 #include "plyfs_path.h"
 
 #include <cerrno>
+#include <limits>
 #include <utility>
 
 namespace plyfs {
@@ -10,6 +11,7 @@ namespace {
 constexpr uint32_t kWinAttrReadOnly = 0x00000001u;
 constexpr uint32_t kWinAttrDirectory = 0x00000010u;
 constexpr uint32_t kWinAttrArchive = 0x00000020u;
+constexpr uint32_t kWinAttrReparsePoint = 0x00000400u;
 constexpr int64_t kEpochDiff100Ns = 116444736000000000LL;
 
 void append_utf8(uint32_t cp, std::string *out) {
@@ -76,20 +78,38 @@ std::wstring utf8_to_wstring(const std::string &s) {
         size_t adv = 1;
         if (b0 < 0x80u) {
             cp = b0;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
-            adv = 2;
+        } else if ((b0 & 0xE0u) == 0xC0u && b0 >= 0xC2u && i + 1 < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+                adv = 2;
+            }
         } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-            cp = ((b0 & 0x0Fu) << 12) |
-                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
-            adv = 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-            cp = ((b0 & 0x07u) << 18) |
-                 ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
-                 ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
-                 (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
-            adv = 4;
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                const uint32_t cand = ((b0 & 0x0Fu) << 12) |
+                                      ((b1 & 0x3Fu) << 6) |
+                                      (b2 & 0x3Fu);
+                if (cand >= 0x800u && !(cand >= 0xD800u && cand <= 0xDFFFu)) {
+                    cp = cand;
+                    adv = 3;
+                }
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u && i + 3 < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(s[i + 2]);
+            const uint8_t b3 = static_cast<uint8_t>(s[i + 3]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                const uint32_t cand = ((b0 & 0x07u) << 18) |
+                                      ((b1 & 0x3Fu) << 12) |
+                                      ((b2 & 0x3Fu) << 6) |
+                                      (b3 & 0x3Fu);
+                if (cand >= 0x10000u && cand <= 0x10FFFFu) {
+                    cp = cand;
+                    adv = 4;
+                }
+            }
         }
         i += adv;
         if (sizeof(wchar_t) == 2 && cp >= 0x10000u) {
@@ -106,12 +126,17 @@ std::wstring utf8_to_wstring(const std::string &s) {
 uint64_t ns_to_filetime(int64_t ns) noexcept {
     if (ns <= 0)
         return 0;
-    const int64_t ticks = ns / 100 + kEpochDiff100Ns;
-    return ticks > 0 ? static_cast<uint64_t>(ticks) : 0;
+    const uint64_t ticks = static_cast<uint64_t>(ns / 100);
+    const uint64_t diff = static_cast<uint64_t>(kEpochDiff100Ns);
+    if (ticks > std::numeric_limits<uint64_t>::max() - diff)
+        return std::numeric_limits<uint64_t>::max();
+    return ticks + diff;
 }
 
-uint32_t mode_to_win_attrs(bool is_dir, uint32_t mode) noexcept {
+uint32_t mode_to_win_attrs(bool is_dir, uint32_t mode, bool is_symlink = false) noexcept {
     uint32_t attrs = is_dir ? kWinAttrDirectory : kWinAttrArchive;
+    if (is_symlink || ((mode & 0170000u) == 0120000u))
+        attrs |= kWinAttrReparsePoint;
     if ((mode & 0222u) == 0)
         attrs |= kWinAttrReadOnly;
     return attrs;
@@ -135,11 +160,17 @@ int PosixBackendAdapter::stat(const std::wstring &path, FileStat *out) {
         *out = {};
         out->is_directory = st.is_dir;
         out->file_size = st.is_dir ? 0 : st.size;
-        out->alloc_size = st.is_dir ? 0 : ((st.size + 4095ull) & ~4095ull);
+        if (st.is_dir) {
+            out->alloc_size = 0;
+        } else if (st.size > std::numeric_limits<uint64_t>::max() - 4095ull) {
+            out->alloc_size = std::numeric_limits<uint64_t>::max() & ~4095ull;
+        } else {
+            out->alloc_size = (st.size + 4095ull) & ~4095ull;
+        }
         out->creation_time = ns_to_filetime(st.ctime_ns);
         out->last_access_time = ns_to_filetime(st.atime_ns);
         out->last_write_time = ns_to_filetime(st.mtime_ns);
-        out->attributes = mode_to_win_attrs(st.is_dir, st.mode);
+        out->attributes = mode_to_win_attrs(st.is_dir, st.mode, st.is_symlink);
         out->index_number = st.ino;
     }
     return 0;
@@ -147,23 +178,27 @@ int PosixBackendAdapter::stat(const std::wstring &path, FileStat *out) {
 
 int PosixBackendAdapter::open(const std::wstring &path, FileHandle *out, bool writeable) {
     if (!ops_) return EIO;
+    if (!out) return EINVAL;
+    *out = nullptr;
     std::string p;
     if (!sanitize_wide_vfs_path(path, &p)) return EINVAL;
     void *fh = nullptr;
     const int rc = ops_->open(p.c_str(), writeable, &fh);
-    if (rc == 0 && out)
+    if (rc == 0)
         *out = static_cast<FileHandle>(fh);
     return rc;
 }
 
 int PosixBackendAdapter::create(const std::wstring &path, uint32_t file_attributes, FileHandle *out) {
     if (!ops_) return EIO;
+    if (!out) return EINVAL;
+    *out = nullptr;
     std::string p;
     if (!sanitize_wide_vfs_path(path, &p)) return EINVAL;
     const uint32_t mode = (file_attributes & kWinAttrReadOnly) ? 0444u : 0644u;
     void *fh = nullptr;
     const int rc = ops_->create(p.c_str(), mode, &fh);
-    if (rc == 0 && out)
+    if (rc == 0)
         *out = static_cast<FileHandle>(fh);
     return rc;
 }

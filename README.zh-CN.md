@@ -4,14 +4,14 @@
 
 [English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-[官网](https://plyfs.github.io) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
+[官网](https://plyfs.github.io) | [命令行指南](docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
 > - Windows（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux（FUSE3 一行安装）：`curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.1.1-x64.exe`
-> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.1.1_amd64.deb` / `sudo dnf install ./plyfs-0.1.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.1-x86_64.apk`
+> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.1.2-x64.exe`
+> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.1.2_amd64.deb` / `sudo dnf install ./plyfs-0.1.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.2-x86_64.apk`
 
 ![plyfs 实机演示（Animated WebP）](assets/demo-wave1.webp)
 
@@ -40,8 +40,8 @@ flowchart LR
 
 | 发行版 | 许可证 | 发布渠道 | 核心定位 |
 |---|---|---|---|
-| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.1.1`）、Scoop、WinGet（*Pending PR*）、`.deb`/`.rpm`/`.apk` | 纯 MIT SDK + 统一 CLI（`plyfs`）+ ProjFS / FUSE3 + 25+ 纯 MIT 引擎 |
-| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.1.1` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` |
+| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.1.2`）、Scoop、WinGet（*Pending PR*）、`.deb`/`.rpm`/`.apk` | 纯 MIT SDK + 统一 CLI（`plyfs`）+ ProjFS / FUSE3 + 25+ 纯 MIT 引擎 |
+| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.1.2` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` |
 | **桌面管理界面与固实归档随机读** *(内部开发中)* | 路线规划 | 即将推出 | 图形化挂载管理及面向大体积固实压缩包（7z / RAR5 / Zstd seekable）的高速随机读引擎，正在开发中 |
 
 ## 28+ 格式与生态支持矩阵

@@ -32,14 +32,21 @@ PosixCacheStats CachedPosixFsOps::cache_stats() const {
 }
 
 void CachedPosixFsOps::clear_cache() {
-    std::lock_guard<std::mutex> lk(mu_);
-    meta_map_.clear();
-    meta_lru_.clear();
-    handle_map_.clear();
-    handle_lru_.clear();
-    data_map_.clear();
-    data_lru_.clear();
-    data_bytes_ = 0;
+    std::vector<std::shared_ptr<PooledHandle>> to_close;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        meta_map_.clear();
+        meta_lru_.clear();
+        to_close.reserve(handle_map_.size());
+        for (auto &kv : handle_map_) {
+            to_close.push_back(std::move(kv.second.pooled));
+        }
+        handle_map_.clear();
+        handle_lru_.clear();
+        data_map_.clear();
+        data_lru_.clear();
+        data_bytes_ = 0;
+    }
 }
 
 void CachedPosixFsOps::evict_data_if_needed(size_t incoming) {
@@ -100,6 +107,8 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
 
 int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
     if (!inner_) return EIO;
+    if (!fh_out) return EINVAL;
+    *fh_out = nullptr;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
     if (writeable && inner_->is_readonly())
@@ -128,13 +137,14 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
         }
     }
 
+    std::shared_ptr<PooledHandle> evicted;
     if (!pooled) {
         void *raw_fh = nullptr;
         const int rc = inner_->open(key.c_str(), false, &raw_fh);
         if (rc != 0)
             return rc;
         auto fresh = std::make_shared<PooledHandle>();
-        fresh->owner = inner_.get();
+        fresh->owner = inner_;
         fresh->inner_fh = raw_fh;
         pooled = fresh;
 
@@ -145,25 +155,33 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
                 if (handle_map_.size() >= config_.handle_capacity && !handle_lru_.empty()) {
                     const std::string victim = handle_lru_.back();
                     handle_lru_.pop_back();
-                    handle_map_.erase(victim);
+                    auto vit = handle_map_.find(victim);
+                    if (vit != handle_map_.end()) {
+                        evicted = std::move(vit->second.pooled);
+                        handle_map_.erase(vit);
+                    }
                 }
                 handle_lru_.push_front(key);
                 handle_map_[key] = HandlePoolEntry{pooled, handle_lru_.begin()};
             }
         }
     }
+    // 锁外释放被淘汰的 pooled handle
+    evicted.reset();
 
     auto *oh = new OpenHandle();
     oh->path = key;
     oh->pooled = std::move(pooled);
-    oh->known_size = known_size;
-    oh->has_known_size = has_size;
+    oh->known_size.store(known_size, std::memory_order_relaxed);
+    oh->has_known_size.store(has_size, std::memory_order_release);
     *fh_out = oh;
     return 0;
 }
 
 int CachedPosixFsOps::create(const char *path, uint32_t mode, void **fh_out) {
     if (!inner_) return EIO;
+    if (!fh_out) return EINVAL;
+    *fh_out = nullptr;
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
@@ -173,6 +191,7 @@ int CachedPosixFsOps::create(const char *path, uint32_t mode, void **fh_out) {
 int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *bytes_read) {
     if (bytes_read) *bytes_read = 0;
     if (!inner_) return EIO;
+    if (size > 0 && !buf) return EINVAL;
     if (!caching_enabled())
         return inner_->read(fh, buf, size, offset, bytes_read);
 
@@ -203,14 +222,14 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
     }
 
     // 2. 未命中：若文件大小已知且 <= data_max_per_file，整文件预加载入 data cache
-    uint64_t file_size = oh->known_size;
-    bool have_size = oh->has_known_size;
+    bool have_size = oh->has_known_size.load(std::memory_order_acquire);
+    uint64_t file_size = have_size ? oh->known_size.load(std::memory_order_relaxed) : 0;
     if (!have_size) {
         PosixStat st{};
         if (stat(oh->path.c_str(), &st) == 0 && !st.is_dir) {
             file_size = st.size;
-            oh->known_size = file_size;
-            oh->has_known_size = true;
+            oh->known_size.store(file_size, std::memory_order_relaxed);
+            oh->has_known_size.store(true, std::memory_order_release);
             have_size = true;
         }
     }
@@ -220,18 +239,21 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
         file_size <= config_.data_max_bytes) {
         std::vector<uint8_t> full(static_cast<size_t>(file_size));
         size_t total_rd = 0;
-        while (total_rd < full.size()) {
-            size_t chunk = 0;
-            const int rc = inner_->read(oh->pooled->inner_fh,
-                                        full.data() + total_rd,
-                                        full.size() - total_rd,
-                                        total_rd,
-                                        &chunk);
-            if (rc != 0)
-                return rc;
-            if (chunk == 0)
-                break;
-            total_rd += chunk;
+        {
+            std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
+            while (total_rd < full.size()) {
+                size_t chunk = 0;
+                const int rc = inner_->read(oh->pooled->inner_fh,
+                                            full.data() + total_rd,
+                                            full.size() - total_rd,
+                                            total_rd,
+                                            &chunk);
+                if (rc != 0)
+                    return rc;
+                if (chunk == 0)
+                    break;
+                total_rd += chunk;
+            }
         }
         full.resize(total_rd);
 
@@ -251,6 +273,7 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
         return 0;
     }
 
+    std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
     return inner_->read(oh->pooled->inner_fh, buf, size, offset, bytes_read);
 }
 

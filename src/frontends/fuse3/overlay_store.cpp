@@ -145,7 +145,8 @@ int copy_dir_tree_fd(int src_dir_fd, int dst_dir_fd) {
         }
 
         if (S_ISDIR(st.st_mode)) {
-            if (::mkdirat(dst_dir_fd, name.c_str(), st.st_mode & 0777) != 0 &&
+            const mode_t orig_mode = st.st_mode & 0777;
+            if (::mkdirat(dst_dir_fd, name.c_str(), orig_mode | 0700) != 0 &&
                 errno != EEXIST) {
                 return -errno;
             }
@@ -160,6 +161,7 @@ int copy_dir_tree_fd(int src_dir_fd, int dst_dir_fd) {
             }
             const int r = copy_dir_tree_fd(sub_src.get(), sub_dst.get());
             if (r != 0) return r;
+            ::fchmod(sub_dst.get(), orig_mode);
             struct timespec ts[2]{st.st_atim, st.st_mtim};
             ::utimensat(dst_dir_fd, name.c_str(), ts, AT_SYMLINK_NOFOLLOW);
         } else if (S_ISLNK(st.st_mode)) {
@@ -335,18 +337,12 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
 }
 
 void OverlayStore::close() noexcept {
+    std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> drained;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        for (auto &kv : open_handles_) {
-            if (kv.second.is_upper && kv.second.upper_fd >= 0) {
-                ::close(kv.second.upper_fd);
-            } else if (!kv.second.is_upper && kv.second.lower_handle != 0 &&
-                       lower_) {
-                lower_->close_handle(kv.second.lower_handle);
-            }
-        }
-        open_handles_.clear();
+        drained.swap(open_handles_);
     }
+    drained.clear();
     if (upper_fd_ >= 0) {
         ::close(upper_fd_);
         upper_fd_ = -1;
@@ -537,10 +533,10 @@ int OverlayStore::list_dir_locked(
 
     std::vector<plyfs::ViewLayerSnapshot> layers;
 
-    // 先检查 upper 中沿途以及目标目录本身是否阻塞/不透明
+    // 无论 lower 是否被祖先/自身 .wh..opq 阻断，均须沿 upper_fd_ 打开 upper 目录枚举
     ScopedFd upper_dir_fd;
-    bool opaque_dir = false;
-    if (!dir_res.lower_blocked) {
+    bool opaque_dir = dir_res.lower_blocked;
+    {
         ScopedFd cur(::openat(upper_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (cur.get() < 0) return -errno;
         if (file_exists_at(cur.get(), kOpaqueMarker)) opaque_dir = true;
@@ -562,8 +558,6 @@ int OverlayStore::list_dir_locked(
             if (file_exists_at(cur.get(), kOpaqueMarker)) opaque_dir = true;
         }
         upper_dir_fd.reset(cur.release());
-    } else {
-        opaque_dir = true;
     }
 
     if (!opaque_dir && dir_res.in_lower) {
@@ -737,6 +731,9 @@ int OverlayStore::open_upper_dir_locked(const std::vector<std::string> &dir_segs
 
     for (std::size_t i = 0; i < dir_segs.size(); ++i) {
         const std::string &seg = dir_segs[i];
+        if (file_exists_at(cur.get(), (seg + kWhiteoutSuffix).c_str())) {
+            return -ENOENT;
+        }
         struct stat ust{};
         if (::fstatat(cur.get(), seg.c_str(), &ust, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno != ENOENT || !create_missing) return -errno;
@@ -900,8 +897,8 @@ int OverlayStore::open_file(const char *fuse_path,
         if (S_ISDIR(res.st.st_mode)) return -EISDIR;
         if (S_ISLNK(res.st.st_mode)) return -ELOOP;
 
-        OpenHandle oh;
-        oh.fuse_path = join_fuse_path(segs);
+        auto oh = std::make_shared<OpenHandle>();
+        oh->fuse_path = join_fuse_path(segs);
         if (res.in_upper) {
             const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
             int pfd = -1;
@@ -914,23 +911,25 @@ int OverlayStore::open_file(const char *fuse_path,
                 pguard.get(), segs.back().c_str(),
                 O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (ufd < 0) return -errno;
-            oh.is_upper = true;
-            oh.upper_fd = ufd;
+            oh->is_upper = true;
+            oh->upper_fd = ufd;
         } else {
             uint64_t lh = 0;
-            const int orc = lower_->open_readonly_file(oh.fuse_path.c_str(), &lh);
+            const int orc = lower_->open_readonly_file(oh->fuse_path.c_str(), &lh);
             if (orc != 0) return orc;
-            oh.is_upper = false;
-            oh.lower_handle = lh;
+            oh->is_upper = false;
+            oh->lower_handle = lh;
+            oh->lower = lower_;
         }
 
+        const bool is_up = oh->is_upper;
         const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> hlk(handles_mu_);
-            open_handles_.emplace_back(hid, oh);
+            open_handles_.emplace_back(hid, std::move(oh));
         }
         *handle_out = hid;
-        if (is_upper_out) *is_upper_out = oh.is_upper;
+        if (is_upper_out) *is_upper_out = is_up;
         return 0;
     }
 
@@ -954,21 +953,23 @@ int OverlayStore::open_file(const char *fuse_path,
     if (pr_dir != 0) return pr_dir;
     ScopedFd pguard(pfd);
 
-    int open_flags = (flags & (O_ACCMODE | O_TRUNC | O_APPEND)) |
+    // 剥离 O_APPEND：Linux 上带 O_APPEND 的 fd 调 pwrite 会忽略 offset 强行追加到 EOF，
+    // FUSE 层已根据需要换算追加偏移。
+    int open_flags = (flags & (O_ACCMODE | O_TRUNC)) |
                      O_NOFOLLOW | O_CLOEXEC;
     const int ufd =
         ::openat(pguard.get(), segs.back().c_str(), open_flags);
     if (ufd < 0) return -errno;
 
-    OpenHandle oh;
-    oh.is_upper = true;
-    oh.upper_fd = ufd;
-    oh.fuse_path = join_fuse_path(segs);
+    auto oh = std::make_shared<OpenHandle>();
+    oh->is_upper = true;
+    oh->upper_fd = ufd;
+    oh->fuse_path = join_fuse_path(segs);
 
     const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        open_handles_.emplace_back(hid, oh);
+        open_handles_.emplace_back(hid, std::move(oh));
     }
     *handle_out = hid;
     if (is_upper_out) *is_upper_out = true;
@@ -989,18 +990,29 @@ int OverlayStore::create_file(const char *fuse_path,
         return -EROFS;
     }
 
+    const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+    LookupResult parent_res;
+    const int plr = lookup_locked(parent_segs, &parent_res);
+    if (plr != 0) return plr;
+    if (!S_ISDIR(parent_res.st.st_mode)) return -ENOTDIR;
+
     LookupResult res;
     const int lr = lookup_locked(segs, &res);
+    mode_t create_mode = mode & 0777;
     if (lr == 0) {
         if ((flags & O_EXCL) != 0) return -EEXIST;
         if (S_ISDIR(res.st.st_mode)) return -EISDIR;
-        if ((flags & O_TRUNC) == 0 && !res.in_upper) {
-            const int crc = copy_up_locked(segs);
-            if (crc != 0) return crc;
+        if (S_ISLNK(res.st.st_mode)) return -ELOOP;
+        if (!res.in_upper) {
+            if ((flags & O_TRUNC) == 0) {
+                const int crc = copy_up_locked(segs);
+                if (crc != 0) return crc;
+            } else {
+                create_mode = res.st.st_mode & 0777;
+            }
         }
     }
 
-    const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1012,23 +1024,22 @@ int OverlayStore::create_file(const char *fuse_path,
 
     int oflags = O_CREAT | ((flags & O_ACCMODE) == O_RDONLY ? O_WRONLY : (flags & O_ACCMODE));
     if (flags & O_TRUNC) oflags |= O_TRUNC;
-    if (flags & O_APPEND) oflags |= O_APPEND;
     if (flags & O_EXCL) oflags |= O_EXCL;
     oflags |= O_NOFOLLOW | O_CLOEXEC;
 
     const int ufd =
-        ::openat(pguard.get(), leaf.c_str(), oflags, (mode & 0777) | 0600);
+        ::openat(pguard.get(), leaf.c_str(), oflags, create_mode);
     if (ufd < 0) return -errno;
 
-    OpenHandle oh;
-    oh.is_upper = true;
-    oh.upper_fd = ufd;
-    oh.fuse_path = join_fuse_path(segs);
+    auto oh = std::make_shared<OpenHandle>();
+    oh->is_upper = true;
+    oh->upper_fd = ufd;
+    oh->fuse_path = join_fuse_path(segs);
 
     const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
-        open_handles_.emplace_back(hid, oh);
+        open_handles_.emplace_back(hid, std::move(oh));
     }
     *handle_out = hid;
     return 0;
@@ -1038,28 +1049,27 @@ ssize_t OverlayStore::pread_handle(uint64_t handle,
                                    void *buf,
                                    size_t size,
                                    uint64_t offset) const {
-    OpenHandle copy{};
-    bool found = false;
+    std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
         for (const auto &kv : open_handles_) {
             if (kv.first == handle) {
-                copy = kv.second;
-                found = true;
+                oh = kv.second;
                 break;
             }
         }
     }
-    if (!found) return -EBADF;
-    if (!copy.is_upper) {
-        return lower_->pread_handle(copy.lower_handle, buf, size, offset);
+    if (!oh) return -EBADF;
+    if (!oh->is_upper) {
+        return oh->lower ? oh->lower->pread_handle(oh->lower_handle, buf, size, offset)
+                         : -EBADF;
     }
     if (size == 0) return 0;
     uint8_t *dst = static_cast<uint8_t *>(buf);
     size_t done = 0;
     while (done < size) {
         const ssize_t n = ::pread(
-            copy.upper_fd, dst + done, size - done,
+            oh->upper_fd, dst + done, size - done,
             static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -1075,77 +1085,67 @@ ssize_t OverlayStore::pwrite_handle(uint64_t handle,
                                     const void *buf,
                                     size_t size,
                                     uint64_t offset) {
-    OpenHandle copy{};
-    bool found = false;
+    std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
         for (const auto &kv : open_handles_) {
             if (kv.first == handle) {
-                copy = kv.second;
-                found = true;
+                oh = kv.second;
                 break;
             }
         }
     }
-    if (!found || !copy.is_upper || copy.upper_fd < 0) return -EROFS;
+    if (!oh || !oh->is_upper || oh->upper_fd < 0) return -EROFS;
     if (size == 0) return 0;
 
     const uint8_t *src = static_cast<const uint8_t *>(buf);
     size_t done = 0;
     while (done < size) {
         const ssize_t n = ::pwrite(
-            copy.upper_fd, src + done, size - done,
+            oh->upper_fd, src + done, size - done,
             static_cast<off_t>(offset + done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return -errno;
         }
+        if (n == 0) return -EIO;
         done += static_cast<size_t>(n);
     }
     return static_cast<ssize_t>(done);
 }
 
 int OverlayStore::flush_handle(uint64_t handle) {
-    OpenHandle copy{};
-    bool found = false;
+    std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
         for (const auto &kv : open_handles_) {
             if (kv.first == handle) {
-                copy = kv.second;
-                found = true;
+                oh = kv.second;
                 break;
             }
         }
     }
-    if (!found) return -EBADF;
-    if (copy.is_upper && copy.upper_fd >= 0) {
-        if (::fsync(copy.upper_fd) != 0 && errno != EINVAL) return -errno;
+    if (!oh) return -EBADF;
+    if (oh->is_upper && oh->upper_fd >= 0) {
+        if (::fsync(oh->upper_fd) != 0 && errno != EINVAL) return -errno;
     }
     return 0;
 }
 
 int OverlayStore::release_handle(uint64_t handle) {
-    OpenHandle copy{};
-    bool found = false;
+    std::shared_ptr<OpenHandle> oh;
     {
         std::lock_guard<std::mutex> hlk(handles_mu_);
         for (std::size_t i = 0; i < open_handles_.size(); ++i) {
             if (open_handles_[i].first == handle) {
-                copy = open_handles_[i].second;
+                oh = std::move(open_handles_[i].second);
                 open_handles_.erase(
                     open_handles_.begin() + static_cast<std::ptrdiff_t>(i));
-                found = true;
                 break;
             }
         }
     }
-    if (!found) return -EBADF;
-    if (copy.is_upper && copy.upper_fd >= 0) {
-        ::close(copy.upper_fd);
-    } else if (!copy.is_upper && copy.lower_handle != 0 && lower_) {
-        lower_->close_handle(copy.lower_handle);
-    }
+    if (!oh) return -EBADF;
     return 0;
 }
 
@@ -1284,7 +1284,8 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
         (!parent_res.lower_blocked && lower_->stat_path(fp.c_str(), &lst) == 0);
     const bool need_opaque = (had_wh || in_lower);
 
-    if (::mkdirat(pguard.get(), leaf.c_str(), (mode & 0777) | 0700) != 0) {
+    const mode_t target_mode = mode & 0777;
+    if (::mkdirat(pguard.get(), leaf.c_str(), target_mode | 0700) != 0) {
         return -errno;
     }
 
@@ -1295,6 +1296,9 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
         if (new_dir.get() >= 0) {
             create_empty_marker_at(new_dir.get(), kOpaqueMarker);
         }
+    }
+    if ((target_mode & 0700) != 0700) {
+        ::fchmodat(pguard.get(), leaf.c_str(), target_mode, 0);
     }
     if (had_wh) {
         ::unlinkat(pguard.get(), wh.c_str(), 0);
@@ -1448,6 +1452,11 @@ int OverlayStore::symlink_path(const char *target, const char *linkpath) {
     if (lookup_locked(segs, &res) == 0) return -EEXIST;
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+    LookupResult parent_res;
+    const int plr = lookup_locked(parent_segs, &parent_res);
+    if (plr != 0) return plr;
+    if (!S_ISDIR(parent_res.st.st_mode)) return -ENOTDIR;
+
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1537,15 +1546,20 @@ int OverlayStore::rename_path(const char *from_path,
         }
     }
 
+    const std::vector<std::string> from_parent_segs(
+        from_segs.begin(), from_segs.end() - 1);
+    const std::vector<std::string> to_parent_segs(
+        to_segs.begin(), to_segs.end() - 1);
+    LookupResult to_parent_res;
+    const int tplr = lookup_locked(to_parent_segs, &to_parent_res);
+    if (tplr != 0) return tplr;
+    if (!S_ISDIR(to_parent_res.st.st_mode)) return -ENOTDIR;
+
     const bool from_is_dir = S_ISDIR(from_res.st.st_mode);
     const int mat_rc = from_is_dir ? materialize_subtree_locked(from_segs)
                                    : copy_up_locked(from_segs);
     if (mat_rc != 0) return mat_rc;
 
-    const std::vector<std::string> from_parent_segs(
-        from_segs.begin(), from_segs.end() - 1);
-    const std::vector<std::string> to_parent_segs(
-        to_segs.begin(), to_segs.end() - 1);
     int fpfd = -1, tpfd = -1;
     const int fpr = open_upper_dir_locked(from_parent_segs, false, &fpfd);
     if (fpr != 0) return fpr;
@@ -1555,19 +1569,34 @@ int OverlayStore::rename_path(const char *from_path,
     if (tpr != 0) return tpr;
     ScopedFd to_parent(tpfd);
 
+    std::string stashed_old_to;
     if (to_exists && S_ISDIR(to_res.st.st_mode) && to_res.in_upper) {
-        ScopedFd old_to_dir(::openat(
-            to_parent.get(), to_segs.back().c_str(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (old_to_dir.get() >= 0) {
-            remove_upper_dir_contents_locked(old_to_dir.get(), true);
+        const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+        stashed_old_to = to_segs.back() + kCopyupTempToken + std::to_string(seq);
+        if (::renameat(to_parent.get(), to_segs.back().c_str(),
+                       to_parent.get(), stashed_old_to.c_str()) != 0) {
+            return -errno;
         }
-        ::unlinkat(to_parent.get(), to_segs.back().c_str(), AT_REMOVEDIR);
     }
 
     if (::renameat(from_parent.get(), from_segs.back().c_str(),
                    to_parent.get(), to_segs.back().c_str()) != 0) {
-        return -errno;
+        const int saved = errno;
+        if (!stashed_old_to.empty()) {
+            ::renameat(to_parent.get(), stashed_old_to.c_str(),
+                       to_parent.get(), to_segs.back().c_str());
+        }
+        return -saved;
+    }
+
+    if (!stashed_old_to.empty()) {
+        ScopedFd old_to_dir(::openat(
+            to_parent.get(), stashed_old_to.c_str(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (old_to_dir.get() >= 0) {
+            remove_upper_dir_contents_locked(old_to_dir.get(), true);
+        }
+        ::unlinkat(to_parent.get(), stashed_old_to.c_str(), AT_REMOVEDIR);
     }
 
     ::unlinkat(to_parent.get(), (to_segs.back() + kWhiteoutSuffix).c_str(), 0);

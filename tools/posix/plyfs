@@ -26,15 +26,43 @@ Commands:
       Forward subcommands to plyfs-ctl (runtime mount control).
   daemon <args...>
       Run plyfs-daemon control server.
-  version | --version
+  version | --version | -v | -V
       Print plyfs CLI version.
-  help | --help | -h
-      Show this help message.
+  help [<command>] | --help | -h | -?
+      Show this help message or command-specific help.
 
 Examples:
   plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
   plyfs mount ./game-dir /tmp/game-mnt --ro
 EOF
+}
+
+print_command_help() {
+    case "${1:-}" in
+        mount)
+            cat <<'EOF'
+usage: plyfs mount <source> <mountpoint> [--upper <dir>] [--ro] [extra-args...]
+
+Mount a directory, archive, or compound disk image via Linux FUSE3.
+  --upper <dir>   Persist Copy-On-Write changes into <dir> (default: ephemeral temp dir)
+  --ro            Mount directory source strictly read-only via plyfs-fuse-ro
+
+Examples:
+  plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
+  plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
+  plyfs mount ./game-dir /tmp/game-mnt --ro
+EOF
+            ;;
+        ctl)
+            echo "usage: plyfs ctl <args...>  (forwards directly to plyfs-ctl)"
+            ;;
+        daemon)
+            echo "usage: plyfs daemon <args...>  (runs plyfs-daemon)"
+            ;;
+        *)
+            print_help
+            ;;
+    esac
 }
 
 if [ "$#" -eq 0 ]; then
@@ -46,11 +74,15 @@ CMD=$1
 shift
 
 case "$CMD" in
-    -h|--help|help)
-        print_help
+    -h|--help|-\?|help)
+        if [ "$#" -ge 1 ]; then
+            print_command_help "$1"
+        else
+            print_help
+        fi
         exit 0
         ;;
-    -V|--version|version)
+    -v|-V|--version|version)
         printf 'plyfs %s\n' "$PLYFS_VERSION"
         exit 0
         ;;
@@ -110,21 +142,34 @@ case "$CMD" in
         fi
 
         AUTO_UPPER=""
+        CHILD_PID=""
+        cleanup_auto_upper() {
+            if [ -n "$CHILD_PID" ]; then
+                kill -TERM "$CHILD_PID" 2>/dev/null || true
+                wait "$CHILD_PID" 2>/dev/null || true
+                CHILD_PID=""
+            fi
+            if [ -n "$AUTO_UPPER" ]; then
+                rm -rf "$AUTO_UPPER"
+                AUTO_UPPER=""
+            fi
+        }
         if [ -z "$UPPER" ]; then
             AUTO_UPPER=$(mktemp -d "${TMPDIR:-/tmp}/plyfs-upper.XXXXXX")
             UPPER=$AUTO_UPPER
-            trap 'rm -rf "$AUTO_UPPER"' EXIT INT TERM
+            trap cleanup_auto_upper EXIT INT TERM
         fi
 
         if [ "$HAS_LTYPE" -eq 1 ]; then
-            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --upper "$UPPER" --mount "$MNT" "$@"
+            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --upper "$UPPER" --mount "$MNT" "$@" &
         else
-            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --lower-type "$LTYPE" --upper "$UPPER" --mount "$MNT" "$@"
+            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --lower-type "$LTYPE" --upper "$UPPER" --mount "$MNT" "$@" &
         fi
+        CHILD_PID=$!
+        wait "$CHILD_PID"
         RC=$?
-        if [ -n "$AUTO_UPPER" ]; then
-            rm -rf "$AUTO_UPPER"
-        fi
+        CHILD_PID=""
+        cleanup_auto_upper
         exit "$RC"
         ;;
     ctl)

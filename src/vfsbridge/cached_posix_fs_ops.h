@@ -1,6 +1,7 @@
 #pragma once
 
 #include "posix_backend_adapter.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -65,8 +66,9 @@ public:
 
 private:
     struct PooledHandle {
-        PosixFsOps *owner = nullptr;
+        std::shared_ptr<PosixFsOps> owner;
         void *inner_fh = nullptr;
+        std::mutex io_mu;
         ~PooledHandle() {
             if (owner && inner_fh) {
                 owner->close(inner_fh);
@@ -78,8 +80,8 @@ private:
     struct OpenHandle {
         std::string path;
         std::shared_ptr<PooledHandle> pooled;
-        uint64_t known_size = 0;
-        bool has_known_size = false;
+        std::atomic<uint64_t> known_size{0};
+        std::atomic<bool> has_known_size{false};
     };
 
     struct MetaEntry {
@@ -104,7 +106,7 @@ private:
     static std::string normalize_key(const char *path);
     void evict_data_if_needed(size_t incoming);
 
-    std::unique_ptr<PosixFsOps> inner_;
+    std::shared_ptr<PosixFsOps> inner_;
     PosixCacheConfig config_;
     mutable std::mutex mu_;
     PosixCacheStats stats_;

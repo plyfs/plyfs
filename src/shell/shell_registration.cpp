@@ -7,6 +7,8 @@
 namespace fastfs::shell {
 namespace {
 constexpr wchar_t kTitle[] = L"\u4f7f\u7528 PlyFS \u6253\u5f00\u4e3a\u6587\u4ef6\u5939";
+constexpr wchar_t kLegacyVerbKey[] = L"*\\shell\\FastArchive.OpenAsFolder";
+constexpr wchar_t kLegacyOwner[] = L"FastArchive.Shell.v1";
 constexpr wchar_t kInprocKey[] = L"CLSID\\{15BE20FA-C4C0-458E-8BCF-6C90455AD271}\\InprocServer32";
 constexpr wchar_t kDll[] = L"\\plyfs-shell-command.dll";
 constexpr REGSAM kAccess = KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY;
@@ -163,19 +165,44 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
         if (!code) code = open_key(classes_root, kRegistrationVerbKey, transaction.value, &verb, &verb_exists);
         if (code) return result(code, detail, L"读取注册快照失败，事务已回滚");
         const bool empty = !cls_exists && !inproc_exists && !verb_exists;
-        if (!empty && !(cls_exists && inproc_exists && verb_exists))
+        bool migrated_legacy = false;
+        if (request.action == RegistrationAction::Register &&
+            request.migrate_legacy_or_relocate) {
+            Key legacy_verb;
+            bool legacy_verb_exists = false;
+            code = open_key(classes_root, kLegacyVerbKey, transaction.value,
+                            &legacy_verb, &legacy_verb_exists);
+            if (code) return result(code, detail, L"读取历史注册快照失败，事务已回滚");
+            if (legacy_verb_exists &&
+                exact_value(legacy_verb.value, L"FastFSOwner", kLegacyOwner) == ERROR_SUCCESS) {
+                legacy_verb.close();
+                code = RegDeleteKeyTransactedW(classes_root, kLegacyVerbKey,
+                                               KEY_WOW64_64KEY, 0,
+                                               transaction.value, nullptr);
+                if (code) return result(code, detail, L"清理历史 FastArchive 右键键失败，事务已回滚");
+                migrated_legacy = true;
+            }
+            if (cls_exists &&
+                exact_value(cls.value, L"FastFSOwner", kLegacyOwner) == ERROR_SUCCESS) {
+                RegDeleteValueW(cls.value, L"FastFSOwner");
+                RegDeleteValueW(cls.value, L"FastFSProductDirectory");
+                migrated_legacy = true;
+            }
+        }
+        if (!migrated_legacy && !empty && !(cls_exists && inproc_exists && verb_exists))
             return result(ERROR_INVALID_DATA, detail, L"发现不完整旧注册，保留全部原内容");
         std::wstring previous;
-        if (!empty) {
+        if (!empty && !migrated_legacy) {
             code = snapshot(cls.value, inproc.value, verb.value, &previous);
             if (code) return result(code, detail, L"旧注册归属、固定值或子键形状不匹配，未写入");
             if (!request.expected_previous_directory.empty() &&
                 !same_directory(previous, request.expected_previous_directory))
                 return result(ERROR_REVISION_MISMATCH, detail, L"预期旧目录与完整快照不匹配");
             if (!same_directory(previous, request.product_directory) &&
+                !request.migrate_legacy_or_relocate &&
                 (request.action == RegistrationAction::Unregister || request.expected_previous_directory.empty()))
                 return result(ERROR_REVISION_MISMATCH, detail, L"目录不匹配；切换目录必须显式指定旧目录");
-        } else if (!request.expected_previous_directory.empty()) {
+        } else if (empty && !request.expected_previous_directory.empty()) {
             return result(ERROR_REVISION_MISMATCH, detail, L"预期旧注册不存在，未写入");
         }
         if (request.action == RegistrationAction::Register) {

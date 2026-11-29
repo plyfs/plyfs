@@ -356,9 +356,27 @@ ProjFsPreflightReport probe_projfs_environment() {
     return report;
 }
 
-std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report) {
+std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report, bool zh) {
     if (report.ready()) {
-        return "ProjFS (Client-ProjFS / prjflt) 已就绪。";
+        return zh
+            ? "ProjFS (Client-ProjFS / prjflt) 已就绪（Windows 原生，无需第三方驱动）。"
+            : "ProjFS (Client-ProjFS / prjflt) is ready (built-in Windows driver, no third-party driver needed).";
+    }
+    if (!zh) {
+        std::string out = "Windows Projected File System (Client-ProjFS) is not ready:";
+        if (!report.dll_present) out += " [missing ProjectedFSLib.dll]";
+        if (!report.driver_present) out += " [missing prjflt.sys]";
+        if (!report.service_registered) out += " [prjflt service not registered]";
+        else if (!report.service_running && !report.service_state_unknown) {
+            out += " [prjflt service not running, state=" + std::to_string(report.service_current_state) + "]";
+        }
+        out += "\nRecommended fix (run in an Administrator PowerShell):\n"
+               "  Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart\n"
+               "Or run `plyfs doctor --fix` from an Administrator terminal.\n"
+               "Alternatively, on editions without ProjFS, install WinFsp (`winget install WinFsp.WinFsp`)\n"
+               "or Dokany 2 (`winget install Dokan-dev.Dokany`) together with the optional GPL/LGPL plugins.\n"
+               "Without any mount driver, driverless inspection still works: `plyfs inspect <source>`.";
+        return out;
     }
     std::string out = "检测到 Windows Projected File System (Client-ProjFS) 未就绪：";
     if (!report.dll_present) out += " [缺失 ProjectedFSLib.dll]";
@@ -367,11 +385,17 @@ std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report) 
     else if (!report.service_running && !report.service_state_unknown) {
         out += " [prjflt 服务未运行, state=" + std::to_string(report.service_current_state) + "]";
     }
-    out += "\n请以管理员权限在 PowerShell 中执行以下一键启用命令：\n"
+    out += "\n推荐修复方式（以管理员权限打开 PowerShell 执行）：\n"
            "  Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart\n"
-           "或打开“控制面板 -> 程序 -> 启用或关闭 Windows 功能”，勾选“Windows 投影文件系统”。\n"
-           "启用完成后运行 `plyfs doctor` 复查。";
+           "或在管理员终端中直接执行：`plyfs doctor --fix`\n"
+           "如果当前系统版本不支持 ProjFS，可安装补充驱动（需配合可选 GPL/LGPL 插件）：\n"
+           "  winget install WinFsp.WinFsp  或  winget install Dokan-dev.Dokany\n"
+           "无挂载驱动时仍可免驱动查看内容：`plyfs inspect <source>`。";
     return out;
+}
+
+std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report) {
+    return format_projfs_remediation_hint(report, true);
 }
 
 bool cleanup_stale_projfs_shadow(const std::wstring &target_dir,

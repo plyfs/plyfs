@@ -2,6 +2,7 @@
 #include "runtime/manifest/plugin_manifest.h"
 #include <winver.h>
 #include <shlobj.h>
+#include <clocale>
 #include <cstdio>
 #include <cwchar>
 #include <vector>
@@ -14,7 +15,7 @@ struct Handle {
 
 void usage() {
     std::puts("plyfs-shell-register check|register|unregister --product-dir <absolute-bin>\n"
-              "  register [--upgrade-from <previous-absolute-bin>]\n"
+              "  register [--upgrade-from <previous-absolute-bin>] [--migrate-or-replace]\n"
               "check: read-only package validation; register/unregister: explicit HKCU x64 changes\n"
               "Use a new version directory for upgrades; files and Explorer are never changed.");
 }
@@ -118,25 +119,38 @@ bool validate_package(const std::wstring &directory, std::wstring *detail) {
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    std::setlocale(LC_ALL, ".UTF8");
     static_assert(sizeof(void *) == 8, "FA07.03 currently supports x64 only");
-    if (argc == 2 && !std::wcscmp(argv[1], L"--help")) { usage(); return 0; }
+    if (argc == 2 && (!std::wcscmp(argv[1], L"--help") || !std::wcscmp(argv[1], L"-h") || !std::wcscmp(argv[1], L"-?"))) {
+        usage();
+        return 0;
+    }
     if (argc < 4) { usage(); return 2; }
     const std::wstring action = argv[1];
     if (action != L"check" && action != L"register" && action != L"unregister") { usage(); return 2; }
     std::wstring product, previous;
-    for (int i = 2; i < argc; i += 2) {
+    bool migrate_or_replace = false;
+    for (int i = 2; i < argc;) {
+        if (!std::wcscmp(argv[i], L"--migrate-or-replace")) {
+            migrate_or_replace = true;
+            ++i;
+            continue;
+        }
         if (i + 1 >= argc) { usage(); return 2; }
-        if (!std::wcscmp(argv[i], L"--product-dir") && product.empty()) product = argv[i + 1];
-        else if (!std::wcscmp(argv[i], L"--upgrade-from") && previous.empty()) previous = argv[i + 1];
+        if (!std::wcscmp(argv[i], L"--product-dir") && product.empty()) { product = argv[i + 1]; i += 2; }
+        else if (!std::wcscmp(argv[i], L"--upgrade-from") && previous.empty()) { previous = argv[i + 1]; i += 2; }
         else { usage(); return 2; }
     }
-    if (product.empty() || (!previous.empty() && action != L"register")) { usage(); return 2; }
+    if (product.empty() || ((!previous.empty() || migrate_or_replace) && action != L"register")) { usage(); return 2; }
     SYSTEM_INFO system{};
     GetNativeSystemInfo(&system);
     if (system.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
         std::fputs("FA07.03 requires native x64 Windows.\n", stderr); return 3;
     }
     fastfs::shell::RegistrationRequest request;
+    request.migrate_legacy_or_relocate = migrate_or_replace;
     if (!normalize(product, action != L"unregister", &request.product_directory) ||
         (!previous.empty() && !normalize(previous, false, &request.expected_previous_directory))) {
         std::fputs("Invalid product directory: use an absolute local versioned bin path.\n", stderr); return 3;

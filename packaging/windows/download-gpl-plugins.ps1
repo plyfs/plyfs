@@ -4,11 +4,28 @@ param(
     [string] $InstallDir,
     [string] $Version = '0.1.2',
     [string] $RepoOwner = 'plyfs',
-    [string] $RepoName = 'plyfs'
+    [string] $RepoName = 'plyfs',
+    [switch] $Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (-not $Force) {
+    $existingPlugin = Join-Path $InstallDir 'bin\plugins\winfsp-frontend.dll'
+    $manifestPath = Join-Path $InstallDir 'release-manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        $manifestPath = Join-Path $InstallDir 'RELEASE-MANIFEST.json'
+    }
+    if ((Test-Path -LiteralPath $existingPlugin -PathType Leaf) -and
+        (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        $raw = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($raw -and ($raw -match [regex]::Escape($Version)) -and ($raw -match 'full-gpl|winfsp-frontend')) {
+            Write-Host "Optional GPL/LGPL plugins for v$Version are already installed in $InstallDir; skipping download (pass -Force to re-download)."
+            exit 0
+        }
+    }
+}
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem

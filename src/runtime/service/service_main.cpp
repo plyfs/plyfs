@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include <clocale>
 #include <cstdio>
 #include <cwchar>
 
@@ -354,6 +355,9 @@ int run_management_action(ManagementAction action)
 
 int wmain(int argc, wchar_t **argv)
 {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    std::setlocale(LC_ALL, ".UTF8");
     bool console = false;
     bool self_test = false;
     const wchar_t *stop_event_name = nullptr;

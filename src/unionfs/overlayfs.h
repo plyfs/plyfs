@@ -206,6 +206,15 @@ private:
     /// 确保路径的父目录在 upper 中存在（copy-up 时自动创建）
     int ensure_parent(const std::wstring &path);
 
+    /// 检查 path 的任一祖先目录是否在 upper 中被 opaque/whiteout/非目录遮挡
+    bool is_lower_blocked_by_ancestor(const std::wstring &path) const;
+
+    /// 将稀疏 COW 文件物化为完整实体文件并删除其 .cowmap（用于跨路径 rename 等）
+    int materialize_sparse_cow(const std::wstring &path);
+
+    /// 递归将目录及其下所有可见 lower 子项 copy-up 到 upper（用于目录 rename）
+    int copy_up_dir_tree(const std::wstring &dir);
+
     /// 递归扫描 upper 中所有带 cowmap 后缀的文件
     int scan_cowmap_files(const std::wstring &dir, std::vector<DirEntry> *out);
 

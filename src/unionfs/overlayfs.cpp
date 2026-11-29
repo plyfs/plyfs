@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -76,6 +77,30 @@ int OverlayFs::find_lower(const std::wstring &path) const {
     return -1;
 }
 
+bool OverlayFs::is_lower_blocked_by_ancestor(const std::wstring &path) const {
+    if (!path.empty() && is_opaque_dir(upper_.get(), L"")) {
+        return true;
+    }
+    size_t pos = 0;
+    while ((pos = path.find(L'\\', pos)) != std::wstring::npos) {
+        std::wstring anc = path.substr(0, pos);
+        if (!anc.empty()) {
+            if (has_whiteout(upper_.get(), anc)) {
+                return true;
+            }
+            if (is_opaque_dir(upper_.get(), anc)) {
+                return true;
+            }
+            FileStat ust{};
+            if (upper_->stat(anc, &ust) == 0 && !ust.is_directory) {
+                return true;
+            }
+        }
+        ++pos;
+    }
+    return false;
+}
+
 LookupResult OverlayFs::lookup(const std::wstring &path) {
     LookupResult result;
 
@@ -105,6 +130,12 @@ LookupResult OverlayFs::lookup(const std::wstring &path) {
         return result;
     }
 
+    // 若祖先目录已被 upper 的 opaque/whiteout/非目录文件遮挡，不再穿透到 lower
+    if (is_lower_blocked_by_ancestor(path)) {
+        result.layer = wh ? Layer::Whiteouted : Layer::NotFound;
+        return result;
+    }
+
     // 2. 从高到低检查 lower（即使文件不在 upper 中，whiteout 标记可能在 upper 中）
     int li = find_lower(path);
     if (li >= 0) {
@@ -112,10 +143,11 @@ LookupResult OverlayFs::lookup(const std::wstring &path) {
             result.layer = Layer::Whiteouted;
             return result;
         }
-        lowers_[li]->stat(path, &st);
-        result.stat = st;
-        result.layer = Layer::Lower;
-        return result;
+        if (lowers_[li]->stat(path, &st) == 0) {
+            result.stat = st;
+            result.layer = Layer::Lower;
+            return result;
+        }
     }
 
     result.layer = Layer::NotFound;
@@ -152,7 +184,7 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
             if (qr == 0) {
                 const int li = find_lower(path);
                 std::lock_guard<std::mutex> lk(sparse_mutex_);
-                sparse_cow_handles_[*out] = {path, li >= 0 ? li : 0};
+                sparse_cow_handles_[*out] = {path, li};
             }
         }
         return rc;
@@ -175,7 +207,7 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
                 int qr = upper_->query_block(path, 0, &dummy);
                 if (qr == 0) {
                     std::lock_guard<std::mutex> lk(sparse_mutex_);
-                    sparse_cow_handles_[*out] = {path, li >= 0 ? li : 0};
+                    sparse_cow_handles_[*out] = {path, li};
                 }
             }
 
@@ -212,9 +244,12 @@ int OverlayFs::create(const std::wstring &path, uint32_t attributes,
     std::wstring wh_path = parent.empty() ? to_whiteout_name(name)
                                           : parent + L"\\" + to_whiteout_name(name);
 
-    // 清除可能存在的 whiteout（之前删过又重建）
+    // 清除可能存在的 whiteout（之前删过又重建）以及遗留 .cowmap
     if (upper_->exists(wh_path))
         upper_->unlink(wh_path);
+    const std::wstring stale_cm = path + L".cowmap";
+    if (upper_->exists(stale_cm))
+        upper_->unlink(stale_cm);
 
     // 确保父目录在 upper 中存在（可能需要逐层创建）
     // 实际实现时，我们可能在文件系统中需要用 ensure_parent 来创建目录结构
@@ -254,6 +289,9 @@ int OverlayFs::stat_handle(FileHandle fh, Layer layer, FileStat *out) {
 int OverlayFs::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
                     size_t *bytes_read)
 {
+    if (bytes_read) *bytes_read = 0;
+    if (size > 0 && !buf) return EINVAL;
+
     // 检查是否为稀疏 COW handle
     bool is_sparse = false;
     SparseCowInfo info{};
@@ -266,8 +304,14 @@ int OverlayFs::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
         }
     }
     if (is_sparse) {
+        if (size == 0) return 0;
+        if (size > std::numeric_limits<uint64_t>::max() - offset)
+            return EINVAL;
+
         // Block-level COW 读：逐块检查 cowmap
-        Backend *lower = lowers_[info.lower_idx].get();
+        if (info.lower_idx < 0 || static_cast<size_t>(info.lower_idx) >= lowers_.size())
+            return EIO;
+        Backend *lower = lowers_[static_cast<size_t>(info.lower_idx)].get();
         if (!lower) return EIO;
 
         uint64_t end = offset + size;
@@ -288,51 +332,49 @@ int OverlayFs::read(FileHandle fh, void *buf, size_t size, uint64_t offset,
             int qr = upper_->query_block(info.lower_path, block_idx, &written);
             if (qr != 0) written = false;  // cowmap 不存在 → 从 lower 读
 
+            size_t rd = 0;
             if (written) {
                 // 从 upper（稀疏文件）读取
-                size_t rd = 0;
                 rc = upper_->read(fh, (char*)buf + buf_offset, read_size,
                                   cur_offset, &rd);
                 if (rc != 0) return rc;
-                total_read += rd;
             } else {
                 // 从 lower 读取
-                // 需要打开 lower 文件的临时 handle
                 FileHandle lh = nullptr;
                 rc = lower->open(info.lower_path, &lh, false);
                 if (rc != 0 || !lh) {
-                    // 如果 lower 中没有该文件，这不应该发生
-                    break;
+                    return rc != 0 ? rc : EIO;
                 }
-                size_t rd = 0;
                 rc = lower->read(lh, (char*)buf + buf_offset, read_size,
                                  cur_offset, &rd);
                 lower->close(lh);
                 if (rc != 0) return rc;
-                total_read += rd;
             }
 
+            total_read += rd;
+            if (rd < read_size) {
+                break;  // 到达 EOF
+            }
             cur_offset = read_end;
         }
 
-        *bytes_read = total_read;
+        if (bytes_read) *bytes_read = total_read;
         return 0;
     }
 
-    // 非稀疏 COW handle：adapter 层自己处理（此 stub 不应被调用）
-    (void)fh;
-    (void)buf;
-    (void)size;
-    (void)offset;
-    (void)bytes_read;
-    return 0;
+    // 非稀疏 COW handle：adapter 层应直接走 backend_of()，此处不返回伪成功
+    return ENOTSUP;
 }
 
 int OverlayFs::write(FileHandle fh, const void *buf, size_t size,
                      uint64_t offset, size_t *bytes_written)
 {
+    size_t local_written = 0;
+    size_t *out_written = bytes_written ? bytes_written : &local_written;
+    *out_written = 0;
+
     // 先写入 upper
-    int rc = upper_->write(fh, buf, size, offset, bytes_written);
+    int rc = upper_->write(fh, buf, size, offset, out_written);
     if (rc != 0) return rc;
 
     // 如果是稀疏 COW handle，标记 cowmap 块
@@ -346,15 +388,18 @@ int OverlayFs::write(FileHandle fh, const void *buf, size_t size,
             info = it->second;
         }
     }
-    if (is_sparse && *bytes_written > 0) {
-        uint64_t end = offset + *bytes_written;
+    if (is_sparse && *out_written > 0) {
+        if (*out_written > std::numeric_limits<uint64_t>::max() - offset)
+            return EINVAL;
+        uint64_t end = offset + *out_written;
         uint64_t cur = offset;
 
         // 计算受影响的块范围并逐个标记
         uint64_t first_block = cur / COW_BLOCK_SIZE;
         uint64_t last_block = (end - 1) / COW_BLOCK_SIZE;
         for (uint64_t bi = first_block; bi <= last_block; bi++) {
-            upper_->mark_block(info.lower_path, bi);
+            int mrc = upper_->mark_block(info.lower_path, bi);
+            if (mrc != 0) return mrc;
         }
     }
 
@@ -423,18 +468,29 @@ int OverlayFs::delete_path(const std::wstring &path) {
     std::wstring name = (slash != std::wstring::npos) ? path.substr(slash + 1) : path;
     std::wstring parent = (slash != std::wstring::npos) ? path.substr(0, slash) : L"";
 
-    // 如果文件在 upper 中 → 先删除 upper 中的文件
+    // 如果文件在 upper 中 → 先删除 upper 中的文件并检查错误码
     if (r.layer == Layer::Upper) {
-        if (r.stat.is_directory)
-            upper_->rmdir(path);
-        else
-            upper_->unlink(path);
+        int del_rc = r.stat.is_directory ? upper_->rmdir(path) : upper_->unlink(path);
+        if (del_rc != 0)
+            return del_rc;
+        if (!r.stat.is_directory) {
+            const std::wstring cm = path + L".cowmap";
+            if (upper_->exists(cm))
+                upper_->unlink(cm);
+        }
     }
 
-    // 如果文件在 lower（或原本在 lower 中）→ 需要遮挡 lower 中的文件
-    bool lower_exists = find_lower(path) >= 0;
-    if (r.layer == Layer::Lower || lower_exists) {
-        if (r.stat.is_directory) {
+    // 如果文件在 lower（或原本在 lower 中）→ 按 lower 实际类型创建遮挡标记
+    int li = is_lower_blocked_by_ancestor(path) ? -1 : find_lower(path);
+    if (r.layer == Layer::Lower || li >= 0) {
+        bool lower_is_dir = r.stat.is_directory;
+        if (li >= 0) {
+            FileStat lst{};
+            if (lowers_[static_cast<size_t>(li)]->stat(path, &lst) == 0) {
+                lower_is_dir = lst.is_directory;
+            }
+        }
+        if (lower_is_dir) {
             // 目录遮挡：在 upper 中创建空目录，并添加 .opaque 标记
             // 使 readdir 完全忽略 lower 层中的同名目录
             if (!upper_->exists(path)) {
@@ -450,6 +506,8 @@ int OverlayFs::delete_path(const std::wstring &path) {
                 FileHandle oh = nullptr;
                 int rc = upper_->create(opaque_path, 0, &oh);
                 if (rc == 0 && oh) upper_->close(oh);
+                else if (rc != 0 && rc != EEXIST && !upper_->exists(opaque_path))
+                    return rc;
             }
         } else {
             // 文件：创建 whiteout 标记（空文件）
@@ -475,16 +533,120 @@ int OverlayFs::delete_path(const std::wstring &path) {
 /*  rename                                                           */
 /* ================================================================ */
 
+int OverlayFs::materialize_sparse_cow(const std::wstring &path) {
+    const std::wstring cm = path + L".cowmap";
+    if (!upper_->exists(cm))
+        return 0;
+
+    FileStat st{};
+    int rc = upper_->stat(path, &st);
+    if (rc != 0) return rc;
+
+    FileHandle fh = nullptr;
+    Layer layer = Layer::NotFound;
+    int li = -1;
+    rc = open_ex(path, false, &fh, &layer, &li);
+    if (rc != 0) return rc;
+
+    uint32_t attrs = st.attributes & ~kAttrReadonly;
+    if (attrs == 0) attrs = kAttrNormal;
+
+    std::wstring tmp_path = path + L".cowtmp." +
+        std::to_wstring(GetCurrentThreadId()) + L"." +
+        std::to_wstring(++tmp_seq_);
+
+    FileHandle th = nullptr;
+    rc = upper_->create(tmp_path, attrs, &th);
+    if (rc != 0) {
+        close_at(fh, layer, li);
+        return rc;
+    }
+
+    std::vector<char> buf(65536);
+    uint64_t offset = 0;
+    while (offset < st.file_size) {
+        const size_t want = static_cast<size_t>(
+            std::min<uint64_t>(st.file_size - offset, buf.size()));
+        size_t got = 0;
+        rc = read(fh, buf.data(), want, offset, &got);
+        if (rc != 0) break;
+        if (got == 0) break;
+        size_t wr = 0;
+        rc = upper_->write(th, buf.data(), got, offset, &wr);
+        if (rc != 0) break;
+        if (wr != got) {
+            rc = EIO;
+            break;
+        }
+        offset += wr;
+    }
+
+    close_at(fh, layer, li);
+    int close_rc = upper_->close(th);
+    if (rc != 0 || close_rc != 0) {
+        upper_->unlink(tmp_path);
+        return rc != 0 ? rc : close_rc;
+    }
+
+    int rrc = upper_->rename(tmp_path, path);
+    if (rrc != 0) {
+        upper_->unlink(tmp_path);
+        return rrc;
+    }
+    upper_->unlink(cm);
+    return 0;
+}
+
+int OverlayFs::copy_up_dir_tree(const std::wstring &dir) {
+    int rc = copy_up(dir);
+    if (rc != 0) return rc;
+
+    std::vector<DirEntry> entries;
+    rc = readdir(dir, &entries);
+    if (rc != 0) return rc;
+
+    for (const auto &e : entries) {
+        if (e.name == L"." || e.name == L"..") continue;
+        std::wstring child = dir.empty() ? e.name : dir + L"\\" + e.name;
+        if ((e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            rc = copy_up_dir_tree(child);
+            if (rc != 0) return rc;
+        } else {
+            LookupResult lr = lookup(child);
+            if (lr.layer == Layer::Lower) {
+                rc = copy_up(child);
+                if (rc != 0) return rc;
+            }
+            if (upper_->exists(child + L".cowmap")) {
+                rc = materialize_sparse_cow(child);
+                if (rc != 0) return rc;
+            }
+        }
+    }
+    return 0;
+}
+
 int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
     LookupResult r = lookup(from);
 
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
         return ENOENT;
 
-    if (r.layer == Layer::Lower) {
-        // 文件在 lower 中 → 先 copy-up，再 rename
-        int rc = copy_up(from);
+    if (r.stat.is_directory) {
+        // 目录 rename：先递归 copy-up 可见子树，确保 lower 子项完整随目录迁出
+        int rc = copy_up_dir_tree(from);
         if (rc != 0) return rc;
+    } else {
+        if (r.layer == Layer::Lower) {
+            // 文件在 lower 中 → 先 copy-up，再 rename
+            int rc = copy_up(from);
+            if (rc != 0) return rc;
+        }
+        // 若为稀疏 COW 文件，先物化并清理 .cowmap，避免重命名后与 lower 路径脱节
+        if (upper_->exists(from + L".cowmap")) {
+            int rc = materialize_sparse_cow(from);
+            if (rc != 0) return rc;
+        }
     }
 
     int prc = ensure_parent(to);
@@ -497,27 +659,67 @@ int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
                                              : tparent + L"\\" + to_whiteout_name(tname);
         if (upper_->exists(to_wh))
             upper_->unlink(to_wh);
+        const std::wstring to_cm = to + L".cowmap";
+        if (!r.stat.is_directory && upper_->exists(to_cm))
+            upper_->unlink(to_cm);
     }
 
-    // 现在文件一定在 upper 中，执行 rename
+    // 现在文件/目录一定在 upper 中，执行 rename
     int rc = upper_->rename(from, to);
     if (rc != 0) return rc;
 
-    // 如果原文件在 lower 中存在，在 from 位置留下 whiteout
-    if (find_lower(from) >= 0) {
-        size_t slash = from.rfind(L'\\');
-        std::wstring name = (slash != std::wstring::npos) ? from.substr(slash + 1) : from;
-        std::wstring parent = (slash != std::wstring::npos) ? from.substr(0, slash) : L"";
-        std::wstring wh = parent.empty() ? to_whiteout_name(name)
-                                         : parent + L"\\" + to_whiteout_name(name);
-        int wprc = ensure_parent(wh);
-        if (wprc != 0) return wprc;
-        FileHandle wh_handle = nullptr;
-        int wrc = upper_->create(wh, 0, &wh_handle);
-        if (wrc == 0 && wh_handle)
-            upper_->close(wh_handle);
-        else if (wrc != 0 && wrc != EEXIST && !upper_->exists(wh))
-            return wrc;
+    // 若目标路径在 lower 中存在目录，标记 .opaque 防止旧 lower 目录项穿透
+    if (r.stat.is_directory && !is_lower_blocked_by_ancestor(to)) {
+        int to_li = find_lower(to);
+        if (to_li >= 0) {
+            std::wstring opaque_path = to.empty() ? opaque_marker_name()
+                                                  : to + L"\\" + opaque_marker_name();
+            if (!upper_->exists(opaque_path)) {
+                FileHandle oh = nullptr;
+                int orc = upper_->create(opaque_path, 0, &oh);
+                if (orc == 0 && oh) upper_->close(oh);
+            }
+        }
+    }
+
+    // 如果原路径在 lower 中存在，按 lower 实际类型在 from 位置留下遮挡
+    if (!is_lower_blocked_by_ancestor(from)) {
+        int from_li = find_lower(from);
+        if (from_li >= 0) {
+            FileStat lst{};
+            const bool lower_is_dir =
+                (lowers_[static_cast<size_t>(from_li)]->stat(from, &lst) == 0 && lst.is_directory);
+            if (lower_is_dir) {
+                int mrc = ensure_parent(from);
+                if (mrc != 0) return mrc;
+                if (!upper_->exists(from)) {
+                    mrc = upper_->mkdir(from);
+                    if (mrc != 0 && mrc != EEXIST) return mrc;
+                }
+                std::wstring opq = from + L"\\" + opaque_marker_name();
+                if (!upper_->exists(opq)) {
+                    FileHandle oh = nullptr;
+                    int orc = upper_->create(opq, 0, &oh);
+                    if (orc == 0 && oh) upper_->close(oh);
+                    else if (orc != 0 && orc != EEXIST && !upper_->exists(opq))
+                        return orc;
+                }
+            } else {
+                size_t slash = from.rfind(L'\\');
+                std::wstring name = (slash != std::wstring::npos) ? from.substr(slash + 1) : from;
+                std::wstring parent = (slash != std::wstring::npos) ? from.substr(0, slash) : L"";
+                std::wstring wh = parent.empty() ? to_whiteout_name(name)
+                                                 : parent + L"\\" + to_whiteout_name(name);
+                int wprc = ensure_parent(wh);
+                if (wprc != 0) return wprc;
+                FileHandle wh_handle = nullptr;
+                int wrc = upper_->create(wh, 0, &wh_handle);
+                if (wrc == 0 && wh_handle)
+                    upper_->close(wh_handle);
+                else if (wrc != 0 && wrc != EEXIST && !upper_->exists(wh))
+                    return wrc;
+            }
+        }
     }
 
     return 0;
@@ -528,27 +730,34 @@ int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
 /* ================================================================ */
 
 int OverlayFs::readdir(const std::wstring &path, std::vector<DirEntry> *out) {
+    if (!out) return EINVAL;
+
+    if (!path.empty()) {
+        LookupResult lr = lookup(path);
+        if (lr.layer == Layer::NotFound || lr.layer == Layer::Whiteouted)
+            return ENOENT;
+        if (!lr.stat.is_directory)
+            return ENOTDIR;
+    }
+
     // 收集 upper 中的条目
     std::vector<DirEntry> upper_entries;
     bool upper_has_dir = false;
-    if (upper_->exists(path) || path.empty()) {
-        // 路径在 upper 中必须是目录
-        FileStat st;
-        if (!path.empty() && 0 == upper_->stat(path, &st) && st.is_directory) {
-            upper_has_dir = true;
-            upper_->readdir(path, &upper_entries);
-        } else if (path.empty()) {
-            // 根目录始终存在
+    if (path.empty()) {
+        upper_has_dir = true;
+        upper_->readdir(path, &upper_entries);
+    } else {
+        FileStat st{};
+        if (upper_->stat(path, &st) == 0 && st.is_directory) {
             upper_has_dir = true;
             upper_->readdir(path, &upper_entries);
         }
-    } else {
-        upper_->readdir(path, &upper_entries);
     }
 
-    // 检查 opaque 标记：如果 upper 目录中存在 .opaque 文件，
-    // 则完全忽略 lower 层（类似 Docker overlayfs 的 opaque xattr）
-    bool opaque = upper_has_dir && is_opaque_dir(upper_.get(), path);
+    // 检查 opaque 标记及祖先遮挡：如果当前目录或其任一祖先目录是 opaque/whiteout/非目录，
+    // 则完全忽略 lower 层
+    bool opaque = (upper_has_dir && is_opaque_dir(upper_.get(), path)) ||
+                  is_lower_blocked_by_ancestor(path);
 
     // 构建 whiteout 集合
     std::set<std::wstring> whiteouts;
@@ -653,6 +862,7 @@ int OverlayFs::snapshot_all(const std::wstring &snapshot_name) {
             continue;
         rc = upper_->snapshot(path, snapshot_name);
         if (rc == 0) count++;
+        else if (rc != ENOENT) return rc;
         // ENOENT 表示文件无 cowmap，跳过（非错误）
     }
     return 0;
@@ -713,8 +923,13 @@ static size_t cow_lock_index(const std::wstring &path) {
 int OverlayFs::copy_up(const std::wstring &path) {
     std::lock_guard<std::mutex> lk(cow_locks_[cow_lock_index(path)]);
 
-    if (upper_->exists(path) && !has_whiteout(upper_.get(), path))
+    // 持锁后先复核 whiteout，防止并发 delete_path 后被 copy-up 复活
+    if (has_whiteout(upper_.get(), path))
+        return ENOENT;
+    if (upper_->exists(path))
         return 0;
+    if (is_lower_blocked_by_ancestor(path))
+        return ENOENT;
 
     // 从最上层含有该路径的 lower 拷贝
     int li = find_lower(path);
@@ -846,6 +1061,8 @@ int OverlayFs::scan_cowmap_files(const std::wstring &dir,
     if (rc != 0) return rc;
 
     for (auto &e : entries) {
+        if (dir.empty() && e.name == L".snapshots")
+            continue;
         if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) {
             std::wstring sub = dir.empty() ? e.name : dir + L"\\" + e.name;
             rc = scan_cowmap_files(sub, out);

@@ -510,6 +510,11 @@ bool write_zip_archive(const std::wstring &dest_path,
         uint32_t local_off = 0;
     };
 
+    if (entries.size() > 0xFFFFu) {
+        if (error_out) *error_out = "ZIP32 条目数量超过 65535 上限";
+        return false;
+    }
+
     std::vector<uint8_t> out;
     std::vector<CdRec> cd;
     cd.reserve(entries.size());
@@ -517,14 +522,26 @@ bool write_zip_archive(const std::wstring &dest_path,
     for (const auto &e : entries) {
         CdRec rec{};
         rec.name = e.name;
+        rec.is_dir = e.is_dir;
         if (rec.is_dir && !rec.name.empty() && rec.name.back() != '/') {
             rec.name.push_back('/');
         }
-        rec.is_dir = e.is_dir;
+        if (rec.name.size() > 0xFFFFu) {
+            if (error_out) *error_out = "ZIP32 文件名长度超过 65535 上限";
+            return false;
+        }
+        if (out.size() > 0xFFFFFFFFull) {
+            if (error_out) *error_out = "ZIP32 归档偏移超过 4 GiB 上限";
+            return false;
+        }
         rec.local_off = static_cast<uint32_t>(out.size());
 
         std::vector<uint8_t> payload;
         if (!e.is_dir && !e.data.empty()) {
+            if (e.data.size() > 0xFFFFFFFFull) {
+                if (error_out) *error_out = "ZIP32 单文件大小超过 4 GiB 上限";
+                return false;
+            }
             rec.uncomp_sz = static_cast<uint32_t>(e.data.size());
             rec.crc = static_cast<uint32_t>(crc32(0L, e.data.data(), rec.uncomp_sz));
             std::vector<uint8_t> comp;
@@ -536,6 +553,10 @@ bool write_zip_archive(const std::wstring &dest_path,
                 payload = e.data;
             }
             rec.comp_sz = static_cast<uint32_t>(payload.size());
+        }
+        if (static_cast<uint64_t>(out.size()) + 30ull + rec.name.size() + payload.size() > 0xFFFFFFFFull) {
+            if (error_out) *error_out = "ZIP32 归档总大小超过 4 GiB 上限";
+            return false;
         }
 
         // Local File Header (30B + filename)
@@ -556,8 +577,16 @@ bool write_zip_archive(const std::wstring &dest_path,
         cd.push_back(std::move(rec));
     }
 
+    if (out.size() > 0xFFFFFFFFull) {
+        if (error_out) *error_out = "ZIP32 Central Directory 偏移超过 4 GiB 上限";
+        return false;
+    }
     const uint32_t cd_offset = static_cast<uint32_t>(out.size());
     for (const auto &rec : cd) {
+        if (static_cast<uint64_t>(out.size()) + 46ull + rec.name.size() > 0xFFFFFFFFull) {
+            if (error_out) *error_out = "ZIP32 Central Directory 超过 4 GiB 上限";
+            return false;
+        }
         wr32(out, 0x02014B50u);
         wr16(out, 0x0014u); // version made by (DOS / 2.0)
         wr16(out, 20u);     // version needed
@@ -632,9 +661,10 @@ bool read_zip_archive(const std::wstring &zip_path,
     }
 
     out_files->clear();
+    const size_t cd_end = static_cast<size_t>(cd_offset) + static_cast<size_t>(cd_size);
     size_t cur = cd_offset;
     for (uint16_t idx = 0; idx < total_entries; ++idx) {
-        if (cur + 46u > cd_offset + cd_size || rd32(raw.data() + cur) != 0x02014B50u) {
+        if (cd_end - cur < 46u || rd32(raw.data() + cur) != 0x02014B50u) {
             if (error_out) *error_out = "无效 ZIP：Central Directory 条目损坏";
             return false;
         }
@@ -646,12 +676,13 @@ bool read_zip_archive(const std::wstring &zip_path,
         const uint16_t extra_len = rd16(raw.data() + cur + 30u);
         const uint16_t cmt_len = rd16(raw.data() + cur + 32u);
         const uint32_t lfh_off = rd32(raw.data() + cur + 42u);
-        if (cur + 46u + name_len + extra_len + cmt_len > cd_offset + cd_size) {
+        const size_t var_len = static_cast<size_t>(name_len) + extra_len + cmt_len;
+        if (cd_end - cur - 46u < var_len) {
             if (error_out) *error_out = "无效 ZIP：文件名长度越界";
             return false;
         }
         const std::string name(reinterpret_cast<const char *>(raw.data() + cur + 46u), name_len);
-        cur += 46u + name_len + extra_len + cmt_len;
+        cur += 46u + var_len;
 
         if (!name.empty() && name.back() == '/') continue;
         std::string norm;
@@ -660,7 +691,7 @@ bool read_zip_archive(const std::wstring &zip_path,
             return false;
         }
 
-        if (lfh_off + 30u > cd_offset || rd32(raw.data() + lfh_off) != 0x04034B50u) {
+        if (lfh_off > cd_offset || cd_offset - lfh_off < 30u || rd32(raw.data() + lfh_off) != 0x04034B50u) {
             if (error_out) *error_out = "无效 ZIP：Local Header 损坏";
             return false;
         }
@@ -802,23 +833,46 @@ private:
             case 'r': out->push_back('\r'); break;
             case 't': out->push_back('\t'); break;
             case 'u': {
-                if (pos_ + 4u > s_.size()) return false;
+                auto parse_hex4 = [&](uint32_t *val) -> bool {
+                    if (pos_ + 4u > s_.size()) return false;
+                    uint32_t v = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = s_[pos_++];
+                        v <<= 4;
+                        if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                        else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(10 + h - 'a');
+                        else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(10 + h - 'A');
+                        else return false;
+                    }
+                    *val = v;
+                    return true;
+                };
                 uint32_t cp = 0;
-                for (int i = 0; i < 4; ++i) {
-                    const char h = s_[pos_++];
-                    cp <<= 4;
-                    if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                    else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + h - 'a');
-                    else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + h - 'A');
-                    else return false;
+                if (!parse_hex4(&cp)) return false;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    // 高代理项必须紧跟低代理项 \uDC00..\uDFFF
+                    if (pos_ + 2u > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u')
+                        return false;
+                    pos_ += 2u;
+                    uint32_t lo = 0;
+                    if (!parse_hex4(&lo) || lo < 0xDC00u || lo > 0xDFFFu)
+                        return false;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return false; // 孤立低代理项非法
                 }
                 if (cp < 0x80u) {
                     out->push_back(static_cast<char>(cp));
                 } else if (cp < 0x800u) {
                     out->push_back(static_cast<char>(0xC0u | (cp >> 6)));
                     out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                } else {
+                } else if (cp < 0x10000u) {
                     out->push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                    out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    out->push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                    out->push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
                     out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
                     out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                 }
@@ -1559,7 +1613,14 @@ bool apply_overlay_diff(const std::wstring &diff_path,
         ++summary.opaque_dirs_applied;
     }
 
-    // 2. 删除项（清理已有目标 + 写入 .wh）
+    auto clear_stale_cowmap = [&](const std::wstring &wrel) {
+        const std::wstring cm = join_fs_path(target_upper_dir, wrel + L".cowmap");
+        if (GetFileAttributesW(cm.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(cm.c_str());
+        }
+    };
+
+    // 2. 删除项（清理已有目标 + 残留 .cowmap + 写入 .wh）
     for (const auto &del : manifest.deleted) {
         std::wstring wrel;
         if (!relpath_utf8_to_win(del, &wrel)) return false;
@@ -1568,6 +1629,7 @@ bool apply_overlay_diff(const std::wstring &diff_path,
             if (error_out) *error_out = "清理被删除项既有 upper 状态失败: " + del;
             return false;
         }
+        clear_stale_cowmap(wrel);
         const std::wstring wh = join_fs_path(target_upper_dir, to_whiteout_name(wrel));
         if (!write_host_file(wh, "", 0)) {
             if (error_out) *error_out = "写入 whiteout 标记失败: " + del;
@@ -1588,11 +1650,12 @@ bool apply_overlay_diff(const std::wstring &diff_path,
         ++summary.dirs_created;
     }
 
-    // 4. 实体文件载荷
+    // 4. 实体文件载荷（同时清除同名稀疏 .cowmap 避免后续误把完整文件当稀疏 COW 读）
     for (const auto &f : manifest.files) {
         std::wstring wrel;
         if (!relpath_utf8_to_win(f.path, &wrel)) return false;
         clear_stale_wh(wrel);
+        clear_stale_cowmap(wrel);
         const auto &bytes = payloads[f.path];
         if (!write_host_file(join_fs_path(target_upper_dir, wrel),
                              bytes.data(), bytes.size())) {

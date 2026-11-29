@@ -17,6 +17,8 @@ struct RegistrationRequest {
     std::wstring product_directory;
     // 升级必须显式给出当前目录；空值只允许首次注册或同目录幂等重试。
     std::wstring expected_previous_directory;
+    // 安装器模式：允许在校验归属为 PlyFS/历史 FastArchive 后，事务内迁移旧键或更新安装目录。
+    bool migrate_legacy_or_relocate = false;
 };
 
 // classes_root 必须是调用方预先打开的 64 位 Classes 根。产品只用 HKCU\Software\Classes；

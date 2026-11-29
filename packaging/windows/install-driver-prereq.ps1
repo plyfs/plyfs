@@ -83,7 +83,7 @@ try {
     }
     Write-Host "Installed $($spec.DisplayName) cleanly (exit=$($proc.ExitCode))."
 } catch {
-    Write-Warning "Failed to install $($spec.DisplayName) automatically (MIT core remains usable via ProjFS). You can install it manually via: $($spec.WingetCmd). Error: $($_.Exception.Message)"
+    Write-Warning "Failed to install $($spec.DisplayName) automatically (MIT core remains usable via built-in Windows ProjFS; WinFsp/Dokany 2 are only needed as fallback drivers when ProjFS is unavailable). You can install it manually via: $($spec.WingetCmd). Error: $($_.Exception.Message)"
     exit 0
 } finally {
     if (Test-Path -LiteralPath $tempWork) {

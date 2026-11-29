@@ -310,6 +310,12 @@ bool sanitize_relative_vfs_path(std::string_view raw,
         segs.push_back(seg);
     }
 
+    // 折叠 "." 段之后再次拒绝首段盘符形式（防止 "./C:/foo" 绕过前导校验）
+    if (!segs.empty() && segs[0].size() >= 2 &&
+        is_ascii_alpha(segs[0][0]) && segs[0][1] == ':') {
+        return false;
+    }
+
     if (normalized_out) {
         size_t total = segs.empty() ? 0u : (segs.size() - 1u);
         for (std::string_view s : segs) {
@@ -521,7 +527,9 @@ WindowsRenderResult Path::to_windows() const {
         out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(drive_letter_)));
         out.append(L":\\");
     } else if (root_kind_ == PathRootKind::Unc) {
-        if (has_windows_invalid_chars_or_format(unc_server_) ||
+        if (unc_server_ == "." || unc_server_ == ".." ||
+            unc_share_ == "." || unc_share_ == ".." ||
+            has_windows_invalid_chars_or_format(unc_server_) ||
             has_windows_invalid_chars_or_format(unc_share_)) {
             result.error = Error::InvalidPath;
             return result;
@@ -540,7 +548,8 @@ WindowsRenderResult Path::to_windows() const {
     }
 
     for (size_t i = 0; i < segments_.size(); ++i) {
-        if (has_windows_invalid_chars_or_format(segments_[i])) {
+        if (segments_[i] == "." || segments_[i] == ".." ||
+            has_windows_invalid_chars_or_format(segments_[i])) {
             result.error = Error::InvalidPath;
             return result;
         }

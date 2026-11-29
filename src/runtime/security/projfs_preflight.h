@@ -40,6 +40,7 @@ ProjFsPreflightReport probe_projfs_environment();
 
 // 生成面向终端用户的中文/英文诊断与一键启用命令指引。
 std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report);
+std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report, bool zh);
 
 // 清理异常退出目录残留的纯虚拟 ProjFS placeholder/tombstone 与根重解析标记。
 // 严格保留用户已水合或新建实体文件，并拒绝系统关键目录、卷根与非 ProjFS 重解析点。

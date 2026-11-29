@@ -29,8 +29,10 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
+DisableDirPage=no
+UsePreviousTasks=no
 WizardStyle=modern
 ChangesEnvironment=yes
 
@@ -38,12 +40,13 @@ ChangesEnvironment=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "addpath"; Description: "Add plyfs CLI (bin\) to PATH"; Flags: checkedonce
-Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS; requires PlyFS Windows Service)"; Flags: checkedonce
-Name: "installservice"; Description: "Install and start PlyFS Windows Service (enables Explorer context menu)"; Check: IsAdminInstallMode; Flags: checkedonce
-Name: "gplplugins"; Description: "Optional: Download GPL/LGPL plugins (WinFsp, Dokany 2, DwarFS, ntfs-3g, fuse2fs) from GitHub Releases"; Flags: unchecked
-Name: "installwinfsp"; Description: "Optional: Download & install official WinFsp driver (for M:\ drive-letter mounts; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
-Name: "installdokany"; Description: "Optional: Download & install official Dokany 2 driver (LGPL drive-letter alternative; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
+Name: "addpath"; Description: "Add plyfs CLI (bin\) to PATH"
+Name: "enableprojfs"; Description: "Enable built-in Windows ProjFS (recommended, pure MIT, no third-party driver)"; Check: ShouldOfferEnableProjFs
+Name: "installservice"; Description: "Install and start PlyFS Windows Service (enables Explorer context menu & background mounts)"; Check: IsAdminInstallMode
+Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS; requires PlyFS Windows Service)"; Check: IsAdminInstallMode
+Name: "gplplugins"; Description: "Optional: Download GPL/LGPL plugins (WinFsp/Dokany 2 frontends, DwarFS, ntfs-3g, fuse2fs) from GitHub Releases"; Flags: unchecked
+Name: "installwinfsp"; Description: "Optional: Download & install WinFsp driver (fallback if Windows ProjFS is unavailable; select GPL/LGPL plugins above)"; Check: NeedWinFspDriver; Flags: unchecked
+Name: "installdokany"; Description: "Optional: Download & install Dokany 2 driver (LGPL fallback if Windows ProjFS is unavailable; select GPL/LGPL plugins above)"; Check: NeedDokanyDriver; Flags: unchecked
 
 [Files]
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -51,14 +54,7 @@ Source: "download-gpl-plugins.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversi
 Source: "install-driver-prereq.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\download-gpl-plugins.ps1"" -InstallDir ""{app}"" -Version ""{#MyAppVersion}"""; Tasks: gplplugins; Flags: waituntilterminated
-Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--install"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
-Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--bootstrap-carrier"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
-Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--start"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
-Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "register --product-dir ""{app}\bin"""; Tasks: registershell; Flags: runhidden waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver winfsp"; Tasks: installwinfsp; Flags: waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver dokany"; Tasks: installdokany; Flags: waituntilterminated
-Filename: "cmd.exe"; Parameters: "/k """"{app}\bin\plyfs.exe"" doctor"""; Description: "Run plyfs doctor to verify Windows ProjFS readiness"; Flags: postinstall nowait skipifsilent
+Filename: "cmd.exe"; Parameters: "/c ""chcp 65001 >nul && ""{app}\bin\plyfs.exe"" doctor && echo. && pause"""; Description: "Run plyfs doctor to verify environment readiness"; Flags: postinstall unchecked nowait skipifsilent
 
 [UninstallRun]
 Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "unregister --product-dir ""{app}\bin"""; RunOnceId: "PlyFSUnregShell"; Flags: runhidden waituntilterminated
@@ -72,11 +68,151 @@ Type: files; Name: "{app}\release-manifest.json"
 Type: files; Name: "{app}\release-manifest.json.sha256"
 
 [Code]
+const
+  FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
+  INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  APP_UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D6B5E2E-2E3D-4B21-A53F-98C47B6B7C11}_is1';
+
+function GetFileAttributesW(lpFileName: string): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsProjFsReady(): Boolean;
+var
+  StartVal: Cardinal;
+begin
+  Result := False;
+  if not FileExists(ExpandConstant('{sys}\ProjectedFSLib.dll')) then
+    Exit;
+  if not FileExists(ExpandConstant('{sys}\drivers\prjflt.sys')) then
+    Exit;
+  if not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\prjflt') then
+    Exit;
+  if RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Services\prjflt', 'Start', StartVal) then begin
+    if StartVal = 4 then
+      Exit;
+  end;
+  Result := True;
+end;
+
+function IsWinFspInstalled(): Boolean;
+begin
+  Result :=
+    FileExists(ExpandConstant('{commonpf64}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
+    FileExists(ExpandConstant('{sys}\winfsp-x64.dll'));
+end;
+
+function IsDokanyInstalled(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sys}\dokan2.dll'));
+end;
+
+function ShouldOfferEnableProjFs(): Boolean;
+begin
+  Result := IsAdminInstallMode and (not IsProjFsReady());
+end;
+
+function NeedWinFspDriver(): Boolean;
+begin
+  Result := not IsWinFspInstalled();
+end;
+
+function NeedDokanyDriver(): Boolean;
+begin
+  Result := not IsDokanyInstalled();
+end;
+
+function HasReparsePointAncestor(Path: string; var OffendingPath: string): Boolean;
+var
+  Cur: string;
+  Attr: Cardinal;
+begin
+  Result := False;
+  OffendingPath := '';
+  Cur := RemoveBackslashUnlessRoot(Trim(Path));
+  while Length(Cur) > 3 do begin
+    Attr := GetFileAttributesW(Cur);
+    if (Attr <> INVALID_FILE_ATTRIBUTES) and ((Attr and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then begin
+      OffendingPath := Cur;
+      Result := True;
+      Exit;
+    end;
+    Cur := RemoveBackslashUnlessRoot(ExtractFileDir(Cur));
+  end;
+end;
+
+function QueryExistingInstall(var Ver, Loc: string): Boolean;
+begin
+  Ver := '';
+  Loc := '';
+  Result :=
+    RegQueryStringValue(HKLM, APP_UNINSTALL_KEY, 'DisplayVersion', Ver) or
+    RegQueryStringValue(HKCU, APP_UNINSTALL_KEY, 'DisplayVersion', Ver);
+  if not RegQueryStringValue(HKLM, APP_UNINSTALL_KEY, 'InstallLocation', Loc) then
+    RegQueryStringValue(HKCU, APP_UNINSTALL_KEY, 'InstallLocation', Loc);
+end;
+
+procedure InitializeWizard();
+var
+  OldVer, OldLoc, Summary: string;
+begin
+  Summary := '';
+  if QueryExistingInstall(OldVer, OldLoc) then begin
+    Summary := Summary + #13#10 + #13#10 +
+      'Existing installation detected: PlyFS ' + OldVer;
+    if OldLoc <> '' then
+      Summary := Summary + ' (' + OldLoc + ')';
+    Summary := Summary + '. Continuing will upgrade or repair this installation.';
+  end;
+
+  Summary := Summary + #13#10 + #13#10 + 'Detected mount drivers on this PC:' + #13#10 +
+    '  - Windows ProjFS (built-in, recommended): ';
+  if IsProjFsReady() then
+    Summary := Summary + 'Ready'
+  else if IsAdminInstallMode then
+    Summary := Summary + 'Not enabled (will offer to enable automatically)'
+  else
+    Summary := Summary + 'Not enabled (run installer as Admin or `plyfs doctor --fix`)';
+
+  Summary := Summary + #13#10 + '  - WinFsp (optional fallback): ';
+  if IsWinFspInstalled() then
+    Summary := Summary + 'Installed'
+  else
+    Summary := Summary + 'Not installed';
+
+  Summary := Summary + #13#10 + '  - Dokany 2 (optional fallback): ';
+  if IsDokanyInstalled() then
+    Summary := Summary + 'Installed'
+  else
+    Summary := Summary + 'Not installed';
+
+  WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + Summary;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  BadPath: string;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then begin
+    if HasReparsePointAncestor(WizardDirValue, BadPath) then begin
+      MsgBox(
+        'The selected installation path passes through a symbolic link or directory junction:' + #13#10 +
+        '  ' + BadPath + #13#10 + #13#10 +
+        'For security reasons, PlyFS Windows Service refuses to launch workers from symbolic link or junction paths.' + #13#10 +
+        'Please select the real physical drive path directly (for example, C:\Program Files\PlyFS or D:\Programs\PlyFS).',
+        mbError, MB_OK);
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
 procedure AddOrRemoveEnvPath(BinDir: string; AddDir: Boolean);
 var
   RootKey: Integer;
   SubKey: string;
-  PathVal, LowerPath, LowerBin, Entry: string;
+  PathVal, LowerBin, Entry: string;
   NewParts: string;
   P: Integer;
 begin
@@ -119,10 +255,111 @@ begin
     RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewParts);
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function IsUnderProgramFiles(DirPath: string): Boolean;
+var
+  LowerDir, Pf64, Pf32: string;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addpath') then
-    AddOrRemoveEnvPath(ExpandConstant('{app}\bin'), True);
+  LowerDir := Lowercase(AddBackslash(DirPath));
+  Pf64 := Lowercase(AddBackslash(ExpandConstant('{commonpf64}')));
+  Pf32 := Lowercase(AddBackslash(ExpandConstant('{commonpf32}')));
+  Result :=
+    (Copy(LowerDir, 1, Length(Pf64)) = Pf64) or
+    (Copy(LowerDir, 1, Length(Pf32)) = Pf32);
+end;
+
+procedure RunCheckedStep(const StepTitle, ExePath, Params: string; ShowCmd: Integer; AllowRebootCode: Boolean);
+var
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  WizardForm.StatusLabel.Caption := StepTitle;
+  Ok := Exec(ExePath, Params, '', ShowCmd, ewWaitUntilTerminated, ResultCode);
+  if (not Ok) or ((ResultCode <> 0) and ((not AllowRebootCode) or (ResultCode <> 3010))) then begin
+    if not WizardSilent then begin
+      MsgBox(
+        StepTitle + ' failed (exit code: ' + IntToStr(ResultCode) + ').' + #13#10 + #13#10 +
+        'Command: ' + ExePath + ' ' + Params + #13#10 + #13#10 +
+        'Core CLI files remain installed. Run `plyfs doctor` in a terminal to diagnose.',
+        mbError, MB_OK);
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, BinDir, SvcExe, ShellExe, PsExe, SysDir: string;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  AppDir := ExpandConstant('{app}');
+  BinDir := AppDir + '\bin';
+  SvcExe := BinDir + '\plyfs-service.exe';
+  ShellExe := BinDir + '\plyfs-shell-register.exe';
+  PsExe := 'powershell.exe';
+  SysDir := ExpandConstant('{sys}');
+
+  if WizardIsTaskSelected('addpath') then
+    AddOrRemoveEnvPath(BinDir, True);
+
+  if ShouldOfferEnableProjFs() and WizardIsTaskSelected('enableprojfs') then begin
+    RunCheckedStep(
+      'Enabling built-in Windows ProjFS (Client-ProjFS)...',
+      SysDir + '\dism.exe',
+      '/Online /Enable-Feature /FeatureName:Client-ProjFS /NoRestart',
+      SW_HIDE,
+      True);
+  end;
+
+  if WizardIsTaskSelected('gplplugins') then begin
+    RunCheckedStep(
+      'Downloading optional GPL/LGPL plugins...',
+      PsExe,
+      '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\download-gpl-plugins.ps1" -InstallDir "' + AppDir + '" -Version "{#MyAppVersion}"',
+      SW_SHOWNORMAL,
+      False);
+  end;
+
+  if IsAdminInstallMode and WizardIsTaskSelected('installservice') then begin
+    if not IsUnderProgramFiles(AppDir) then begin
+      RunCheckedStep(
+        'Applying protected service ACL to custom install directory...',
+        SysDir + '\icacls.exe',
+        '"' + AppDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"',
+        SW_HIDE,
+        False);
+    end;
+    RunCheckedStep('Installing PlyFS Windows Service...', SvcExe, '--install', SW_HIDE, False);
+    RunCheckedStep('Initializing PlyFS mount carrier...', SvcExe, '--bootstrap-carrier', SW_HIDE, False);
+    RunCheckedStep('Starting PlyFS Windows Service...', SvcExe, '--start', SW_HIDE, False);
+  end;
+
+  if IsAdminInstallMode and WizardIsTaskSelected('registershell') then begin
+    RunCheckedStep(
+      'Registering Explorer context menu (migrating legacy entries if present)...',
+      ShellExe,
+      'register --product-dir "' + BinDir + '" --migrate-or-replace',
+      SW_HIDE,
+      False);
+  end;
+
+  if NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp') then begin
+    RunCheckedStep(
+      'Installing optional WinFsp fallback driver...',
+      PsExe,
+      '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\install-driver-prereq.ps1" -Driver winfsp',
+      SW_SHOWNORMAL,
+      True);
+  end;
+
+  if NeedDokanyDriver() and WizardIsTaskSelected('installdokany') then begin
+    RunCheckedStep(
+      'Installing optional Dokany 2 fallback driver...',
+      PsExe,
+      '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\install-driver-prereq.ps1" -Driver dokany',
+      SW_SHOWNORMAL,
+      True);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

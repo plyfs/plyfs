@@ -22,6 +22,7 @@
 #include <cctype>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,11 @@ struct FrontendReg {
     VfsFrontendAvailable available;
 };
 
+static std::mutex &registry_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
 static auto &registry() {
     static std::map<FrontendType, FrontendReg> r;
     return r;
@@ -43,6 +49,9 @@ void vfsbridge_register(
     VfsFrontendCreator creator,
     VfsFrontendAvailable available_fn)
 {
+    if (!creator)
+        return;
+    std::lock_guard<std::mutex> lk(registry_mutex());
     registry()[type] = {creator, available_fn};
 }
 
@@ -83,13 +92,17 @@ void vfsbridge_register_backend_desc(const BackendDescriptor &desc) {
         return;
     BackendDescriptor copy = desc;
     copy.name = normalize_backend_name(desc.name);
+    std::lock_guard<std::mutex> lk(registry_mutex());
     backend_desc_registry()[copy.name] = std::move(copy);
 }
 
 void vfsbridge_register_backend(BackendType type, BackendCreator creator) {
-    backend_registry()[type] = creator;
     if (!creator)
         return;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        backend_registry()[type] = creator;
+    }
     BackendDescriptor desc;
     desc.name = vfsbridge_backend_type_name(type);
     desc.creator = creator;
@@ -138,28 +151,41 @@ void vfsbridge_register_backend(BackendType type, BackendCreator creator) {
 std::unique_ptr<Backend> vfsbridge_create_backend(
     BackendType type, const std::wstring &path)
 {
-    auto it = backend_registry().find(type);
-    if (it == backend_registry().end())
-        return nullptr;
-    return it->second(path);
+    BackendCreator creator = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = backend_registry().find(type);
+        if (it == backend_registry().end() || !it->second)
+            return nullptr;
+        creator = it->second;
+    }
+    return creator(path);
 }
 
 bool vfsbridge_backend_registered(BackendType type) {
-    return backend_registry().count(type) > 0;
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    auto it = backend_registry().find(type);
+    return it != backend_registry().end() && it->second != nullptr;
 }
 
 std::unique_ptr<Backend> vfsbridge_create_backend_by_name(
     const std::string &name, const std::wstring &path)
 {
     const std::string key = normalize_backend_name(name);
-    auto it = backend_desc_registry().find(key);
-    if (it == backend_desc_registry().end() || !it->second.creator)
-        return nullptr;
-    return it->second.creator(path);
+    BackendCreator creator = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = backend_desc_registry().find(key);
+        if (it == backend_desc_registry().end() || !it->second.creator)
+            return nullptr;
+        creator = it->second.creator;
+    }
+    return creator(path);
 }
 
 bool vfsbridge_backend_registered_by_name(const std::string &name) {
     const std::string key = normalize_backend_name(name);
+    std::lock_guard<std::mutex> lk(registry_mutex());
     auto it = backend_desc_registry().find(key);
     return it != backend_desc_registry().end() && it->second.creator != nullptr;
 }
@@ -168,6 +194,7 @@ bool vfsbridge_find_backend_desc(
     const std::string &name, BackendDescriptor *out)
 {
     const std::string key = normalize_backend_name(name);
+    std::lock_guard<std::mutex> lk(registry_mutex());
     auto it = backend_desc_registry().find(key);
     if (it == backend_desc_registry().end())
         return false;
@@ -177,6 +204,7 @@ bool vfsbridge_find_backend_desc(
 }
 
 std::vector<BackendDescriptor> vfsbridge_list_backends() {
+    std::lock_guard<std::mutex> lk(registry_mutex());
     std::vector<BackendDescriptor> out;
     out.reserve(backend_desc_registry().size());
     for (const auto &kv : backend_desc_registry()) {
@@ -191,11 +219,16 @@ std::vector<BackendDescriptor> vfsbridge_list_backends() {
 
 // 前端可用性：优先用插件提供的检测；无检测则视为可用
 static bool frontend_available(FrontendType type) {
-    auto it = registry().find(type);
-    if (it == registry().end())
-        return false;
-    if (it->second.available)
-        return it->second.available();
+    VfsFrontendAvailable available_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = registry().find(type);
+        if (it == registry().end() || !it->second.creator)
+            return false;
+        available_fn = it->second.available;
+    }
+    if (available_fn)
+        return available_fn();
     return true;
 }
 
@@ -263,11 +296,16 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
     if (config.preopened_readonly_lower && resolved != FrontendType::ProjFs)
         return fail("preopened readonly lower requires ProjFS");
 
-    auto it = registry().find(resolved);
-    if (it == registry().end()) {
-        if (error_out) *error_out = std::string("frontend not registered: ") +
-                                     vfsbridge_type_name(resolved);
-        return nullptr;
+    VfsFrontendCreator creator = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = registry().find(resolved);
+        if (it == registry().end() || !it->second.creator) {
+            if (error_out) *error_out = std::string("frontend not registered: ") +
+                                         vfsbridge_type_name(resolved);
+            return nullptr;
+        }
+        creator = it->second.creator;
     }
-    return it->second.creator(config);
+    return creator(config);
 }

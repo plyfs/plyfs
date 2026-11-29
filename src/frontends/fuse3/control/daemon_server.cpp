@@ -140,7 +140,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
         if (!S_ISSOCK(sock_st.st_mode)) {
             if (err_out) *err_out = "existing control.sock is not a socket";
             if (errno_out) *errno_out = EEXIST;
-            close_fds_and_unlink_runtime();
+            close_fds_and_unlink_runtime(false);
             return false;
         }
         if (::unlink(sock_path_.c_str()) != 0) {
@@ -149,7 +149,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
                 *err_out = std::string("unlink stale control.sock failed: ") +
                            std::strerror(errno);
             }
-            close_fds_and_unlink_runtime();
+            close_fds_and_unlink_runtime(false);
             return false;
         }
     }
@@ -160,7 +160,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
     if (sock_path_.size() >= sizeof(addr.sun_path)) {
         if (err_out) *err_out = "control.sock path exceeds sun_path limit";
         if (errno_out) *errno_out = ENAMETOOLONG;
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -171,7 +171,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
             *err_out = std::string("socket(AF_UNIX) failed: ") +
                        std::strerror(errno);
         }
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -195,7 +195,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
             *err_out = std::string("bind control.sock failed: ") +
                        std::strerror(bind_err);
         }
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -205,7 +205,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
             *err_out = std::string("chmod control.sock failed: ") +
                        std::strerror(errno);
         }
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -215,7 +215,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
             *err_out = std::string("listen control.sock failed: ") +
                        std::strerror(errno);
         }
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -224,7 +224,7 @@ bool PlyfsDaemonServer::start(std::string *err_out, int *errno_out) {
         if (err_out) {
             *err_out = std::string("pipe2 failed: ") + std::strerror(errno);
         }
-        close_fds_and_unlink_runtime();
+        close_fds_and_unlink_runtime(false);
         return false;
     }
 
@@ -744,7 +744,7 @@ void PlyfsDaemonServer::stop_and_cleanup() {
     close_fds_and_unlink_runtime();
 }
 
-void PlyfsDaemonServer::close_fds_and_unlink_runtime() noexcept {
+void PlyfsDaemonServer::close_fds_and_unlink_runtime(bool unlink_state) noexcept {
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
@@ -755,7 +755,7 @@ void PlyfsDaemonServer::close_fds_and_unlink_runtime() noexcept {
     if (!ready_path_.empty()) {
         ::unlink(ready_path_.c_str());
     }
-    if (!state_path_.empty() && lock_fd_ >= 0) {
+    if (unlink_state && !state_path_.empty() && lock_fd_ >= 0) {
         ::unlink(state_path_.c_str());
     }
     if (wake_pipe_[0] >= 0) {

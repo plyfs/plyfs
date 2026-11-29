@@ -1,0 +1,177 @@
+# PlyFS 命令行与右键菜单使用指南
+
+[English](CLI.md) | [中文](CLI.zh-CN.md)
+
+`plyfs` 支持将压缩包、磁盘镜像与 28+ 种文件系统免解压按需挂载为虚拟文件夹。
+
+---
+
+## 1. 60 秒快速上手
+
+```powershell
+# 1. 查看版本与驱动就绪状态
+plyfs -v
+plyfs doctor
+
+# 2. 免驱动、免管理员查看任意压缩包或复合磁盘镜像内部结构
+plyfs inspect demo.zip
+plyfs inspect assets/demo-qcow2-iso.qcow2
+
+# 3. 免 Windows 服务在前台直接挂载（按 Ctrl+C 优雅卸载）
+mkdir C:\Temp\mnt-demo
+plyfs mount -d demo.zip C:\Temp\mnt-demo
+
+# 4. 服务托管后台挂载（需管理员安装 PlyFS Windows 服务）
+plyfs mount demo.zip
+plyfs ls
+plyfs umount <mount-id>
+```
+
+---
+
+## 2. 内置三级分级帮助（类似 `git help`）
+
+`plyfs` 会自动探测系统语言（中文 / 英文），也可通过环境变量 `PLYFS_LANG=zh` 或 `PLYFS_LANG=en` 强制切换。
+
+| 层级 | 示例命令 | 输出内容 |
+|---|---|---|
+| **一级（总览）** | `plyfs -h` / `plyfs help` | 按场景分组的命令速查表与专题入口 |
+| **二级（子命令）** | `plyfs help mount` / `plyfs mount -h` | 单个子命令的完整参数、短选项与示例 |
+| **三级（深度专题）** | `plyfs help mount direct` | 免服务前台直挂模式详细说明 |
+| **三级（其他专题）** | `plyfs help examples`<br>`plyfs help drive-letter`<br>`plyfs help shell`<br>`plyfs help formats` | 常见场景示例、盘符映射（`subst` vs WinFsp/Dokany）、右键菜单排错、MIT 与可选 GPL 格式边界 |
+
+---
+
+## 3. 常用短选项与命令别名
+
+| 短选项 / 别名 | 完整写法 | 适用命令 |
+|---|---|---|
+| `-h`, `-?` | `--help` | 顶层及所有子命令 |
+| `-v`, `-V` | `--version` | 顶层 |
+| `-j` | `--json` | 所有子命令 |
+| `-d` | `--direct` | `mount` |
+| `-m <目录>` | `--mount-point <目录>` | `mount`, `run` |
+| `-b <名称>` | `--backend <名称>` | `mount`, `probe` |
+| `-o <k=v>` | `--opt <k=v>` | `mount`, `probe` |
+| `-s <N>` | `--slot <N>` | `inspect` |
+| `-n` | `--dry-run` | `cleanup-shadow` |
+| `ls` | `list` | 顶层别名 |
+| `umount` | `unmount` | 顶层别名 |
+
+---
+
+## 4. 命令参考
+
+### `plyfs inspect <源路径> [-s <N>] [--allow-remote] [--stats] [-j]`
+**零驱动、零特权**只读穿透解析压缩包、级联容器（`HTTP -> QCOW2/VHDX/DMG -> GPT/MBR`）、WIM 镜像与嵌套文件系统，输出结构树与可直接复制的挂载命令。
+
+```powershell
+plyfs inspect disk.qcow2
+plyfs inspect install.wim -s 1
+plyfs inspect --allow-remote https://example.com/image.qcow2
+```
+
+### `plyfs mount <源路径> [<目录> | -m <目录>] [-d] [-b <名称>] [-o <k=v>]... [-j]`
+挂载只读虚拟文件夹视图。
+
+- **前台免服务直挂（`-d` / `--direct`）**：直接在当前用户进程中运行，**无需管理员权限，也不依赖 PlyFS Windows 服务**；在终端按 `Ctrl+C` 即可优雅卸载。
+- **后台服务托管（默认，不加 `-d`）**：交由 PlyFS Windows 服务在后台常驻挂载，可通过 `plyfs ls` / `plyfs umount <id>` 管理；省略 `<目录>` 时自动分配临时挂载目录。
+- **复合容器选择器**：可在源路径后直接附加 `#part=<N>`（1-based 分区号）、`#wim=<序号>`（WIM 镜像索引）或 `#backend=<名称>`。
+
+```powershell
+# 免服务前台直挂（用户态安装推荐）
+plyfs mount -d archive.zip C:\Temp\mnt-zip
+plyfs mount -d disk.qcow2#part=1 C:\Temp\mnt-p1
+
+# 服务托管后台挂载（需 PlyFS Windows 服务）
+plyfs mount archive.zip
+plyfs mount archive.zip -m C:\Temp\mnt-zip
+```
+
+### `plyfs doctor [--fix] [-j]`
+检查 Windows 内置 ProjFS（`Client-ProjFS` / `prjflt`）就绪状态，并探测可选备选驱动（`WinFsp`、`Dokany 2`）。
+
+- 在**管理员终端**运行 `plyfs doctor --fix` 可直接调用 DISM 启用内置 ProjFS。
+- 普通命令绝不会擅自弹出 UAC 框或静默下载安装包，缺少前置时只给出清晰报错与一行修复命令。
+
+### `plyfs cleanup-shadow <目录> [-n|--dry-run] [-j]`
+当挂载进程异常崩溃或被强杀后，清理目录中残留的未水合 ProjFS 占位符与根重解析标记，同时保留用户已写入的实体文件。
+
+```powershell
+plyfs cleanup-shadow C:\Temp\mnt-zip -n   # 仅预览
+plyfs cleanup-shadow C:\Temp\mnt-zip      # 执行清理
+```
+
+### `plyfs probe <源路径> [-b <名称>] [-o <k=v>]... [--rw] [--allow-remote] [-j]`
+执行四级分层格式探测并输出命中的后端插件信息，不启动服务或挂载。
+
+### `plyfs list`（`ls`）/ `status` / `unmount`（`umount`）/ `cancel`
+管理由 PlyFS Windows 服务托管的后台挂载：
+
+```powershell
+plyfs ls
+plyfs status <32位十六进制-mount-id>
+plyfs umount <32位十六进制-mount-id>
+```
+
+### `plyfs run <源路径> -m <目录> --mode readonly --wait-ready [-j] -- <程序绝对路径> [参数]`
+挂载只读视图并在其中启动指定程序，等待程序退出后自动卸载。
+
+### `plyfs backends` / `stats` / `system-dirs`
+- `plyfs backends [-j]`：零加载读取 `plugins.manifest` 中声明的后端与选项定义。
+- `plyfs stats [-j]`：查看控制面与底层 I/O 诊断统计。
+- `plyfs system-dirs [-j]`：查看解析后的运行目录、配置、日志与缓存位置。
+
+---
+
+## 5. 驱动架构与盘符映射（ProjFS vs WinFsp / Dokany 2）
+
+1. **Windows 内置 ProjFS（首选，纯 MIT，免第三方驱动）**
+   - Windows 10 (1809+) 与 Windows 11 系统自带，无需安装任何第三方内核驱动。
+   - 默认挂载到任意空 NTFS 目录。
+   - 如需盘符（例如 `M:\`），直接配合 Windows 自带 `subst` 映射即可：
+     ```powershell
+     plyfs mount -d archive.zip C:\Temp\mnt-zip
+     subst M: C:\Temp\mnt-zip
+     # 用完解除盘符映射：
+     subst M: /D
+     ```
+2. **WinFsp / Dokany 2（可选备选驱动）**
+   - 定位是**在系统无法启用 Windows ProjFS 时的备选驱动**（例如精简版企业镜像或旧版系统），或当你明确需要原生盘符文件系统驱动时使用。
+   - 除驱动本身外，还需搭配可选的 Full GPL/LGPL 插件包（`winfsp-frontend.dll` / `dokany-frontend.dll`）。
+
+---
+
+## 6. Windows 资源管理器右键菜单
+
+以**管理员模式**（`plyfs-setup-*-x64.exe` 默认模式）安装时：
+1. 安装程序会自动检测并启用内置 `Client-ProjFS`（如未启用）、安装并启动 **PlyFS Windows 服务**，并注册资源管理器右键菜单 **“Open as Folder with PlyFS”**（同时自动迁移旧版遗留注册项）。
+2. 在资源管理器中右键任意支持的压缩包或磁盘镜像（`.zip`、`.tar.*`、`.iso`、`.qcow2`、`.vhdx`、`.dmg`、`.wim`、`.squashfs`、`.erofs` 等），点击即可作为虚拟文件夹打开。
+3. **注意事项**：
+   - **禁止安装到符号链接 / 目录联接路径**：请直接选择真实物理盘路径（如 `C:\Program Files\PlyFS` 或 `D:\Programs\PlyFS`）。出于安全校验要求，PlyFS Windows 服务会拒绝从符号链接/联接路径拉起 worker。
+   - **用户态安装（仅当前用户）**：面向纯 CLI 使用（`plyfs inspect`、`plyfs probe`、`plyfs mount -d`）。右键菜单依赖 Windows 服务，仅在管理员模式下注册。
+
+---
+
+## 7. Linux FUSE3 命令行速查
+
+在 Linux 上，统一的 `plyfs` 入口直接调度 FUSE3：
+
+```bash
+plyfs -v
+plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
+plyfs mount ./game-dir /tmp/game-mnt --ro
+plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
+```
+
+---
+
+## 8. 常见问题排错
+
+| 现象 | 常见原因 | 解决方案 |
+|---|---|---|
+| 右键打开弹窗报错 **“设备未就绪”** | PlyFS Windows 服务未运行，或存在旧版遗留注册项 / 安装在符号链接目录 | 以管理员重新运行安装包（选择非符号链接的物理目录），或运行 `plyfs doctor` 排查 |
+| `plyfs mount` 提示服务/管道连接失败 | 当前为用户态安装或服务未启动 | 使用免服务前台直挂 `plyfs mount -d <源路径> <空目录>`，或启动 `PlyFS` 服务 |
+| `Client-ProjFS` 未就绪 | Windows 可选功能未开启 | 以管理员打开终端运行 `plyfs doctor --fix` |
+| 异常崩溃后挂载目录残留占位符 | 进程被强杀未正常卸载 | 运行 `plyfs cleanup-shadow <目录>` 清理 |
+| 旧版终端中文显示乱码 | 控制台代码页不匹配 | 升级至 `v0.1.2+`（CLI 自动切换 UTF-8），或设置 `PLYFS_LANG=en` |

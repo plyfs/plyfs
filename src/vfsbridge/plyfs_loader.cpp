@@ -7,8 +7,10 @@
 #include "plyfs_c.h"
 #include "plyfs_error.h"
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -74,10 +76,13 @@ bool abi_compatible(uint32_t min_abi, uint32_t max_abi) {
 
 struct plyfs_instance_t {
     std::mutex mu;
+    std::condition_variable cv;
     std::shared_ptr<RegisteredImpl> impl;
     void *impl_instance = nullptr;
     uint64_t negotiated_caps = 0;
+    size_t in_flight = 0;
     bool closed = false;
+    bool destroyed = false;
 };
 
 extern "C" {
@@ -97,6 +102,7 @@ PLYFS_API const char *plyfs_error_name(plyfs_error_t err) {
 PLYFS_API plyfs_error_t plyfs_register_implementation(
     const plyfs_implementation_desc_t *desc)
 {
+    try {
     if (!desc || desc->struct_size < sizeof(plyfs_implementation_desc_t) ||
         desc->version == 0 || !desc->name || !desc->name[0] || !desc->ops ||
         desc->ops->struct_size < sizeof(plyfs_impl_ops_t) ||
@@ -130,9 +136,15 @@ PLYFS_API plyfs_error_t plyfs_register_implementation(
     }
     reg.impls.push_back(std::move(entry));
     return PLYFS_OK;
+    } catch (const std::bad_alloc &) {
+        return PLYFS_ERR_OUT_OF_RESOURCES;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_unregister_implementation(const char *name) {
+    try {
     if (!name || !name[0]) {
         return PLYFS_ERR_INVALID_ARGUMENT;
     }
@@ -154,12 +166,18 @@ PLYFS_API plyfs_error_t plyfs_unregister_implementation(const char *name) {
         return PLYFS_ERR_NOT_FOUND;
     }
     return PLYFS_OK;
+    } catch (const std::bad_alloc &) {
+        return PLYFS_ERR_OUT_OF_RESOURCES;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_query_implementation(
     const char *name,
     plyfs_implementation_info_t *out)
 {
+    try {
     if (!name || !name[0] || !out ||
         out->struct_size < sizeof(plyfs_implementation_info_t)) {
         return PLYFS_ERR_INVALID_ARGUMENT;
@@ -183,12 +201,18 @@ PLYFS_API plyfs_error_t plyfs_query_implementation(
         }
     }
     return PLYFS_ERR_IMPLEMENTATION_NOT_FOUND;
+    } catch (const std::bad_alloc &) {
+        return PLYFS_ERR_OUT_OF_RESOURCES;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_open_instance(
     const plyfs_open_request_t *req,
     plyfs_instance_t **out_instance)
 {
+    try {
     if (out_instance) *out_instance = nullptr;
     if (!req || req->struct_size < sizeof(plyfs_open_request_t) ||
         req->version == 0 || !out_instance) {
@@ -271,19 +295,34 @@ PLYFS_API plyfs_error_t plyfs_open_instance(
         return create_rc;
     }
 
-    auto *inst = new plyfs_instance_t();
+    std::unique_ptr<plyfs_instance_t> inst;
+    try {
+        inst = std::make_unique<plyfs_instance_t>();
+    } catch (...) {
+        if (chosen->ops.destroy_instance && impl_inst) {
+            try { chosen->ops.destroy_instance(impl_inst); } catch (...) {}
+        }
+        throw;
+    }
     inst->impl = std::move(chosen);
     inst->impl_instance = impl_inst;
     inst->negotiated_caps = negotiated_caps;
     inst->closed = false;
-    *out_instance = inst;
+    inst->destroyed = false;
+    *out_instance = inst.release();
     return PLYFS_OK;
+    } catch (const std::bad_alloc &) {
+        return PLYFS_ERR_OUT_OF_RESOURCES;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_instance_negotiated_capabilities(
     const plyfs_instance_t *inst,
     uint64_t *caps_out)
 {
+    try {
     if (!inst || !caps_out) {
         return PLYFS_ERR_INVALID_ARGUMENT;
     }
@@ -294,6 +333,9 @@ PLYFS_API plyfs_error_t plyfs_instance_negotiated_capabilities(
     }
     *caps_out = mutable_inst->negotiated_caps;
     return PLYFS_OK;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_instance_invoke_capability(
@@ -301,6 +343,7 @@ PLYFS_API plyfs_error_t plyfs_instance_invoke_capability(
     uint64_t capability_bit,
     uint64_t *result_out)
 {
+    try {
     if (!inst || capability_bit == 0) {
         return PLYFS_ERR_INVALID_ARGUMENT;
     }
@@ -314,41 +357,76 @@ PLYFS_API plyfs_error_t plyfs_instance_invoke_capability(
         if ((inst->negotiated_caps & capability_bit) != capability_bit) {
             return PLYFS_ERR_UNSUPPORTED; // V-CAP-009
         }
+        if (!inst->impl || !inst->impl->ops.invoke_capability) {
+            return PLYFS_ERR_UNSUPPORTED;
+        }
         impl = inst->impl;
         impl_inst = inst->impl_instance;
+        ++inst->in_flight;
     }
-    if (!impl || !impl->ops.invoke_capability) {
-        return PLYFS_ERR_UNSUPPORTED;
-    }
+    struct InFlightGuard {
+        plyfs_instance_t *inst;
+        ~InFlightGuard() {
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lk(inst->mu);
+                if (inst->in_flight > 0) --inst->in_flight;
+                notify = (inst->in_flight == 0 && inst->closed);
+            }
+            if (notify) inst->cv.notify_all();
+        }
+    } guard{inst};
     return impl->ops.invoke_capability(impl_inst, capability_bit, result_out);
+    } catch (const std::bad_alloc &) {
+        return PLYFS_ERR_OUT_OF_RESOURCES;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API plyfs_error_t plyfs_instance_close(plyfs_instance_t *inst) {
+    try {
     if (!inst) {
         return PLYFS_ERR_INVALID_ARGUMENT;
     }
     std::shared_ptr<RegisteredImpl> impl;
     void *impl_inst = nullptr;
     {
-        std::lock_guard<std::mutex> lk(inst->mu);
+        std::unique_lock<std::mutex> lk(inst->mu);
         if (inst->closed) {
-            return PLYFS_OK; // 幂等
+            inst->cv.wait(lk, [&] { return inst->in_flight == 0 && inst->destroyed; });
+            return PLYFS_OK; // 幂等，且等待在途销毁完成
         }
         inst->closed = true;
+        inst->cv.wait(lk, [&] { return inst->in_flight == 0; });
         impl = inst->impl;
         impl_inst = inst->impl_instance;
         inst->impl_instance = nullptr;
     }
     if (impl && impl->ops.destroy_instance && impl_inst) {
-        impl->ops.destroy_instance(impl_inst);
+        try {
+            impl->ops.destroy_instance(impl_inst);
+        } catch (...) {
+        }
     }
+    {
+        std::lock_guard<std::mutex> lk(inst->mu);
+        inst->destroyed = true;
+    }
+    inst->cv.notify_all();
     return PLYFS_OK;
+    } catch (...) {
+        return PLYFS_ERR_INTERNAL;
+    }
 }
 
 PLYFS_API void plyfs_instance_release(plyfs_instance_t *inst) {
     if (!inst) return;
-    (void)plyfs_instance_close(inst);
-    delete inst;
+    try {
+        (void)plyfs_instance_close(inst);
+        delete inst;
+    } catch (...) {
+    }
 }
 
 } // extern "C"

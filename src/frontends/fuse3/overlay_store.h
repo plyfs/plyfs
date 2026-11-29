@@ -108,7 +108,18 @@ private:
         bool is_upper = false;
         int upper_fd = -1;
         uint64_t lower_handle = 0;
+        std::shared_ptr<LowerSource> lower;
         std::string fuse_path;
+
+        ~OpenHandle() noexcept {
+            if (is_upper && upper_fd >= 0) {
+                ::close(upper_fd);
+                upper_fd = -1;
+            } else if (!is_upper && lower_handle != 0 && lower) {
+                lower->close_handle(lower_handle);
+                lower_handle = 0;
+            }
+        }
     };
 
     static bool is_reserved_name(const std::string &name);
@@ -141,7 +152,7 @@ private:
     std::atomic<uint64_t> tmp_seq_{1};
 
     mutable std::mutex handles_mu_;
-    std::vector<std::pair<uint64_t, OpenHandle>> open_handles_;
+    std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> open_handles_;
     std::atomic<uint64_t> next_handle_{1};
 };
 

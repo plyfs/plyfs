@@ -161,6 +161,10 @@ int PosixImageLowerSource::stat_path(const char *fuse_path, struct stat *st_out)
     }
 
     if (st_out) {
+        const mode_t fmt = pst.mode & S_IFMT;
+        if (!is_symlink && !is_dir && fmt != 0 && fmt != S_IFREG) {
+            return -ENOENT;
+        }
         std::memset(st_out, 0, sizeof(*st_out));
         st_out->st_ino = pst.ino ? static_cast<ino_t>(pst.ino) : 1u;
         if (is_symlink) {
@@ -203,12 +207,15 @@ int PosixImageLowerSource::list_dir(const char *fuse_path,
         }
         plyfs::ViewEntry ve{};
         ve.name = pe.name;
-        if ((pe.mode & S_IFMT) == S_IFLNK) {
+        const mode_t pfmt = pe.mode & S_IFMT;
+        if (pfmt == S_IFLNK) {
             ve.kind = plyfs::ViewEntryKind::Symlink;
-        } else if (pe.is_dir || ((pe.mode & S_IFMT) == S_IFDIR)) {
+        } else if (pe.is_dir || pfmt == S_IFDIR) {
             ve.kind = plyfs::ViewEntryKind::Directory;
-        } else {
+        } else if (pfmt == 0 || pfmt == S_IFREG) {
             ve.kind = plyfs::ViewEntryKind::File;
+        } else {
+            ve.kind = plyfs::ViewEntryKind::Other;
         }
         ve.size = pe.size;
         ve.mtime_ns = pe.mtime_ns;
@@ -243,10 +250,12 @@ int PosixImageLowerSource::open_readonly_file(const char *fuse_path,
     std::string rel;
     if (!normalize_rel_path(fuse_path, nullptr, &rel)) return -EINVAL;
 
+    plyfs::PosixStat pst{};
+    const int src = fs_->stat(rel.c_str(), &pst);
+    if (src != 0) return map_errno(src);
+    if (pst.is_dir || (pst.mode & S_IFMT) == S_IFDIR) return -EISDIR;
+    if ((pst.mode & S_IFMT) == S_IFLNK) return -ELOOP;
     if (size_out) {
-        plyfs::PosixStat pst{};
-        const int src = fs_->stat(rel.c_str(), &pst);
-        if (src != 0) return map_errno(src);
         *size_out = pst.size;
     }
 

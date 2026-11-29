@@ -127,15 +127,17 @@ int op_readdir(const char *path,
     if (r != 0) return r;
 
     const auto ff = static_cast<enum fuse_fill_dir_flags>(0);
-    filler(buf, ".", nullptr, 0, ff);
-    filler(buf, "..", nullptr, 0, ff);
+    if (filler(buf, ".", nullptr, 0, ff) != 0) return -ENOMEM;
+    if (filler(buf, "..", nullptr, 0, ff) != 0) return -ENOMEM;
     for (const auto &e : entries) {
         const mode_t m = view_kind_to_type_mode(e.kind);
         if (m == 0) continue;
         struct stat st{};
         st.st_mode = m;
         st.st_size = static_cast<off_t>(e.size);
-        filler(buf, e.name.c_str(), &st, 0, ff);
+        if (filler(buf, e.name.c_str(), &st, 0, ff) != 0) {
+            return -ENOMEM;
+        }
     }
     return 0;
 }

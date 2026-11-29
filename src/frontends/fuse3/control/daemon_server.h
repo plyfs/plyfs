@@ -68,7 +68,7 @@ private:
     ControlResponse handle_shutdown();
     bool wait_worker_exit(pid_t pid, uint64_t expected_starttime, int timeout_ms);
     void unmount_all_managed();
-    void close_fds_and_unlink_runtime() noexcept;
+    void close_fds_and_unlink_runtime(bool unlink_state = true) noexcept;
 
     DaemonConfig config_;
     std::string lock_path_;
