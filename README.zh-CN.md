@@ -2,7 +2,9 @@
 
 > 全平台多文件系统 VFS、Windows FUSE（`ProjFS` / `WinFsp` / `Dokany`）与 Linux `FUSE3` 统一入口 —— 压缩包、磁盘镜像与 28+ 文件系统免解压直接挂载
 
-[官网](https://plyfs.github.io) | [English](README.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
+[English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+[官网](https://plyfs.github.io) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
 > - Windows（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
@@ -67,7 +69,7 @@ flowchart LR
 | Android `super` 动态分区 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Win / Linux / macOS | Beta |
 | SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
-| 基础 ZIP / TAR | `plyfs-backends`（`archive_basic`） | MIT | Win / Linux / macOS | Beta |
+| ZIP（`Store`/`Deflate`/`BZip2`/`Zstd`，`0x7075` + `CP_ACP`）/ TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends`（`archive_basic`） | MIT | Win / Linux / macOS | Beta |
 | HTTP/HTTPS Range 远程块设备 | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Win / Linux / macOS | Experimental |
 | Git 对象/Pack 虚拟树 | `plyfs-backends`（`git-backend`） | MIT | Win / Linux | Beta |
@@ -77,6 +79,19 @@ flowchart LR
 | WinFsp / Dokan 挂载前端 | `plyfs-plugins-gpl` | GPL-3.0+FLOSS / LGPL-3.0 | Windows | Beta |
 
 > **成熟度说明**：**Fuzzed** 仅授予实际完成 1,000,000 次 Clang 19 `libFuzzer + ASan/UBSan` 变异且 0 崩溃/0 UB 的解析器；其余按实测覆盖标为 `Beta` 或 `Experimental`。
+
+### 压缩包性能预期与格式建议（物理边界说明）
+
+- **随机读性能梯度**：原生块/文件系统镜像（`SquashFS` / `EROFS` / `ISO9660` / `WIM` / `QCOW2` / `VHDX` / `DMG` / `DwarFS`）≈ 原生磁盘随机读写 `>>` 未压缩 `TAR` / `Store ZIP` `>` 压缩 `ZIP`（> 8 MiB 条目）与固实流式 `.tar.{gz,zst,xz,bz2}`。
+- **无硬性大小上限，不爆内存不爆磁盘**：`archive-basic` 不设硬性体积上限，也绝不把解压内容落盘占满临时空间；`<= 64 MiB` 压缩 TAR 缓存于有界内存以加快浏览，超大包与超大压缩 ZIP 条目自动切换为 O(1) 内存纯流式游标读取（顺序读取/拷贝顺畅，但向后随机跳读受流式格式物理特性限制必须重放流，速度较慢）。针对部分固实压缩格式的索引随机读能力正在开发中。
+- **大包高频随机读推荐转换命令**：
+```bash
+mksquashfs <dir> out.squashfs -comp zstd     # 推荐：纯 MIT 高压缩比、接近原生随机读
+mkfs.erofs -zlz4hc out.erofs <dir>           # 可选：纯 MIT 只读压缩文件系统镜像
+mkdwarfs -i <dir> -o out.dwarfs              # 极高压缩比随机读（Full-GPL 版支持）
+7z a -tzip -mx=0 out.zip <dir>               # 零压缩 Store ZIP（O(1) 并发随机读）
+tar -cf out.tar -C <dir> .                   # 未压缩 TAR（O(1) 并发随机读）
+```
 
 ## 构建与安装
 
@@ -163,13 +178,13 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
-## Code signing policy（代码签名策略）
+## 发行校验与代码签名策略
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) *（正在对接 SignPath Foundation 免费开源 HSM 签名，当前 `v0.1.1` 附带 `.sha256` 校验文件）*。
+所有正式发行包均由公开 GitHub Actions 工作流从源码标签自动构建，并附带 `.sha256` 校验文件。**当前 Windows 二进制尚未加装代码签名**（首次运行可能触发 Windows SmartScreen“未知发布者”提示；你可以对照公开 CI 日志校验 `.sha256` 或直接从源码编译）。待社区规模进一步成长后，我们将再次申请开源代码签名。
 
 - **Committers and reviewers**: [PlyFS Members](https://github.com/orgs/plyfs/people)（`@nieyuanhong`）
 - **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner)（`@nieyuanhong`）
-- **Privacy policy**：本程序不会向任何其他网络系统传输任何信息，除非由用户或安装/操作人员明确主动发起（例如用户显式传入 `http(s)://` 远程镜像地址，或在安装向导中主动勾选联网下载可选 GPL 插件）。完整策略见 [SECURITY.md#code-signing-policy](SECURITY.md#code-signing-policy)。
+- **Privacy policy**：本程序不会向任何其他网络系统传输任何信息，除非由用户或安装/操作人员明确主动发起（例如用户显式传入 `http(s)://` 远程镜像地址，或在安装向导中主动勾选联网下载可选插件/驱动）。完整策略见 [SECURITY.md](SECURITY.md#code-signing--release-verification-policy)。
 
 ## 投票决定 Wave-2 优先方向
 

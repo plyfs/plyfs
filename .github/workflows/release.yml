@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.1.1 or 0.1.1-rc.1)
+        description: Release version (e.g. 0.1.2 or 0.1.2-rc1)
         required: true
-        default: '0.1.1'
+        default: '0.1.2'
 jobs:
   linux-mit-glibc:
     runs-on: ubuntu-24.04
@@ -23,7 +23,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ pkg-config zlib1g-dev libfuse3-dev fuse3 curl
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.1.1' }}"
+          VER="${{ inputs.version || '0.1.2' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p merged dist stage-glibc
           cp -a plyfs/. merged/
@@ -58,7 +58,7 @@ jobs:
           path: backends
       - run: |
           set -eu
-          VER="${{ inputs.version || '0.1.1' }}"
+          VER="${{ inputs.version || '0.1.2' }}"
           case "${GITHUB_REF}" in refs/tags/v*) VER="${GITHUB_REF#refs/tags/v}" ;; esac
           mkdir -p merged dist stage-musl
           cp -a plyfs/. merged/
@@ -107,7 +107,7 @@ jobs:
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.1' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.2' }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
@@ -181,7 +181,7 @@ jobs:
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.1' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.2' }
           pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -OutDir dist -Version $ver -WithoutArcfmt -FullOnly
       - uses: actions/upload-artifact@v4
         with:

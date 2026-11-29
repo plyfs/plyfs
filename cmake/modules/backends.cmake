@@ -123,6 +123,9 @@ target_include_directories(archive-basic-core PUBLIC
 target_link_libraries(archive-basic-core PUBLIC
     vfsbridge
     z
+    zstd
+    lzma
+    bz2
 )
 
 if(UNIONFS_ENABLE_ARCFMT)
@@ -302,6 +305,9 @@ target_link_libraries(archive-backend PRIVATE
     archive-basic-core
     vfsbridge
     z
+    zstd
+    lzma
+    bz2
 )
 
 set_target_properties(archive-backend PROPERTIES

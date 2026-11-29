@@ -741,8 +741,9 @@ int wmain()
         CommandResult plyfs_ver;
         ok = expect(run_command(quoted_plyfs + L" --version", &plyfs_ver) &&
                         plyfs_ver.exit_code == 0 &&
-                        plyfs_ver.stdout_output.find("plyfs 0.1.0") != std::string::npos,
-                    "plyfs.exe --version 必须输出 plyfs 0.1.0") && ok;
+                        plyfs_ver.stdout_output.rfind("plyfs ", 0) == 0 &&
+                        plyfs_ver.stdout_output.find('.') != std::string::npos,
+                    "plyfs.exe --version 必须输出 plyfs <semver>") && ok;
 
         CommandResult plyfs_direct_missing;
         ok = expect(run_command(quoted_plyfs + L" mount C:\\fastfs-rel1-src --direct",

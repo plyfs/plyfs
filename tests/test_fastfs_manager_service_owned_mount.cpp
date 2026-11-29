@@ -1282,7 +1282,7 @@ int wmain(int argc, wchar_t **argv)
     fm::UserSessionIdentity identity;
     const bool roots = fm::capture_current_user_session(&identity) &&
         make_directory(root) && make_directory(state) &&
-        make_directory(state + L"\\FastFS") && make_directory(state + L"\\PlyFS\\service") &&
+        make_directory(state + L"\\PlyFS") && make_directory(state + L"\\PlyFS\\service") &&
         protect_service_directory(state + L"\\PlyFS\\service", identity.user_sid.data(), true) &&
         make_directory(state + L"\\PlyFS\\service\\machine") &&
         protect_service_directory(state + L"\\PlyFS\\service\\machine",

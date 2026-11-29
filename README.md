@@ -2,7 +2,9 @@
 
 > **Cross-platform multi-FS VFS, Windows FUSE (`ProjFS` / `WinFsp` / `Dokany`) & Linux `FUSE3` CLI — mount archives, disk images, and 28+ filesystems without extracting (MIT Core + Optional Full-GPL Releases)**
 
-[Website](https://plyfs.github.io) | [中文文档](README.zh-CN.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
+[English](README.md) | [中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
+[Website](https://plyfs.github.io) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **Install in 10 seconds** (or download MIT / Full-GPLv3 builds from [**Releases**](https://github.com/plyfs/plyfs/releases)):
 > - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
@@ -69,7 +71,7 @@ flowchart LR
 | Android `super` Dynamic Partition | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | FAT32 / FAT16 (writable) | `plyfs-backends` (`fat`) | MIT | Win / Linux / macOS | Beta |
 | SquashFS | `plyfs-backends` (`squashfs` + `libsquash`) | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
-| Basic ZIP / TAR | `plyfs-backends` (`archive_basic`) | MIT | Win / Linux / macOS | Beta |
+| ZIP (`Store`/`Deflate`/`BZip2`/`Zstd`, `0x7075` + `CP_ACP`) / TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends` (`archive_basic`) | MIT | Win / Linux / macOS | Beta |
 | HTTP/HTTPS Range Remote Block | `plyfs-backends` (`http_range_port`) | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends` (`encrypted_container`) | MIT (+ optional OpenSSL) | Win / Linux / macOS | Experimental |
 | Git Object / Pack Tree | `plyfs-backends` (`git-backend`) | MIT | Win / Linux | Beta |
@@ -79,6 +81,19 @@ flowchart LR
 | WinFsp / Dokany Frontends | `plyfs-plugins-gpl` | GPL-3.0 + FLOSS / LGPL-3.0 | Win | Beta |
 
 > **Maturity criteria**: **Fuzzed** marks parsers that passed 1,000,000 Clang 19 `libFuzzer + ASan/UBSan` mutations without crashes or UB (`20M` total runs).
+
+### Archive Performance Expectations & Format Guidance
+
+- **Random-read performance hierarchy**: Native block/filesystem images (`SquashFS`, `EROFS`, `ISO9660`, `WIM`, `QCOW2`, `VHDX`, `DMG`, `DwarFS`) ≈ native disk random access `>>` uncompressed `TAR` / `Store ZIP` `>` compressed `ZIP` (`Deflate`/`BZip2`/`Zstd` > 8 MiB) & solid streams (`.tar.gz` / `.tar.zst` / `.tar.xz` / `.tar.bz2`).
+- **No hard size cap, O(1) memory & zero temp disk**: `archive-basic` does **not** impose an archive size limit or dump extracted files to temporary disk; `.tar.{gz,zst,xz,bz2}` `<= 64 MiB` cache in memory, while larger streams and compressed ZIP entries (`> 8 MiB`) switch automatically to O(1)-memory sequential streaming (`sequential copies remain smooth`, while backward/random seeks must replay the solid stream — an inherent limitation of non-indexed solid streams). Indexed random-read support for selected solid archive formats is under active development.
+- **Convert large or solid archives for instant random reads**:
+```bash
+mksquashfs <dir> out.squashfs -comp zstd     # Recommended pure-MIT compressed random-read FS
+mkfs.erofs -zlz4hc out.erofs <dir>           # Alternative pure-MIT read-only compressed FS
+mkdwarfs -i <dir> -o out.dwarfs              # High compression + random access (Full-GPL build)
+7z a -tzip -mx=0 out.zip <dir>               # Uncompressed Store ZIP (instant random seeks)
+tar -cf out.tar -C <dir> .                   # Uncompressed TAR (instant random seeks)
+```
 
 ## Build & Install
 
@@ -166,13 +181,13 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
-## Code signing policy
+## Release verification & Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) *(SignPath Foundation enrollment in progress for upcoming signed MIT Windows releases; existing `v0.1.1` builds include `.sha256` sidecars)*.
+Official releases are built publicly via GitHub Actions from tagged commits and include `.sha256` verification sidecars. **Windows binaries are currently unsigned** (Windows SmartScreen may display an "Unknown publisher" notice on first run; you can verify `.sha256` checksums against the CI logs or build from source). We plan to reapply for free OSS code signing once the project reaches broader community adoption.
 
 - **Committers and reviewers**: [PlyFS Members](https://github.com/orgs/plyfs/people) (`@nieyuanhong`)
 - **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner) (`@nieyuanhong`)
-- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Full policy: [SECURITY.md#code-signing-policy](SECURITY.md#code-signing-policy).
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Full policy: [SECURITY.md](SECURITY.md#code-signing--release-verification-policy).
 
 ## Vote on the Wave-2 Roadmap
 

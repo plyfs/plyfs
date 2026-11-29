@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #ifndef MyPeVersion
-  #define MyPeVersion "0.1.1.0"
+  #define MyPeVersion "0.1.2.0"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "stage-mit"
@@ -41,8 +41,8 @@ Name: "addpath"; Description: "Add plyfs CLI (bin\) to PATH"; Flags: checkedonce
 Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS)"; Flags: checkedonce
 Name: "installservice"; Description: "Install and start PlyFS Windows Service (requires Administrator install)"; Flags: unchecked
 Name: "gplplugins"; Description: "Optional: Download GPL/LGPL plugins (WinFsp, Dokany 2, DwarFS, ntfs-3g, fuse2fs) from GitHub Releases"; Flags: unchecked
-Name: "installwinfsp"; Description: "Optional: Download & install official WinFsp driver (for M:\ drive-letter mounts)"; Flags: unchecked
-Name: "installdokany"; Description: "Optional: Download & install official Dokany 2 driver (LGPL drive-letter alternative)"; Flags: unchecked
+Name: "installwinfsp"; Description: "Optional: Download & install official WinFsp driver (for M:\ drive-letter mounts; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
+Name: "installdokany"; Description: "Optional: Download & install official Dokany 2 driver (LGPL drive-letter alternative; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
 
 [Files]
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

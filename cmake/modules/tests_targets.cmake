@@ -97,7 +97,7 @@ if(NOT EXISTS "${MSYS2_MINGW64_INCLUDE_DIR}")
         "期望路径: ${MSYS2_MINGW64_INCLUDE_DIR}\n"
         "安装提示: 使用 MSYS2 MinGW64 编译器，或显式设置该 cache 变量。")
 endif()
-foreach(_header IN ITEMS lzma.h bzlib.h zlib.h)
+foreach(_header IN ITEMS lzma.h bzlib.h zlib.h zstd.h)
     unionfs_require_dependency_file(
         "${MSYS2_MINGW64_INCLUDE_DIR}/${_header}"
         MSYS2_MINGW64_INCLUDE_DIR
@@ -390,6 +390,9 @@ target_link_libraries(test_archive_basic PRIVATE
     archive-basic-core
     vfsbridge
     z
+    zstd
+    lzma
+    bz2
 )
 if(NOT UNIONFS_ENABLE_ARCFMT)
     target_compile_definitions(test_archive_basic PRIVATE

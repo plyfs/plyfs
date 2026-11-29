@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $InstallDir,
-    [string] $Version = '0.1.1',
+    [string] $Version = '0.1.2',
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs'
 )
@@ -13,22 +13,21 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$binDir = Join-Path $InstallDir 'bin'
-$pluginsDir = Join-Path $binDir 'plugins'
-$licPluginsDir = Join-Path (Join-Path $InstallDir 'licenses') 'plugins'
-
 $tempWork = Join-Path ([IO.Path]::GetTempPath()) ("plyfs-gpl-dl-" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
 New-Item -ItemType Directory -Force -Path $tempWork | Out-Null
 
 try {
-    $zipName = "plyfs-plugins-gpl-windows-x64-$Version.zip"
+    # Pure-MIT plyfs.exe enforces UNIONFS_PACKAGE_MIT_ONLY at compile time;
+    # opting into copyleft plugins upgrades bin\ + plugins\ + plugins.manifest
+    # cleanly from the matching full-gpl release bundle (SHA-256 verified).
+    $zipName = "plyfs-windows-x64-full-gpl-$Version.zip"
     $baseUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version"
     $zipPath = Join-Path $tempWork $zipName
     $shaPath = "$zipPath.sha256"
 
-    Write-Host "Downloading optional copyleft plugins ($zipName) ..."
-    Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath -UseBasicParsing
-    Invoke-WebRequest -Uri "$baseUrl/$zipName.sha256" -OutFile $shaPath -UseBasicParsing
+    Write-Host "Downloading optional Full GPL/LGPL plugin bundle ($zipName) ..."
+    Invoke-WebRequest -Uri "$baseUrl/$zipName" -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
+    Invoke-WebRequest -Uri "$baseUrl/$zipName.sha256" -OutFile $shaPath -UseBasicParsing -TimeoutSec 60
 
     $expectedHex = ((Get-Content -LiteralPath $shaPath -Raw -Encoding UTF8).Trim() -split '\s+')[0].ToLowerInvariant()
     $actualHex = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -39,20 +38,28 @@ try {
     $extractDir = Join-Path $tempWork 'extract'
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
 
-    $srcPlugins = Join-Path $extractDir 'plugins'
-    if (Test-Path -LiteralPath $srcPlugins -PathType Container) {
-        New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
-        Copy-Item -Path (Join-Path $srcPlugins '*.dll') -Destination $pluginsDir -Force
+    $srcBin = Join-Path $extractDir 'bin'
+    if (-not (Test-Path -LiteralPath $srcBin -PathType Container)) {
+        throw "Unexpected archive layout in $zipName (missing bin\)"
     }
+    Copy-Item -Path (Join-Path $srcBin '*') -Destination (Join-Path $InstallDir 'bin') -Recurse -Force
+
     $srcLic = Join-Path $extractDir 'licenses'
     if (Test-Path -LiteralPath $srcLic -PathType Container) {
-        New-Item -ItemType Directory -Force -Path $licPluginsDir | Out-Null
-        Copy-Item -Path (Join-Path $srcLic '*') -Destination $licPluginsDir -Force
+        $dstLic = Join-Path $InstallDir 'licenses'
+        New-Item -ItemType Directory -Force -Path $dstLic | Out-Null
+        Copy-Item -Path (Join-Path $srcLic '*') -Destination $dstLic -Recurse -Force
+    }
+    foreach ($notice in @('THIRD_PARTY_NOTICES.txt', 'RELEASE-MANIFEST.json', 'RELEASE-MANIFEST.json.sha256')) {
+        $srcNotice = Join-Path $extractDir $notice
+        if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
+            Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $InstallDir $notice) -Force
+        }
     }
 
-    Write-Host "Installed optional GPL/LGPL plugins into $pluginsDir"
+    Write-Host "Installed optional GPL/LGPL plugins & updated plugins.manifest into $InstallDir (verified SHA-256: $actualHex)"
 } catch {
-    Write-Warning "Failed to install optional GPL/LGPL plugins (MIT core remains installed): $($_.Exception.Message)"
+    Write-Warning "Failed to install optional GPL/LGPL bundle (MIT core remains installed): $($_.Exception.Message)"
     exit 0
 } finally {
     if (Test-Path -LiteralPath $tempWork) {

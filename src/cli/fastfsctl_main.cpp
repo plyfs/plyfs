@@ -2279,7 +2279,7 @@ int wmain(int argc, wchar_t **argv)
         return static_cast<int>(ExitCode::Ok);
     }
     if (argc == 2 && (std::wcscmp(argv[1], L"--version") == 0 || std::wcscmp(argv[1], L"-V") == 0)) {
-        std::printf("%s 0.1.1\n", kCliName);
+        std::printf("%s 0.1.2\n", kCliName);
         return static_cast<int>(ExitCode::Ok);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"doctor") == 0) {
