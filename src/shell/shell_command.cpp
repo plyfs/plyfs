@@ -78,7 +78,12 @@ public:
             if (!g_submit || !g_launch) return E_UNEXPECTED;
             submit = g_submit; launch = g_launch;
 #endif
-            if (!submit(path, options, &mount, &error)) return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+            if (!submit(path, options, &mount, &error)) {
+#ifndef FASTFS_SHELL_TEST_HOOKS
+                fastfs::shell::launch_notify_error_helper(options.product_directory, L"not-ready");
+#endif
+                return HRESULT_FROM_WIN32(ERROR_NOT_READY);
+            }
             if (GetTickCount64() - start >= 1000) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             return launch(mount, options, 300000, nullptr) ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
         } catch (...) { return E_OUTOFMEMORY; }

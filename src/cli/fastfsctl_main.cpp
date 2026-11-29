@@ -24,6 +24,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cstdio>
@@ -49,11 +50,27 @@ enum class ExitCode : int {
 };
 
 #ifdef PLYFS_CLI_BRAND
+std::atomic<VfsFrontend *> g_direct_frontend{nullptr};
+
+BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
+{
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        VfsFrontend *fe = g_direct_frontend.load(std::memory_order_acquire);
+        if (fe != nullptr) {
+            fe->stop();
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &mount_point,
-                               FormatProbeOptions probe_options)
+                               FormatProbeOptions probe_options,
+                               bool readonly_mode)
 {
-    probe_options.is_projfs = false;
+    probe_options.is_projfs = true;
     BackendPlan plan;
     std::string probe_error;
     if (!fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error)) {
@@ -94,18 +111,32 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
     }
 
-    std::wstring effective_spec = source;
+    std::wstring effective_spec = !plan.effective_source_path.empty()
+        ? plan.effective_source_path
+        : source;
     if (!probe_options.backend_override.empty() &&
         effective_spec.find(L"#backend=") == std::wstring::npos) {
         effective_spec += L"#backend=";
         effective_spec.append(probe_options.backend_override.begin(),
                               probe_options.backend_override.end());
     }
+    for (const auto &kv : probe_options.options) {
+        std::wstring opt_token = L"#opt=";
+        opt_token.append(kv.first.begin(), kv.first.end());
+        opt_token.push_back(L'=');
+        opt_token.append(kv.second.begin(), kv.second.end());
+        if (effective_spec.find(opt_token) == std::wstring::npos) {
+            effective_spec += opt_token;
+        }
+    }
 
     FrontendConfig cfg;
     cfg.upper_path = mount_point;
     cfg.mount_point = mount_point;
     cfg.lower_path = effective_spec;
+    if (readonly_mode) {
+        cfg.mount_flags |= FASTFS_MOUNT_FLAG_READ_ONLY;
+    }
 
     std::string bridge_err;
     auto frontend = create_vfsbridge(FrontendType::Auto, cfg, &bridge_err);
@@ -119,7 +150,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
-    std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct)\n",
+    std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct, press Ctrl+C to unmount)\n",
                  kCliName, source.c_str(), mount_point.c_str(), frontend->name());
     if (frontend->mount() != 0) {
         std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
@@ -131,7 +162,11 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
+    g_direct_frontend.store(frontend.get(), std::memory_order_release);
+    SetConsoleCtrlHandler(direct_mount_ctrl_handler, TRUE);
     const int rc = frontend->run();
+    SetConsoleCtrlHandler(direct_mount_ctrl_handler, FALSE);
+    g_direct_frontend.store(nullptr, std::memory_order_release);
     frontend->unmount();
     frontend.reset();
     return rc == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
@@ -1149,6 +1184,7 @@ int run_mount(int argc, wchar_t **argv)
     bool json = false;
     bool wait_ready = true;
     bool have_mode = true;
+    bool explicit_readonly_mode = false;
     bool direct = false;
     bool persistent = false;
     bool have_reparse_policy = false;
@@ -1207,6 +1243,7 @@ int run_mount(int argc, wchar_t **argv)
                 return static_cast<int>(ExitCode::Usage);
             }
             have_mode = true;
+            explicit_readonly_mode = true;
         } else if (std::wcscmp(argv[index], L"--mount-point") == 0 &&
                    index + 1 < argc) {
             if (have_mount_point) {
@@ -1277,7 +1314,7 @@ int run_mount(int argc, wchar_t **argv)
             return static_cast<int>(ExitCode::Usage);
         }
 #ifdef PLYFS_CLI_BRAND
-        return run_direct_mount_inprocess(source, mount_point, mount_probe_options);
+        return run_direct_mount_inprocess(source, mount_point, mount_probe_options, explicit_readonly_mode);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);

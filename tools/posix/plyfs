@@ -65,36 +65,48 @@ case "$CMD" in
         shift 2
         UPPER=""
         RO_ONLY=0
-        EXTRA_COUNT=0
-        while [ "$#" -gt 0 ]; do
-            case "$1" in
+        HAS_LTYPE=0
+        REMAINING_COUNT=$#
+        i=0
+        while [ "$i" -lt "$REMAINING_COUNT" ]; do
+            arg=$1
+            shift
+            i=$((i + 1))
+            case "$arg" in
                 --upper)
-                    if [ "$#" -lt 2 ]; then
+                    if [ "$i" -ge "$REMAINING_COUNT" ]; then
                         echo "plyfs mount: --upper requires a directory argument" >&2
                         exit 2
                     fi
-                    UPPER=$2
-                    shift 2
+                    UPPER=$1
+                    shift
+                    i=$((i + 1))
                     ;;
                 --ro|--readonly)
                     RO_ONLY=1
-                    shift
+                    ;;
+                --lower-type)
+                    HAS_LTYPE=1
+                    set -- "$@" "$arg"
                     ;;
                 *)
-                    # Preserve remaining options after flags in positional fallback
-                    break
+                    set -- "$@" "$arg"
                     ;;
             esac
         done
 
-        if [ "$RO_ONLY" -eq 1 ] && [ -d "$SRC" ]; then
-            exec "$BIN_DIR/plyfs-fuse-ro" --lower "$SRC" --mount "$MNT" "$@"
+        if [ "$RO_ONLY" -eq 1 ]; then
+            if [ -d "$SRC" ]; then
+                exec "$BIN_DIR/plyfs-fuse-ro" --lower "$SRC" --mount "$MNT" "$@"
+            fi
+            echo "plyfs mount: --ro is currently supported for directory sources only; omit --ro for images/archives (lower image is always opened read-only with an ephemeral COW upper)." >&2
+            exit 2
         fi
 
         if [ -d "$SRC" ]; then
             LTYPE="dir"
         else
-            LTYPE="image"
+            LTYPE="auto"
         fi
 
         AUTO_UPPER=""
@@ -104,7 +116,11 @@ case "$CMD" in
             trap 'rm -rf "$AUTO_UPPER"' EXIT INT TERM
         fi
 
-        "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --lower-type "$LTYPE" --upper "$UPPER" --mount "$MNT" "$@"
+        if [ "$HAS_LTYPE" -eq 1 ]; then
+            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --upper "$UPPER" --mount "$MNT" "$@"
+        else
+            "$BIN_DIR/plyfs-fuse-overlay" --lower "$SRC" --lower-type "$LTYPE" --upper "$UPPER" --mount "$MNT" "$@"
+        fi
         RC=$?
         if [ -n "$AUTO_UPPER" ]; then
             rm -rf "$AUTO_UPPER"

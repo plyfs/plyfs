@@ -70,13 +70,24 @@ std::wstring user_sid()
 
 std::wstring service_sid()
 {
+    unsigned char sid[SECURITY_MAX_SID_SIZE]{};
+    LPWSTR text = nullptr;
+    HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
+    if (!advapi) advapi = LoadLibraryW(L"advapi32.dll");
+    using DeriveFn = DWORD(WINAPI *)(LPCWSTR, PSID, DWORD *);
+    auto *derive = advapi ? reinterpret_cast<DeriveFn>(
+        GetProcAddress(advapi, "DeriveServiceSidFromNameW")) : nullptr;
+    DWORD sz = sizeof(sid);
+    if (derive && derive(L"PlyFS", sid, &sz) == ERROR_SUCCESS && ConvertSidToStringSidW(sid, &text)) {
+        std::wstring result = text;
+        LocalFree(text);
+        return result;
+    }
     DWORD bytes = SECURITY_MAX_SID_SIZE, domain_length = 256;
-    std::vector<unsigned char> sid(bytes);
     wchar_t domain[256]{};
     SID_NAME_USE use{};
-    LPWSTR text = nullptr;
-    if (!LookupAccountNameW(nullptr, L"NT SERVICE\\FastFS", sid.data(), &bytes,
-        domain, &domain_length, &use) || !ConvertSidToStringSidW(sid.data(), &text)) return {};
+    if (!LookupAccountNameW(nullptr, L"NT SERVICE\\PlyFS", sid, &bytes,
+        domain, &domain_length, &use) || !ConvertSidToStringSidW(sid, &text)) return {};
     std::wstring result = text;
     LocalFree(text);
     return result;

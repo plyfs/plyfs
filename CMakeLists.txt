@@ -30,6 +30,7 @@ set(PLYFS_SOURCES
     "${UNIONFS_ROOT}/src/vfsbridge/cached_posix_fs_ops.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/frontend_pipeline.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/view_source.cpp"
+    "${UNIONFS_ROOT}/src/vfsbridge/view_mutation.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_path.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_loader.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/plyfs_view.cpp"

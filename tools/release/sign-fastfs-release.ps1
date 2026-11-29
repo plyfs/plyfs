@@ -20,6 +20,7 @@ param(
     [string] $Signtool = 'signtool',
     [string] $TimestampUrl = '',
     [string] $OutputManifest = '',
+    [switch] $WithoutArcfmt,
     [switch] $DryRun
 )
 
@@ -103,7 +104,14 @@ foreach ($plg in $expectedPlugins) {
 $excludedThirdParty = New-Object System.Collections.ArrayList
 $signSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($t in $signTargets) { [void]$signSet.Add($t) }
+$arcfmtOnlyRuntimeDlls = @(
+    'libarchive-13.dll', 'libb2-1.dll', 'libbz2-1.dll',
+    'libexpat-1.dll', 'libiconv-2.dll', 'liblz4.dll'
+)
 foreach ($rt in @($licManifest.runtime_dlls)) {
+    if ($WithoutArcfmt -and ($arcfmtOnlyRuntimeDlls -contains $rt.dll)) {
+        continue
+    }
     $p = Join-Path $binDir $rt.dll
     $null = Assert-NonReparseRegularFile $p
     if ($signSet.Contains($p)) {

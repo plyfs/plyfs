@@ -18,6 +18,8 @@ bool selection_path_for_plugins_dir(IShellItemArray *items,
 bool launch_open_helper(const AcceptedMount &mount, const ClientOptions &options,
                         uint32_t ready_timeout_ms = 300000,
                         HANDLE *child_process = nullptr);
+void launch_notify_error_helper(const std::wstring &product_directory,
+                                const wchar_t *reason) noexcept;
 bool read_handoff(HANDLE section, AcceptedMount *mount, ClientOptions *options,
                    uint32_t *ready_timeout_ms);
 

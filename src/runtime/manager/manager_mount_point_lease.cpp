@@ -1,6 +1,7 @@
 #include "manager_mount_point_lease.h"
 #include "../security/readonly_mount_root.h"
 #include "../security/local_mount_path.h"
+#include "../service/service_protocol.h"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -132,15 +133,56 @@ bool private_control_directory(HANDLE handle, const UserSessionIdentity &identit
     if (sd) LocalFree(sd);
     return ok;
 }
+bool derive_provider_service_sid(uint8_t (&bytes)[SECURITY_MAX_SID_SIZE], DWORD *out_size)
+{
+    if (!out_size) return false;
+    *out_size = 0;
+    HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
+    if (!advapi) advapi = LoadLibraryW(L"advapi32.dll");
+    using DeriveFn = DWORD(WINAPI *)(LPCWSTR, PSID, DWORD *);
+    auto *derive = advapi ? reinterpret_cast<DeriveFn>(
+        GetProcAddress(advapi, "DeriveServiceSidFromNameW")) : nullptr;
+    if (derive) {
+        DWORD sz = sizeof(bytes);
+        if (derive(FASTFS_SERVICE_NAME, bytes, &sz) == ERROR_SUCCESS && IsValidSid(bytes)) {
+            *out_size = GetLengthSid(bytes);
+            return true;
+        }
+    }
+    struct UnicodeStr { USHORT len; USHORT max_len; PWSTR buf; };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) ntdll = LoadLibraryW(L"ntdll.dll");
+    using RtlFn = LONG(NTAPI *)(UnicodeStr *, PSID, ULONG *);
+    auto *rtl = ntdll ? reinterpret_cast<RtlFn>(
+        GetProcAddress(ntdll, "RtlCreateServiceSid")) : nullptr;
+    if (rtl) {
+        UnicodeStr u{};
+        u.buf = const_cast<PWSTR>(FASTFS_SERVICE_NAME);
+        u.len = static_cast<USHORT>(std::wcslen(FASTFS_SERVICE_NAME) * sizeof(wchar_t));
+        u.max_len = u.len;
+        ULONG sz = sizeof(bytes);
+        if (rtl(&u, bytes, &sz) >= 0 && IsValidSid(bytes)) {
+            *out_size = GetLengthSid(bytes);
+            return true;
+        }
+    }
+    DWORD size = sizeof(bytes), domain_size = 256;
+    wchar_t domain[256]{}; SID_NAME_USE use{};
+    const std::wstring acct = std::wstring(L"NT SERVICE\\") + FASTFS_SERVICE_NAME;
+    if (LookupAccountNameW(nullptr, acct.c_str(), bytes, &size, domain, &domain_size, &use) && IsValidSid(bytes)) {
+        *out_size = size;
+        return true;
+    }
+    return false;
+}
 bool security_descriptor(const UserSessionIdentity &identity, bool leaf,
                          PSECURITY_DESCRIPTOR *out)
 {
     LPWSTR user = nullptr, provider = nullptr;
     if (!ConvertSidToStringSidW(const_cast<uint8_t *>(identity.user_sid.data()), &user)) return false;
     std::wstring sid(user); LocalFree(user);
-    uint8_t bytes[SECURITY_MAX_SID_SIZE]{}; DWORD size = sizeof(bytes), domain_size = 256;
-    wchar_t domain[256]{}; SID_NAME_USE use{};
-    if (!LookupAccountNameW(nullptr, L"NT SERVICE\\FastFS", bytes, &size, domain, &domain_size, &use) ||
+    uint8_t bytes[SECURITY_MAX_SID_SIZE]{}; DWORD size = 0;
+    if (!derive_provider_service_sid(bytes, &size) ||
         !ConvertSidToStringSidW(bytes, &provider)) return false;
     std::wstring service(provider); LocalFree(provider);
     const auto sddl = L"O:" + sid + L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;" +

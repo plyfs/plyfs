@@ -15,6 +15,7 @@
 AppId={{8D6B5E2E-2E3D-4B21-A53F-98C47B6B7C11}
 AppName=PlyFS
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyPeVersion}
 AppVerName=PlyFS {#MyAppVersion}
 AppPublisher=PlyFS Contributors
 AppPublisherURL=https://plyfs.github.io
@@ -38,8 +39,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addpath"; Description: "Add plyfs CLI (bin\) to PATH"; Flags: checkedonce
-Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS)"; Flags: checkedonce
-Name: "installservice"; Description: "Install and start PlyFS Windows Service (requires Administrator install)"; Flags: unchecked
+Name: "registershell"; Description: "Add Explorer context menu (Open as Folder with PlyFS; requires PlyFS Windows Service)"; Flags: checkedonce
+Name: "installservice"; Description: "Install and start PlyFS Windows Service (enables Explorer context menu)"; Check: IsAdminInstallMode; Flags: checkedonce
 Name: "gplplugins"; Description: "Optional: Download GPL/LGPL plugins (WinFsp, Dokany 2, DwarFS, ntfs-3g, fuse2fs) from GitHub Releases"; Flags: unchecked
 Name: "installwinfsp"; Description: "Optional: Download & install official WinFsp driver (for M:\ drive-letter mounts; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
 Name: "installdokany"; Description: "Optional: Download & install official Dokany 2 driver (LGPL drive-letter alternative; check GPL/LGPL plugins above; triggers UAC)"; Flags: unchecked
@@ -50,10 +51,11 @@ Source: "download-gpl-plugins.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversi
 Source: "install-driver-prereq.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Run]
-Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "register --product-dir ""{app}\bin"""; Tasks: registershell; Flags: runhidden waituntilterminated
-Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--install"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
-Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--start"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\download-gpl-plugins.ps1"" -InstallDir ""{app}"" -Version ""{#MyAppVersion}"""; Tasks: gplplugins; Flags: waituntilterminated
+Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--install"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
+Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--bootstrap-carrier"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
+Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--start"; Tasks: installservice; Check: IsAdminInstallMode; Flags: runhidden waituntilterminated
+Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "register --product-dir ""{app}\bin"""; Tasks: registershell; Flags: runhidden waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver winfsp"; Tasks: installwinfsp; Flags: waituntilterminated
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\install-driver-prereq.ps1"" -Driver dokany"; Tasks: installdokany; Flags: waituntilterminated
 Filename: "cmd.exe"; Parameters: "/k """"{app}\bin\plyfs.exe"" doctor"""; Description: "Run plyfs doctor to verify Windows ProjFS readiness"; Flags: postinstall nowait skipifsilent
@@ -61,6 +63,13 @@ Filename: "cmd.exe"; Parameters: "/k """"{app}\bin\plyfs.exe"" doctor"""; Descri
 [UninstallRun]
 Filename: "{app}\bin\plyfs-shell-register.exe"; Parameters: "unregister --product-dir ""{app}\bin"""; RunOnceId: "PlyFSUnregShell"; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\plyfs-service.exe"; Parameters: "--uninstall"; Check: IsAdminInstallMode; RunOnceId: "PlyFSUninstallSvc"; Flags: runhidden waituntilterminated
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\bin\plugins"
+Type: filesandordirs; Name: "{app}\licenses"
+Type: files; Name: "{app}\THIRD_PARTY_NOTICES.txt"
+Type: files; Name: "{app}\release-manifest.json"
+Type: files; Name: "{app}\release-manifest.json.sha256"
 
 [Code]
 procedure AddOrRemoveEnvPath(BinDir: string; AddDir: Boolean);
@@ -104,7 +113,10 @@ begin
     else NewParts := BinDir;
   end;
 
-  RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewParts);
+  if (not AddDir) and (NewParts = '') then
+    RegDeleteValue(RootKey, SubKey, 'Path')
+  else
+    RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewParts);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

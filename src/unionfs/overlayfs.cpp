@@ -150,8 +150,9 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
             bool dummy;
             int qr = upper_->query_block(path, 0, &dummy);
             if (qr == 0) {
+                const int li = find_lower(path);
                 std::lock_guard<std::mutex> lk(sparse_mutex_);
-                sparse_cow_handles_[*out] = {path, 0};
+                sparse_cow_handles_[*out] = {path, li >= 0 ? li : 0};
             }
         }
         return rc;
@@ -345,7 +346,7 @@ int OverlayFs::write(FileHandle fh, const void *buf, size_t size,
             info = it->second;
         }
     }
-    if (is_sparse) {
+    if (is_sparse && *bytes_written > 0) {
         uint64_t end = offset + *bytes_written;
         uint64_t cur = offset;
 

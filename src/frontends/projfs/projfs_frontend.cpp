@@ -530,7 +530,7 @@ public:
             if (!pf.ready()) {
                 error_ += "\n" + fastfs::security::format_projfs_remediation_hint(pf);
             } else {
-                error_ += "\n提示：若为上次异常退出残留的 placeholder 状态冲突，可先运行 `fastfsctl cleanup-shadow <挂载目录>` 后重试。";
+                error_ += "\n提示：若为上次异常退出残留的 placeholder 状态冲突，可先运行 `plyfs cleanup-shadow <挂载目录>` 后重试。";
             }
             if (g_ctx_) {
                 PrjStopVirtualizing(g_ctx_);
@@ -783,74 +783,88 @@ private:
     }
 
     // ------------------------------------------------------------------
-    // Handle 缓存：避免 read_merged 每次 open/close
+    // Handle 缓存：避免 read_merged 每次 open/close；
+    // 通过 handle_cache_mutex_ + shared_ptr 引用计数避免并发读与淘汰竞争导致 UAF。
     // ------------------------------------------------------------------
+    struct HandleGuard {
+        std::shared_ptr<Backend> owner;
+        FileHandle fh = nullptr;
+        ~HandleGuard() {
+            if (owner && fh) owner->close(fh);
+        }
+    };
     struct CachedHandle {
         std::wstring path;
         int lower_idx = -1;
-        FileHandle fh = nullptr;
+        std::shared_ptr<HandleGuard> guard;
     };
 
     static constexpr size_t MAX_CACHED_HANDLES = 64;
 
-    // 尝试从缓存中获取 handle，返回是否命中
-    bool cache_get_handle(const std::wstring &path, int lower_idx,
-                          FileHandle *out_fh) {
+    // 尝试从缓存中获取 handle，返回带生命周期保护的 shared_ptr
+    std::shared_ptr<HandleGuard> cache_get_handle(const std::wstring &path, int lower_idx) {
+        std::lock_guard<std::mutex> lk(handle_cache_mutex_);
         for (auto it = handle_cache_.begin(); it != handle_cache_.end(); ++it) {
             if (it->path == path && it->lower_idx == lower_idx) {
-                *out_fh = it->fh;
+                auto guard = it->guard;
                 // LRU：移到末尾（最近使用）
                 handle_cache_.splice(handle_cache_.end(), handle_cache_, it);
-                return true;
+                return guard;
             }
         }
-        return false;
+        return {};
     }
 
-    // 将 handle 加入缓存
+    // 将 handle 加入缓存（淘汰旧条目在锁外释放，避免在锁内调用 backend->close）
     void cache_put_handle(const std::wstring &path, int lower_idx,
-                          FileHandle fh) {
-        // 如果已存在，先移除旧条目
-        for (auto it = handle_cache_.begin(); it != handle_cache_.end(); ++it) {
-            if (it->path == path && it->lower_idx == lower_idx) {
-                lowers_[it->lower_idx]->close(it->fh);
-                handle_cache_.erase(it);
-                break;
+                          std::shared_ptr<HandleGuard> guard) {
+        std::vector<std::shared_ptr<HandleGuard>> evicted;
+        {
+            std::lock_guard<std::mutex> lk(handle_cache_mutex_);
+            for (auto it = handle_cache_.begin(); it != handle_cache_.end(); ++it) {
+                if (it->path == path && it->lower_idx == lower_idx) {
+                    evicted.push_back(std::move(it->guard));
+                    handle_cache_.erase(it);
+                    break;
+                }
             }
+            while (handle_cache_.size() >= MAX_CACHED_HANDLES) {
+                evicted.push_back(std::move(handle_cache_.front().guard));
+                handle_cache_.pop_front();
+            }
+            handle_cache_.push_back({path, lower_idx, std::move(guard)});
         }
-        // 缓存满 → 淘汰最久未使用的
-        while (handle_cache_.size() >= MAX_CACHED_HANDLES) {
-            auto &old = handle_cache_.front();
-            lowers_[old.lower_idx]->close(old.fh);
-            handle_cache_.pop_front();
-        }
-        handle_cache_.push_back({path, lower_idx, fh});
     }
 
     // 清空缓存（unmount 时调用）
     void cache_clear() {
-        for (auto &ch : handle_cache_) {
-            lowers_[ch.lower_idx]->close(ch.fh);
+        std::list<CachedHandle> doomed;
+        {
+            std::lock_guard<std::mutex> lk(handle_cache_mutex_);
+            doomed.swap(handle_cache_);
         }
-        handle_cache_.clear();
     }
 
-    // 从第一个存在该文件的 lower 读取（带 handle 缓存）
+    // 从第一个存在该文件的 lower 读取（线程安全带 handle 缓存）
     int read_merged(const std::wstring &path, void *buf, uint32_t size,
                     uint64_t offset, size_t *bytes_read) {
         int li = -1;
         const int lookup_rc = find_lower(path, &li);
         if (lookup_rc != 0)
             return lookup_rc;
-        Backend *bk = lowers_[li].get();
-        FileHandle fh = nullptr;
-        if (!cache_get_handle(path, li, &fh)) {
-            const int open_rc = bk->open(path, &fh, false);
+        auto owner = lowers_[li];
+        auto guard = cache_get_handle(path, li);
+        if (!guard) {
+            FileHandle fh = nullptr;
+            const int open_rc = owner->open(path, &fh, false);
             if (open_rc != 0 || !fh)
                 return open_rc != 0 ? open_rc : EIO;
-            cache_put_handle(path, li, fh);
+            guard = std::make_shared<HandleGuard>();
+            guard->owner = owner;
+            guard->fh = fh;
+            cache_put_handle(path, li, guard);
         }
-        return bk->read(fh, buf, size, offset, bytes_read);
+        return owner->read(guard->fh, buf, size, offset, bytes_read);
     }
 
     // ------------------------------------------------------------------
@@ -902,7 +916,10 @@ private:
                       return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
                   });
         sess.cursor = 0;
-        self->sessions_[*enumId] = std::move(sess);
+        {
+            std::lock_guard<std::mutex> lk(self->sessions_mutex_);
+            self->sessions_[*enumId] = std::move(sess);
+        }
         return S_OK;
     }
 
@@ -918,7 +935,10 @@ private:
 
     static HRESULT CALLBACK cb_end_enum(const PRJ_CALLBACK_DATA *cb,
                                         const GUID *enumId) {
-        if (g_self) g_self->sessions_.erase(*enumId);
+        if (g_self) {
+            std::lock_guard<std::mutex> lk(g_self->sessions_mutex_);
+            g_self->sessions_.erase(*enumId);
+        }
         return S_OK;
     }
 
@@ -928,6 +948,7 @@ private:
                                         PRJ_DIR_ENTRY_BUFFER_HANDLE buffer) {
         ProjFsFrontend *self = g_self;
         if (!self) return E_INVALIDARG;
+        std::lock_guard<std::mutex> lk(self->sessions_mutex_);
         auto it = self->sessions_.find(*enumId);
         if (it == self->sessions_.end())
             return E_INVALIDARG;
@@ -993,28 +1014,43 @@ private:
                                              UINT64 byteOffset, UINT32 length) {
         ProjFsFrontend *self = g_self;
         if (!self || self->lowers_.empty()) return E_INVALIDARG;
+        if (length == 0) return S_OK;
         std::wstring dp = to_backend_path(
             cb->FilePathName ? cb->FilePathName : L"");
 
+        // 按 4 MiB（页与扇区对齐）分片写入，避免超大请求一次性分配过大对齐缓冲，
+        // 并在短读时循环补齐；遇到提前 EOF/读错直接返回错误而不静默填零。
+        constexpr UINT32 kMaxChunk = 4u * 1024u * 1024u;
+        const UINT32 alloc_len = (length < kMaxChunk) ? length : kMaxChunk;
         PVOID buf = PrjAllocateAlignedBuffer(
-            cb->NamespaceVirtualizationContext, length);
+            cb->NamespaceVirtualizationContext, alloc_len);
         if (!buf)
             return E_OUTOFMEMORY;
 
-        // 通过合并读取：从最上层含有该文件的 lower 读取
-        size_t rd = 0;
-        int rc = self->read_for_provider(dp, buf, length, byteOffset, &rd);
-        if (rc != 0 || rd == 0) {
-            PrjFreeAlignedBuffer(buf);
-            return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        UINT64 cur_offset = byteOffset;
+        UINT32 remaining = length;
+        HRESULT hr = S_OK;
+        while (remaining > 0) {
+            const UINT32 want = (remaining < alloc_len) ? remaining : alloc_len;
+            UINT32 filled = 0;
+            while (filled < want) {
+                size_t rd = 0;
+                const int rc = self->read_for_provider(
+                    dp, static_cast<BYTE *>(buf) + filled,
+                    want - filled, cur_offset + filled, &rd);
+                if (rc != 0 || rd == 0) {
+                    hr = HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+                    break;
+                }
+                filled += static_cast<UINT32>(rd);
+            }
+            if (FAILED(hr)) break;
+            hr = PrjWriteFileData(cb->NamespaceVirtualizationContext,
+                                  &cb->DataStreamId, buf, cur_offset, filled);
+            if (FAILED(hr)) break;
+            cur_offset += filled;
+            remaining -= filled;
         }
-        if (rd < length) {
-            memset((BYTE *)buf + rd, 0, length - (UINT32)rd);
-            rd = length;
-        }
-
-        HRESULT hr = PrjWriteFileData(cb->NamespaceVirtualizationContext,
-                                      &cb->DataStreamId, buf, byteOffset, (UINT32)rd);
         PrjFreeAlignedBuffer(buf);
         return hr;
     }
@@ -1104,7 +1140,9 @@ private:
     fastfs::security::ReadonlyMountRoot readonly_root_;
     std::thread prefetch_thread_;
     std::atomic<bool> prefetch_done_{false};
+    std::mutex handle_cache_mutex_;
     std::list<CachedHandle> handle_cache_;  // LRU handle 缓存
+    std::mutex sessions_mutex_;
     std::mutex view_mutex_;
     std::shared_ptr<ProjFsViewSource> view_source_;
     fastfs::projfs::ProjFsMutationBridge mutation_bridge_;

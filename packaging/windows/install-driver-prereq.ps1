@@ -11,11 +11,17 @@ $ErrorActionPreference = 'Stop'
 
 function Test-DriverInstalled([string]$Name) {
     if ($Name -eq 'winfsp') {
-        $candidates = @(
-            (Join-Path $env:ProgramFiles 'WinFsp\bin\winfsp-x64.dll'),
-            (Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin\winfsp-x64.dll'),
-            (Join-Path $env:SystemRoot 'System32\winfsp-x64.dll')
-        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $candidates = @()
+        if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+            $candidates += (Join-Path $env:ProgramFiles 'WinFsp\bin\winfsp-x64.dll')
+        }
+        $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+        if (-not [string]::IsNullOrWhiteSpace($pf86)) {
+            $candidates += (Join-Path $pf86 'WinFsp\bin\winfsp-x64.dll')
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) {
+            $candidates += (Join-Path $env:SystemRoot 'System32\winfsp-x64.dll')
+        }
         return ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
     }
     $dok = Join-Path $env:SystemRoot 'System32\dokan2.dll'
@@ -67,7 +73,11 @@ try {
     }
 
     Write-Host "Installing $($spec.DisplayName) (verified SHA-256: $actual) ..."
-    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$msiPath`"", '/passive', '/norestart') -Wait -PassThru
+    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', "`"$msiPath`"", '/passive', '/norestart') -PassThru
+    if (-not $proc.WaitForExit(180000)) {
+        try { $proc.Kill() } catch {}
+        throw "msiexec timed out after 180s (another installer may be holding Windows Installer)"
+    }
     if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
         throw "msiexec exited with code $($proc.ExitCode)"
     }

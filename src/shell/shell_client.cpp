@@ -88,7 +88,7 @@ bool same_user_server(HANDLE pipe, const manager::UserSessionIdentity &identity)
 bool bootstrap(const ClientOptions &options) {
     if (!options.allow_bootstrap || !options.test_namespace_suffix.empty() || options.product_directory.empty())
         return false;
-    const std::wstring executable = options.product_directory + L"\\fastfs-manager.exe";
+    const std::wstring executable = options.product_directory + L"\\plyfs-manager.exe";
     std::wstring command = L"\"" + executable + L"\" --console";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -242,21 +242,25 @@ WaitResult wait_ready(const AcceptedMount &mount, const ClientOptions &options, 
         if (!manager::capture_current_user_session(&identity)) return WaitResult::Unavailable;
         ClientOptions query_options = options;
         query_options.allow_bootstrap = false;
-        Connection connection;
-        Deadline first(std::min<DWORD>(options.timeout_ms, total.left()));
-        if (!connection.connect(query_options, identity, first, false) || !connection.hello(mount.key.client_id, first))
-            return total.left() ? WaitResult::Unavailable : WaitResult::Timeout;
         uint64_t revision = 0;
         while (total.left()) {
             Deadline transaction(std::min<DWORD>(options.timeout_ms, total.left()));
-            fastfs_manager_operation_status_request request;
-            fastfs_manager_operation_status_request_init(&request);
-            request.request_key = mount.key;
             fastfs_ipc_frame_header header{};
             std::vector<uint8_t> body;
-            if (!connection.exchange(FASTFS_MANAGER_MESSAGE_OPERATION_STATUS, &request, sizeof(request),
-                                      transaction, &header, &body))
-                return total.left() ? WaitResult::Unavailable : WaitResult::Timeout;
+            {
+                // 短连接轮询：离开作用域即断开连接，避免在 Sleep 退避期间长时间占用
+                // Manager 单实例命名管道，阻塞并发的右键请求或 plyfs CLI 命令。
+                Connection connection;
+                if (!connection.connect(query_options, identity, transaction, false) ||
+                    !connection.hello(mount.key.client_id, transaction))
+                    return total.left() ? WaitResult::Unavailable : WaitResult::Timeout;
+                fastfs_manager_operation_status_request request;
+                fastfs_manager_operation_status_request_init(&request);
+                request.request_key = mount.key;
+                if (!connection.exchange(FASTFS_MANAGER_MESSAGE_OPERATION_STATUS, &request, sizeof(request),
+                                          transaction, &header, &body))
+                    return total.left() ? WaitResult::Unavailable : WaitResult::Timeout;
+            }
             fastfs_manager_operation_status_reply reply{};
             if (body.size() != sizeof(reply)) return WaitResult::Unavailable;
             std::memcpy(&reply, body.data(), sizeof(reply));

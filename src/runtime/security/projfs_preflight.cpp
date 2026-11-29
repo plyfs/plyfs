@@ -370,7 +370,7 @@ std::string format_projfs_remediation_hint(const ProjFsPreflightReport &report) 
     out += "\n请以管理员权限在 PowerShell 中执行以下一键启用命令：\n"
            "  Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart\n"
            "或打开“控制面板 -> 程序 -> 启用或关闭 Windows 功能”，勾选“Windows 投影文件系统”。\n"
-           "启用完成后运行 `fastfsctl doctor`（或 `dwarfs-union doctor`）复查。";
+           "启用完成后运行 `plyfs doctor` 复查。";
     return out;
 }
 

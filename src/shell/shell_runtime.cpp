@@ -259,6 +259,30 @@ bool launch_open_helper(const AcceptedMount &mount, const ClientOptions &options
     return true;
 }
 
+void launch_notify_error_helper(const std::wstring &product_directory,
+                                const wchar_t *reason) noexcept {
+#ifdef FASTFS_SHELL_TEST_HOOKS
+    (void)product_directory;
+    (void)reason;
+#else
+    if (product_directory.empty() || !reason || !*reason) return;
+    try {
+        const std::wstring executable = product_directory + L"\\plyfs-shell-open.exe";
+        std::wstring command = L"\"" + executable + L"\" --notify " + reason;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, product_directory.c_str(),
+                           &startup, &process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+    } catch (...) {
+    }
+#endif
+}
+
 bool read_handoff(HANDLE section, AcceptedMount *mount, ClientOptions *options,
                    uint32_t *ready_timeout_ms) {
     if (!mount || !options || !ready_timeout_ms || !section || section == INVALID_HANDLE_VALUE) return false;

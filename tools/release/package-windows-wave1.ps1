@@ -241,9 +241,9 @@ $readmeLines = @(
     "kept physically separated from the core MIT package."
     ""
     "Installation:"
-    "  1. Extract the pure-MIT package (plyfs-windows-x64-mit-$Version.zip), or download plyfs-windows-x64-full-gpl-$Version.zip."
-    "  2. Copy desired plugin DLLs from plugins\ into your MIT install's bin\plugins\."
-    "  3. Re-generate plugins.manifest or install host prerequisites listed below:"
+    "  - Recommended: Download plyfs-windows-x64-full-gpl-$Version.zip (complete GPL-enabled runtime + matching plugins.manifest), or check the GPL plugins option in plyfs-setup-$Version-x64.exe."
+    "  - Note: Pure-MIT plyfs.exe enforces compile-time license policy and refuses copyleft DLLs copied manually into a pure-MIT install."
+    "  - External host prerequisites for these plugins:"
 )
 foreach ($p in $bundledPlugins) {
     $readmeLines += "     - $($p.dll) [$($p.spdx)] -> $($p.requires_external_runtime)"

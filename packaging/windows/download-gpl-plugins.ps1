@@ -40,20 +40,42 @@ try {
 
     $srcBin = Join-Path $extractDir 'bin'
     if (-not (Test-Path -LiteralPath $srcBin -PathType Container)) {
-        throw "Unexpected archive layout in $zipName (missing bin\)"
+        $subDirs = @(Get-ChildItem -LiteralPath $extractDir -Directory)
+        if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName 'bin') -PathType Container)) {
+            $extractDir = $subDirs[0].FullName
+            $srcBin = Join-Path $extractDir 'bin'
+        } else {
+            throw "Unexpected archive layout in $zipName (missing bin\)"
+        }
     }
-    Copy-Item -Path (Join-Path $srcBin '*') -Destination (Join-Path $InstallDir 'bin') -Recurse -Force
 
-    $srcLic = Join-Path $extractDir 'licenses'
-    if (Test-Path -LiteralPath $srcLic -PathType Container) {
-        $dstLic = Join-Path $InstallDir 'licenses'
-        New-Item -ItemType Directory -Force -Path $dstLic | Out-Null
-        Copy-Item -Path (Join-Path $srcLic '*') -Destination $dstLic -Recurse -Force
+    $wasRunning = $false
+    $svc = Get-Service -Name 'PlyFS' -ErrorAction SilentlyContinue
+    if ($null -ne $svc -and $svc.Status -ne 'Stopped') {
+        $wasRunning = $true
+        Write-Host "Stopping running PlyFS service before upgrading bin\ ..."
+        Stop-Service -Name 'PlyFS' -Force -ErrorAction SilentlyContinue
+        $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
     }
-    foreach ($notice in @('THIRD_PARTY_NOTICES.txt', 'RELEASE-MANIFEST.json', 'RELEASE-MANIFEST.json.sha256')) {
-        $srcNotice = Join-Path $extractDir $notice
-        if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
-            Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $InstallDir $notice) -Force
+
+    try {
+        Copy-Item -Path (Join-Path $srcBin '*') -Destination (Join-Path $InstallDir 'bin') -Recurse -Force
+
+        $srcLic = Join-Path $extractDir 'licenses'
+        if (Test-Path -LiteralPath $srcLic -PathType Container) {
+            $dstLic = Join-Path $InstallDir 'licenses'
+            New-Item -ItemType Directory -Force -Path $dstLic | Out-Null
+            Copy-Item -Path (Join-Path $srcLic '*') -Destination $dstLic -Recurse -Force
+        }
+        foreach ($notice in @('THIRD_PARTY_NOTICES.txt', 'release-manifest.json', 'release-manifest.json.sha256', 'RELEASE-MANIFEST.json', 'RELEASE-MANIFEST.json.sha256')) {
+            $srcNotice = Join-Path $extractDir $notice
+            if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
+                Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $InstallDir $notice) -Force
+            }
+        }
+    } finally {
+        if ($wasRunning) {
+            Start-Service -Name 'PlyFS' -ErrorAction SilentlyContinue
         }
     }
 

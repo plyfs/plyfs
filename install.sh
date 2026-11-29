@@ -58,8 +58,17 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# 规范化尾斜杠，防止通过 "/usr/" 或 "$HOME" 绕过路径安全守卫
+while [ "${#INSTALL_DIR}" -gt 1 ]; do
+    case "$INSTALL_DIR" in
+        */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
+        *) break ;;
+    esac
+done
+NORM_HOME="${HOME%/}"
+
 case "$INSTALL_DIR" in
-    ""|"/"|"/usr"|"/usr/local"|"/bin"|"/lib"|"/etc"|"/var"|"/home"|"/root")
+    ""|"/"|"/usr"|"/usr/local"|"/usr/bin"|"/usr/local/bin"|"/bin"|"/sbin"|"/usr/sbin"|"/lib"|"/etc"|"/var"|"/home"|"/root"|"/opt"|"/tmp"|"$NORM_HOME")
         echo "plyfs-install: refusing unsafe PLYFS_INSTALL_DIR='$INSTALL_DIR'" >&2
         exit 1
         ;;

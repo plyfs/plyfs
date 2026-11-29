@@ -160,16 +160,13 @@ try {
         }
     }
 
-    if (Test-Path -LiteralPath $targetRoot) {
-        Remove-Item -LiteralPath $targetRoot -Recurse -Force
-    }
     New-Item -ItemType Directory -Force -Path $targetRoot | Out-Null
     Copy-Item -Path (Join-Path $payloadRoot '*') -Destination $targetRoot -Recurse -Force
 
     if ($WithGplPlugins) {
         Write-Host ""
-        Write-Host "[Notice] Installing optional copyleft plugins (GPLv2+/GPLv3/LGPLv3) separately from https://github.com/$RepoOwner/plyfs-plugins-gpl"
-        $gplZip = Join-Path $tempWork "plyfs-plugins-gpl-windows-x64-$Version.zip"
+        Write-Host "[Notice] Upgrading to optional Full GPL/LGPL bundle (GPLv2+/GPLv3/LGPLv3) from https://github.com/$RepoOwner/$RepoName"
+        $gplZip = Join-Path $tempWork "plyfs-windows-x64-full-gpl-$Version.zip"
         $gplSha = "$gplZip.sha256"
         if (-not [string]::IsNullOrWhiteSpace($LocalGplZip)) {
             if (-not (Test-Path -LiteralPath $LocalGplZip -PathType Leaf)) {
@@ -180,24 +177,42 @@ try {
                 Assert-Sha256 $gplZip (Get-ExpectedSha256FromSidecar "$LocalGplZip.sha256")
             }
         } else {
-            $gplUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-plugins-gpl-windows-x64-$Version.zip"
+            $gplUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-windows-x64-full-gpl-$Version.zip"
             Invoke-WebRequest -Uri $gplUrl -OutFile $gplZip -UseBasicParsing
             Invoke-WebRequest -Uri "$gplUrl.sha256" -OutFile $gplSha -UseBasicParsing
             Assert-Sha256 $gplZip (Get-ExpectedSha256FromSidecar $gplSha)
         }
         $gplExtract = Join-Path $tempWork 'extract-gpl'
         [System.IO.Compression.ZipFile]::ExtractToDirectory($gplZip, $gplExtract)
-        $srcPlugins = Join-Path $gplExtract 'plugins'
-        $dstPlugins = Join-Path $binDir 'plugins'
-        if (Test-Path -LiteralPath $srcPlugins -PathType Container) {
-            New-Item -ItemType Directory -Force -Path $dstPlugins | Out-Null
-            Copy-Item -Path (Join-Path $srcPlugins '*.dll') -Destination $dstPlugins -Force
+        $gplRoot = $gplExtract
+        $gplSubdirs = @(Get-ChildItem -LiteralPath $gplExtract -Directory)
+        if (-not (Test-Path -LiteralPath (Join-Path $gplRoot 'bin') -PathType Container) -and
+            $gplSubdirs.Count -eq 1 -and
+            (Test-Path -LiteralPath (Join-Path $gplSubdirs[0].FullName 'bin') -PathType Container)) {
+            $gplRoot = $gplSubdirs[0].FullName
         }
-        $srcGplLic = Join-Path $gplExtract 'licenses'
-        $dstGplLic = Join-Path (Join-Path $targetRoot 'licenses') 'plugins'
+        $srcGplBin = Join-Path $gplRoot 'bin'
+        if (Test-Path -LiteralPath $srcGplBin -PathType Container) {
+            Copy-Item -Path (Join-Path $srcGplBin '*') -Destination $binDir -Recurse -Force
+        } else {
+            $srcPlugins = Join-Path $gplRoot 'plugins'
+            $dstPlugins = Join-Path $binDir 'plugins'
+            if (Test-Path -LiteralPath $srcPlugins -PathType Container) {
+                New-Item -ItemType Directory -Force -Path $dstPlugins | Out-Null
+                Copy-Item -Path (Join-Path $srcPlugins '*.dll') -Destination $dstPlugins -Force
+            }
+        }
+        $srcGplLic = Join-Path $gplRoot 'licenses'
         if (Test-Path -LiteralPath $srcGplLic -PathType Container) {
+            $dstGplLic = Join-Path $targetRoot 'licenses'
             New-Item -ItemType Directory -Force -Path $dstGplLic | Out-Null
-            Copy-Item -Path (Join-Path $srcGplLic '*') -Destination $dstGplLic -Force
+            Copy-Item -Path (Join-Path $srcGplLic '*') -Destination $dstGplLic -Recurse -Force
+        }
+        foreach ($notice in @('THIRD_PARTY_NOTICES.txt', 'release-manifest.json', 'release-manifest.json.sha256')) {
+            $srcNotice = Join-Path $gplRoot $notice
+            if (Test-Path -LiteralPath $srcNotice -PathType Leaf) {
+                Copy-Item -LiteralPath $srcNotice -Destination (Join-Path $targetRoot $notice) -Force
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 #include "readonly_mount_root.h"
 #include "mount_policy.h"
 #include "../contracts/mount_directory_identity.h"
+#include "../service/service_protocol.h"
 
 #include <aclapi.h>
 #include <algorithm>
@@ -48,14 +49,49 @@ DWORD specific_mask(DWORD mask)
 
 bool fixed_provider_sid(std::vector<unsigned char> *sid)
 {
+    if (!sid) return false;
+    sid->clear();
+    unsigned char buf[SECURITY_MAX_SID_SIZE]{};
+    HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
+    if (!advapi) advapi = LoadLibraryW(L"advapi32.dll");
+    using DeriveFn = DWORD(WINAPI *)(LPCWSTR, PSID, DWORD *);
+    auto *derive = advapi ? reinterpret_cast<DeriveFn>(
+        GetProcAddress(advapi, "DeriveServiceSidFromNameW")) : nullptr;
+    if (derive) {
+        DWORD sz = sizeof(buf);
+        if (derive(FASTFS_SERVICE_NAME, buf, &sz) == ERROR_SUCCESS && IsValidSid(buf)) {
+            const DWORD len = GetLengthSid(buf);
+            sid->assign(buf, buf + len);
+            return true;
+        }
+    }
+    struct UnicodeStr { USHORT len; USHORT max_len; PWSTR buf; };
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) ntdll = LoadLibraryW(L"ntdll.dll");
+    using RtlFn = LONG(NTAPI *)(UnicodeStr *, PSID, ULONG *);
+    auto *rtl = ntdll ? reinterpret_cast<RtlFn>(
+        GetProcAddress(ntdll, "RtlCreateServiceSid")) : nullptr;
+    if (rtl) {
+        UnicodeStr u{};
+        u.buf = const_cast<PWSTR>(FASTFS_SERVICE_NAME);
+        u.len = static_cast<USHORT>(std::wcslen(FASTFS_SERVICE_NAME) * sizeof(wchar_t));
+        u.max_len = u.len;
+        ULONG sz = sizeof(buf);
+        if (rtl(&u, buf, &sz) >= 0 && IsValidSid(buf)) {
+            const DWORD len = GetLengthSid(buf);
+            sid->assign(buf, buf + len);
+            return true;
+        }
+    }
     DWORD bytes = 0, domain_size = 0;
     SID_NAME_USE use{};
-    LookupAccountNameW(nullptr, L"NT SERVICE\\FastFS", nullptr, &bytes,
+    const std::wstring acct = std::wstring(L"NT SERVICE\\") + FASTFS_SERVICE_NAME;
+    LookupAccountNameW(nullptr, acct.c_str(), nullptr, &bytes,
                        nullptr, &domain_size, &use);
     if (bytes == 0 || bytes > SECURITY_MAX_SID_SIZE) return false;
     sid->resize(bytes);
     std::vector<wchar_t> domain(domain_size);
-    return LookupAccountNameW(nullptr, L"NT SERVICE\\FastFS", sid->data(),
+    return LookupAccountNameW(nullptr, acct.c_str(), sid->data(),
         &bytes, domain.data(), &domain_size, &use) && IsValidSid(sid->data());
 }
 

@@ -224,7 +224,7 @@ class FakeManager final {
     void run() noexcept {
         try {
             if (scenario_ == Scenario::Busy) { WaitForSingleObject(stop_.get(), 1500); return; }
-            for (unsigned connection = 0; connection < 3; ++connection) {
+            for (unsigned connection = 0; connection < 32; ++connection) {
                 if (!connect()) return;
                 for (;;) {
                     fastfs_ipc_frame_header header;
@@ -342,7 +342,7 @@ void wait_case(Scenario scenario, WaitResult expected, unsigned minimum_queries 
     const auto elapsed = GetTickCount64() - start;
     server.finish();
     CHECK(result == expected); CHECK(server.healthy); CHECK(server.opens == 0);
-    CHECK(server.hellos == 1); CHECK(server.statuses >= minimum_queries); CHECK(elapsed <= 1000);
+    CHECK(server.hellos >= 1 && server.hellos == server.statuses); CHECK(server.statuses >= minimum_queries); CHECK(elapsed <= 1000);
 }
 void helper_case(Scenario scenario, DWORD expected_exit) {
     auto opts = options();
