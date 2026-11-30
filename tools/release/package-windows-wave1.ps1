@@ -54,6 +54,63 @@ with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
     Assert-Condition ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $ZipPath -PathType Leaf)) "生成 ZIP 失败: $ZipPath"
 }
 
+function Compress-DirectoryTarXzDeterministic([string]$SourceDir, [string]$TarXzPath) {
+    if (Test-Path -LiteralPath $TarXzPath) {
+        Remove-Item -LiteralPath $TarXzPath -Force
+    }
+    $pyScript = @'
+import lzma, pathlib, sys, tarfile
+src = pathlib.Path(sys.argv[1]).resolve()
+dst = pathlib.Path(sys.argv[2]).resolve()
+dst.parent.mkdir(parents=True, exist_ok=True)
+filters = [
+    {"id": lzma.FILTER_X86},
+    {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME},
+]
+with lzma.open(dst, "wb", format=lzma.FORMAT_XZ, filters=filters) as xzf:
+    with tarfile.open(fileobj=xzf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for p in sorted(src.rglob("*")):
+            if p.is_file():
+                info = tf.gettarinfo(str(p), arcname=p.relative_to(src).as_posix())
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                with p.open("rb") as f:
+                    tf.addfile(info, f)
+'@
+    $pyScript | python - $SourceDir $TarXzPath
+    Assert-Condition ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $TarXzPath -PathType Leaf)) "生成 TAR.XZ 失败: $TarXzPath"
+}
+
+function Find-SevenZipExecutable() {
+    $cmd = Get-Command '7z.exe' -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($candidate in @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe')) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return ''
+}
+
+function Compress-Directory7zIfAvailable([string]$SourceDir, [string]$ArchivePath) {
+    $sevenZip = Find-SevenZipExecutable
+    if ([string]::IsNullOrWhiteSpace($sevenZip)) {
+        return $false
+    }
+    if (Test-Path -LiteralPath $ArchivePath) {
+        Remove-Item -LiteralPath $ArchivePath -Force
+    }
+    Push-Location -LiteralPath $SourceDir
+    try {
+        & $sevenZip a -t7z -mx=9 -ms=on -mmt=on $ArchivePath '*' | Out-Null
+        Assert-Condition ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) "生成 7Z 失败: $ArchivePath"
+    } finally {
+        Pop-Location
+    }
+    return $true
+}
+
 $repoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))).Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $repoRoot 'build\dist-wave1'
@@ -128,6 +185,12 @@ if (-not $FullOnly) {
     Compress-DirectoryDeterministic $mitStage $mitZipPath
     $mitZipSha = Write-Sha256Sidecar $mitZipPath
     Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
+
+    $mit7zPath = Join-Path $outRoot "plyfs-windows-x64-mit-$Version.7z"
+    if (Compress-Directory7zIfAvailable $mitStage $mit7zPath) {
+        $mit7zSha = Write-Sha256Sidecar $mit7zPath
+        Write-Host "PASS: Wave-1 MIT 7Z  = $mit7zPath ($mit7zSha)"
+    }
 
     if ($createdMitStage -and (Test-Path -LiteralPath $mitStage)) {
         Remove-Item -LiteralPath $mitStage -Recurse -Force
@@ -269,12 +332,20 @@ $gplManifestObj = [ordered]@{
 $gplZipPath = Join-Path $outRoot "plyfs-plugins-gpl-windows-x64-$Version.zip"
 Compress-DirectoryDeterministic $gplStage $gplZipPath
 $gplZipSha = Write-Sha256Sidecar $gplZipPath
+$gpl7zPath = Join-Path $outRoot "plyfs-plugins-gpl-windows-x64-$Version.7z"
+$gpl7zSha = ''
+if (Compress-Directory7zIfAvailable $gplStage $gpl7zPath) {
+    $gpl7zSha = Write-Sha256Sidecar $gpl7zPath
+}
 Remove-Item -LiteralPath $gplStage -Recurse -Force
 
 if (-not [string]::IsNullOrWhiteSpace($mitZipPath)) {
     Write-Host "PASS: Wave-1 MIT ZIP = $mitZipPath ($mitZipSha)"
 }
 Write-Host "PASS: Wave-1 GPL ZIP = $gplZipPath ($gplZipSha, plugins=$($bundledPlugins.Count))"
+if (-not [string]::IsNullOrWhiteSpace($gpl7zSha)) {
+    Write-Host "PASS: Wave-1 GPL 7Z  = $gpl7zPath ($gpl7zSha, plugins=$($bundledPlugins.Count))"
+}
 
 if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
     Assert-Condition (Test-Path -LiteralPath $FullInstallPrefix -PathType Container) "FullInstallPrefix 不存在: $FullInstallPrefix"
@@ -311,5 +382,16 @@ if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
     $fullZipPath = Join-Path $outRoot "plyfs-windows-x64-full-gpl-$Version.zip"
     Compress-DirectoryDeterministic $fullStage $fullZipPath
     $fullZipSha = Write-Sha256Sidecar $fullZipPath
-    Write-Host "PASS: Wave-1 Full-GPL ZIP = $fullZipPath ($fullZipSha)"
+    Write-Host "PASS: Wave-1 Full-GPL ZIP    = $fullZipPath ($fullZipSha)"
+
+    $fullTarXzPath = Join-Path $outRoot "plyfs-windows-x64-full-gpl-$Version.tar.xz"
+    Compress-DirectoryTarXzDeterministic $fullStage $fullTarXzPath
+    $fullTarXzSha = Write-Sha256Sidecar $fullTarXzPath
+    Write-Host "PASS: Wave-1 Full-GPL TAR.XZ = $fullTarXzPath ($fullTarXzSha)"
+
+    $full7zPath = Join-Path $outRoot "plyfs-windows-x64-full-gpl-$Version.7z"
+    if (Compress-Directory7zIfAvailable $fullStage $full7zPath) {
+        $full7zSha = Write-Sha256Sidecar $full7zPath
+        Write-Host "PASS: Wave-1 Full-GPL 7Z     = $full7zPath ($full7zSha)"
+    }
 }

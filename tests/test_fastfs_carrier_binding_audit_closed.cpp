@@ -15,7 +15,7 @@ int main() {
         !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(data.data())->User.Sid, &user)) { CloseHandle(token); return 1; }
     fastfs::manager::CarrierBinding binding;
     binding.user_sid = user; LocalFree(user); binding.provider_sid = L"S-1-5-80-1-2-3-4-5";
-    binding.installation_parent = L"D:\\FA07.Unopened\\FastFS-MountCarriers"; binding.anchor = binding.installation_parent + L"\\v2";
+    binding.installation_parent = L"D:\\FA07.Unopened\\PlyFS-MountCarriers"; binding.anchor = binding.installation_parent + L"\\v2";
     fastfs_runtime_id_init(&binding.installation_config_id); binding.installation_config_id.bytes[0] = 1;
     fastfs_runtime_id_init(&binding.bootstrap_id); binding.bootstrap_id.bytes[0] = 2;
     fastfs_runtime_id_init(&binding.mount_id); binding.mount_id.bytes[0] = 3;

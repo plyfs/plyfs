@@ -508,7 +508,7 @@ int main()
     using namespace fastfs::service;
     std::vector<uint8_t> sid;
     const std::wstring root = isolated_program_data_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     if (!current_user_sid(&sid) || root.empty() ||
         !make_directory(root) || !make_directory(fastfs_root) ||
@@ -1459,7 +1459,7 @@ int main()
     corrupt_grant_host.stop();
 
     const std::wstring bad_journal_root = isolated_program_data_root();
-    const std::wstring bad_journal_fastfs = bad_journal_root + L"\\FastFS";
+    const std::wstring bad_journal_fastfs = bad_journal_root + L"\\PlyFS";
     const std::wstring bad_journal_service = bad_journal_fastfs + L"\\service";
     const std::wstring bad_journal_catalog =
         bad_journal_service + L"\\mount-catalog";

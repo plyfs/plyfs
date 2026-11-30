@@ -215,7 +215,7 @@ bool external_budget_paths(std::wstring *config_path,
 {
     if (config_path == nullptr || ledger_path == nullptr) return false;
     const std::wstring root = default_program_data();
-    const std::wstring fastfs = root + L"\\FastFS";
+    const std::wstring fastfs = root + L"\\PlyFS";
     const std::wstring service = fastfs + L"\\service";
     *config_path = service + L"\\resource-budget.cfg";
     *ledger_path = service + L"\\resource-ledger.frl";
@@ -781,7 +781,7 @@ int main(int argc, char **argv)
     const std::wstring service_root = root + L"\\PlyFS\\service";
     CHECK("创建隔离 ProgramData/service 根",
           !module.empty() && ensure_directory(root) &&
-          ensure_directory(root + L"\\FastFS") &&
+          ensure_directory(root + L"\\PlyFS") &&
           ensure_directory(service_root));
 
     fastfs::service::ResourceBudgetConfiguration configuration;

@@ -100,7 +100,7 @@ BoundMountOperation sample_bound_operation(MountLifetime lifetime)
     b.installation_config_id = rt_id(10);
     b.bootstrap_id = rt_id(11);
     b.mount_id = def.mount_id;
-    b.installation_parent = L"D:\\ProgramData\\FastFS-MountCarriers";
+    b.installation_parent = L"D:\\ProgramData\\PlyFS-MountCarriers";
     b.anchor = b.installation_parent + L"\\v2";
     b.user_sid = L"S-1-5-21-1-2-3-1001";
     b.provider_sid = L"S-1-5-80-1-2-3-4-5";

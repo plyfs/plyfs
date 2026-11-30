@@ -101,7 +101,7 @@ BoundMountWorkerPlan sample_plan(bool temporary)
     b.installation_config_id = rt_id(5, 1);
     b.bootstrap_id = rt_id(6, 1);
     b.mount_id = in.mount_id;
-    b.installation_parent = L"D:\\ProgramData\\FastFS-MountCarriers";
+    b.installation_parent = L"D:\\ProgramData\\PlyFS-MountCarriers";
     b.anchor = b.installation_parent + L"\\v2";
     b.user_sid = L"S-1-5-21-1-2-3-1001";
     b.provider_sid = L"S-1-5-80-1-2-3-4-5";

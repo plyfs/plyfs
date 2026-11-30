@@ -27,6 +27,8 @@ OutputDir={#MyOutDir}
 OutputBaseFilename=plyfs-setup-{#MyAppVersion}-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
+LZMANumFastBytes=273
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
@@ -320,8 +322,10 @@ begin
   if not ForceDirectories(DstDir) then
     Exit;
   SysDir := ExpandConstant('{sys}');
+  // Copy only the minimal privileged service closure (service + worker + runtime DLLs + plugins);
+  // user-side CLI, Manager, Control SDK, and Explorer shell binaries stay exclusively in {app}\bin.
   Ok := Exec(SysDir + '\robocopy.exe',
-    '"' + SrcDir + '" "' + DstDir + '" /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Robocopy returns 0..7 for success, >=8 for errors.
   Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
@@ -329,23 +333,39 @@ end;
 
 procedure StopExistingPlyFsService();
 var
-  PfSvc, AppSvc: string;
+  CfSvc, LegacyPfSvc, AppSvc: string;
   DummyCode: Integer;
 begin
   if not IsAdminInstallMode then
     Exit;
-  PfSvc := ExpandConstant('{commonpf64}\PlyFS\service\plyfs-service.exe');
+  CfSvc := ExpandConstant('{commoncf64}\PlyFS\service\plyfs-service.exe');
+  LegacyPfSvc := ExpandConstant('{commonpf64}\PlyFS\service\plyfs-service.exe');
   AppSvc := ExpandConstant('{app}\bin\plyfs-service.exe');
-  if FileExists(PfSvc) then
-    Exec(PfSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode)
+  if FileExists(CfSvc) then
+    Exec(CfSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode)
+  else if FileExists(LegacyPfSvc) then
+    Exec(LegacyPfSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode)
   else if FileExists(AppSvc) then
     Exec(AppSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+end;
+
+procedure CleanupLegacyProgramFilesStage(const AppDir: string);
+var
+  LegacyPfRoot, LegacyPfSvcRoot: string;
+begin
+  LegacyPfRoot := ExpandConstant('{commonpf64}\PlyFS');
+  LegacyPfSvcRoot := LegacyPfRoot + '\service';
+  if DirExists(LegacyPfSvcRoot) then begin
+    DelTree(LegacyPfSvcRoot, True, True, True);
+    if (AppDir = '') or (Lowercase(RemoveBackslashUnlessRoot(AppDir)) <> Lowercase(RemoveBackslashUnlessRoot(LegacyPfRoot))) then
+      RemoveDir(LegacyPfRoot);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, BinDir, SvcExe, ActiveSvcExe, ShellExe, PsExe, SysDir: string;
-  PfRoot, PfSvcRoot: string;
+  CfRoot, CfSvcRoot: string;
   VerifyCode, DummyCode: Integer;
   VerifyOk, ServiceOk: Boolean;
 begin
@@ -363,8 +383,8 @@ begin
   ShellExe := BinDir + '\plyfs-shell-register.exe';
   PsExe := 'powershell.exe';
   SysDir := ExpandConstant('{sys}');
-  PfRoot := ExpandConstant('{commonpf64}\PlyFS');
-  PfSvcRoot := PfRoot + '\service';
+  CfRoot := ExpandConstant('{commoncf64}\PlyFS');
+  CfSvcRoot := CfRoot + '\service';
 
   if WizardIsTaskSelected('addpath') then
     AddOrRemoveEnvPath(BinDir, True);
@@ -394,18 +414,17 @@ begin
     VerifyOk := Exec(SvcExe, '--verify-install-root', '', SW_HIDE, ewWaitUntilTerminated, VerifyCode) and (VerifyCode = 0);
     if VerifyOk then begin
       ActiveSvcExe := SvcExe;
-      if DirExists(PfSvcRoot) then begin
-        DelTree(PfSvcRoot, True, True, True);
-        if Lowercase(RemoveBackslashUnlessRoot(AppDir)) <> Lowercase(RemoveBackslashUnlessRoot(PfRoot)) then
-          RemoveDir(PfRoot);
+      if DirExists(CfSvcRoot) then begin
+        DelTree(CfSvcRoot, True, True, True);
+        RemoveDir(CfRoot);
       end;
     end else begin
       // Ancestor directory (e.g. D:\Apps\PlyFS) allows non-admin writes, so the
       // Windows Service cannot safely launch workers directly from {app}\bin.
-      // Stage a protected copy of the service runtime under C:\Program Files\PlyFS\service.
-      WizardForm.StatusLabel.Caption := 'Staging protected PlyFS Windows Service runtime under Program Files...';
-      if MirrorDirectoryForService(BinDir, PfSvcRoot) and ApplyProtectedAcl(PfRoot) then begin
-        ActiveSvcExe := PfSvcRoot + '\plyfs-service.exe';
+      // Stage only the minimal service runtime under C:\Program Files\Common Files\PlyFS\service.
+      WizardForm.StatusLabel.Caption := 'Staging minimal PlyFS Windows Service runtime under Common Files...';
+      if MirrorDirectoryForService(BinDir, CfSvcRoot) and ApplyProtectedAcl(CfRoot) then begin
+        ActiveSvcExe := CfSvcRoot + '\plyfs-service.exe';
       end else begin
         ActiveSvcExe := SvcExe;
       end;
@@ -413,6 +432,7 @@ begin
 
     // Remove any existing service registration first so path relocation never hits ERROR_ALREADY_EXISTS.
     Exec(ActiveSvcExe, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+    CleanupLegacyProgramFilesStage(AppDir);
 
     ServiceOk := RunCheckedStep('Installing PlyFS Windows Service...', ActiveSvcExe, '--install', SW_HIDE, False);
     if ServiceOk then
@@ -451,17 +471,18 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  PfRoot, PfSvcRoot: string;
+  CfRoot, CfSvcRoot: string;
 begin
   if CurUninstallStep = usPostUninstall then begin
     AddOrRemoveEnvPath(ExpandConstant('{app}\bin'), False);
     if IsAdminInstallMode then begin
-      PfRoot := ExpandConstant('{commonpf64}\PlyFS');
-      PfSvcRoot := PfRoot + '\service';
-      if DirExists(PfSvcRoot) then begin
-        DelTree(PfSvcRoot, True, True, True);
-        RemoveDir(PfRoot);
+      CfRoot := ExpandConstant('{commoncf64}\PlyFS');
+      CfSvcRoot := CfRoot + '\service';
+      if DirExists(CfSvcRoot) then begin
+        DelTree(CfSvcRoot, True, True, True);
+        RemoveDir(CfRoot);
       end;
+      CleanupLegacyProgramFilesStage('');
     end;
   end;
 end;

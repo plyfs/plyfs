@@ -639,7 +639,7 @@ int run_share168_real_worker(bool remove_after_ready = false)
         check(name.c_str(), value);
     };
     const std::wstring root = unique_root(stage_name);
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\" + machine_stage_name;
@@ -974,7 +974,7 @@ int run_share168_real_worker(bool remove_after_ready = false)
 int run()
 {
     const std::wstring root = unique_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\share167-machine";

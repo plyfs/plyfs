@@ -123,7 +123,8 @@ BOOL WINAPI wrapped_lookup_account_name(LPCWSTR system, LPCWSTR account, PSID si
     }
     const DWORD real_err = ::GetLastError();
     if (real_err != ERROR_INSUFFICIENT_BUFFER && system == nullptr && account != nullptr &&
-        ::_wcsicmp(account, L"NT SERVICE\\FastFS") == 0) {
+        (::_wcsicmp(account, L"NT SERVICE\\PlyFS") == 0 ||
+         ::_wcsicmp(account, L"NT SERVICE\\FastFS") == 0)) {
         std::vector<uint8_t> derived;
         DWORD derive_err = ERROR_SUCCESS;
         if (!fastfs::service::derive_fastfs_service_sid(&derived, &derive_err) || derived.empty()) {

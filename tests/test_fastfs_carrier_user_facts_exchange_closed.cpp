@@ -96,7 +96,7 @@ void test_wire_codec()
     binding.installation_config_id = rt_id(10);
     binding.bootstrap_id = rt_id(11);
     binding.mount_id = req.mount_id;
-    binding.installation_parent = L"D:\\ProgramData\\FastFS-MountCarriers";
+    binding.installation_parent = L"D:\\ProgramData\\PlyFS-MountCarriers";
     binding.anchor = binding.installation_parent + L"\\v2";
     binding.user_sid = L"S-1-5-21-1-2-3-1001";
     binding.provider_sid = L"S-1-5-80-1-2-3-4-5";
@@ -220,7 +220,7 @@ void run()
     plan.binding.installation_config_id = rt_id(10);
     plan.binding.bootstrap_id = rt_id(11);
     plan.binding.mount_id = plan.inner_plan.mount_id;
-    plan.binding.installation_parent = L"D:\\ProgramData\\FastFS-MountCarriers";
+    plan.binding.installation_parent = L"D:\\ProgramData\\PlyFS-MountCarriers";
     plan.binding.anchor = plan.binding.installation_parent + L"\\v2";
     plan.binding.user_sid = L"S-1-5-21-1-2-3-1001";
     plan.binding.provider_sid = L"S-1-5-80-1-2-3-4-5";

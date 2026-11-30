@@ -257,7 +257,7 @@ void run()
 
     const std::wstring pid_tag = L"\\m" + std::to_wstring(GetCurrentProcessId() % 100);
     const std::wstring carrier_base = work + pid_tag;
-    const std::wstring inst_parent = carrier_base + L"\\FastFS-MountCarriers";
+    const std::wstring inst_parent = carrier_base + L"\\PlyFS-MountCarriers";
     const std::wstring anchor_dir = inst_parent + L"\\v2";
     const std::wstring user_dir = anchor_dir + L"\\" + user_sid_str;
     const std::wstring mounts_dir = user_dir + L"\\mounts";

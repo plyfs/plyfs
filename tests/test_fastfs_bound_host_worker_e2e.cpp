@@ -630,7 +630,7 @@ void run_tests()
     const std::wstring user_sid = sid_text(self_peer.user_sid);
 
     const std::wstring prog_data = work_root + L"\\programdata";
-    const std::wstring fastfs_dir = prog_data + L"\\FastFS";
+    const std::wstring fastfs_dir = prog_data + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     const std::wstring runtime_dir = work_root + L"\\worker-runtime";
     const std::wstring carrier_root = work_root + L"\\carrier";

@@ -134,7 +134,7 @@ struct CarrierBootstrapNative::State final {
         return CreateDirectoryW(r.object_path.c_str(), &sa); // 已存在绝不作为成功。
     }
     std::wstring record_path(const CarrierBootstrapRecord &r) const {
-        const auto base = root + L"\\FastFS-MountCarriers\\";
+        const auto base = root + L"\\PlyFS-MountCarriers\\";
         switch (r.layer) {
         case CarrierBootstrapLayer::InstallationParent: return base + L"installation.v1";
         case CarrierBootstrapLayer::MachineAnchor: return base + L"anchor-v2.v1";
@@ -221,7 +221,7 @@ struct CarrierBootstrapNative::State final {
 #endif
         pins[root] = std::move(parent_pin);
         CarrierBootstrapRecord r; r.domain = domain(); r.layer = CarrierBootstrapLayer::InstallationParent;
-        r.provider_sid = provider; r.installation_parent = root + L"\\FastFS-MountCarriers"; r.object_path = r.installation_parent;
+        r.provider_sid = provider; r.installation_parent = root + L"\\PlyFS-MountCarriers"; r.object_path = r.installation_parent;
         r.parent_identity = root_identity; fastfs_runtime_id_init(&r.bootstrap_id);
         std::unique_ptr<CarrierNamespaceAnchor> object; CarrierBootstrapObjectState state;
         if (!observe(r, &state, &object)) return fail(error, "installation object policy/identity invalid");

@@ -73,7 +73,7 @@ BoundMountWorkerPlan sample_bound_plan(std::vector<uint8_t> *out_bytes)
     plan.binding.installation_config_id = rt_id(10);
     plan.binding.bootstrap_id = rt_id(11);
     plan.binding.mount_id = plan.inner_plan.mount_id;
-    plan.binding.installation_parent = L"D:\\ProgramData\\FastFS-MountCarriers";
+    plan.binding.installation_parent = L"D:\\ProgramData\\PlyFS-MountCarriers";
     plan.binding.anchor = plan.binding.installation_parent + L"\\v2";
     plan.binding.user_sid = L"S-1-5-21-1-2-3-1001";
     plan.binding.provider_sid = L"S-1-5-80-1-2-3-4-5";

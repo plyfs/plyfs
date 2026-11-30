@@ -836,7 +836,7 @@ int run_share164_broker(const std::wstring &coordination_pipe)
         return 2;
     }
     const std::wstring root = unique_root() + L"-share164";
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\share164-machine";
@@ -1176,7 +1176,7 @@ int main(int argc, char **argv)
 
     std::vector<uint8_t> sid;
     const std::wstring root = unique_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\share127-machine";

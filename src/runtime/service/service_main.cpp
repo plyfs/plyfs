@@ -274,11 +274,11 @@ int run_management_action(ManagementAction action)
         std::string bootstrap_error;
         if (!bootstrap.install(&bootstrap_error)) {
             std::fprintf(stderr,
-                         "初始化 FastFS 受保护载体根失败: %s\n",
+                         "初始化 PlyFS 受保护载体根失败: %s\n",
                          bootstrap_error.empty() ? "unknown error" : bootstrap_error.c_str());
             return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
         }
-        std::fwprintf(stdout, L"FastFS 受保护载体根已就绪。\n");
+        std::fprintf(stdout, "PlyFS 受保护载体根已就绪。\n");
         return static_cast<int>(fastfs::service::ExitCode::Success);
     }
 
@@ -352,17 +352,27 @@ int run_management_action(ManagementAction action)
         ServiceStatusSnapshot status;
         DWORD error = ERROR_SUCCESS;
         if (!fastfs::service::query_service_status(&status, &error)) {
-            std::fwprintf(stderr,
-                          L"查询 FastFS SCM 服务失败: %lu\n",
-                          static_cast<unsigned long>(error));
+            std::fprintf(stderr,
+                         "查询 PlyFS SCM 服务失败: %lu\n",
+                         static_cast<unsigned long>(error));
             return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
         }
-        std::fwprintf(stdout,
-                      L"FastFS state=%lu start=%lu image=%ls exit=%lu\n",
-                      static_cast<unsigned long>(status.current_state),
-                      static_cast<unsigned long>(status.start_type),
-                      status.image_path.c_str(),
-                      static_cast<unsigned long>(status.win32_exit_code));
+        std::string image_utf8;
+        if (!status.image_path.empty()) {
+            const int needed = WideCharToMultiByte(
+                CP_UTF8, 0, status.image_path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            if (needed > 1) {
+                image_utf8.resize(static_cast<size_t>(needed - 1));
+                WideCharToMultiByte(
+                    CP_UTF8, 0, status.image_path.c_str(), -1, &image_utf8[0], needed, nullptr, nullptr);
+            }
+        }
+        std::fprintf(stdout,
+                     "PlyFS state=%lu start=%lu image=%s exit=%lu\n",
+                     static_cast<unsigned long>(status.current_state),
+                     static_cast<unsigned long>(status.start_type),
+                     image_utf8.c_str(),
+                     static_cast<unsigned long>(status.win32_exit_code));
         return static_cast<int>(fastfs::service::ExitCode::Success);
     }
     case ManagementAction::None:
@@ -374,14 +384,14 @@ int run_management_action(ManagementAction action)
     }
 
     if (!result.success) {
-        std::fwprintf(stderr,
-                      L"FastFS SCM 操作失败: %lu\n",
-                      static_cast<unsigned long>(result.error));
+        std::fprintf(stderr,
+                     "PlyFS SCM 操作失败: %lu\n",
+                     static_cast<unsigned long>(result.error));
         return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
     }
-    std::fwprintf(stdout,
-                  L"FastFS SCM 操作完成%s。\n",
-                  result.changed ? L"" : L"（目标已处于请求状态）");
+    std::fprintf(stdout,
+                 "PlyFS SCM 操作完成%s。\n",
+                 result.changed ? "" : "（目标已处于请求状态）");
     return static_cast<int>(fastfs::service::ExitCode::Success);
 }
 #endif

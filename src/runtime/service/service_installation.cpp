@@ -163,7 +163,7 @@ bool prepare_runtime_directories(DWORD *error)
     }
     const std::wstring root(known_program_data);
     CoTaskMemFree(known_program_data);
-    const std::wstring fastfs = root + L"\\FastFS";
+    const std::wstring fastfs = root + L"\\PlyFS";
     const std::wstring logs = fastfs + L"\\logs";
     const std::wstring service = fastfs + L"\\service";
     const std::wstring recovery = service + L"\\recovery";

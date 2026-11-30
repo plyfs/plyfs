@@ -1359,7 +1359,7 @@ bool ServiceHost::configure_test_formal_catalog_fixture(
         definition.flags = FASTFS_MOUNT_FLAG_READ_ONLY;
         definition.source = "C:\\Windows";
         const std::wstring fixture_mount_parent =
-            program_data_path() + L"\\FastFS";
+            program_data_path() + L"\\PlyFS";
         const std::wstring fixture_mount =
             fixture_mount_parent + L"\\formal-catalog-mount";
         /* 最终 mount root 不由 catalog fixture 以继承 ACL 预创建；让正式
@@ -3327,17 +3327,17 @@ bool ServiceHost::ensure_directory(const std::wstring &path)
 std::wstring ServiceHost::default_log_path()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring log_dir = fastfs_dir + L"\\logs";
     ensure_directory(fastfs_dir);
     ensure_directory(log_dir);
-    return log_dir + L"\\fastfs-service.log";
+    return log_dir + L"\\plyfs-service.log";
 }
 
 std::wstring ServiceHost::default_authority_recovery_directory()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     const std::wstring recovery_dir = service_dir + L"\\recovery";
     ensure_directory(fastfs_dir);
@@ -4763,7 +4763,7 @@ bool ServiceHost::recover_persistent_ready_workers(DWORD *error)
 std::wstring ServiceHost::default_resource_ledger_path()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     if (!ensure_directory(fastfs_dir) || !ensure_directory(service_dir)) {
         return {};
@@ -4774,7 +4774,7 @@ std::wstring ServiceHost::default_resource_ledger_path()
 std::wstring ServiceHost::default_store_ledger_path()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     if (!ensure_directory(fastfs_dir) || !ensure_directory(service_dir)) {
         return {};
@@ -4785,7 +4785,7 @@ std::wstring ServiceHost::default_store_ledger_path()
 std::wstring ServiceHost::default_store_domain_ledger_path()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     if (!ensure_directory(fastfs_dir) || !ensure_directory(service_dir)) {
         return {};
@@ -4796,7 +4796,7 @@ std::wstring ServiceHost::default_store_domain_ledger_path()
 std::wstring ServiceHost::default_resource_configuration_path()
 {
     const std::wstring root = program_data_path();
-    const std::wstring fastfs_dir = root + L"\\FastFS";
+    const std::wstring fastfs_dir = root + L"\\PlyFS";
     const std::wstring service_dir = fastfs_dir + L"\\service";
     if (!ensure_directory(fastfs_dir) || !ensure_directory(service_dir)) {
         return {};

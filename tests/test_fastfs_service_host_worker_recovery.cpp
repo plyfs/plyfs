@@ -1585,7 +1585,7 @@ bool run_recovery_e2e(
         reject_catalog_conflict || reject_gated_launch_protocol;
     std::vector<uint8_t> sid;
     const std::wstring root = test_program_data_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring source = root + L"\\source";
@@ -2179,7 +2179,7 @@ bool run_shared_owner_pin_cross_epoch_recovery_e2e(
     const unsigned failed_before = g_failed;
     std::vector<uint8_t> sid;
     const std::wstring root = test_program_data_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\share156-machine";
@@ -2884,7 +2884,7 @@ bool run_gated_cross_epoch_recovery_e2e()
     const unsigned failed_before = g_failed;
     std::vector<uint8_t> sid;
     const std::wstring root = test_program_data_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring source = root + L"\\gated-recovery-source";
@@ -3277,7 +3277,7 @@ bool run_accepted_launch_e2e(bool real_worker,
         return false;
     std::vector<uint8_t> sid;
     const std::wstring root = test_program_data_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     std::wstring suffix;
@@ -4955,7 +4955,7 @@ bool run_temporary_launch_crash(bool retain_query_witness, bool exercise_faults 
     std::vector<uint8_t> sid;
     std::string error;
     const bool fixture = ready.get() && release.get() && current_user_sid(&sid) &&
-        make_directory(root) && make_directory(root + L"\\FastFS") &&
+        make_directory(root) && make_directory(root + L"\\PlyFS") &&
         make_directory(service_root) && set_service_parent_acl(service_root, sid) &&
         make_directory(root + L"\\source") && make_readonly_carrier(root + L"\\mount") &&
         make_directory(root + L"\\runtime");

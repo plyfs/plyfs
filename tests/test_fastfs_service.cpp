@@ -251,7 +251,7 @@ int main()
           !owner_provider_error.empty());
 
     const std::wstring program_data_root = unique_test_root();
-    const std::wstring fastfs_root = program_data_root + L"\\FastFS";
+    const std::wstring fastfs_root = program_data_root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring recovery_root = service_root + L"\\recovery";
     CHECK("ServiceHost recovery 测试目录创建成功",
@@ -314,7 +314,7 @@ int main()
           }());
     const std::wstring corrupt_program_data_root = unique_test_root();
     const std::wstring corrupt_fastfs_root =
-        corrupt_program_data_root + L"\\FastFS";
+        corrupt_program_data_root + L"\\PlyFS";
     const std::wstring corrupt_service_root = corrupt_fastfs_root + L"\\service";
     const std::wstring corrupt_recovery_root = corrupt_service_root + L"\\recovery";
     CHECK("损坏 record 测试目录创建成功",

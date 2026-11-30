@@ -157,7 +157,7 @@ int main() {
     const auto incomplete = root + L"\\incomplete";
     CarrierBootstrapNative installation;
     check("separate P-only fixture", fixture_create_directory(incomplete, user) && installation.install_fixture(incomplete));
-    check("incomplete chain refused without creating A", audit.open_fixture(incomplete, b, b.mount_id, token.value, options) == FASTFS_STATUS_ACCESS_DENIED && !exists(incomplete + L"\\FastFS-MountCarriers\\v2"));
+    check("incomplete chain refused without creating A", audit.open_fixture(incomplete, b, b.mount_id, token.value, options) == FASTFS_STATUS_ACCESS_DENIED && !exists(incomplete + L"\\PlyFS-MountCarriers\\v2"));
     Fixture corrupt;
     check("separate recorded corruption fixture", create_fixture(root + L"\\corrupt", token.value, user, &corrupt));
     const auto corrupt_record = corrupt.binding.installation_parent + L"\\anchor-v2.v1";

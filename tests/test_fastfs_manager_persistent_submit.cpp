@@ -1186,7 +1186,7 @@ int wmain(int argc, wchar_t **argv)
         return run_external_scm_manager_e2e() ? 0 : 1;
     }
     const std::wstring root = unique_root();
-    const std::wstring fastfs_root = root + L"\\FastFS";
+    const std::wstring fastfs_root = root + L"\\PlyFS";
     const std::wstring service_root = fastfs_root + L"\\service";
     const std::wstring catalog_root = service_root + L"\\mount-catalog";
     const std::wstring machine_parent = service_root + L"\\share130-machine";

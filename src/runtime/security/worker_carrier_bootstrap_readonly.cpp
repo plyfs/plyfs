@@ -244,7 +244,7 @@ struct WorkerCarrierBootstrapReadonly::State final {
 
     std::wstring record_path(const CarrierBootstrapRecord &r) const
     {
-        const auto base = root + L"\\FastFS-MountCarriers\\";
+        const auto base = root + L"\\PlyFS-MountCarriers\\";
         switch (r.layer) {
         case CarrierBootstrapLayer::InstallationParent:
             return base + L"installation.v1";
@@ -370,7 +370,7 @@ struct WorkerCarrierBootstrapReadonly::State final {
         r.domain = domain;
         r.layer = CarrierBootstrapLayer::InstallationParent;
         r.provider_sid = provider;
-        r.installation_parent = root + L"\\FastFS-MountCarriers";
+        r.installation_parent = root + L"\\PlyFS-MountCarriers";
         r.object_path = r.installation_parent;
         r.parent_identity = root_identity;
         fastfs_runtime_id_init(&r.bootstrap_id);

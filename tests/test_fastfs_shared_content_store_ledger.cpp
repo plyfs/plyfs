@@ -424,7 +424,7 @@ void test_roundtrip_and_corruption(const std::wstring &directory)
 
 void test_service_host_rejects_invalid_store(const std::wstring &directory)
 {
-    const std::wstring fastfs_directory = directory + L"\\FastFS";
+    const std::wstring fastfs_directory = directory + L"\\PlyFS";
     const std::wstring service_directory = fastfs_directory + L"\\service";
     const std::wstring ledger_path = service_directory + L"\\store-ledger.fsl";
     CHECK("ServiceHost test root is created without reparse traversal",

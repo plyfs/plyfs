@@ -120,7 +120,7 @@ int main() {
 
     for (int scenario = 0; scenario < 12; ++scenario) {
         const auto path = root + L"\\reject-p-" + std::to_wstring(scenario); auto record = original[0];
-        record.installation_parent = path + L"\\FastFS-MountCarriers"; record.object_path = record.installation_parent;
+        record.installation_parent = path + L"\\PlyFS-MountCarriers"; record.object_path = record.installation_parent;
         bool setup = fixture_create_directory(path, user) && capture(path, &record.parent_identity) &&
             fixture_create_directory(record.object_path, user) && capture(record.object_path, &record.object_identity) &&
             fixture_write_new(record.object_path + L"\\sentinel", user, {1, 2, 3});
@@ -186,7 +186,7 @@ int main() {
         output.resize(1);
         check("native interruption cannot return usable authority/chain", installation ? !native.install_fixture(path, stop) && !native.installation_record(&empty) :
             !native.prepare_fixture(token.value, &output, stop) && output.empty());
-        const auto p = path + L"\\FastFS-MountCarriers";
+        const auto p = path + L"\\PlyFS-MountCarriers";
         const auto file = p + (installation ? L"\\installation.v1" : L"\\anchor-v2.v1");
         const auto object = installation ? p : p + L"\\v2";
         const auto partial = raw(file + L".partial");

@@ -10,6 +10,23 @@ include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Release 体积优化：移除未使用段与 COFF/ELF 符号表（不触及 PE 导出表与 VERSIONINFO 资源，
+# 且发生在 unionfs-plugin-manifest 计算 SHA-256 之前，避免破坏插件校验）。
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(
+        $<$<CONFIG:Release>:-ffunction-sections>
+        $<$<CONFIG:Release>:-fdata-sections>
+    )
+    if(APPLE)
+        add_link_options($<$<CONFIG:Release>:-Wl,-dead_strip>)
+    else()
+        add_link_options(
+            $<$<CONFIG:Release>:-Wl,--gc-sections>
+            $<$<CONFIG:Release>:-Wl,-s>
+        )
+    endif()
+endif()
+
 # 发行包前置：所有安装的 EXE/DLL 必须带统一的 VERSIONINFO，供本地
 # 安装门禁、版本探针和后续签名/发布清单复核；签名状态仍由受保护发布环境决定。
 set(UNIONFS_FILE_VERSION
