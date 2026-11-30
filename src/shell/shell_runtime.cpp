@@ -259,13 +259,14 @@ bool launch_open_helper(const AcceptedMount &mount, const ClientOptions &options
     return true;
 }
 
-void launch_notify_error_helper(const std::wstring &product_directory,
+bool launch_notify_error_helper(const std::wstring &product_directory,
                                 const wchar_t *reason) noexcept {
 #ifdef FASTFS_SHELL_TEST_HOOKS
     (void)product_directory;
     (void)reason;
+    return false;
 #else
-    if (product_directory.empty() || !reason || !*reason) return;
+    if (product_directory.empty() || !reason || !*reason) return false;
     try {
         const std::wstring executable = product_directory + L"\\plyfs-shell-open.exe";
         std::wstring command = L"\"" + executable + L"\" --notify " + reason;
@@ -277,9 +278,11 @@ void launch_notify_error_helper(const std::wstring &product_directory,
                            &startup, &process)) {
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
+            return true;
         }
     } catch (...) {
     }
+    return false;
 #endif
 }
 

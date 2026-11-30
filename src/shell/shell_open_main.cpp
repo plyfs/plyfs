@@ -3,24 +3,46 @@
 #include <cerrno>
 #include <iterator>
 
+namespace {
+bool ui_is_zh() noexcept {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+}
+} // namespace
+
 int wmain(int argc, wchar_t **argv) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
     if (argc == 3 && wcscmp(argv[1], L"--notify") == 0 && argv[2] && *argv[2]) {
-        const wchar_t *msg =
-            L"PlyFS Windows Service is not running.\n\n"
-            L"Explorer context-menu mounting requires the PlyFS Windows Service "
-            L"(re-run the installer as Administrator and check 'Install and start PlyFS Windows Service'), "
-            L"or mount directly from a terminal without Administrator privileges:\n"
-            L"  plyfs mount --direct <archive-or-image> <mount-folder>";
+        const bool zh = ui_is_zh();
+        const wchar_t *msg = zh
+            ? L"PlyFS Windows 服务当前未运行。\n\n"
+              L"资源管理器右键挂载依赖 PlyFS Windows 服务：\n"
+              L"  1. 请以管理员身份重新运行安装程序，并勾选“Install and start PlyFS Windows Service”；\n"
+              L"  2. 或在终端运行 `plyfs doctor` 排查环境状态。\n\n"
+              L"如果暂不安装系统服务，也可在终端免管理员直接前台挂载：\n"
+              L"  plyfs mount --direct <压缩包或镜像路径> <挂载目录>"
+            : L"PlyFS Windows Service is not running.\n\n"
+              L"Explorer context-menu mounting requires the PlyFS Windows Service:\n"
+              L"  1. Re-run the installer as Administrator with 'Install and start PlyFS Windows Service' checked;\n"
+              L"  2. Or run `plyfs doctor` in a terminal to diagnose.\n\n"
+              L"Without the Windows Service, you can mount directly in a terminal without Administrator privileges:\n"
+              L"  plyfs mount --direct <archive-or-image> <mount-folder>";
         if (wcscmp(argv[2], L"timeout") == 0) {
-            msg = L"PlyFS mount timed out while preparing the virtual folder.\n"
+            msg = zh
+                ? L"PlyFS 准备虚拟文件夹超时。\n\n"
+                  L"请在终端运行 `plyfs doctor` 排查，或尝试前台直接挂载：\n"
+                  L"  plyfs mount --direct <压缩包或镜像路径> <挂载目录>"
+                : L"PlyFS mount timed out while preparing the virtual folder.\n\n"
                   L"Check `plyfs doctor` or try mounting directly from a terminal:\n"
                   L"  plyfs mount --direct <archive-or-image> <mount-folder>";
         } else if (wcscmp(argv[2], L"failed") == 0) {
-            msg = L"PlyFS could not mount the selected file.\n"
+            msg = zh
+                ? L"PlyFS 无法挂载所选文件。\n\n"
+                  L"请在终端运行 `plyfs inspect <文件>` 或 `plyfs doctor` 查看详细信息。"
+                : L"PlyFS could not mount the selected file.\n\n"
                   L"Run `plyfs inspect <file>` or `plyfs doctor` in a terminal for details.";
         }
-        MessageBoxW(nullptr, msg, L"PlyFS", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, msg, L"PlyFS",
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
         return 0;
     }
 #endif
@@ -41,13 +63,20 @@ int wmain(int argc, wchar_t **argv) {
     auto status = fastfs::shell::wait_ready(mount, options, timeout);
     if (status != fastfs::shell::WaitResult::Ready) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
+        const bool zh = ui_is_zh();
         const wchar_t *msg = (status == fastfs::shell::WaitResult::Timeout)
-            ? L"PlyFS mount timed out while preparing the virtual folder.\n"
-              L"Run `plyfs doctor` or try mounting directly from a terminal:\n"
-              L"  plyfs mount --direct <archive-or-image> <mount-folder>"
-            : L"PlyFS could not mount the selected file.\n"
-              L"Run `plyfs inspect <file>` or `plyfs doctor` in a terminal for details.";
-        MessageBoxW(nullptr, msg, L"PlyFS", MB_OK | MB_ICONWARNING);
+            ? (zh ? L"PlyFS 准备虚拟文件夹超时。\n\n"
+                    L"请运行 `plyfs doctor` 排查，或尝试前台直接挂载：\n"
+                    L"  plyfs mount --direct <压缩包或镜像路径> <挂载目录>"
+                  : L"PlyFS mount timed out while preparing the virtual folder.\n\n"
+                    L"Run `plyfs doctor` or try mounting directly from a terminal:\n"
+                    L"  plyfs mount --direct <archive-or-image> <mount-folder>")
+            : (zh ? L"PlyFS 无法挂载所选文件。\n\n"
+                    L"请运行 `plyfs inspect <文件>` 或 `plyfs doctor` 查看详细信息。"
+                  : L"PlyFS could not mount the selected file.\n\n"
+                    L"Run `plyfs inspect <file>` or `plyfs doctor` in a terminal for details.");
+        MessageBoxW(nullptr, msg, L"PlyFS",
+                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
 #endif
         return status == fastfs::shell::WaitResult::Timeout ? 4 : 5;
     }

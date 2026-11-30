@@ -47,7 +47,8 @@ enum class ManagementAction {
     Stop,
     Status,
     Uninstall,
-    BootstrapCarrier
+    BootstrapCarrier,
+    VerifyInstallRoot
 };
 #endif
 
@@ -241,6 +242,8 @@ void print_usage()
         L"  plyfs-service.exe --uninstall      停止并删除 PlyFS 服务注册\n"
         L"  plyfs-service.exe --bootstrap-carrier\n"
         L"                                     初始化并校验受保护 PlyFS 载体根与 ACL\n"
+        L"  plyfs-service.exe --verify-install-root\n"
+        L"                                     只读校验当前安装目录及祖先链是否满足服务安全策略\n"
 #endif
         L"  plyfs-service.exe --console        前台运行同一 ServiceHost\n"
         L"  plyfs-service.exe --console --self-test\n"
@@ -279,27 +282,58 @@ int run_management_action(ManagementAction action)
         return static_cast<int>(fastfs::service::ExitCode::Success);
     }
 
+    if (action == ManagementAction::VerifyInstallRoot) {
+        std::wstring executable_path;
+        DWORD error = ERROR_SUCCESS;
+        if (!fastfs::service::current_module_path(&executable_path, &error)) {
+            std::fprintf(stderr,
+                         "获取 Service 模块路径失败: %lu\n",
+                         static_cast<unsigned long>(error));
+            return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
+        }
+        if (!fastfs::service::validate_service_installation_root(
+                executable_path, &error)) {
+            std::fprintf(
+                stderr,
+                "PlyFS 服务安装根安全校验失败 (win32=%lu): 路径或其祖先目录允许非管理员修改或包含符号链接。\n",
+                static_cast<unsigned long>(error));
+            return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
+        }
+        std::fprintf(stdout, "PlyFS 服务安装根安全校验通过。\n");
+        return static_cast<int>(fastfs::service::ExitCode::Success);
+    }
+
     if (action == ManagementAction::Install) {
         std::wstring executable_path;
         DWORD error = ERROR_SUCCESS;
         if (!fastfs::service::current_module_path(&executable_path, &error)) {
-            std::fwprintf(stderr,
-                          L"获取 Service 模块路径失败: %lu\n",
-                          static_cast<unsigned long>(error));
+            std::fprintf(stderr,
+                         "获取 Service 模块路径失败: %lu\n",
+                         static_cast<unsigned long>(error));
             return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
         }
         const ServiceOperationResult result =
             fastfs::service::install_service(executable_path);
         if (!result.success) {
-            std::fwprintf(stderr,
-                          L"安装 FastFS SCM 服务失败: %lu\n",
-                          static_cast<unsigned long>(result.error));
+            if (result.error == ERROR_ACCESS_DENIED) {
+                std::fprintf(
+                    stderr,
+                    "安装 PlyFS SCM 服务失败 (win32=5): 权限不足，或安装目录及其祖先目录允许非管理员修改。\n");
+            } else if (result.error == ERROR_ALREADY_EXISTS) {
+                std::fprintf(
+                    stderr,
+                    "安装 PlyFS SCM 服务失败 (win32=183): 已存在指向其他路径的 PlyFS 服务，请先 --uninstall 再安装。\n");
+            } else {
+                std::fprintf(stderr,
+                             "安装 PlyFS SCM 服务失败: %lu\n",
+                             static_cast<unsigned long>(result.error));
+            }
             return static_cast<int>(fastfs::service::ExitCode::ScmFailed);
         }
-        std::fwprintf(stdout,
-                      result.changed
-                          ? L"FastFS SCM 服务已安装。\n"
-                          : L"FastFS SCM 服务已存在且配置一致。\n");
+        std::fprintf(stdout, "%s\n",
+                     result.changed
+                         ? "PlyFS SCM 服务已安装。"
+                         : "PlyFS SCM 服务已存在且配置一致。");
         return static_cast<int>(fastfs::service::ExitCode::Success);
     }
 
@@ -335,6 +369,7 @@ int run_management_action(ManagementAction action)
         return static_cast<int>(fastfs::service::ExitCode::Usage);
     case ManagementAction::Install:
     case ManagementAction::BootstrapCarrier:
+    case ManagementAction::VerifyInstallRoot:
         break;
     }
 
@@ -467,6 +502,12 @@ int wmain(int argc, wchar_t **argv)
             }
         } else if (std::wcscmp(argv[i], L"--bootstrap-carrier") == 0) {
             if (!choose_management_action(ManagementAction::BootstrapCarrier,
+                                          &management_action)) {
+                print_usage();
+                return static_cast<int>(fastfs::service::ExitCode::Usage);
+            }
+        } else if (std::wcscmp(argv[i], L"--verify-install-root") == 0) {
+            if (!choose_management_action(ManagementAction::VerifyInstallRoot,
                                           &management_action)) {
                 print_usage();
                 return static_cast<int>(fastfs::service::ExitCode::Usage);

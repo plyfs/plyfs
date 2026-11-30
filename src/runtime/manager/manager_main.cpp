@@ -15,7 +15,8 @@
 namespace {
 
 constexpr wchar_t k_test_stop_event_prefix[] = L"Local\\FastFS.Manager.Test.";
-constexpr wchar_t k_product_stop_event_prefix[] = L"Local\\FastFS.Manager.Product.";
+constexpr wchar_t k_product_stop_event_prefix[] = L"Local\\PlyFS.Manager.Product.";
+constexpr wchar_t k_legacy_product_stop_event_prefix[] = L"Local\\FastFS.Manager.Product.";
 fastfs::manager::ManagerHost *g_active_host = nullptr;
 
 bool valid_test_service_pipe_name(const wchar_t *name)
@@ -143,7 +144,10 @@ int wmain(int argc, wchar_t **argv)
                      (sizeof(k_test_stop_event_prefix) / sizeof(wchar_t)) - 1) == 0 ||
         std::wcsncmp(stop_event_name,
                      k_product_stop_event_prefix,
-                     (sizeof(k_product_stop_event_prefix) / sizeof(wchar_t)) - 1) == 0;
+                     (sizeof(k_product_stop_event_prefix) / sizeof(wchar_t)) - 1) == 0 ||
+        std::wcsncmp(stop_event_name,
+                     k_legacy_product_stop_event_prefix,
+                     (sizeof(k_legacy_product_stop_event_prefix) / sizeof(wchar_t)) - 1) == 0;
     if (!console || !valid_stop_event ||
         !valid_test_service_pipe_name(service_pipe_name)) {
         print_usage();

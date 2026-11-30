@@ -20,6 +20,7 @@ namespace fastfs::manager {
 namespace {
 
 constexpr DWORD kInitialConnectTimeoutMs = 1000;
+constexpr DWORD kManagerStartupConnectTimeoutMs = 15000;
 constexpr DWORD kPollIntervalMs = 25;
 constexpr DWORD kManagerStopTimeoutMs = 10000;
 constexpr uint32_t kDefaultTimeoutMs = 300000;
@@ -291,8 +292,13 @@ bool read_all(HANDLE pipe, void *data, size_t size)
 
 bool connect_pipe_with_timeout(const std::wstring &name,
                                DWORD timeout_ms,
-                               HANDLE *out)
+                               HANDLE *out,
+                               HANDLE abort_process = nullptr,
+                               bool *process_exited = nullptr,
+                               DWORD *process_exit_code = nullptr)
 {
+    if (process_exited != nullptr) *process_exited = false;
+    if (process_exit_code != nullptr) *process_exit_code = 0;
     if (out == nullptr || name.empty()) return false;
     *out = INVALID_HANDLE_VALUE;
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
@@ -315,6 +321,17 @@ bool connect_pipe_with_timeout(const std::wstring &name,
         }
         const DWORD detail = GetLastError();
         if (detail != ERROR_FILE_NOT_FOUND && detail != ERROR_PIPE_BUSY) return false;
+        if (abort_process != nullptr &&
+            WaitForSingleObject(abort_process, 0) == WAIT_OBJECT_0) {
+            if (process_exited != nullptr) *process_exited = true;
+            if (process_exit_code != nullptr) {
+                DWORD code = 0;
+                if (GetExitCodeProcess(abort_process, &code) != FALSE) {
+                    *process_exit_code = code;
+                }
+            }
+            return false;
+        }
         if (detail == ERROR_PIPE_BUSY) WaitNamedPipeW(name.c_str(), 50);
         if (GetTickCount64() >= deadline) return false;
         Sleep(25);
@@ -979,8 +996,24 @@ private:
         manager_started_ = true;
         result_->manager_started = true;
 
-        if (!connect_pipe_with_timeout(pipe_name_, timeout_ms_, &pipe_)) {
-            set_error(error_, "启动后的 Manager public pipe 未在期限内可用");
+        bool exited_early = false;
+        DWORD exit_code = 0;
+        const DWORD startup_timeout =
+            std::min<DWORD>(timeout_ms_, kManagerStartupConnectTimeoutMs);
+        if (!connect_pipe_with_timeout(pipe_name_,
+                                       startup_timeout,
+                                       &pipe_,
+                                       manager_process_.hProcess,
+                                       &exited_early,
+                                       &exit_code)) {
+            if (exited_early) {
+                if (error_ != nullptr) {
+                    *error_ = "同用户 plyfs-manager.exe 启动后立即退出 (exit=" +
+                        std::to_string(static_cast<unsigned long>(exit_code)) + ")";
+                }
+            } else {
+                set_error(error_, "启动后的 Manager public pipe 未在期限内可用");
+            }
             return false;
         }
         return true;

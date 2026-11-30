@@ -203,7 +203,7 @@ begin
         'The selected installation path passes through a symbolic link or directory junction:' + #13#10 +
         '  ' + BadPath + #13#10 + #13#10 +
         'For security reasons, PlyFS Windows Service refuses to launch workers from symbolic link or junction paths.' + #13#10 +
-        'Please select the real physical drive path directly (for example, C:\Program Files\PlyFS or D:\Programs\PlyFS).',
+        'Please select the real physical drive path directly (for example, C:\Program Files\PlyFS or D:\PlyFS).',
         mbError, MB_OK);
       Result := False;
       Exit;
@@ -270,11 +270,12 @@ begin
     (Copy(LowerDir, 1, Length(Pf32)) = Pf32);
 end;
 
-procedure RunCheckedStep(const StepTitle, ExePath, Params: string; ShowCmd: Integer; AllowRebootCode: Boolean);
+function RunCheckedStep(const StepTitle, ExePath, Params: string; ShowCmd: Integer; AllowRebootCode: Boolean): Boolean;
 var
   ResultCode: Integer;
   Ok: Boolean;
 begin
+  Result := False;
   WizardForm.StatusLabel.Caption := StepTitle;
   Ok := Exec(ExePath, Params, '', ShowCmd, ewWaitUntilTerminated, ResultCode);
   if (not Ok) or ((ResultCode <> 0) and ((not AllowRebootCode) or (ResultCode <> 3010))) then begin
@@ -285,13 +286,74 @@ begin
         'Core CLI files remain installed. Run `plyfs doctor` in a terminal to diagnose.',
         mbError, MB_OK);
     end;
+    Exit;
   end;
+  Result := True;
+end;
+
+function ApplyProtectedAcl(const TargetDir: string): Boolean;
+var
+  SysDir: string;
+  Code1, Code2, Code3: Integer;
+  Ok1, Ok2, Ok3: Boolean;
+begin
+  SysDir := ExpandConstant('{sys}');
+  Ok1 := Exec(SysDir + '\icacls.exe',
+    '"' + TargetDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code1);
+  Ok2 := Exec(SysDir + '\icacls.exe',
+    '"' + TargetDir + '" /reset /T /C /Q',
+    '', SW_HIDE, ewWaitUntilTerminated, Code2);
+  Ok3 := Exec(SysDir + '\icacls.exe',
+    '"' + TargetDir + '" /setowner "*S-1-5-32-544" /T /C /Q',
+    '', SW_HIDE, ewWaitUntilTerminated, Code3);
+  Result := Ok1 and (Code1 = 0) and Ok2 and (Code2 = 0) and Ok3 and (Code3 = 0);
+end;
+
+function MirrorDirectoryForService(const SrcDir, DstDir: string): Boolean;
+var
+  SysDir: string;
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  Result := False;
+  if not ForceDirectories(DstDir) then
+    Exit;
+  SysDir := ExpandConstant('{sys}');
+  Ok := Exec(SysDir + '\robocopy.exe',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Robocopy returns 0..7 for success, >=8 for errors.
+  Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
+end;
+
+procedure StopExistingPlyFsService();
+var
+  PfSvc, AppSvc: string;
+  DummyCode: Integer;
+begin
+  if not IsAdminInstallMode then
+    Exit;
+  PfSvc := ExpandConstant('{commonpf64}\PlyFS\service\plyfs-service.exe');
+  AppSvc := ExpandConstant('{app}\bin\plyfs-service.exe');
+  if FileExists(PfSvc) then
+    Exec(PfSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode)
+  else if FileExists(AppSvc) then
+    Exec(AppSvc, '--stop', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, BinDir, SvcExe, ShellExe, PsExe, SysDir: string;
+  AppDir, BinDir, SvcExe, ActiveSvcExe, ShellExe, PsExe, SysDir: string;
+  PfRoot, PfSvcRoot: string;
+  VerifyCode, DummyCode: Integer;
+  VerifyOk, ServiceOk: Boolean;
 begin
+  if CurStep = ssInstall then begin
+    StopExistingPlyFsService();
+    Exit;
+  end;
+
   if CurStep <> ssPostInstall then
     Exit;
 
@@ -301,6 +363,8 @@ begin
   ShellExe := BinDir + '\plyfs-shell-register.exe';
   PsExe := 'powershell.exe';
   SysDir := ExpandConstant('{sys}');
+  PfRoot := ExpandConstant('{commonpf64}\PlyFS');
+  PfSvcRoot := PfRoot + '\service';
 
   if WizardIsTaskSelected('addpath') then
     AddOrRemoveEnvPath(BinDir, True);
@@ -324,17 +388,37 @@ begin
   end;
 
   if IsAdminInstallMode and WizardIsTaskSelected('installservice') then begin
-    if not IsUnderProgramFiles(AppDir) then begin
-      RunCheckedStep(
-        'Applying protected service ACL to custom install directory...',
-        SysDir + '\icacls.exe',
-        '"' + AppDir + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"',
-        SW_HIDE,
-        False);
+    WizardForm.StatusLabel.Caption := 'Verifying PlyFS Windows Service security root...';
+    ApplyProtectedAcl(AppDir);
+    VerifyCode := -1;
+    VerifyOk := Exec(SvcExe, '--verify-install-root', '', SW_HIDE, ewWaitUntilTerminated, VerifyCode) and (VerifyCode = 0);
+    if VerifyOk then begin
+      ActiveSvcExe := SvcExe;
+      if DirExists(PfSvcRoot) then begin
+        DelTree(PfSvcRoot, True, True, True);
+        if Lowercase(RemoveBackslashUnlessRoot(AppDir)) <> Lowercase(RemoveBackslashUnlessRoot(PfRoot)) then
+          RemoveDir(PfRoot);
+      end;
+    end else begin
+      // Ancestor directory (e.g. D:\Apps\PlyFS) allows non-admin writes, so the
+      // Windows Service cannot safely launch workers directly from {app}\bin.
+      // Stage a protected copy of the service runtime under C:\Program Files\PlyFS\service.
+      WizardForm.StatusLabel.Caption := 'Staging protected PlyFS Windows Service runtime under Program Files...';
+      if MirrorDirectoryForService(BinDir, PfSvcRoot) and ApplyProtectedAcl(PfRoot) then begin
+        ActiveSvcExe := PfSvcRoot + '\plyfs-service.exe';
+      end else begin
+        ActiveSvcExe := SvcExe;
+      end;
     end;
-    RunCheckedStep('Installing PlyFS Windows Service...', SvcExe, '--install', SW_HIDE, False);
-    RunCheckedStep('Initializing PlyFS mount carrier...', SvcExe, '--bootstrap-carrier', SW_HIDE, False);
-    RunCheckedStep('Starting PlyFS Windows Service...', SvcExe, '--start', SW_HIDE, False);
+
+    // Remove any existing service registration first so path relocation never hits ERROR_ALREADY_EXISTS.
+    Exec(ActiveSvcExe, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+
+    ServiceOk := RunCheckedStep('Installing PlyFS Windows Service...', ActiveSvcExe, '--install', SW_HIDE, False);
+    if ServiceOk then
+      ServiceOk := RunCheckedStep('Initializing PlyFS mount carrier...', ActiveSvcExe, '--bootstrap-carrier', SW_HIDE, False);
+    if ServiceOk then
+      RunCheckedStep('Starting PlyFS Windows Service...', ActiveSvcExe, '--start', SW_HIDE, False);
   end;
 
   if IsAdminInstallMode and WizardIsTaskSelected('registershell') then begin
@@ -366,7 +450,18 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  PfRoot, PfSvcRoot: string;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usPostUninstall then begin
     AddOrRemoveEnvPath(ExpandConstant('{app}\bin'), False);
+    if IsAdminInstallMode then begin
+      PfRoot := ExpandConstant('{commonpf64}\PlyFS');
+      PfSvcRoot := PfRoot + '\service';
+      if DirExists(PfSvcRoot) then begin
+        DelTree(PfSvcRoot, True, True, True);
+        RemoveDir(PfRoot);
+      end;
+    end;
+  end;
 end;

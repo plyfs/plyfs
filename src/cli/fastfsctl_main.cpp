@@ -1602,8 +1602,18 @@ int print_list_error(bool json, const std::string &message)
             safe_message.c_str());
     }
     std::fprintf(stderr,
-                 "fastfsctl: list rejected: %s\n",
+                 "%s: list rejected: %s\n",
+                 kCliName,
                  message.empty() ? "manager rejected" : message.c_str());
+    if (!json && message.find("Service registration") != std::string::npos) {
+        std::fprintf(stderr, "%s\n", plyfs_cli::is_zh()
+            ? "提示: PlyFS Windows 服务未运行。后台挂载、list/status/unmount 与右键菜单依赖该服务；\n"
+              "      请以管理员身份运行安装程序并勾选服务安装，或运行 `plyfs doctor` 查看状态。\n"
+              "      无服务时可使用 `plyfs mount --direct <镜像> <目录>` 进行前台直挂。"
+            : "Hint: PlyFS Windows Service is not running (required for background mounts, list/status/unmount, and Explorer menu).\n"
+              "      Re-run the installer as Administrator with the service option enabled, or run `plyfs doctor`.\n"
+              "      Without the service, use `plyfs mount --direct <source> <dir>` for foreground mounts.");
+    }
     return static_cast<int>(ExitCode::ManagerRejected);
 }
 
@@ -2192,6 +2202,34 @@ bool run_dism_enable_projfs(DWORD *exit_code)
     return code == 0 || code == ERROR_SUCCESS_REBOOT_REQUIRED;
 }
 
+struct PlyfsServiceProbe {
+    bool registered = false;
+    bool running = false;
+    DWORD state = 0;
+};
+
+PlyfsServiceProbe probe_plyfs_windows_service()
+{
+    PlyfsServiceProbe out;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return out;
+    SC_HANDLE svc = OpenServiceW(scm, L"PlyFS", SERVICE_QUERY_STATUS);
+    if (svc) {
+        out.registered = true;
+        SERVICE_STATUS_PROCESS st{};
+        DWORD bytes = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<LPBYTE>(&st),
+                                 sizeof(st), &bytes) != FALSE) {
+            out.state = st.dwCurrentState;
+            out.running = (st.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return out;
+}
+
 int run_doctor(int argc, wchar_t **argv)
 {
     bool json = false;
@@ -2288,6 +2326,7 @@ int run_doctor(int argc, wchar_t **argv)
 
     const bool winfsp_present = probe_optional_driver_dll(L"winfsp-x64.dll", true);
     const bool dokany_present = probe_optional_driver_dll(L"dokan2.dll", false);
+    const PlyfsServiceProbe plyfs_svc = probe_plyfs_windows_service();
     const std::string hint = fastfs::security::format_projfs_remediation_hint(rep, zh);
     if (json) {
         std::printf(
@@ -2295,6 +2334,7 @@ int run_doctor(int argc, wchar_t **argv)
             "\"dll_present\":%s,\"driver_present\":%s,"
             "\"service_registered\":%s,\"service_running\":%s,"
             "\"service_state_unknown\":%s,\"service_state\":%lu,"
+            "\"plyfs_service_registered\":%s,\"plyfs_service_running\":%s,"
             "\"winfsp_present\":%s,\"dokany_present\":%s,"
             "\"remediation\":\"%s\"}\n",
             rep.ready() ? "true" : "false",
@@ -2305,21 +2345,35 @@ int run_doctor(int argc, wchar_t **argv)
             rep.service_running ? "true" : "false",
             rep.service_state_unknown ? "true" : "false",
             static_cast<unsigned long>(rep.service_current_state),
+            plyfs_svc.registered ? "true" : "false",
+            plyfs_svc.running ? "true" : "false",
             winfsp_present ? "true" : "false",
             dokany_present ? "true" : "false",
             json_escape(hint).c_str());
     } else {
         std::printf("projfs_ready: %s\ndll_present: %s\ndriver_present: %s\n"
                     "service_registered: %s\nservice_running: %s\n"
+                    "plyfs_service_registered: %s\nplyfs_service_running: %s\n"
                     "winfsp_present: %s\ndokany_present: %s\n%s\n",
                     rep.ready() ? "true" : "false",
                     rep.dll_present ? "true" : "false",
                     rep.driver_present ? "true" : "false",
                     rep.service_registered ? "true" : "false",
                     rep.service_running ? "true" : "false",
+                    plyfs_svc.registered ? "true" : "false",
+                    plyfs_svc.running ? "true" : "false",
                     winfsp_present ? "true" : "false",
                     dokany_present ? "true" : "false",
                     hint.c_str());
+        if (!plyfs_svc.running) {
+            std::printf("%s\n", zh
+                ? (plyfs_svc.registered
+                       ? "提示: PlyFS Windows 服务已注册但未运行；以管理员运行 `plyfs-service --start` 启动，或使用 `plyfs mount --direct <镜像> <目录>` 免服务前台挂载。"
+                       : "提示: PlyFS Windows 服务未安装（右键菜单与 plyfs list/status/unmount 需要该服务）；以管理员运行安装程序勾选服务安装，或使用 `plyfs mount --direct <镜像> <目录>` 免服务前台挂载。")
+                : (plyfs_svc.registered
+                       ? "Note: PlyFS Windows Service is registered but not running. Start it as Administrator (`plyfs-service --start`), or use `plyfs mount --direct <source> <dir>`."
+                       : "Note: PlyFS Windows Service is not installed (required for Explorer menu and `plyfs list/status/unmount`). Re-run the installer as Administrator, or use `plyfs mount --direct <source> <dir>`."));
+        }
         if (rep.ready()) {
             std::printf("%s\n", zh
                 ? "提示: ProjFS 已就绪，无需额外驱动；如需盘符访问可使用 `subst M: <挂载目录>`（详见 `plyfs help drive-letter`）。"

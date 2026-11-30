@@ -80,7 +80,10 @@ public:
 #endif
             if (!submit(path, options, &mount, &error)) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
-                fastfs::shell::launch_notify_error_helper(options.product_directory, L"not-ready");
+                // 已弹出友好引导对话框时返回 S_OK，避免资源管理器再弹晦涩的“设备未就绪”系统错误框。
+                if (fastfs::shell::launch_notify_error_helper(options.product_directory, L"not-ready")) {
+                    return S_OK;
+                }
 #endif
                 return HRESULT_FROM_WIN32(ERROR_NOT_READY);
             }
