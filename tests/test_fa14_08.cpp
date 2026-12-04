@@ -7,10 +7,10 @@
  *   经 `FuseOpsAdapter` + `PosixBackendAdapter` 零修改接入 `vfsbridge` 并验证完整读写与 WinFsp/Dokan 真挂载。
  */
 
-#include "../src/backends/fuse_shim/fuse_compat.h"
-#include "../src/backends/fuse_shim/fuse_ops_adapter.h"
-#include "../src/vfsbridge/posix_backend_adapter.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/fuse_shim/fuse_compat.h"
+#include "backends/fuse_shim/fuse_ops_adapter.h"
+#include "vfsbridge/posix_backend_adapter.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

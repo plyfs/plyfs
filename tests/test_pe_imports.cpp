@@ -6,7 +6,7 @@
  * 测试方式：用真实的 Windows 系统 DLL（kernel32.dll/user32.dll 等）
  * 与自构造的最小 PE 结构验证解析正确性。
  */
-#include "../src/frontends/projfs/pe_imports.h"
+#include "frontends/projfs/pe_imports.h"
 #include <windows.h>
 #include <cstdio>
 #include <cstdint>

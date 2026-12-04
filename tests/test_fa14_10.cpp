@@ -7,10 +7,10 @@
  *   3. QCOW2 v2/v3：未分配/zero 簇、标准未压缩簇、zlib raw-deflate 压缩簇、v3 zstd 压缩簇、MBR+#part=1 挂载 ext2。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/common/partition_container.h"
-#include "../src/backends/common/virtual_disk_container.h"
-#include "../src/backends/ext2/ext2_fs.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/common/virtual_disk_container.h"
+#include "backends/ext2/ext2_fs.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

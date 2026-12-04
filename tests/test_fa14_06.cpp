@@ -9,11 +9,11 @@
  *   3. 负向用例：#part=0 / #part=99 明确拒绝。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/common/partition_container.h"
-#include "../src/backends/exfat/exfat_fs.h"
-#include "../src/backends/ext2/ext2_fs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/exfat/exfat_fs.h"
+#include "backends/ext2/ext2_fs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

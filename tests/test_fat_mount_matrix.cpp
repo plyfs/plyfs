@@ -7,8 +7,8 @@
  *   3. ProjFS 负向门禁（dwarfs-union.exe -f projfs --backend fat 明确拒绝）。
  */
 
-#include "../src/backends/fat/fat32_image.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/fat/fat32_image.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

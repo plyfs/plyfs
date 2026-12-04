@@ -76,11 +76,15 @@ endif()
 # ================================================================
 if(UNIONFS_BUILD_DWARFS)
     add_library(dwarfs-backend SHARED
-        src/backends/dwarfs_backend.cpp
-        src/backends/dwarfs_backend_plugin.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend_plugin.cpp"
     )
     target_include_directories(dwarfs-backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_link_libraries(dwarfs-backend PRIVATE vfsbridge)
 
@@ -94,17 +98,18 @@ endif()
 # fastfs-block-container 静态库（纯 MIT：BlockImagePort/分区/虚拟磁盘/Android容器/HTTP Range，FA15.12）
 # ================================================================
 add_library(fastfs-block-container STATIC
-    src/backends/common/block_image_port.cpp
-    src/backends/common/io_diagnostics.cpp
-    src/backends/common/partition_container.cpp
-    src/backends/common/android_container.cpp
-    src/backends/common/virtual_disk_container.cpp
-    src/backends/common/encrypted_container.cpp
-    src/backends/common/dmg_container.cpp
-    src/backends/common/http_range_port.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/block_image_port.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/io_diagnostics.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/partition_container.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/android_container.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/virtual_disk_container.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/encrypted_container.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/dmg_container.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/http_range_port.cpp"
 )
 target_include_directories(fastfs-block-container PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(fastfs-block-container PUBLIC
     bcrypt
@@ -114,10 +119,11 @@ target_link_libraries(fastfs-block-container PUBLIC
 # archive-basic-core 静态库（纯 MIT：开源占位 ZIP/TAR 引擎，始终编译供单测回归）
 # ================================================================
 add_library(archive-basic-core STATIC
-    src/backends/archive_basic/archive_basic_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/archive_basic/archive_basic_backend.cpp"
 )
 target_include_directories(archive-basic-core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(archive-basic-core PUBLIC
@@ -279,6 +285,7 @@ add_library(archive-backend SHARED
 )
 target_include_directories(archive-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 # 动态加载 liblzma（不链接 import library，保持可选降级）
@@ -295,10 +302,11 @@ else()
 # archive-backend 插件（纯 MIT 开源占位 archive-basic：ZIP/TAR + 运行时可选 libarchive）
 # ================================================================
 add_library(archive-backend SHARED
-    src/backends/archive_basic/archive_basic_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/archive_basic/archive_basic_plugin.cpp"
 )
 target_include_directories(archive-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(archive-backend PRIVATE
@@ -321,15 +329,16 @@ endif()
 # zlib1.dll 运行时动态加载，与 archive-backend 同风格）
 # ================================================================
 add_library(git-backend SHARED
-    src/backends/git_object_store.cpp
-    src/backends/git_pack.cpp
-    src/backends/git_backend.cpp
-    src/backends/git_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_object_store.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_pack.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_backend_plugin.cpp"
     src/gitfs/git_cli.cpp
     src/gitfs/git_process.cpp
 )
 target_include_directories(git-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(git-backend PRIVATE vfsbridge)
@@ -343,22 +352,22 @@ set_target_properties(git-backend PROPERTIES
 # squashfs-backend 插件（MIT：libsquash BSD-2，编译时静态链接）
 # ================================================================
 set(SQUASHFS_SOURCES
-    poc/libsquash/fs.c
-    poc/libsquash/cache.c
-    poc/libsquash/hash.c
-    poc/libsquash/decompress.c
-    poc/libsquash/table.c
-    poc/libsquash/swap.c
-    poc/libsquash/stack.c
-    poc/libsquash/util.c
-    poc/libsquash/dir.c
-    poc/libsquash/file.c
-    poc/libsquash/tinfl.c
-    poc/libsquash/xattr.c
-    poc/libsquash/nonstd-pread.c
-    poc/libsquash/nonstd-stat.c
-    poc/libsquash/nonstd-makedev.c
-    poc/libsquash/nonstd-symlink.c
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/fs.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/cache.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/hash.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/decompress.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/table.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/swap.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/stack.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/util.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/dir.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/file.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/tinfl.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/xattr.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/nonstd-pread.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/nonstd-stat.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/nonstd-makedev.c"
+    "${PLYFS_BACKENDS_DIR}/poc/libsquash/nonstd-symlink.c"
 )
 # Note: squashfs-backend links against libsquash sources.
 # The squashfuse library (BSD-2-Clause) is compiled directly into the plugin.
@@ -366,13 +375,14 @@ set(SQUASHFS_SOURCES
 # The squashfuse.h header is provided by poc/libsquash/squashfuse.h (minimal stub).
 
 add_library(squashfs-backend SHARED
-    src/backends/squashfs_backend.cpp
-    src/backends/squashfs_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs_backend_plugin.cpp"
     ${SQUASHFS_SOURCES}
 )
 target_include_directories(squashfs-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/poc/libsquash
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/poc/libsquash
 )
 target_link_libraries(squashfs-backend PRIVATE
     vfsbridge
@@ -386,12 +396,13 @@ set_target_properties(squashfs-backend PROPERTIES
 
 # fat-backend 插件（纯 MIT：FAT32/VFAT LFN 可写文件系统后端，FA14.02）
 add_library(fat-backend SHARED
-    src/backends/fat/fat32_image.cpp
-    src/backends/fat/fat_backend.cpp
-    src/backends/fat_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat32_image.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat_backend_plugin.cpp"
 )
 target_include_directories(fat-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(fat-backend PRIVATE
     vfsbridge
@@ -403,11 +414,12 @@ set_target_properties(fat-backend PROPERTIES
 
 # ext2-backend 插件（纯 MIT：基于 PosixBackendAdapter + BlockImagePort + Ext2Fs，FA14.04）
 add_library(ext2-backend SHARED
-    src/backends/ext2/ext2_fs.cpp
-    src/backends/ext2_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2_backend_plugin.cpp"
 )
 target_include_directories(ext2-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(ext2-backend PRIVATE
     fastfs-block-container
@@ -420,11 +432,12 @@ set_target_properties(ext2-backend PROPERTIES
 
 # exfat-backend 插件（纯 MIT：基于 PosixBackendAdapter + BlockImagePort + ExfatFs）
 add_library(exfat-backend SHARED
-    src/backends/exfat/exfat_fs.cpp
-    src/backends/exfat_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat/exfat_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat_backend_plugin.cpp"
 )
 target_include_directories(exfat-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(exfat-backend PRIVATE
     fastfs-block-container
@@ -437,11 +450,12 @@ set_target_properties(exfat-backend PROPERTIES
 
 # iso-backend 插件（纯 MIT：ISO 9660 + Joliet + Rock Ridge 只读后端，FA14.07）
 add_library(iso-backend SHARED
-    src/backends/iso/iso9660_fs.cpp
-    src/backends/iso_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso_backend_plugin.cpp"
 )
 target_include_directories(iso-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(iso-backend PRIVATE
     fastfs-block-container
@@ -454,11 +468,12 @@ set_target_properties(iso-backend PROPERTIES
 
 # erofs-backend 插件（纯 MIT：Linux EROFS 只读后端，FA14.07 / FA15.03b）
 add_library(erofs-backend SHARED
-    src/backends/erofs/erofs_fs.cpp
-    src/backends/erofs_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs_backend_plugin.cpp"
 )
 target_include_directories(erofs-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(erofs-backend PRIVATE
@@ -474,11 +489,12 @@ set_target_properties(erofs-backend PROPERTIES
 
 # udf-backend 插件（纯 MIT：UDF 1.02～2.60 只读后端，FA14.11）
 add_library(udf-backend SHARED
-    src/backends/udf/udf_fs.cpp
-    src/backends/udf_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/udf/udf_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/udf_backend_plugin.cpp"
 )
 target_include_directories(udf-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(udf-backend PRIVATE
     fastfs-block-container
@@ -491,11 +507,12 @@ set_target_properties(udf-backend PROPERTIES
 
 # asar-backend 插件（纯 MIT：Electron .asar 只读后端，FA14.11）
 add_library(asar-backend SHARED
-    src/backends/asar/asar_fs.cpp
-    src/backends/asar_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/asar_backend_plugin.cpp"
 )
 target_include_directories(asar-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(asar-backend PRIVATE
     fastfs-block-container
@@ -508,11 +525,12 @@ set_target_properties(asar-backend PROPERTIES
 
 # f2fs-backend 插件（纯 MIT：F2FS 只读后端，FA14.13 / FA15.03b）
 add_library(f2fs-backend SHARED
-    src/backends/f2fs/f2fs_fs.cpp
-    src/backends/f2fs_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs_backend_plugin.cpp"
 )
 target_include_directories(f2fs-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(f2fs-backend PRIVATE
@@ -528,11 +546,12 @@ set_target_properties(f2fs-backend PROPERTIES
 
 # apfs-backend 插件（纯 MIT：APFS 只读后端 + UDIF DMG / LUKS2 / VeraCrypt / BitLocker 协同，FA15.10）
 add_library(apfs-backend SHARED
-    src/backends/apfs/apfs_fs.cpp
-    src/backends/apfs_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/apfs/apfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/apfs_backend_plugin.cpp"
 )
 target_include_directories(apfs-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(apfs-backend PRIVATE
@@ -546,11 +565,12 @@ set_target_properties(apfs-backend PROPERTIES
 
 # wim-backend 插件（纯 MIT：Windows WIM 只读后端，FA14.14）
 add_library(wim-backend SHARED
-    src/backends/wim/wim_fs.cpp
-    src/backends/wim_backend_plugin.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim_backend_plugin.cpp"
 )
 target_include_directories(wim-backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(wim-backend PRIVATE
     fastfs-block-container
@@ -564,54 +584,57 @@ set_target_properties(wim-backend PROPERTIES
 if(UNIONFS_BUILD_NTFS3G)
     # ntfs-backend 插件（GPLv2+：ntfs-3g + FuseOpsAdapter + BlockImagePort，FA14.09）
     set(NTFS3G_LIB_SOURCES
-        third_party/ntfs-3g/libntfs-3g/acls.c
-        third_party/ntfs-3g/libntfs-3g/attrib.c
-        third_party/ntfs-3g/libntfs-3g/attrlist.c
-        third_party/ntfs-3g/libntfs-3g/bitmap.c
-        third_party/ntfs-3g/libntfs-3g/bootsect.c
-        third_party/ntfs-3g/libntfs-3g/cache.c
-        third_party/ntfs-3g/libntfs-3g/collate.c
-        third_party/ntfs-3g/libntfs-3g/compat.c
-        third_party/ntfs-3g/libntfs-3g/compress.c
-        third_party/ntfs-3g/libntfs-3g/debug.c
-        third_party/ntfs-3g/libntfs-3g/device.c
-        third_party/ntfs-3g/libntfs-3g/dir.c
-        third_party/ntfs-3g/libntfs-3g/ea.c
-        third_party/ntfs-3g/libntfs-3g/efs.c
-        third_party/ntfs-3g/libntfs-3g/index.c
-        third_party/ntfs-3g/libntfs-3g/inode.c
-        third_party/ntfs-3g/libntfs-3g/ioctl.c
-        third_party/ntfs-3g/libntfs-3g/lcnalloc.c
-        third_party/ntfs-3g/libntfs-3g/logfile.c
-        third_party/ntfs-3g/libntfs-3g/logging.c
-        third_party/ntfs-3g/libntfs-3g/mft.c
-        third_party/ntfs-3g/libntfs-3g/misc.c
-        third_party/ntfs-3g/libntfs-3g/mst.c
-        third_party/ntfs-3g/libntfs-3g/object_id.c
-        third_party/ntfs-3g/libntfs-3g/realpath.c
-        third_party/ntfs-3g/libntfs-3g/reparse.c
-        third_party/ntfs-3g/libntfs-3g/runlist.c
-        third_party/ntfs-3g/libntfs-3g/security.c
-        third_party/ntfs-3g/libntfs-3g/unistr.c
-        third_party/ntfs-3g/libntfs-3g/volume.c
-        third_party/ntfs-3g/libntfs-3g/xattrs.c
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/acls.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/attrib.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/attrlist.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/bitmap.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/bootsect.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/cache.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/collate.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/compat.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/compress.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/debug.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/device.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/dir.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/ea.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/efs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/index.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/inode.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/ioctl.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/lcnalloc.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/logfile.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/logging.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/mft.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/misc.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/mst.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/object_id.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/realpath.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/reparse.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/runlist.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/security.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/unistr.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/volume.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/libntfs-3g/xattrs.c"
     )
     add_library(ntfs-backend SHARED
         ${NTFS3G_LIB_SOURCES}
-        third_party/ntfs-3g/src/ntfs-3g_common.c
-        src/backends/ntfs/ntfs3g_bridge.c
-        src/backends/ntfs/ntfs_block_io.cpp
-        src/backends/fuse_shim/fuse_ops_adapter.cpp
-        src/backends/ntfs_backend_plugin.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/src/ntfs-3g_common.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs/ntfs3g_bridge.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs/ntfs_block_io.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse_shim/fuse_ops_adapter.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs_backend_plugin.cpp"
     )
     target_include_directories(ntfs-backend BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ntfs/compat
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs/compat
     )
     target_include_directories(ntfs-backend PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/include/ntfs-3g
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/include
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/include/ntfs-3g
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_compile_definitions(ntfs-backend PRIVATE
         HAVE_CONFIG_H=1
@@ -633,118 +656,121 @@ endif()
 if(UNIONFS_BUILD_FUSE2FS)
     # fuse2fs-backend 插件（GPLv2+：e2fsprogs fuse2fs + libext2fs + FuseOpsAdapter + BlockImagePort，FA14.09）
     set(E2FSPROGS_LIB_SOURCES
-        src/backends/fuse2fs/generated/ext2fs/ext2_err.c
-        third_party/e2fsprogs/lib/ext2fs/alloc.c
-        third_party/e2fsprogs/lib/ext2fs/alloc_sb.c
-        third_party/e2fsprogs/lib/ext2fs/alloc_stats.c
-        third_party/e2fsprogs/lib/ext2fs/alloc_tables.c
-        third_party/e2fsprogs/lib/ext2fs/atexit.c
-        third_party/e2fsprogs/lib/ext2fs/badblocks.c
-        third_party/e2fsprogs/lib/ext2fs/bb_inode.c
-        third_party/e2fsprogs/lib/ext2fs/bitmaps.c
-        third_party/e2fsprogs/lib/ext2fs/bitops.c
-        third_party/e2fsprogs/lib/ext2fs/blkmap64_ba.c
-        third_party/e2fsprogs/lib/ext2fs/blkmap64_rb.c
-        third_party/e2fsprogs/lib/ext2fs/blknum.c
-        third_party/e2fsprogs/lib/ext2fs/block.c
-        third_party/e2fsprogs/lib/ext2fs/bmap.c
-        third_party/e2fsprogs/lib/ext2fs/check_desc.c
-        third_party/e2fsprogs/lib/ext2fs/closefs.c
-        third_party/e2fsprogs/lib/ext2fs/crc16.c
-        third_party/e2fsprogs/lib/ext2fs/crc32c.c
-        third_party/e2fsprogs/lib/ext2fs/csum.c
-        third_party/e2fsprogs/lib/ext2fs/dblist.c
-        third_party/e2fsprogs/lib/ext2fs/dblist_dir.c
-        third_party/e2fsprogs/lib/ext2fs/dirblock.c
-        third_party/e2fsprogs/lib/ext2fs/dirhash.c
-        third_party/e2fsprogs/lib/ext2fs/dir_iterate.c
-        third_party/e2fsprogs/lib/ext2fs/expanddir.c
-        third_party/e2fsprogs/lib/ext2fs/ext_attr.c
-        third_party/e2fsprogs/lib/ext2fs/extent.c
-        third_party/e2fsprogs/lib/ext2fs/fallocate.c
-        third_party/e2fsprogs/lib/ext2fs/fileio.c
-        third_party/e2fsprogs/lib/ext2fs/finddev.c
-        third_party/e2fsprogs/lib/ext2fs/flushb.c
-        third_party/e2fsprogs/lib/ext2fs/freefs.c
-        third_party/e2fsprogs/lib/ext2fs/gen_bitmap.c
-        third_party/e2fsprogs/lib/ext2fs/gen_bitmap64.c
-        third_party/e2fsprogs/lib/ext2fs/get_num_dirs.c
-        third_party/e2fsprogs/lib/ext2fs/get_pathname.c
-        third_party/e2fsprogs/lib/ext2fs/getenv.c
-        third_party/e2fsprogs/lib/ext2fs/getsize.c
-        third_party/e2fsprogs/lib/ext2fs/getsectsize.c
-        third_party/e2fsprogs/lib/ext2fs/hashmap.c
-        third_party/e2fsprogs/lib/ext2fs/i_block.c
-        third_party/e2fsprogs/lib/ext2fs/icount.c
-        third_party/e2fsprogs/lib/ext2fs/ind_block.c
-        third_party/e2fsprogs/lib/ext2fs/initialize.c
-        third_party/e2fsprogs/lib/ext2fs/inline.c
-        third_party/e2fsprogs/lib/ext2fs/inline_data.c
-        third_party/e2fsprogs/lib/ext2fs/inode.c
-        third_party/e2fsprogs/lib/ext2fs/io_manager.c
-        third_party/e2fsprogs/lib/ext2fs/ismounted.c
-        third_party/e2fsprogs/lib/ext2fs/link.c
-        third_party/e2fsprogs/lib/ext2fs/llseek.c
-        third_party/e2fsprogs/lib/ext2fs/lookup.c
-        third_party/e2fsprogs/lib/ext2fs/mkdir.c
-        third_party/e2fsprogs/lib/ext2fs/mkjournal.c
-        third_party/e2fsprogs/lib/ext2fs/mmp.c
-        third_party/e2fsprogs/lib/ext2fs/namei.c
-        third_party/e2fsprogs/lib/ext2fs/native.c
-        third_party/e2fsprogs/lib/ext2fs/newdir.c
-        third_party/e2fsprogs/lib/ext2fs/nls_utf8.c
-        third_party/e2fsprogs/lib/ext2fs/openfs.c
-        third_party/e2fsprogs/lib/ext2fs/orphan.c
-        third_party/e2fsprogs/lib/ext2fs/progress.c
-        third_party/e2fsprogs/lib/ext2fs/punch.c
-        third_party/e2fsprogs/lib/ext2fs/read_bb.c
-        third_party/e2fsprogs/lib/ext2fs/read_bb_file.c
-        third_party/e2fsprogs/lib/ext2fs/res_gdt.c
-        third_party/e2fsprogs/lib/ext2fs/rw_bitmaps.c
-        third_party/e2fsprogs/lib/ext2fs/sha512.c
-        third_party/e2fsprogs/lib/ext2fs/swapfs.c
-        third_party/e2fsprogs/lib/ext2fs/symlink.c
-        third_party/e2fsprogs/lib/ext2fs/undo_io.c
-        third_party/e2fsprogs/lib/ext2fs/unlink.c
-        third_party/e2fsprogs/lib/ext2fs/valid_blk.c
-        third_party/e2fsprogs/lib/ext2fs/version.c
-        third_party/e2fsprogs/lib/ext2fs/rbtree.c
-        third_party/e2fsprogs/lib/et/com_err.c
-        third_party/e2fsprogs/lib/et/error_message.c
-        third_party/e2fsprogs/lib/et/et_name.c
-        third_party/e2fsprogs/lib/et/init_et.c
-        third_party/e2fsprogs/lib/uuid/clear.c
-        third_party/e2fsprogs/lib/uuid/compare.c
-        third_party/e2fsprogs/lib/uuid/copy.c
-        third_party/e2fsprogs/lib/uuid/isnull.c
-        third_party/e2fsprogs/lib/uuid/pack.c
-        third_party/e2fsprogs/lib/uuid/parse.c
-        third_party/e2fsprogs/lib/uuid/unpack.c
-        third_party/e2fsprogs/lib/uuid/unparse.c
-        third_party/e2fsprogs/lib/uuid/uuid_time.c
-        third_party/e2fsprogs/lib/e2p/feature.c
-        third_party/e2fsprogs/lib/e2p/uuid.c
-        third_party/e2fsprogs/lib/e2p/parse_num.c
-        third_party/e2fsprogs/lib/e2p/mntopts.c
-        third_party/e2fsprogs/lib/e2p/ostype.c
-        third_party/e2fsprogs/lib/e2p/hashstr.c
-        third_party/e2fsprogs/lib/e2p/errcode.c
-        third_party/e2fsprogs/lib/e2p/encoding.c
-        third_party/e2fsprogs/lib/e2p/crypto_mode.c
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/generated/ext2fs/ext2_err.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/alloc.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/alloc_sb.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/alloc_stats.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/alloc_tables.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/atexit.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/badblocks.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/bb_inode.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/bitmaps.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/bitops.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/blkmap64_ba.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/blkmap64_rb.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/blknum.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/block.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/bmap.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/check_desc.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/closefs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/crc16.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/crc32c.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/csum.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/dblist.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/dblist_dir.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/dirblock.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/dirhash.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/dir_iterate.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/expanddir.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/ext_attr.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/extent.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/fallocate.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/fileio.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/finddev.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/flushb.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/freefs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/gen_bitmap.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/gen_bitmap64.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/get_num_dirs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/get_pathname.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/getenv.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/getsize.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/getsectsize.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/hashmap.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/i_block.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/icount.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/ind_block.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/initialize.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/inline.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/inline_data.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/inode.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/io_manager.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/ismounted.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/link.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/llseek.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/lookup.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/mkdir.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/mkjournal.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/mmp.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/namei.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/native.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/newdir.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/nls_utf8.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/openfs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/orphan.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/progress.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/punch.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/read_bb.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/read_bb_file.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/res_gdt.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/rw_bitmaps.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/sha512.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/swapfs.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/symlink.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/undo_io.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/unlink.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/valid_blk.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/version.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs/rbtree.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/et/com_err.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/et/error_message.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/et/et_name.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/et/init_et.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/clear.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/compare.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/copy.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/isnull.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/pack.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/parse.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/unpack.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/unparse.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/uuid/uuid_time.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/feature.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/uuid.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/parse_num.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/mntopts.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/ostype.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/hashstr.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/errcode.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/encoding.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/e2p/crypto_mode.c"
     )
     add_library(e2fsprogs_port_objs OBJECT
         ${E2FSPROGS_LIB_SOURCES}
-        src/backends/fuse2fs/ext4_block_io.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/ext4_block_io.cpp"
     )
     target_include_directories(e2fsprogs_port_objs BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/compat
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/generated
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/compat
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/generated
     )
     target_include_directories(e2fsprogs_port_objs PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib/ext2fs
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_compile_definitions(e2fsprogs_port_objs PRIVATE
         HAVE_CONFIG_H=1
@@ -752,19 +778,22 @@ if(UNIONFS_BUILD_FUSE2FS)
 
     add_library(fuse2fs-backend SHARED
         $<TARGET_OBJECTS:e2fsprogs_port_objs>
-        src/backends/fuse2fs/fuse2fs_bridge.c
-        src/backends/fuse_shim/fuse_ops_adapter.cpp
-        src/backends/fuse2fs_backend_plugin.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/fuse2fs_bridge.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse_shim/fuse_ops_adapter.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs_backend_plugin.cpp"
     )
     target_include_directories(fuse2fs-backend BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/compat
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/generated
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/compat
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/generated
     )
     target_include_directories(fuse2fs-backend PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib/ext2fs
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_compile_definitions(fuse2fs-backend PRIVATE
         HAVE_CONFIG_H=1
@@ -784,12 +813,13 @@ endif()
 if(UNIONFS_BUILD_BTRFS)
     # btrfs-backend 插件（纯 MIT 64-bit 安全 Btrfs 只读引擎：PosixBackendAdapter + BlockImagePort，FA14.09 P1）
     add_library(btrfs-backend SHARED
-        src/backends/btrfs/btrfs_fs.cpp
-        src/backends/btrfs_backend_plugin.cpp
+        "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
+        "${PLYFS_BACKENDS_DIR}/src/backends/btrfs_backend_plugin.cpp"
     )
     target_include_directories(btrfs-backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(btrfs-backend PRIVATE
@@ -807,12 +837,13 @@ endif()
 if(UNIONFS_BUILD_XFS)
     # xfs-backend 插件（纯 MIT 64-bit 安全 XFS 只读引擎：PosixBackendAdapter + BlockImagePort，FA14.09 P1）
     add_library(xfs-backend SHARED
-        src/backends/xfs/xfs_fs.cpp
-        src/backends/xfs_backend_plugin.cpp
+        "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
+        "${PLYFS_BACKENDS_DIR}/src/backends/xfs_backend_plugin.cpp"
     )
     target_include_directories(xfs-backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_link_libraries(xfs-backend PRIVATE
     fastfs-block-container

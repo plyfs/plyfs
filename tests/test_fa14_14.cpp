@@ -15,12 +15,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/common/partition_container.h"
-#include "../src/backends/ntfs_backend.h"
-#include "../src/backends/wim/wim_fs.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/ntfs_backend.h"
+#include "backends/wim/wim_fs.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #include <algorithm>
 #include <array>

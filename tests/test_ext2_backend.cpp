@@ -9,10 +9,10 @@
  *   3. 若本机 WSL e2fsck 可用，直接对写入后的 ext2 镜像执行 e2fsck -fn 校验结构一致性。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/ext2/ext2_fs.h"
-#include "../src/vfsbridge/posix_backend_adapter.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/ext2/ext2_fs.h"
+#include "vfsbridge/posix_backend_adapter.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

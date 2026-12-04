@@ -8,7 +8,7 @@
 #include "deployment_init.h"
 #include "supervisor_ipc.h"
 #include "supervisor_runtime.h"
-#include "../backends/git_object_store.h"
+#include "backends/git_object_store.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstdio>

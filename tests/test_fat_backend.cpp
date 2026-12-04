@@ -1,7 +1,7 @@
-#include "../src/backends/fat/fat_backend.h"
-#include "../src/backends/fat/fat32_image.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/fat/fat_backend.h"
+#include "backends/fat/fat32_image.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #include <windows.h>
 #include <cerrno>

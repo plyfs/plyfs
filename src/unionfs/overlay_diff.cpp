@@ -1,6 +1,6 @@
 #include "overlay_diff.h"
 
-#include "../backends/ntfs_backend.h"
+#include "backends/ntfs_backend.h"
 #include "overlayfs.h"
 
 #ifndef NOMINMAX

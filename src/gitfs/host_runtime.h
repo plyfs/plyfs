@@ -3,8 +3,8 @@
 #include "host_exit.h"
 #include "view_mutation_barrier.h"
 #include "view_mutation_consumer.h"
-#include "../backends/git_shared_cache.h"
-#include "../vfsbridge/vfsbridge.h"
+#include "backends/git_shared_cache.h"
+#include "vfsbridge/vfsbridge.h"
 #include <cstdint>
 #include <functional>
 #include <memory>

@@ -7,13 +7,13 @@
 #include "container_inspect.h"
 #include "format_probe.h"
 #include "../manifest/plugin_manifest.h"
-#include "../../backends/common/android_container.h"
-#include "../../backends/common/block_image_port.h"
-#include "../../backends/common/dmg_container.h"
-#include "../../backends/common/encrypted_container.h"
-#include "../../backends/common/http_range_port.h"
-#include "../../backends/common/partition_container.h"
-#include "../../backends/common/virtual_disk_container.h"
+#include "backends/common/android_container.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/dmg_container.h"
+#include "backends/common/encrypted_container.h"
+#include "backends/common/http_range_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/common/virtual_disk_container.h"
 
 #include <windows.h>
 

@@ -44,9 +44,9 @@ set(FASTGIT_PRODUCT_SOURCES
     src/gitfs/clone.cpp
     src/gitfs/merge.cpp
     src/gitfs/lfs.cpp
-    src/backends/git_object_store.cpp
-    src/backends/git_pack.cpp
-    src/backends/git_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_object_store.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_pack.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_backend.cpp"
 )
 
 add_executable(dwarfs-union
@@ -61,7 +61,10 @@ add_executable(probe_fastgit_relocation_plan EXCLUDE_FROM_ALL
     tests/probe_fastgit_relocation_plan.cpp
     ${FASTGIT_PRODUCT_SOURCES}
 )
-target_include_directories(probe_fastgit_relocation_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(probe_fastgit_relocation_plan PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
 target_compile_definitions(probe_fastgit_relocation_plan PRIVATE
     FASTGIT_RELOCATION_TEST=1 _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(probe_fastgit_relocation_plan PRIVATE
@@ -69,6 +72,7 @@ target_link_libraries(probe_fastgit_relocation_plan PRIVATE
 endif()
 target_include_directories(dwarfs-union PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_compile_definitions(dwarfs-union PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(dwarfs-union PRIVATE
@@ -113,6 +117,7 @@ add_library(fastfs-control-sdk-static STATIC
 )
 target_include_directories(fastfs-control-sdk-static PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_compile_definitions(fastfs-control-sdk-static PUBLIC
     FASTFS_CONTROL_SDK_STATIC=1
@@ -126,6 +131,7 @@ add_library(fastfs-control-sdk SHARED
 )
 target_include_directories(fastfs-control-sdk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_compile_definitions(fastfs-control-sdk PRIVATE
     FASTFS_CONTROL_SDK_EXPORTS=1
@@ -153,6 +159,7 @@ add_executable(fastfsctl
 )
 target_include_directories(fastfsctl PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(fastfsctl PRIVATE
     vfsbridge
@@ -174,6 +181,7 @@ add_executable(plyfs
 )
 target_include_directories(plyfs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_compile_definitions(plyfs PRIVATE PLYFS_CLI_BRAND=1)
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")

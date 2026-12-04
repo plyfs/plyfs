@@ -6,9 +6,9 @@
  * 自动发现、校验 OptionSpec 并挂载新后端。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/vfsbridge/posix_backend_adapter.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "vfsbridge/posix_backend_adapter.h"
+#include "vfsbridge/vfsbridge.h"
 
 #include <cstring>
 #include <memory>

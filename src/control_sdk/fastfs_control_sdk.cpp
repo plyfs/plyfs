@@ -8,15 +8,15 @@
 
 #include "fastfs_control_sdk.h"
 
-#include "../backends/common/io_diagnostics.h"
-#include "../runtime/cache_root.h"
-#include "../runtime/manager/caller_mount_outbox.h"
-#include "../runtime/manager/manager_client.h"
-#include "../runtime/manifest/plugin_manifest.h"
-#include "../runtime/mount_plan/container_inspect.h"
-#include "../runtime/mount_plan/format_probe.h"
-#include "../runtime/security/mount_policy.h"
-#include "../runtime/worker/mount_worker_protocol.h"
+#include "backends/common/io_diagnostics.h"
+#include "runtime/cache_root.h"
+#include "runtime/manager/caller_mount_outbox.h"
+#include "runtime/manager/manager_client.h"
+#include "runtime/manifest/plugin_manifest.h"
+#include "runtime/mount_plan/container_inspect.h"
+#include "runtime/mount_plan/format_probe.h"
+#include "runtime/security/mount_policy.h"
+#include "runtime/worker/mount_worker_protocol.h"
 
 #include <windows.h>
 

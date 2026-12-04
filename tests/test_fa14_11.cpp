@@ -11,12 +11,12 @@
  *      EROFS 拒绝与插件/OverlayFs COW。
  */
 
-#include "../src/backends/asar/asar_fs.h"
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/ntfs_backend.h"
-#include "../src/backends/udf/udf_fs.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/asar/asar_fs.h"
+#include "backends/common/block_image_port.h"
+#include "backends/ntfs_backend.h"
+#include "backends/udf/udf_fs.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

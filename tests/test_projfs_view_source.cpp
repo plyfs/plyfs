@@ -1,6 +1,6 @@
 /** P37-3b：ProjFsViewSource 真实回调适配器的纯单元测试。 */
 
-#include "../src/frontends/projfs/projfs_view_source.h"
+#include "frontends/projfs/projfs_view_source.h"
 
 #include <windows.h>
 #include <algorithm>

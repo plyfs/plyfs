@@ -14,6 +14,7 @@ param(
     [switch] $FullOnly,
     [switch] $ExpectDwarfsSectionReader,
     [string] $DwarfsSectionReaderDll = '',
+    [string] $PluginsGplRoot = '',
     [switch] $RequireSigned
 )
 
@@ -115,6 +116,16 @@ function Compress-Directory7zIfAvailable([string]$SourceDir, [string]$ArchivePat
 }
 
 $repoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))).Path
+if ([string]::IsNullOrWhiteSpace($PluginsGplRoot)) {
+    $siblingPluginsGpl = Join-Path (Split-Path -Parent $repoRoot) 'plyfs-plugins-gpl'
+    if (Test-Path -LiteralPath $siblingPluginsGpl -PathType Container) {
+        $PluginsGplRoot = (Resolve-Path -LiteralPath $siblingPluginsGpl).Path
+    } else {
+        $PluginsGplRoot = $repoRoot
+    }
+} else {
+    $PluginsGplRoot = (Resolve-Path -LiteralPath $PluginsGplRoot).Path
+}
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $repoRoot 'build\dist-wave1'
 }
@@ -222,7 +233,7 @@ $gplSpecs = @(
         Spdx = 'GPL-3.0-only WITH WinFsp-FLOSS-exception OR Commercial'
         ExternalPrereq = 'WinFsp v2.0+ runtime driver/DLL (not bundled)'
         Licenses = @(
-            @{ Name = 'winfsp-NOTICE.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\winfsp-NOTICE.txt')) },
+            @{ Name = 'winfsp-NOTICE.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\winfsp-NOTICE.txt'), (Join-Path $repoRoot 'third_party\licenses\winfsp-NOTICE.txt')) },
             @{ Name = 'winfsp-License.txt'; Candidates = @((Join-Path $WinFspRoot 'License.txt')) }
         )
     },
@@ -231,8 +242,8 @@ $gplSpecs = @(
         Spdx = 'LGPL-3.0-or-later'
         ExternalPrereq = 'Dokany 2.x driver and dokan2.dll (not bundled; user-replaceable LGPL)'
         Licenses = @(
-            @{ Name = 'dokany-NOTICE.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\dokany-NOTICE.txt')) },
-            @{ Name = 'dokany-LGPL-3.0.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\dokany-LGPL-3.0.txt')) }
+            @{ Name = 'dokany-NOTICE.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\dokany-NOTICE.txt'), (Join-Path $repoRoot 'third_party\licenses\dokany-NOTICE.txt')) },
+            @{ Name = 'dokany-LGPL-3.0.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\dokany-LGPL-3.0.txt'), (Join-Path $repoRoot 'third_party\licenses\dokany-LGPL-3.0.txt')) }
         )
     },
     @{
@@ -240,7 +251,7 @@ $gplSpecs = @(
         Spdx = 'MIT bridge + GPL-3.0-or-later dwarfs.dll'
         ExternalPrereq = $(if ($bundleDwarfsReader) { 'Bundled bin/dwarfs.dll (static MSVC x64 reader; zero third-party runtime DLLs)' } else { 'dwarfs.dll built from upstream dwarfs / libdwarfs (not bundled)' })
         Licenses = @(
-            @{ Name = 'dwarfs-NOTICE.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\dwarfs-NOTICE.txt')) }
+            @{ Name = 'dwarfs-NOTICE.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\dwarfs-NOTICE.txt'), (Join-Path $repoRoot 'third_party\licenses\dwarfs-NOTICE.txt')) }
         )
     },
     @{
@@ -248,7 +259,7 @@ $gplSpecs = @(
         Spdx = 'GPL-2.0-or-later'
         ExternalPrereq = 'None (wraps static ntfs-3g 2022.10.3 inside isolated plugin DLL)'
         Licenses = @(
-            @{ Name = 'ntfs3g-GPL-2.0.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\ntfs3g-GPL-2.0.txt')) }
+            @{ Name = 'ntfs3g-GPL-2.0.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\ntfs3g-GPL-2.0.txt'), (Join-Path $repoRoot 'third_party\licenses\ntfs3g-GPL-2.0.txt')) }
         )
     },
     @{
@@ -256,7 +267,7 @@ $gplSpecs = @(
         Spdx = 'GPL-2.0-or-later'
         ExternalPrereq = 'None (wraps static e2fsprogs fuse2fs v1.47.4 inside isolated plugin DLL)'
         Licenses = @(
-            @{ Name = 'e2fsprogs-NOTICE.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\e2fsprogs-NOTICE.txt')) }
+            @{ Name = 'e2fsprogs-NOTICE.txt'; Candidates = @((Join-Path $PluginsGplRoot 'third_party\licenses\e2fsprogs-NOTICE.txt'), (Join-Path $repoRoot 'third_party\licenses\e2fsprogs-NOTICE.txt')) }
         )
     }
 )
@@ -315,8 +326,11 @@ if ($bundleDwarfsReader) {
     $gplReaderDst = Join-Path $gplBinDir 'dwarfs.dll'
     Copy-Item -LiteralPath $readerSrc -Destination $gplReaderDst -Force
     $readerItem = Get-Item -LiteralPath $gplReaderDst -Force
-    $gplLicSrc = Join-Path $repoRoot 'third_party\licenses\dwarfs-GPL-3.0.txt'
-    Assert-Condition (Test-Path -LiteralPath $gplLicSrc -PathType Leaf) "缺少 DwarFS GPL-3.0 许可文本: $gplLicSrc"
+    $gplLicSrc = @(
+        (Join-Path $PluginsGplRoot 'third_party\licenses\dwarfs-GPL-3.0.txt'),
+        (Join-Path $repoRoot 'third_party\licenses\dwarfs-GPL-3.0.txt')
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    Assert-Condition ($null -ne $gplLicSrc) "缺少 DwarFS GPL-3.0 许可文本 (PluginsGplRoot=$PluginsGplRoot, repoRoot=$repoRoot)"
     Copy-Item -LiteralPath $gplLicSrc -Destination (Join-Path $gplLicDir 'dwarfs-GPL-3.0.txt') -Force
     $bundledReaderInfo = [ordered]@{
         dll = 'dwarfs.dll'

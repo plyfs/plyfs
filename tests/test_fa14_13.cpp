@@ -10,15 +10,15 @@
  *      readlink、Sparse 封装挂载、EROFS 拒绝与 OverlayFs COW。
  */
 
-#include "../src/backends/common/android_container.h"
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/common/partition_container.h"
-#include "../src/backends/erofs/erofs_fs.h"
-#include "../src/backends/ext2/ext2_fs.h"
-#include "../src/backends/f2fs/f2fs_fs.h"
-#include "../src/backends/ntfs_backend.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/android_container.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/erofs/erofs_fs.h"
+#include "backends/ext2/ext2_fs.h"
+#include "backends/f2fs/f2fs_fs.h"
+#include "backends/ntfs_backend.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

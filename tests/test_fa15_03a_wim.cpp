@@ -15,9 +15,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/wim/wim_fs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/wim/wim_fs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #include <algorithm>
 #include <array>

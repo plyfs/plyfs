@@ -7,12 +7,12 @@ if(UNIONFS_ENABLE_ARCFMT)
 add_executable(test_overlay
     tests/test_overlay.cpp
     src/unionfs/overlayfs.cpp
-    src/backends/ntfs_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
     src/backends/archive_backend.cpp
-    src/backends/squashfs_backend.cpp
-    src/backends/git_object_store.cpp
-    src/backends/git_pack.cpp
-    src/backends/git_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_object_store.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_pack.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_backend.cpp"
     src/gitfs/git_cli.cpp
     src/gitfs/git_process.cpp
     src/gitfs/skip_worktree.cpp
@@ -44,7 +44,8 @@ add_executable(test_overlay
 )
 target_include_directories(test_overlay PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/poc/libsquash
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/poc/libsquash
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_overlay PRIVATE vfsbridge fastfs-format-probe fastfs-cache-root ole32 advapi32 shlwapi z lzma lz4 bcrypt zstd_decompress ppmd7 lizard shell32)
@@ -55,7 +56,7 @@ target_compile_definitions(test_overlay PRIVATE
     _WIN32_WINNT=0x0A00
     WINVER=0x0A00
     UNIONFS_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/archive-random"
-    UNIONFS_TEST_DWARFS_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested.dwarfs"
+    UNIONFS_TEST_DWARFS_FIXTURE="${PLYFS_PLUGINS_GPL_DIR}/tests/fixtures/nested.dwarfs"
     UNIONFS_XZ_TEST_HOOK=1
     UNIONFS_GZIP_TEST_HOOK=1
     UNIONFS_ZIP_TEST_HOOK=1
@@ -204,7 +205,7 @@ if(NOT UNIONFS_DWARFS_SECTION_READER_DLL STREQUAL "")
     set(_fastfs_dwarfs_reader_install_script
         "${CMAKE_CURRENT_BINARY_DIR}/install-fastfs-dwarfs-reader-runtime.cmake")
     configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/install-fastfs-dwarfs-reader-runtime.cmake.in"
+        "${PLYFS_PLUGINS_GPL_DIR}/cmake/install-fastfs-dwarfs-reader-runtime.cmake.in"
         "${_fastfs_dwarfs_reader_install_script}"
         @ONLY
     )
@@ -216,13 +217,15 @@ if(UNIONFS_ENABLE_ARCFMT)
     # ArchiveBackend 随机读性能基准（手工运行，非测试；对比 XZ/BZ2 vs DwarFS/NTFS）
     add_executable(bench_archive
         tests/bench_archive.cpp
-        src/backends/ntfs_backend.cpp
+        "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
         src/backends/archive_backend.cpp
-        src/backends/dwarfs_backend.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp"
         ${ARCHIVE_RANDOM_SOURCES}
     )
     target_include_directories(bench_archive PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(bench_archive PRIVATE fastfs-cache-root ole32 advapi32 shlwapi psapi bcrypt zstd_decompress ppmd7 lizard shell32 z)
@@ -234,10 +237,12 @@ endif()
 if(UNIONFS_BUILD_DWARFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fastfs_shared_base.cpp")
     add_executable(bench_fastfs_shared_base
         tests/bench_fastfs_shared_base.cpp
-        src/backends/dwarfs_backend.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp"
     )
     target_include_directories(bench_fastfs_shared_base PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
     )
     target_link_libraries(bench_fastfs_shared_base PRIVATE psapi bcrypt)
     target_link_options(bench_fastfs_shared_base PRIVATE -municode)
@@ -262,6 +267,7 @@ if(UNIONFS_ENABLE_ARCFMT)
     )
     target_include_directories(bench_archive_random PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_compile_definitions(bench_archive_random PRIVATE
@@ -303,13 +309,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_gitfs.cpp")
 # 数据定 cache 物化策略。自动构造临时 loose 仓库（gc.auto=0）。
 add_executable(bench_gitfs
     tests/bench_gitfs.cpp
-    src/backends/git_object_store.cpp
-    src/backends/git_pack.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_object_store.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/git_pack.cpp"
     src/gitfs/git_cli.cpp
     src/gitfs/git_process.cpp
 )
 target_include_directories(bench_gitfs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(bench_gitfs PRIVATE ole32 advapi32 shlwapi z)
@@ -390,6 +397,7 @@ add_executable(test_archive_basic
 )
 target_include_directories(test_archive_basic PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_archive_basic PRIVATE
@@ -426,11 +434,12 @@ target_link_libraries(test_plyfs PRIVATE vfsbridge)
 # FA14.02：FAT32 可写后端与单层直通回归测试
 add_executable(test_fat_backend
     tests/test_fat_backend.cpp
-    src/backends/fat/fat32_image.cpp
-    src/backends/fat/fat_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat32_image.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_backend.cpp"
 )
 target_include_directories(test_fat_backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fat_backend PRIVATE
@@ -442,10 +451,11 @@ add_dependencies(test_fat_backend fat-backend)
 # FA14.03：WinFsp / Dokan 真挂载 FAT32 可写单层验证矩阵
 add_executable(test_fat_mount_matrix
     tests/test_fat_mount_matrix.cpp
-    src/backends/fat/fat32_image.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat32_image.cpp"
 )
 target_include_directories(test_fat_mount_matrix PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fat_mount_matrix PRIVATE
@@ -456,10 +466,11 @@ add_dependencies(test_fat_mount_matrix fat-backend dwarfs-union)
 # FA14.04：PosixBackendAdapter + BlockImagePort + Ext2Fs + WinFsp/Dokan 真挂载回归
 add_executable(test_ext2_backend
     tests/test_ext2_backend.cpp
-    src/backends/ext2/ext2_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
 )
 target_include_directories(test_ext2_backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_ext2_backend PRIVATE
@@ -471,10 +482,11 @@ add_dependencies(test_ext2_backend ext2-backend dwarfs-union)
 # exFAT 全面读写与 WinFsp/Dokan 真挂载回归
 add_executable(test_exfat_backend
     tests/test_exfat_backend.cpp
-    src/backends/exfat/exfat_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat/exfat_fs.cpp"
 )
 target_include_directories(test_exfat_backend PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_exfat_backend PRIVATE
@@ -486,10 +498,11 @@ add_dependencies(test_exfat_backend exfat-backend dwarfs-union)
 # FA14.05：CachedPosixFsOps + SectionBlockImagePort 回归测试
 add_executable(test_fa14_05
     tests/test_fa14_05.cpp
-    src/backends/ext2/ext2_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
 )
 target_include_directories(test_fa14_05 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_05 PRIVATE
@@ -500,11 +513,12 @@ target_link_libraries(test_fa14_05 PRIVATE
 # FA14.06：MBR / GPT 分区切片与 Fixed VHD 容器回归测试
 add_executable(test_fa14_06
     tests/test_fa14_06.cpp
-    src/backends/ext2/ext2_fs.cpp
-    src/backends/exfat/exfat_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat/exfat_fs.cpp"
 )
 target_include_directories(test_fa14_06 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_06 PRIVATE
@@ -516,10 +530,11 @@ add_dependencies(test_fa14_06 ext2-backend exfat-backend)
 # FA14.10：Dynamic VHD / VHDX / QCOW2 虚拟磁盘容器 + 分区链式回归测试
 add_executable(test_fa14_10
     tests/test_fa14_10.cpp
-    src/backends/ext2/ext2_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
 )
 target_include_directories(test_fa14_10 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_10 PRIVATE
@@ -532,11 +547,12 @@ target_link_libraries(test_fa14_10 PRIVATE
 # FA14.07：ISO 9660 & EROFS 只读后端 + OverlayFs COW 回归测试
 add_executable(test_fa14_07
     tests/test_fa14_07.cpp
-    src/backends/iso/iso9660_fs.cpp
-    src/backends/erofs/erofs_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
 )
 target_include_directories(test_fa14_07 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_07 PRIVATE
@@ -552,11 +568,12 @@ add_dependencies(test_fa14_07 iso-backend erofs-backend)
 # FA14.11：UDF & ASAR 只读后端 + OverlayFs COW 回归测试
 add_executable(test_fa14_11
     tests/test_fa14_11.cpp
-    src/backends/udf/udf_fs.cpp
-    src/backends/asar/asar_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/udf/udf_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
 )
 target_include_directories(test_fa14_11 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_11 PRIVATE
@@ -572,12 +589,13 @@ if(UNIONFS_ENABLE_ARCFMT)
         tests/test_fa14_12.cpp
         src/backends/archive_backend.cpp
         src/backends/archive_remote_bridge.cpp
-        src/backends/iso/iso9660_fs.cpp
-        src/backends/asar/asar_fs.cpp
-        src/backends/ext2/ext2_fs.cpp
+        "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
+        "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
+        "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
     )
     target_include_directories(test_fa14_12 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(test_fa14_12 PRIVATE
@@ -596,12 +614,13 @@ endif()
 # FA14.13：Android Sparse + super.img 容器 + F2FS 只读后端回归测试
 add_executable(test_fa14_13
     tests/test_fa14_13.cpp
-    src/backends/f2fs/f2fs_fs.cpp
-    src/backends/erofs/erofs_fs.cpp
-    src/backends/ext2/ext2_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
 )
 target_include_directories(test_fa14_13 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_13 PRIVATE
@@ -618,10 +637,11 @@ add_dependencies(test_fa14_13 f2fs-backend)
 # FA14.14：Windows WIM 只读后端 + 多镜像 + XPRESS/LZX + HTTP Range 远程挂载测试
 add_executable(test_fa14_14
     tests/test_fa14_14.cpp
-    src/backends/wim/wim_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"
 )
 target_include_directories(test_fa14_14 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_14 PRIVATE
@@ -635,10 +655,11 @@ add_dependencies(test_fa14_14 wim-backend)
 # FA15.03a：Windows WIM 闭环深化（LZMS + Solid .esd + 分卷 .swm + 真实 DISM 交叉校验）
 add_executable(test_fa15_03a_wim
     tests/test_fa15_03a_wim.cpp
-    src/backends/wim/wim_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"
 )
 target_include_directories(test_fa15_03a_wim PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_03a_wim PRIVATE
@@ -652,11 +673,12 @@ add_dependencies(test_fa15_03a_wim wim-backend)
 # FA15.03b：Android 真实固件镜像补齐（EROFS LZ4/MicroLZMA + F2FS journal/xattr/压缩 + super.img A/B 双槽 + 真实工具交叉校验）
 add_executable(test_fa15_03b_android
     tests/test_fa15_03b_android.cpp
-    src/backends/erofs/erofs_fs.cpp
-    src/backends/f2fs/f2fs_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
 )
 target_include_directories(test_fa15_03b_android PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_03b_android PRIVATE
@@ -674,12 +696,13 @@ add_dependencies(test_fa15_03b_android erofs-backend f2fs-backend)
 # FA15.03c：Linux 真实块/文件系统补齐（Btrfs 多Chunk+Zlib/Zstd+CRC32C / XFS v5 CRC+nrext64+B+tree+XSLM / Ext4+VHDX）
 add_executable(test_fa15_03c_linux
     tests/test_fa15_03c_linux.cpp
-    src/backends/btrfs/btrfs_fs.cpp
-    src/backends/xfs/xfs_fs.cpp
-    src/backends/ext2/ext2_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
 )
 target_include_directories(test_fa15_03c_linux PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_03c_linux PRIVATE
@@ -696,21 +719,22 @@ add_dependencies(test_fa15_03c_linux btrfs-backend xfs-backend ext2-backend)
 # FA15.04：解析器安全边界与畸形镜像 Fuzz 回归套件（全纯 MIT 容器与文件系统）
 add_executable(test_fa15_04_fuzz
     tests/test_fa15_04_fuzz.cpp
-    src/backends/apfs/apfs_fs.cpp
-    src/backends/asar/asar_fs.cpp
-    src/backends/btrfs/btrfs_fs.cpp
-    src/backends/erofs/erofs_fs.cpp
-    src/backends/exfat/exfat_fs.cpp
-    src/backends/ext2/ext2_fs.cpp
-    src/backends/f2fs/f2fs_fs.cpp
-    src/backends/fat/fat32_image.cpp
-    src/backends/iso/iso9660_fs.cpp
-    src/backends/udf/udf_fs.cpp
-    src/backends/wim/wim_fs.cpp
-    src/backends/xfs/xfs_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/apfs/apfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat/exfat_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat32_image.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/udf/udf_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
 )
 target_include_directories(test_fa15_04_fuzz PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_compile_definitions(test_fa15_04_fuzz PRIVATE _GLIBCXX_ASSERTIONS)
@@ -821,10 +845,11 @@ unionfs_copy_runtime_dlls(test_fa15_14_control_sdk)
 # FA15.06：远程 HTTP Range 生产级增强（并发预读/鉴权代理/退避重试/离线降级）测试
 add_executable(test_fa15_06_http_range
     tests/test_fa15_06_http_range.cpp
-    src/backends/iso/iso9660_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
 )
 target_include_directories(test_fa15_06_http_range PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(test_fa15_06_http_range PRIVATE
     fastfs-block-container
@@ -840,6 +865,7 @@ add_executable(test_fa15_07_io_diagnostics
 )
 target_include_directories(test_fa15_07_io_diagnostics PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_07_io_diagnostics PRIVATE
@@ -863,6 +889,7 @@ add_executable(test_fa15_08_overlay_diff
 )
 target_include_directories(test_fa15_08_overlay_diff PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_08_overlay_diff PRIVATE
@@ -887,6 +914,7 @@ add_executable(test_fa15_09_agent_workspace
 )
 target_include_directories(test_fa15_09_agent_workspace PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa15_09_agent_workspace PRIVATE
@@ -910,11 +938,12 @@ unionfs_copy_runtime_dlls(test_fa15_09_agent_workspace)
 # FA15.10：纯 MIT 加密块容器（LUKS2 / VeraCrypt / BitLocker）与 macOS UDIF DMG / APFS 只读端到端测试
 add_executable(test_fa15_10_crypto_and_macos
     tests/test_fa15_10_crypto_and_macos.cpp
-    src/backends/apfs/apfs_fs.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/apfs/apfs_fs.cpp"
     src/runtime/plugin/plugin_loader.cpp
 )
 target_include_directories(test_fa15_10_crypto_and_macos PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
@@ -937,13 +966,15 @@ add_dependencies(test_fa15_10_crypto_and_macos
 unionfs_copy_runtime_dlls(test_fa15_10_crypto_and_macos)
 
 # FA14.08：通用 FuseOpsAdapter 开源 FUSE 直通桥回归测试
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse_shim/fuse_ops_adapter.cpp")
+if(PLYFS_HAS_PLUGINS_GPL AND EXISTS "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse_shim/fuse_ops_adapter.cpp")
 add_executable(test_fa14_08
     tests/test_fa14_08.cpp
-    src/backends/fuse_shim/fuse_ops_adapter.cpp
+    "${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse_shim/fuse_ops_adapter.cpp"
 )
 target_include_directories(test_fa14_08 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_PLUGINS_GPL_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fa14_08 PRIVATE
@@ -954,23 +985,26 @@ endif()
 if(UNIONFS_BUILD_NTFS3G AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ntfs_mkntfs_bridge.c" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ntfs_backend.cpp")
     add_executable(test_mkntfs
         ${NTFS3G_LIB_SOURCES}
-        src/backends/ntfs/ntfs_block_io.cpp
-        third_party/ntfs-3g/ntfsprogs/attrdef.c
-        third_party/ntfs-3g/ntfsprogs/boot.c
-        third_party/ntfs-3g/ntfsprogs/sd.c
-        third_party/ntfs-3g/ntfsprogs/utils.c
+        "${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs/ntfs_block_io.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/ntfsprogs/attrdef.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/ntfsprogs/boot.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/ntfsprogs/sd.c"
+        "${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/ntfsprogs/utils.c"
         tests/ntfs_mkntfs_bridge.c
         tests/ntfs_mkntfs_main.cpp
     )
     target_include_directories(test_mkntfs BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ntfs/compat
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/ntfs/compat
     )
     target_include_directories(test_mkntfs PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/include/ntfs-3g
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ntfs-3g/ntfsprogs
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/include
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/include/ntfs-3g
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/ntfs-3g/ntfsprogs
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
     )
     target_compile_definitions(test_mkntfs PRIVATE
         HAVE_CONFIG_H=1
@@ -986,6 +1020,8 @@ if(UNIONFS_BUILD_NTFS3G AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ntfs_mkntf
     )
     target_include_directories(test_ntfs_backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(test_ntfs_backend PRIVATE
@@ -1000,14 +1036,17 @@ if(UNIONFS_BUILD_FUSE2FS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fuse
         $<TARGET_OBJECTS:e2fsprogs_port_objs>
     )
     target_include_directories(test_fuse2fs_backend BEFORE PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/compat
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/fuse2fs/generated
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/compat
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends/fuse2fs/generated
     )
     target_include_directories(test_fuse2fs_backend PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/e2fsprogs/lib/ext2fs
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib
+        ${PLYFS_PLUGINS_GPL_DIR}/third_party/e2fsprogs/lib/ext2fs
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/backends
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src/backends
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(test_fuse2fs_backend PRIVATE
@@ -1025,6 +1064,7 @@ if(UNIONFS_BUILD_BTRFS)
     )
     target_include_directories(test_btrfs_backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(test_btrfs_backend PRIVATE
@@ -1041,6 +1081,7 @@ if(UNIONFS_BUILD_XFS)
     )
     target_include_directories(test_xfs_backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
         ${MSYS2_MINGW64_INCLUDE_DIR}
     )
     target_link_libraries(test_xfs_backend PRIVATE
@@ -2378,10 +2419,12 @@ if(UNIONFS_BUILD_DWARFS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fastfs_dwarfs_section_reader.cpp")
         add_executable(test_fastfs_dwarfs_section_reader
             tests/test_fastfs_dwarfs_section_reader.cpp
-            src/backends/dwarfs_backend.cpp
+            "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp"
         )
         target_include_directories(test_fastfs_dwarfs_section_reader PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${PLYFS_PLUGINS_GPL_DIR}/src
+            ${PLYFS_BACKENDS_DIR}/src
         )
         target_link_libraries(test_fastfs_dwarfs_section_reader PRIVATE
             fastfs-shared-content-store bcrypt
@@ -2987,6 +3030,7 @@ add_executable(test_inject_snapshot
 )
 target_include_directories(test_inject_snapshot PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(test_inject_snapshot PRIVATE
     inject-core unionfs_shared vfsbridge
@@ -3498,7 +3542,10 @@ add_executable(test_gitfs_as1
     tests/test_gitfs_as1.cpp
     ${FASTGIT_PRODUCT_SOURCES}
 )
-target_include_directories(test_gitfs_as1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(test_gitfs_as1 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
 target_compile_definitions(test_gitfs_as1 PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(test_gitfs_as1 PRIVATE
     unionfs_shared vfsbridge fastfs-format-probe fastfs-manager-client
@@ -3542,12 +3589,13 @@ endif()
 add_executable(test_fastfs_projfs_strict_source
     tests/test_fastfs_projfs_strict_source.cpp
     src/frontends/projfs/projfs_view_source.cpp
-    src/backends/squashfs_backend.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/squashfs_backend.cpp"
     ${SQUASHFS_SOURCES}
 )
 target_include_directories(test_fastfs_projfs_strict_source PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/poc/libsquash
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/poc/libsquash
 )
 target_link_libraries(test_fastfs_projfs_strict_source PRIVATE
     fastfs-view-generation vfsbridge bcrypt kernel32 z lzma lz4 zstd
@@ -3580,6 +3628,8 @@ add_executable(test_inject_real_sources
 )
 target_include_directories(test_inject_real_sources PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    $<$<BOOL:${PLYFS_HAS_PLUGINS_GPL}>:${PLYFS_PLUGINS_GPL_DIR}/src>
 )
 target_compile_definitions(test_inject_real_sources PRIVATE
     UNIONFS_REAL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -3596,7 +3646,7 @@ endif()
 unionfs_copy_runtime_dlls(test_inject_real_sources)
 endif()
 
-if(UNIONFS_BUILD_DWARFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested.dwarfs")
+if(UNIONFS_BUILD_DWARFS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_projfs_recursion.cpp" AND EXISTS "${PLYFS_PLUGINS_GPL_DIR}/tests/fixtures/nested.dwarfs")
 # ProjFS 递归目录集成测试（需要管理员 + ProjFS，否则 SKIP）
 add_executable(test_projfs_recursion
     tests/test_projfs_recursion.cpp
@@ -3609,7 +3659,7 @@ add_custom_command(TARGET test_projfs_recursion POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory
             "$<TARGET_FILE_DIR:test_projfs_recursion>/fixtures"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested.dwarfs"
+            "${PLYFS_PLUGINS_GPL_DIR}/tests/fixtures/nested.dwarfs"
             "$<TARGET_FILE_DIR:test_projfs_recursion>/fixtures/"
 )
 endif()
@@ -3620,11 +3670,13 @@ set(_pl01_test_sources
     tests/test_pl01_memory_governance.cpp
 )
 if(UNIONFS_BUILD_DWARFS)
-    list(APPEND _pl01_test_sources src/backends/dwarfs_backend.cpp)
+    list(APPEND _pl01_test_sources "${PLYFS_PLUGINS_GPL_DIR}/src/backends/dwarfs_backend.cpp")
 endif()
 add_executable(test_pl01_memory_governance ${_pl01_test_sources})
 target_include_directories(test_pl01_memory_governance PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    $<$<BOOL:${PLYFS_HAS_PLUGINS_GPL}>:${PLYFS_PLUGINS_GPL_DIR}/src>
 )
 target_compile_definitions(test_pl01_memory_governance PRIVATE
     PL01_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

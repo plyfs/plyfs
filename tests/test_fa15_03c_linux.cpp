@@ -20,15 +20,15 @@
  *   若设置 FASTFS_FA15_03C_WSL2_VHDX 与 FASTFS_FA15_03C_WSL2_CHECK_TSV，额外校验本机真实 WSL2 ext4.vhdx。
  */
 
-#include "../src/backends/btrfs/btrfs_fs.h"
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/common/partition_container.h"
-#include "../src/backends/common/virtual_disk_container.h"
-#include "../src/backends/ext2/ext2_fs.h"
-#include "../src/backends/ntfs_backend.h"
-#include "../src/backends/xfs/xfs_fs.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/btrfs/btrfs_fs.h"
+#include "backends/common/block_image_port.h"
+#include "backends/common/partition_container.h"
+#include "backends/common/virtual_disk_container.h"
+#include "backends/ext2/ext2_fs.h"
+#include "backends/ntfs_backend.h"
+#include "backends/xfs/xfs_fs.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

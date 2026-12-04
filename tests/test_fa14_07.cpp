@@ -8,12 +8,12 @@
  *      分别作为 OverlayFs lower + NtfsBackend upper 验证 COW 可写叠加。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/erofs/erofs_fs.h"
-#include "../src/backends/iso/iso9660_fs.h"
-#include "../src/backends/ntfs_backend.h"
-#include "../src/unionfs/overlayfs.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/erofs/erofs_fs.h"
+#include "backends/iso/iso9660_fs.h"
+#include "backends/ntfs_backend.h"
+#include "unionfs/overlayfs.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

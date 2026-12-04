@@ -10,10 +10,10 @@
  *   6. 动态加载 exfat-backend.dll 并完成 WinFsp / Dokan 真挂载读写与零句柄泄漏。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/exfat/exfat_fs.h"
-#include "../src/vfsbridge/posix_backend_adapter.h"
-#include "../src/vfsbridge/vfsbridge.h"
+#include "backends/common/block_image_port.h"
+#include "backends/exfat/exfat_fs.h"
+#include "vfsbridge/posix_backend_adapter.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

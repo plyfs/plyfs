@@ -15,7 +15,7 @@
 #include "skip_worktree.h"
 #include "view_mutation_git.h"
 #include "mount.h"
-#include "../backends/git_object_store.h"
+#include "backends/git_object_store.h"
 #include <windows.h>
 #include <winioctl.h>
 #include <shellapi.h>

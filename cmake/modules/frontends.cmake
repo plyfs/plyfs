@@ -5,11 +5,12 @@
 if(UNIONFS_BUILD_WINFSP)
     # WinFsp 前端插件（GPL 边界：winfsp-frontend.dll 是唯一 GPL frontend）
     add_library(winfsp-frontend SHARED
-        src/frontends/winfsp/winfsp_frontend.cpp
-        src/frontends/winfsp/winfsp_adapter.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/frontends/winfsp/winfsp_frontend.cpp"
+        "${PLYFS_PLUGINS_GPL_DIR}/src/frontends/winfsp/winfsp_adapter.cpp"
     )
     target_include_directories(winfsp-frontend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/src
         ${WINFSP_INCLUDE_DIR}
     )
     target_link_libraries(winfsp-frontend PRIVATE
@@ -130,8 +131,8 @@ set_target_properties(projfs-frontend PROPERTIES
 if(UNIONFS_BUILD_DOKAN)
     # Dokan 前端插件（LGPL 边界：dokany-frontend.dll）
     set(_dokan_import_lib "")
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/poc/dokany/bin/dokan2.lib")
-        set(_dokan_import_lib "${CMAKE_CURRENT_SOURCE_DIR}/poc/dokany/bin/dokan2.lib")
+    if(EXISTS "${PLYFS_PLUGINS_GPL_DIR}/poc/dokany/bin/dokan2.lib")
+        set(_dokan_import_lib "${PLYFS_PLUGINS_GPL_DIR}/poc/dokany/bin/dokan2.lib")
     elseif(DEFINED ENV{DokanLibrary2} AND EXISTS "$ENV{DokanLibrary2}/lib/dokan2.lib")
         set(_dokan_import_lib "$ENV{DokanLibrary2}/lib/dokan2.lib")
     else()
@@ -146,21 +147,22 @@ if(UNIONFS_BUILD_DOKAN)
         add_custom_command(
             OUTPUT "${_dokan_import_lib}"
             COMMAND "${_dokan_dlltool}"
-                -d "${CMAKE_CURRENT_SOURCE_DIR}/poc/dokany/dokan2.def"
+                -d "${PLYFS_PLUGINS_GPL_DIR}/poc/dokany/dokan2.def"
                 -l "${_dokan_import_lib}"
                 -D dokan2.dll
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/poc/dokany/dokan2.def"
+            DEPENDS "${PLYFS_PLUGINS_GPL_DIR}/poc/dokany/dokan2.def"
             COMMENT "从 poc/dokany/dokan2.def 生成 MinGW dokan2 导入库"
         )
         add_custom_target(dokan2_import_lib DEPENDS "${_dokan_import_lib}")
     endif()
 
     add_library(dokany-frontend SHARED
-        src/frontends/dokany/dokany_frontend.cpp
+        "${PLYFS_PLUGINS_GPL_DIR}/src/frontends/dokany/dokany_frontend.cpp"
     )
     target_include_directories(dokany-frontend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/poc/dokany
+        ${PLYFS_PLUGINS_GPL_DIR}/src
+        ${PLYFS_PLUGINS_GPL_DIR}/poc/dokany
     )
     target_link_libraries(dokany-frontend PRIVATE
         unionfs_shared

@@ -21,7 +21,7 @@
 
 #if !defined(UNIONFS_DISABLE_ARCFMT)
 #  if defined(__has_include)
-#    if __has_include("../backends/archive/unionfs_cache.h")
+#    if __has_include("backends/archive/unionfs_cache.h")
 #      define FASTFS_HAS_ARCFMT_CACHE_HEADER 1
 #    endif
 #  else
@@ -30,7 +30,7 @@
 #endif
 
 #if defined(FASTFS_HAS_ARCFMT_CACHE_HEADER)
-#include "../backends/archive/unionfs_cache.h"
+#include "backends/archive/unionfs_cache.h"
 #endif
 
 namespace fastfs {

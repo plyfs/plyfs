@@ -17,21 +17,21 @@
  *   unionfs-win gitfs clone https://github.com/x/y.git myrepo
  */
 
-#include "../backends/common/io_diagnostics.h"
-#include "../contracts/fastfs_runtime_contract.h"
-#include "../runtime/config/plyfs_config.h"
-#include "../runtime/workspace/agent_workspace.h"
-#include "../unionfs/overlay_diff.h"
-#include "../vfsbridge/vfsbridge.h"
-#include "../runtime/mount_plan/format_probe.h"
-#include "../runtime/mount_plan/container_inspect.h"
-#include "../runtime/manager/manager_client.h"
-#include "../runtime/plugin/plugin_loader.h"
-#include "../runtime/security/volume_mount_reparse.h"
-#include "../runtime/security/projfs_preflight.h"
-#include "../runtime/worker/service_owned_frontend_policy.h"
-#include "../gitfs/cmd.h"
-#include "../gitfs/host_runtime.h"
+#include "backends/common/io_diagnostics.h"
+#include "contracts/fastfs_runtime_contract.h"
+#include "runtime/config/plyfs_config.h"
+#include "runtime/workspace/agent_workspace.h"
+#include "unionfs/overlay_diff.h"
+#include "vfsbridge/vfsbridge.h"
+#include "runtime/mount_plan/format_probe.h"
+#include "runtime/mount_plan/container_inspect.h"
+#include "runtime/manager/manager_client.h"
+#include "runtime/plugin/plugin_loader.h"
+#include "runtime/security/volume_mount_reparse.h"
+#include "runtime/security/projfs_preflight.h"
+#include "runtime/worker/service_owned_frontend_policy.h"
+#include "gitfs/cmd.h"
+#include "gitfs/host_runtime.h"
 #include <windows.h>
 #include <stdio.h>
 #include <shellapi.h>

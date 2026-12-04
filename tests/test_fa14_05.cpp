@@ -8,10 +8,10 @@
  *   4. SectionBlockImagePort + Ext2Fs(只读) + CachedPosixFsOps + PosixBackendAdapter 端到端闭环与并发读。
  */
 
-#include "../src/backends/common/block_image_port.h"
-#include "../src/backends/ext2/ext2_fs.h"
-#include "../src/vfsbridge/cached_posix_fs_ops.h"
-#include "../src/vfsbridge/posix_backend_adapter.h"
+#include "backends/common/block_image_port.h"
+#include "backends/ext2/ext2_fs.h"
+#include "vfsbridge/cached_posix_fs_ops.h"
+#include "vfsbridge/posix_backend_adapter.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

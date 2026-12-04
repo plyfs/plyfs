@@ -7,7 +7,7 @@
  *   3. 动态加载 plugins/btrfs-backend.dll，验证 probe_path、readdir、stat、read、readlink 与只读拒绝写入。
  */
 
-#include "../src/vfsbridge/vfsbridge.h"
+#include "vfsbridge/vfsbridge.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

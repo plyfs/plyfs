@@ -161,7 +161,10 @@ add_library(fastfs-format-probe STATIC
     src/runtime/mount_plan/format_probe.cpp
     src/runtime/mount_plan/container_inspect.cpp
 )
-target_include_directories(fastfs-format-probe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(fastfs-format-probe PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
 # format_probe 依赖层公共类型定义、声明式插件清单与纯 MIT 块容器探测；
 target_link_libraries(fastfs-format-probe PUBLIC
     vfsbridge
@@ -203,11 +206,12 @@ add_library(unionfs_shared SHARED
     src/api/unionfs.cpp
     src/unionfs/overlayfs.cpp
     src/unionfs/overlay_view_source.cpp
-    src/backends/ntfs_backend.cpp
-    src/backends/ntfs_backend_registry.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend_registry.cpp"
 )
 target_include_directories(unionfs_shared PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(unionfs_shared PRIVATE vfsbridge)
 
@@ -227,6 +231,7 @@ add_library(fastfs-overlay-diff STATIC
 )
 target_include_directories(fastfs-overlay-diff PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(fastfs-overlay-diff PUBLIC
@@ -244,6 +249,7 @@ add_library(fastfs-workspace STATIC
 )
 target_include_directories(fastfs-workspace PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(fastfs-workspace PUBLIC
     fastfs-overlay-diff

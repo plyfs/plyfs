@@ -17,8 +17,8 @@
 #include "mount.h"
 #include "git_cli.h"
 #include "lifecycle.h"
-#include "../backends/git_object_store.h"   // wide_to_utf8
-#include "../vfsbridge/vfsbridge.h"
+#include "backends/git_object_store.h"   // wide_to_utf8
+#include "vfsbridge/vfsbridge.h"
 #include <windows.h>
 #include <winioctl.h>
 #include <cstdio>

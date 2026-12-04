@@ -30,7 +30,7 @@
 #include "supervisor_ipc.h"
 #include "view_mutation_coordination.h"
 #include "view_mutation_git.h"
-#include "../backends/git_object_store.h"
+#include "backends/git_object_store.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstdlib>

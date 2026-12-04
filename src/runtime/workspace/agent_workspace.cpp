@@ -1,8 +1,8 @@
 #include "agent_workspace.h"
 
-#include "../../backends/ntfs_backend.h"
-#include "../../unionfs/overlay_diff.h"
-#include "../../vfsbridge/vfsbridge.h"
+#include "backends/ntfs_backend.h"
+#include "unionfs/overlay_diff.h"
+#include "vfsbridge/vfsbridge.h"
 #include "../mount_plan/format_probe.h"
 
 #ifndef NOMINMAX

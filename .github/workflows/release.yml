@@ -152,22 +152,16 @@ jobs:
         with:
           repository: plyfs/plyfs-backends
           ref: ${{ github.ref }}
-          path: backends
+          path: plyfs-backends
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-python mingw-w64-x86_64-libwinpthread mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 mingw-w64-x86_64-xz mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd
       - shell: msys2 {0}
         run: |
-          mkdir -p merged
-          cp -a plyfs/. merged/
-          cp merged/CMakeLists.runtime.txt merged/CMakeLists.txt
-          cp -a backends/src/backends/. merged/src/backends/
-          mkdir -p merged/cmake/plyfs-backends-only merged/poc
-          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
-          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
-          cp -a backends/poc/libsquash merged/poc/
-          cmake -S merged -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
+          set -euo pipefail
+          cp plyfs/CMakeLists.runtime.txt plyfs/CMakeLists.txt
+          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -175,7 +169,7 @@ jobs:
           $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.0' }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
-          pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
+          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
             foreach ($p in @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe')) {
@@ -186,7 +180,7 @@ jobs:
             choco install innosetup -y --no-progress
             $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           }
-          & $iscc "/DMyAppVersion=$ver" "/DMyPeVersion=$peVer" "/DMyStageDir=$((Resolve-Path 'stage-mit').Path)" "/DMyOutDir=$((Resolve-Path 'dist').Path)" merged/packaging/windows/plyfs-setup.iss
+          & $iscc "/DMyAppVersion=$ver" "/DMyPeVersion=$peVer" "/DMyStageDir=$((Resolve-Path 'stage-mit').Path)" "/DMyOutDir=$((Resolve-Path 'dist').Path)" plyfs/packaging/windows/plyfs-setup.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exePath = "dist\plyfs-setup-$ver-x64.exe"
           $sha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -209,18 +203,18 @@ jobs:
         with:
           repository: plyfs/plyfs-backends
           ref: ${{ github.ref }}
-          path: backends
+          path: plyfs-backends
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-plugins-gpl
           ref: ${{ github.ref }}
-          path: plugins-gpl
+          path: plyfs-plugins-gpl
       - id: reader-plan
         name: Resolve DwarFS reader strategy (prebuilt asset vs source build)
         shell: pwsh
         run: |
           $forceRebuild = '${{ inputs.rebuild_dwarfs_reader }}' -eq 'true'
-          $manifestPath = 'plugins-gpl/src/dwarfs/prebuilt-reader.json'
+          $manifestPath = 'plyfs-plugins-gpl/src/dwarfs/prebuilt-reader.json'
           $mode = 'build'
           $repo = 'plyfs/plyfs-plugins-gpl'
           $tag = ''
@@ -293,12 +287,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: reader-work/reader-build/dwarfs.dll
-          key: windows-2025-dwarfs-reader-${{ steps.reader-plan.outputs.upstream_commit }}-${{ hashFiles('plugins-gpl/src/dwarfs/CMakeLists.txt', 'plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
+          key: windows-2025-dwarfs-reader-${{ steps.reader-plan.outputs.upstream_commit }}-${{ hashFiles('plyfs-plugins-gpl/src/dwarfs/CMakeLists.txt', 'plyfs-plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plyfs-plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
       - name: Build MSVC x64 DwarFS section reader
         if: steps.reader-plan.outputs.mode == 'build' && steps.dwarfs-reader-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          ./plugins-gpl/src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
+          ./plyfs-plugins-gpl/src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
             -BuildRoot reader-work -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
       - uses: msys2/setup-msys2@v2
         with:
@@ -309,13 +303,13 @@ jobs:
         run: |
           set -euo pipefail
           READER_DLL="$(cygpath -w "$(pwd)/reader-work/reader-build/dwarfs.dll")"
-          FIXTURE="$(cygpath -w "$(pwd)/plugins-gpl/tests/fixtures/nested.dwarfs")"
+          FIXTURE="$(cygpath -w "$(pwd)/plyfs-plugins-gpl/tests/fixtures/nested.dwarfs")"
           test -f reader-work/reader-build/dwarfs.dll
           objdump -f reader-work/reader-build/dwarfs.dll | grep -q 'pei-x86-64'
           objdump -p reader-work/reader-build/dwarfs.dll | grep 'DLL Name:'
           objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_open_section\b'
           objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_get_stats\b'
-          g++ -O2 -municode -static -static-libgcc -static-libstdc++ -I plugins-gpl/src/dwarfs plugins-gpl/tests/test_dwarfs_release_reader.cpp -o reader-work/reader-smoke.exe
+          g++ -O2 -municode -static -static-libgcc -static-libstdc++ -I plyfs-plugins-gpl/src/dwarfs plyfs-plugins-gpl/tests/test_dwarfs_release_reader.cpp -o reader-work/reader-smoke.exe
           ./reader-work/reader-smoke.exe "$READER_DLL" "$FIXTURE"
       - shell: pwsh
         run: |
@@ -329,28 +323,16 @@ jobs:
           export PATH="/c/Program Files/Git/cmd:$PATH"
           READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
           test -f "$READER_DLL"
-          mkdir -p merged/scripts merged/third_party
-          cp -a plyfs/. merged/
-          cp merged/CMakeLists.runtime.txt merged/CMakeLists.txt
-          cp -a backends/src/backends/. merged/src/backends/
-          mkdir -p merged/cmake/plyfs-backends-only merged/poc
-          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
-          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
-          cp -a backends/poc/libsquash merged/poc/
-          cp -a plugins-gpl/src/. merged/src/
-          cp -a plugins-gpl/poc/. merged/poc/
-          cp -a plugins-gpl/scripts/. merged/scripts/
-          cp -a plugins-gpl/third_party/. merged/third_party/
-          cp -a plugins-gpl/cmake/. merged/cmake/
-          (cd merged && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
+          cp plyfs/CMakeLists.runtime.txt plyfs/CMakeLists.txt
+          (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
+          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
           $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.0' }
           $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
-          pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
+          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -PluginsGplRoot plyfs-plugins-gpl -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fullZip = (Resolve-Path "dist/plyfs-windows-x64-full-gpl-$ver.zip").Path
           $extractDir = Join-Path (Get-Location).Path 'verify-full-zip'
@@ -362,11 +344,11 @@ jobs:
           $pkgSha = (Get-FileHash -LiteralPath $extractedReader -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($candSha -ne $pkgSha) { throw "extracted bin/dwarfs.dll SHA-256 mismatch: $pkgSha != $candSha" }
           $peVer = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $extractDir 'bin/plyfs.exe')).FileVersion.Trim()
-          pwsh -ExecutionPolicy Bypass -File merged/tests/verify_fastfs_install.ps1 -Prefix $extractDir -ExpectedVersion $peVer -ExpectWinFsp -ExpectDokan -ExpectDwarfs -ExpectDwarfsSectionReader -ExpectNtfs3g -ExpectFuse2fs -WithoutArcfmt
+          pwsh -ExecutionPolicy Bypass -File plyfs/tests/verify_fastfs_install.ps1 -Prefix $extractDir -ExpectedVersion $peVer -ExpectWinFsp -ExpectDokan -ExpectDwarfs -ExpectDwarfsSectionReader -ExpectNtfs3g -ExpectFuse2fs -WithoutArcfmt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -ExecutionPolicy Bypass -File merged/tools/release/verify-fastfs-release-manifest.ps1 -Prefix $extractDir
+          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/verify-fastfs-release-manifest.ps1 -Prefix $extractDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./reader-work/reader-smoke.exe $extractedReader plugins-gpl/tests/fixtures/nested.dwarfs
+          ./reader-work/reader-smoke.exe $extractedReader plyfs-plugins-gpl/tests/fixtures/nested.dwarfs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -LiteralPath $extractDir -Recurse -Force
       - uses: actions/upload-artifact@v4

@@ -8,6 +8,12 @@ endif()
 
 set(_rel4_src_root "@CMAKE_CURRENT_SOURCE_DIR@")
 file(TO_CMAKE_PATH "${_rel4_src_root}" _rel4_src_root)
+set(_rel4_plugins_gpl_root "@PLYFS_PLUGINS_GPL_DIR@")
+if(_rel4_plugins_gpl_root STREQUAL "")
+    set(_rel4_plugins_gpl_root "${_rel4_src_root}")
+else()
+    file(TO_CMAKE_PATH "${_rel4_plugins_gpl_root}" _rel4_plugins_gpl_root)
+endif()
 set(_rel4_mingw_bin "@MSYS2_MINGW64_BIN_DIR@")
 file(TO_CMAKE_PATH "${_rel4_mingw_bin}" _rel4_mingw_bin)
 get_filename_component(_rel4_mingw_prefix "${_rel4_mingw_bin}" DIRECTORY)
@@ -149,7 +155,7 @@ endforeach()
 file(REMOVE_RECURSE "${_rel4_plugins_root}")
 if(_rel4_build_winfsp)
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/winfsp-NOTICE.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/winfsp-NOTICE.txt"
         "${_rel4_plugins_root}/winfsp-NOTICE.txt"
         "WinFsp 插件 notice"
     )
@@ -161,25 +167,25 @@ if(_rel4_build_winfsp)
 endif()
 if(_rel4_build_dokan)
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/dokany-NOTICE.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/dokany-NOTICE.txt"
         "${_rel4_plugins_root}/dokany-NOTICE.txt"
         "Dokany 插件 notice"
     )
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/dokany-LGPL-3.0.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/dokany-LGPL-3.0.txt"
         "${_rel4_plugins_root}/dokany-LGPL-3.0.txt"
         "Dokany LGPL-3.0 原文"
     )
 endif()
 if(_rel4_build_dwarfs)
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/dwarfs-NOTICE.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/dwarfs-NOTICE.txt"
         "${_rel4_plugins_root}/dwarfs-NOTICE.txt"
         "Dwarfs 插件 notice"
     )
     if(NOT _rel4_dwarfs_reader_dll STREQUAL "" OR EXISTS "${_rel4_bindir}/dwarfs.dll")
         _rel4_install_exact(
-            "${_rel4_src_root}/third_party/licenses/dwarfs-GPL-3.0.txt"
+            "${_rel4_plugins_gpl_root}/third_party/licenses/dwarfs-GPL-3.0.txt"
             "${_rel4_plugins_root}/dwarfs-GPL-3.0.txt"
             "Dwarfs GPL-3.0-or-later 原文"
         )
@@ -187,14 +193,14 @@ if(_rel4_build_dwarfs)
 endif()
 if(_rel4_build_ntfs3g)
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/ntfs3g-GPL-2.0.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/ntfs3g-GPL-2.0.txt"
         "${_rel4_plugins_root}/ntfs3g-GPL-2.0.txt"
         "ntfs-3g GPL-2.0 原文"
     )
 endif()
 if(_rel4_build_fuse2fs)
     _rel4_install_exact(
-        "${_rel4_src_root}/third_party/licenses/e2fsprogs-NOTICE.txt"
+        "${_rel4_plugins_gpl_root}/third_party/licenses/e2fsprogs-NOTICE.txt"
         "${_rel4_plugins_root}/e2fsprogs-NOTICE.txt"
         "e2fsprogs/fuse2fs NOTICE 与 GPL-2.0 原文"
     )
