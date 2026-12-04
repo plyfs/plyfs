@@ -8,6 +8,11 @@ on:
         description: Release version (e.g. 0.2.0 or 0.2.0-rc1)
         required: true
         default: '0.2.0'
+      rebuild_dwarfs_reader:
+        description: Rebuild dwarfs.dll from mhx/dwarfs source instead of using pinned release asset
+        type: boolean
+        required: false
+        default: false
 jobs:
   linux-mit-glibc:
     strategy:
@@ -210,48 +215,108 @@ jobs:
           repository: plyfs/plyfs-plugins-gpl
           ref: ${{ github.ref }}
           path: plugins-gpl
+      - id: reader-plan
+        name: Resolve DwarFS reader strategy (prebuilt asset vs source build)
+        shell: pwsh
+        run: |
+          $forceRebuild = '${{ inputs.rebuild_dwarfs_reader }}' -eq 'true'
+          $manifestPath = 'plugins-gpl/src/dwarfs/prebuilt-reader.json'
+          $mode = 'build'
+          $repo = 'plyfs/plyfs-plugins-gpl'
+          $tag = ''
+          $asset = 'dwarfs.dll'
+          $sha = ''
+          $upstreamCommit = 'a566e54d37c323d725fa16574f74218eccf7fa4d'
+          if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            $cfg = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+            if ($cfg.repo) { $repo = [string]$cfg.repo }
+            if ($cfg.release_tag) { $tag = [string]$cfg.release_tag }
+            if ($cfg.asset_name) { $asset = [string]$cfg.asset_name }
+            if ($cfg.sha256) { $sha = ([string]$cfg.sha256).Trim().ToLowerInvariant() }
+            if ($cfg.upstream_commit) { $upstreamCommit = [string]$cfg.upstream_commit }
+          }
+          if (-not $forceRebuild -and -not [string]::IsNullOrWhiteSpace($tag) -and $sha -match '^[0-9a-f]{64}$') {
+            $mode = 'prebuilt'
+          }
+          Write-Host "DwarFS reader mode=$mode repo=$repo tag=$tag asset=$asset sha256=$sha"
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "upstream_commit=$upstreamCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Download and verify prebuilt dwarfs.dll release asset
+        if: steps.reader-plan.outputs.mode == 'prebuilt'
+        shell: pwsh
+        run: |
+          $outDir = 'reader-work/reader-build'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $outFile = Join-Path $outDir 'dwarfs.dll'
+          $url = "https://github.com/$($env:READER_REPO)/releases/download/$($env:READER_TAG)/$($env:READER_ASSET)"
+          Write-Host "Downloading prebuilt dwarfs.dll from $url"
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $outFile -UseBasicParsing
+              $ok = $true
+              break
+            } catch {
+              Write-Warning "Download attempt $i failed: $_"
+              if ($i -lt 3) { Start-Sleep -Seconds (5 * $i) }
+            }
+          }
+          if (-not $ok) { throw "Failed to download prebuilt dwarfs.dll from $url" }
+          $actual = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:READER_SHA256) {
+            throw "Prebuilt dwarfs.dll SHA-256 mismatch: got $actual expected $($env:READER_SHA256)"
+          }
+          Write-Host "Verified prebuilt dwarfs.dll SHA-256: $actual"
+        env:
+          READER_REPO: ${{ steps.reader-plan.outputs.repo }}
+          READER_TAG: ${{ steps.reader-plan.outputs.tag }}
+          READER_ASSET: ${{ steps.reader-plan.outputs.asset }}
+          READER_SHA256: ${{ steps.reader-plan.outputs.sha256 }}
       - uses: actions/checkout@v4
+        if: steps.reader-plan.outputs.mode == 'build'
         with:
           repository: mhx/dwarfs
-          ref: a566e54d37c323d725fa16574f74218eccf7fa4d # v0.15.6
+          ref: ${{ steps.reader-plan.outputs.upstream_commit }}
           fetch-depth: 0
           persist-credentials: false
           path: upstream-dwarfs
       - uses: ilammy/msvc-dev-cmd@v1
+        if: steps.reader-plan.outputs.mode == 'build'
         with:
           arch: x64
       - id: dwarfs-reader-cache
+        if: steps.reader-plan.outputs.mode == 'build'
         uses: actions/cache@v4
         with:
           path: reader-work/reader-build/dwarfs.dll
-          key: windows-2025-dwarfs-reader-a566e54d37c323d725fa16574f74218eccf7fa4d-${{ hashFiles('plugins-gpl/src/dwarfs/CMakeLists.txt', 'plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
+          key: windows-2025-dwarfs-reader-${{ steps.reader-plan.outputs.upstream_commit }}-${{ hashFiles('plugins-gpl/src/dwarfs/CMakeLists.txt', 'plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
       - name: Build MSVC x64 DwarFS section reader
-        if: steps.dwarfs-reader-cache.outputs.cache-hit != 'true'
+        if: steps.reader-plan.outputs.mode == 'build' && steps.dwarfs-reader-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           ./plugins-gpl/src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
             -BuildRoot reader-work -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
-      - name: Verify candidate dwarfs.dll PE and section read
-        shell: pwsh
-        run: |
-          $reader = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
-          $headers = dumpbin /headers $reader
-          if ($LASTEXITCODE -ne 0 -or -not ($headers -match '^\s+8664 machine \(x64\)')) { throw 'reader must be x64 PE' }
-          dumpbin /dependents $reader
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exports = dumpbin /exports $reader
-          if ($LASTEXITCODE -ne 0 -or -not ($exports -match '\bdwarfs_open_section$') -or -not ($exports -match '\bdwarfs_get_stats$')) {
-            throw 'reader missing dwarfs_open_section or dwarfs_get_stats export'
-          }
-          cl.exe /nologo /EHsc /MT /I plugins-gpl/src/dwarfs plugins-gpl/tests/test_dwarfs_release_reader.cpp `
-            /Foreader-work/reader-smoke.obj /Fereader-work/reader-smoke.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./reader-work/reader-smoke.exe $reader plugins-gpl/tests/fixtures/nested.dwarfs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-python mingw-w64-x86_64-libwinpthread mingw-w64-x86_64-zlib mingw-w64-x86_64-bzip2 mingw-w64-x86_64-xz mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd
+      - name: Verify candidate dwarfs.dll PE and section read
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          READER_DLL="$(cygpath -w "$(pwd)/reader-work/reader-build/dwarfs.dll")"
+          FIXTURE="$(cygpath -w "$(pwd)/plugins-gpl/tests/fixtures/nested.dwarfs")"
+          test -f reader-work/reader-build/dwarfs.dll
+          objdump -f reader-work/reader-build/dwarfs.dll | grep -q 'pei-x86-64'
+          objdump -p reader-work/reader-build/dwarfs.dll | grep 'DLL Name:'
+          objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_open_section\b'
+          objdump -p reader-work/reader-build/dwarfs.dll | grep -Eq '\bdwarfs_get_stats\b'
+          g++ -O2 -municode -static -static-libgcc -static-libstdc++ -I plugins-gpl/src/dwarfs plugins-gpl/tests/test_dwarfs_release_reader.cpp -o reader-work/reader-smoke.exe
+          ./reader-work/reader-smoke.exe "$READER_DLL" "$FIXTURE"
       - shell: pwsh
         run: |
           $exe = "$env:RUNNER_TEMP\winfsp.msi"
