@@ -160,8 +160,7 @@ jobs:
       - shell: msys2 {0}
         run: |
           set -euo pipefail
-          cp plyfs/CMakeLists.runtime.txt plyfs/CMakeLists.txt
-          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
+          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -323,9 +322,8 @@ jobs:
           export PATH="/c/Program Files/Git/cmd:$PATH"
           READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
           test -f "$READER_DLL"
-          cp plyfs/CMakeLists.runtime.txt plyfs/CMakeLists.txt
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
+          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh

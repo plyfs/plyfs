@@ -1,4 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
+
+option(PLYFS_BUILD_RUNTIME
+    "Delegate to CMakeLists.runtime.txt for full PlyFS runtime + sibling-repo builds"
+    OFF)
+if(PLYFS_BUILD_RUNTIME AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.runtime.txt")
+    include("${CMAKE_CURRENT_LIST_DIR}/CMakeLists.runtime.txt")
+    return()
+endif()
+
 project(plyfs
     VERSION 0.2.0
     LANGUAGES C CXX
