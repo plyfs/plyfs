@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.1.2 or 0.1.2-rc1)
+        description: Release version (e.g. 0.2.0 or 0.2.0-rc1)
         required: true
-        default: '0.1.2'
+        default: '0.2.0'
 jobs:
   linux-mit-glibc:
     strategy:
@@ -33,7 +33,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ pkg-config zlib1g-dev libfuse3-dev fuse3 curl
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.1.2' }}"
+          VER="${{ inputs.version || '0.2.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p merged dist stage-glibc
           cp -a plyfs/. merged/
@@ -76,7 +76,7 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.1.2' }}"
+          VER="${{ inputs.version || '0.2.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
@@ -115,7 +115,7 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.1.2' }}"
+          VER="${{ inputs.version || '0.2.0' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
           PKG_NAME="plyfs-macos-mit-${VER}-arm64"
@@ -167,7 +167,7 @@ jobs:
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.2' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.0' }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
@@ -194,7 +194,8 @@ jobs:
             dist/*.7z*
             dist/*.exe*
   windows-full-gpl:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -209,6 +210,44 @@ jobs:
           repository: plyfs/plyfs-plugins-gpl
           ref: ${{ github.ref }}
           path: plugins-gpl
+      - uses: actions/checkout@v4
+        with:
+          repository: mhx/dwarfs
+          ref: a566e54d37c323d725fa16574f74218eccf7fa4d # v0.15.6
+          fetch-depth: 0
+          persist-credentials: false
+          path: upstream-dwarfs
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - id: dwarfs-reader-cache
+        uses: actions/cache@v4
+        with:
+          path: reader-work/reader-build/dwarfs.dll
+          key: windows-2025-dwarfs-reader-a566e54d37c323d725fa16574f74218eccf7fa4d-${{ hashFiles('plugins-gpl/src/dwarfs/CMakeLists.txt', 'plugins-gpl/src/dwarfs/build_release_reader.ps1', 'plugins-gpl/src/dwarfs/wrap_dwarfs.*') }}
+      - name: Build MSVC x64 DwarFS section reader
+        if: steps.dwarfs-reader-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          ./plugins-gpl/src/dwarfs/build_release_reader.ps1 -DwarfsSource upstream-dwarfs `
+            -BuildRoot reader-work -VcpkgRoot $env:VCPKG_INSTALLATION_ROOT
+      - name: Verify candidate dwarfs.dll PE and section read
+        shell: pwsh
+        run: |
+          $reader = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
+          $headers = dumpbin /headers $reader
+          if ($LASTEXITCODE -ne 0 -or -not ($headers -match '^\s+8664 machine \(x64\)')) { throw 'reader must be x64 PE' }
+          dumpbin /dependents $reader
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exports = dumpbin /exports $reader
+          if ($LASTEXITCODE -ne 0 -or -not ($exports -match '\bdwarfs_open_section$') -or -not ($exports -match '\bdwarfs_get_stats$')) {
+            throw 'reader missing dwarfs_open_section or dwarfs_get_stats export'
+          }
+          cl.exe /nologo /EHsc /MT /I plugins-gpl/src/dwarfs plugins-gpl/tests/test_dwarfs_release_reader.cpp `
+            /Foreader-work/reader-smoke.obj /Fereader-work/reader-smoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./reader-work/reader-smoke.exe $reader plugins-gpl/tests/fixtures/nested.dwarfs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -223,6 +262,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/c/Program Files/Git/cmd:$PATH"
+          READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
+          test -f "$READER_DLL"
           mkdir -p merged/scripts merged/third_party
           cp -a plyfs/. merged/
           cp merged/CMakeLists.runtime.txt merged/CMakeLists.txt
@@ -237,13 +278,32 @@ jobs:
           cp -a plugins-gpl/third_party/. merged/third_party/
           cp -a plugins-gpl/cmake/. merged/cmake/
           (cd merged && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF
+          cmake -S merged -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.1.2' }
-          pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -OutDir dist -Version $ver -WithoutArcfmt -FullOnly
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.0' }
+          $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
+          pwsh -ExecutionPolicy Bypass -File merged/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fullZip = (Resolve-Path "dist/plyfs-windows-x64-full-gpl-$ver.zip").Path
+          $extractDir = Join-Path (Get-Location).Path 'verify-full-zip'
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          Expand-Archive -LiteralPath $fullZip -DestinationPath $extractDir -Force
+          $extractedReader = Join-Path $extractDir 'bin/dwarfs.dll'
+          if (-not (Test-Path -LiteralPath $extractedReader -PathType Leaf)) { throw 'extracted Full-GPL zip missing bin/dwarfs.dll' }
+          $candSha = (Get-FileHash -LiteralPath $readerDll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $pkgSha = (Get-FileHash -LiteralPath $extractedReader -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($candSha -ne $pkgSha) { throw "extracted bin/dwarfs.dll SHA-256 mismatch: $pkgSha != $candSha" }
+          $peVer = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $extractDir 'bin/plyfs.exe')).FileVersion.Trim()
+          pwsh -ExecutionPolicy Bypass -File merged/tests/verify_fastfs_install.ps1 -Prefix $extractDir -ExpectedVersion $peVer -ExpectWinFsp -ExpectDokan -ExpectDwarfs -ExpectDwarfsSectionReader -ExpectNtfs3g -ExpectFuse2fs -WithoutArcfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -ExecutionPolicy Bypass -File merged/tools/release/verify-fastfs-release-manifest.ps1 -Prefix $extractDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./reader-work/reader-smoke.exe $extractedReader plugins-gpl/tests/fixtures/nested.dwarfs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $extractDir -Recurse -Force
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-full-gpl

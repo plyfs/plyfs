@@ -49,7 +49,7 @@
 // Frontend 类型
 // ------------------------------------------------------------------
 enum class FrontendType {
-    Auto,        // 运行时检测：ProjFS > WinFsp > Dokan
+    Auto,        // 运行时检测：Dokan（零盘写入优先）> ProjFS（免驱动兜底）> WinFsp
     WinFsp,
     ProjFs,
     Dokan,
@@ -138,7 +138,7 @@ public:
 // ------------------------------------------------------------------
 
 /// 创建 Frontend 实例。
-/// type == Auto 时按可用性选择：ProjFS（若驱动可用）> WinFsp（若已安装）。
+/// type == Auto 时按可用性选择：Dokan（零盘写入）> ProjFS（免驱动兜底）> WinFsp。
 /// 返回 nullptr 表示该类型不可用/创建失败。
 VFSBRIDGE_API std::unique_ptr<VfsFrontend> create_vfsbridge(
     FrontendType type,

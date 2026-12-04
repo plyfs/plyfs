@@ -1,18 +1,190 @@
 #include "shell_runtime.h"
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <cerrno>
 #include <iterator>
+#include <string>
+#include <vector>
 
 namespace {
 bool ui_is_zh() noexcept {
-    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+    return fastfs::shell::is_zh_ui();
+}
+bool plyfs_service_is_running() noexcept {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, L"PlyFS", SERVICE_QUERY_STATUS);
+    bool running = false;
+    if (svc) {
+        SERVICE_STATUS_PROCESS st{};
+        DWORD needed = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO,
+                                 reinterpret_cast<BYTE *>(&st), sizeof(st), &needed)) {
+            running = (st.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return running;
+}
+
+std::wstring quote_cli_arg(const std::wstring &arg) {
+    std::wstring s = arg;
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+    if (!s.empty() && s.back() == L'\\') s.push_back(L'\\');
+    return L"\"" + s + L"\"";
+}
+
+std::wstring utf8_to_wide_lossy(const std::string &s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+DWORD run_plyfs_cli_hidden(const std::wstring &product_dir,
+                           const std::wstring &args,
+                           std::wstring *stderr_out) {
+    if (stderr_out) stderr_out->clear();
+    const std::wstring exe = product_dir + L"\\plyfs.exe";
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE read_pipe = nullptr, write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        return ERROR_PIPE_NOT_CONNECTED;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    PROCESS_INFORMATION pi{};
+    const BOOL created = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr, product_dir.c_str(), &si, &pi);
+    CloseHandle(write_pipe);
+    if (!created) {
+        const DWORD err = GetLastError();
+        CloseHandle(read_pipe);
+        return err ? err : ERROR_FILE_NOT_FOUND;
+    }
+    CloseHandle(pi.hThread);
+
+    std::string captured;
+    char buf[1024];
+    DWORD got = 0;
+    while (ReadFile(read_pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        if (captured.size() < 8192) {
+            captured.append(buf, got);
+        }
+    }
+    CloseHandle(read_pipe);
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+
+    if (stderr_out && !captured.empty()) {
+        *stderr_out = utf8_to_wide_lossy(captured);
+    }
+    return exit_code;
+}
+
+bool pick_folder_dialog(bool zh, std::wstring *selected_folder) {
+    if (selected_folder) selected_folder->clear();
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(hr)) return false;
+    bool ok = false;
+    IFileOpenDialog *dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dialog))) && dialog) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dialog->GetOptions(&opts))) {
+            dialog->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        dialog->SetTitle(zh ? L"\u9009\u62e9 PlyFS \u56fa\u5b9a\u6302\u8f7d\u76ee\u6807\u6587\u4ef6\u5939"
+                            : L"Choose Folder for PlyFS Persistent Mount");
+        dialog->SetOkButtonLabel(zh ? L"\u56fa\u5b9a\u6302\u8f7d" : L"Pin Mount");
+        if (SUCCEEDED(dialog->Show(nullptr))) {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    if (selected_folder) *selected_folder = path;
+                    ok = !selected_folder->empty();
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+    CoUninitialize();
+    return ok;
 }
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
+    if (argc == 3 && wcscmp(argv[1], L"--pin") == 0 && argv[2] && *argv[2]) {
+        const bool zh = ui_is_zh();
+        std::wstring target_dir;
+        if (!pick_folder_dialog(zh, &target_dir)) {
+            return 0;
+        }
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        const std::wstring source = fastfs::shell::canonicalize_local_path(argv[2]);
+        std::wstring output;
+        const DWORD rc = run_plyfs_cli_hidden(
+            prod,
+            L"mount --persistent --open " + quote_cli_arg(source) + L" " + quote_cli_arg(target_dir),
+            &output);
+        if (rc != 0) {
+            std::wstring msg = zh
+                ? L"PlyFS \u56fa\u5b9a\u6302\u8f7d\u5931\u8d25\u3002\n\n"
+                : L"PlyFS persistent mount failed.\n\n";
+            if (!output.empty()) {
+                msg += output.size() > 600 ? output.substr(0, 600) : output;
+            }
+            MessageBoxW(nullptr, msg.c_str(), L"PlyFS",
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+            return static_cast<int>(rc);
+        }
+        return 0;
+    }
+    if (argc == 3 &&
+        (wcscmp(argv[1], L"--unmount-source") == 0 || wcscmp(argv[1], L"--unmount-dir") == 0) &&
+        argv[2] && *argv[2]) {
+        const bool zh = ui_is_zh();
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        const std::wstring target = fastfs::shell::canonicalize_local_path(argv[2]);
+        std::wstring output;
+        const DWORD rc = run_plyfs_cli_hidden(
+            prod, L"unmount " + quote_cli_arg(target), &output);
+        if (rc != 0) {
+            std::wstring msg = zh
+                ? L"PlyFS \u5378\u8f7d\u5931\u8d25\u3002\n\n"
+                : L"PlyFS unmount failed.\n\n";
+            if (!output.empty()) {
+                msg += output.size() > 600 ? output.substr(0, 600) : output;
+            }
+            MessageBoxW(nullptr, msg.c_str(), L"PlyFS",
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+            return static_cast<int>(rc);
+        }
+        return 0;
+    }
     if (argc == 3 && wcscmp(argv[1], L"--notify") == 0 && argv[2] && *argv[2]) {
         const bool zh = ui_is_zh();
+        const wchar_t *reason = argv[2];
+        if (wcscmp(reason, L"not-ready") == 0 && plyfs_service_is_running()) {
+            reason = L"failed";
+        }
         const wchar_t *msg = zh
             ? L"PlyFS Windows 服务当前未运行。\n\n"
               L"资源管理器右键挂载依赖 PlyFS Windows 服务：\n"
@@ -26,7 +198,7 @@ int wmain(int argc, wchar_t **argv) {
               L"  2. Or run `plyfs doctor` in a terminal to diagnose.\n\n"
               L"Without the Windows Service, you can mount directly in a terminal without Administrator privileges:\n"
               L"  plyfs mount --direct <archive-or-image> <mount-folder>";
-        if (wcscmp(argv[2], L"timeout") == 0) {
+        if (wcscmp(reason, L"timeout") == 0) {
             msg = zh
                 ? L"PlyFS 准备虚拟文件夹超时。\n\n"
                   L"请在终端运行 `plyfs doctor` 排查，或尝试前台直接挂载：\n"
@@ -34,7 +206,7 @@ int wmain(int argc, wchar_t **argv) {
                 : L"PlyFS mount timed out while preparing the virtual folder.\n\n"
                   L"Check `plyfs doctor` or try mounting directly from a terminal:\n"
                   L"  plyfs mount --direct <archive-or-image> <mount-folder>";
-        } else if (wcscmp(argv[2], L"failed") == 0) {
+        } else if (wcscmp(reason, L"failed") == 0) {
             msg = zh
                 ? L"PlyFS 无法挂载所选文件。\n\n"
                   L"请在终端运行 `plyfs inspect <文件>` 或 `plyfs doctor` 查看详细信息。"

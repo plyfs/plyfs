@@ -1,6 +1,7 @@
 #include "manager_mount_request_journal.h"
 #include "manager_open_mount_codec.h"
 #include "../service/persistent_mount_catalog.h"
+#include "../worker/service_owned_frontend_policy.h"
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -194,7 +195,7 @@ bool validate_record(const ManagerMountRequestRecord &record)
         request.source.struct_size != sizeof(request.source) || request.mount_point.struct_size != sizeof(request.mount_point) ||
         request.upper_path.struct_size != sizeof(request.upper_path) || request.persistent_mount_id.struct_size != sizeof(request.persistent_mount_id) ||
         !fastfs_request_key_equal(&request.request_key, &lease.request_key) ||
-        request.frontend != FASTFS_FRONTEND_PROJFS || request.exposure_mode != FASTFS_EXPOSURE_NORMAL_MOUNT ||
+        !fastfs::worker::service_owned_frontend_request_allowed(request.frontend) || request.exposure_mode != FASTFS_EXPOSURE_NORMAL_MOUNT ||
         request.flags != FASTFS_MOUNT_FLAG_READ_ONLY || request.upper_path.offset != 0 || request.upper_path.size != 0 ||
         !journalable_capability_claim(request.required_capabilities) ||
         request.source.offset != sizeof(request) ||

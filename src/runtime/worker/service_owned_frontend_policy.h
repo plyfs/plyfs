@@ -9,7 +9,13 @@
 
 #include "../../contracts/fastfs_runtime_contract.h"
 
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fastfs::worker {
 
@@ -32,6 +38,58 @@ constexpr bool service_owned_auto_frontend_candidate_allowed(
 {
     return frontend == FASTFS_FRONTEND_PROJFS ||
            frontend == FASTFS_FRONTEND_DOKAN;
+}
+
+/*
+ * 解析 PLYFS_DEFAULT_FRONTEND（可由 config.toml [mount] default_frontend 注入），
+ * 默认返回 FASTFS_FRONTEND_AUTO（按 Dokan > ProjFS > WinFsp 自动选择）。
+ */
+inline uint32_t resolve_configured_default_frontend_id(
+    bool allow_winfsp = false)
+{
+    std::string raw;
+#ifdef _WIN32
+    wchar_t buf[64]{};
+    const DWORD len = GetEnvironmentVariableW(L"PLYFS_DEFAULT_FRONTEND", buf, 64);
+    if (len > 0 && len < 64) {
+        raw.reserve(len);
+        for (DWORD i = 0; i < len; ++i) {
+            if (buf[i] <= 0x7F) {
+                raw.push_back(static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(buf[i]))));
+            }
+        }
+    }
+#else
+    if (const char *env = std::getenv("PLYFS_DEFAULT_FRONTEND")) {
+        for (; *env != '\0'; ++env) {
+            raw.push_back(static_cast<char>(
+                std::tolower(static_cast<unsigned char>(*env))));
+        }
+    }
+#endif
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+        raw.erase(raw.begin());
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+        raw.pop_back();
+
+    if (raw == "dokan") return FASTFS_FRONTEND_DOKAN;
+    if (raw == "projfs") return FASTFS_FRONTEND_PROJFS;
+    if (raw == "winfsp") {
+        return allow_winfsp ? FASTFS_FRONTEND_WINFSP : FASTFS_FRONTEND_AUTO;
+    }
+    return FASTFS_FRONTEND_AUTO;
+}
+
+inline const char *frontend_id_display_name(uint32_t frontend) noexcept
+{
+    switch (frontend) {
+    case FASTFS_FRONTEND_DOKAN:  return "dokan";
+    case FASTFS_FRONTEND_PROJFS: return "projfs";
+    case FASTFS_FRONTEND_WINFSP: return "winfsp";
+    case FASTFS_FRONTEND_AUTO:   return "auto";
+    default:                     return "unknown";
+    }
 }
 
 } // namespace fastfs::worker

@@ -113,9 +113,9 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  backends / stats / system-dirs  查看已安装后端插件、I/O 统计与系统目录\n"
             "\n"
             "挂载生命周期管理（需 PlyFS Windows 服务）:\n"
-            "  list (ls) [-j]            列出当前活动的托管挂载\n"
-            "  status <mount-id> [-j]    查看挂载或持久化操作状态\n"
-            "  unmount (umount) <id>     卸载托管挂载\n"
+            "  list (ls) [-a] [-v] [-j]  列出当前活跃挂载（-a 含历史记录，-v 显示完整诊断）\n"
+            "  status <id|路径> [-j]     查看挂载或持久化操作状态\n"
+            "  unmount (umount) <id|路径|--all>  卸载指定或全部托管挂载\n"
             "  cancel --operation-id <id> 取消挂起的持久化挂载操作\n"
             "\n"
             "分级帮助（类似 git help）:\n"
@@ -146,9 +146,9 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  backends / stats / system-dirs  Show installed backend plugins, I/O stats, and runtime dirs\n"
             "\n"
             "Managed Mount Lifecycle (requires PlyFS Windows Service):\n"
-            "  list (ls) [-j]            List active managed mounts\n"
-            "  status <mount-id> [-j]    Show status of a mount or persistent operation\n"
-            "  unmount (umount) <id>     Unmount a managed mount\n"
+            "  list (ls) [-a] [-v] [-j]  List active mounts (-a include historical, -v full diagnostics)\n"
+            "  status <id|path> [-j]     Show status of a mount or persistent operation\n"
+            "  unmount (umount) <id|path|--all>  Unmount one or all managed mounts\n"
             "  cancel --operation-id <id> Cancel a pending persistent mount operation\n"
             "\n"
             "Layered Help (git-style):\n"
@@ -407,13 +407,16 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  -o, --opt <k=v>         传递后端选项，可多次指定（如 -o partition=1）\n"
                 "  --mode readonly         挂载模式（当前支持 readonly）\n"
                 "  --wait-ready            等待挂载就绪再返回（默认开启）\n"
-                "  --persistent --operation-id <32-hex>  提交持久化操作记录\n"
+                "  --open                  挂载就绪后自动在资源管理器中打开目录\n"
+                "  --persistent            固定挂载（重启/登录后自动恢复，需指定目录；--operation-id 可省略）\n"
                 "  --plugins-dir <dir>     指定插件目录\n"
                 "  -j, --json              以 JSON 格式输出\n"
                 "  -h, --help              显示此帮助\n\n"
                 "示例:\n"
-                "  plyfs mount -d sample.zip C:\\Temp\\mnt\n"
-                "  plyfs mount sample.zip\n\n"
+                "  plyfs mount sample.zip\n"
+                "  plyfs mount sample.zip D:\\mnt\n"
+                "  plyfs mount --persistent sample.zip D:\\mnt\n"
+                "  plyfs mount -d sample.zip C:\\Temp\\mnt\n\n"
                 "进阶三级帮助:\n"
                 "  plyfs help mount direct         直挂模式与服务模式对比\n"
                 "  plyfs help mount drive-letter   如何配合 subst 映射 M:\\ 盘符\n",
@@ -430,13 +433,16 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  -o, --opt <k=v>         Pass backend option (repeatable, e.g., -o partition=1)\n"
                 "  --mode readonly         Mount mode (currently readonly)\n"
                 "  --wait-ready            Wait until READY before returning (default)\n"
-                "  --persistent --operation-id <32-hex>  Record a persistent mount operation\n"
+                "  --open                  Open the mount folder in Explorer once READY\n"
+                "  --persistent            Pin mount to auto-remount after reboot/logon (requires dir; --operation-id optional)\n"
                 "  --plugins-dir <dir>     Override plugin directory\n"
                 "  -j, --json              Output machine-readable JSON\n"
                 "  -h, --help              Show this help\n\n"
                 "Examples:\n"
-                "  plyfs mount -d sample.zip C:\\Temp\\mnt\n"
-                "  plyfs mount sample.zip\n\n"
+                "  plyfs mount sample.zip\n"
+                "  plyfs mount sample.zip D:\\mnt\n"
+                "  plyfs mount --persistent sample.zip D:\\mnt\n"
+                "  plyfs mount -d sample.zip C:\\Temp\\mnt\n\n"
                 "Subtopics:\n"
                 "  plyfs help mount direct         Direct vs service-managed mount\n"
                 "  plyfs help mount drive-letter   Assigning a drive letter via subst\n",
@@ -545,10 +551,12 @@ inline bool print_command_or_topic_help(FILE *stream,
 
     if (cmd == L"list" || cmd == L"ls") {
         std::fputs(zh
-            ? "用法: plyfs list [-j|--json]   (别名: plyfs ls)\n\n"
-              "列出当前用户 Manager 托管的只读挂载实例及其 mount-id 和挂载目录。\n"
-            : "usage: plyfs list [-j|--json]   (alias: plyfs ls)\n\n"
-              "List active managed read-only mounts, their mount IDs, and mount directories.\n",
+            ? "用法: plyfs list [-a|--all] [-v|--verbose] [-j|--json]   (别名: plyfs ls)\n\n"
+              "以简洁对齐表格列出当前活跃挂载（ID / TYPE / STATE / MOUNTPOINT / SOURCE）。\n"
+              "传 -a/--all 包含已停止/失败的历史记录；传 -v/--verbose 显示完整底层诊断字段。\n"
+            : "usage: plyfs list [-a|--all] [-v|--verbose] [-j|--json]   (alias: plyfs ls)\n\n"
+              "List active managed mounts in a concise aligned table (ID / TYPE / STATE / MOUNTPOINT / SOURCE).\n"
+              "Pass -a/--all to include stopped/failed historical records; -v/--verbose for full diagnostics.\n",
             stream);
         return true;
     }
@@ -567,10 +575,14 @@ inline bool print_command_or_topic_help(FILE *stream,
 
     if (cmd == L"unmount" || cmd == L"umount") {
         std::fputs(zh
-            ? "用法: plyfs unmount <mount-id> [--operation-id <32-hex>] [-j|--json]   (别名: plyfs umount)\n\n"
-              "卸载指定的托管挂载并等待其进入 STOPPED 状态。\n"
-            : "usage: plyfs unmount <mount-id> [--operation-id <32-hex>] [-j|--json]   (alias: plyfs umount)\n\n"
-              "Unmount a managed mount and wait until it reaches STOPPED.\n",
+            ? "用法: plyfs unmount <mount-id|短ID|挂载目录|源路径> [--operation-id <32-hex>] [-j|--json]\n"
+              "      plyfs unmount --all [--temporary-only] [-j|--json]   (别名: plyfs umount)\n\n"
+              "卸载指定或全部托管挂载并等待其进入 STOPPED 状态；\n"
+              "--temporary-only 仅卸载临时挂载，保留固定（持久）挂载配置。\n"
+            : "usage: plyfs unmount <mount-id|short-id|mount-point|source> [--operation-id <32-hex>] [-j|--json]\n"
+              "       plyfs unmount --all [--temporary-only] [-j|--json]   (alias: plyfs umount)\n\n"
+              "Unmount one or all managed mounts and wait until STOPPED;\n"
+              "--temporary-only unmounts only temporary mounts while preserving persistent mount registrations.\n",
             stream);
         return true;
     }

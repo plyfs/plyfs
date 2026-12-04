@@ -28,6 +28,9 @@ struct PosixCacheStats {
     uint64_t data_hits = 0;
     uint64_t data_misses = 0;
     size_t cached_data_bytes = 0;
+    size_t meta_entries = 0;
+    size_t handle_entries = 0;
+    size_t data_entries = 0;
 };
 
 /**
@@ -44,6 +47,8 @@ public:
 
     PosixCacheStats cache_stats() const;
     void clear_cache();
+    size_t trim_idle_ms(uint64_t idle_ms);
+    void trim_idle_caches(uint64_t idle_sec) override;
 
     int stat(const char *path, PosixStat *out) override;
     int open(const char *path, bool writeable, void **fh_out) override;
@@ -87,22 +92,26 @@ private:
     struct MetaEntry {
         PosixStat st{};
         std::list<std::string>::iterator lru_it;
+        uint64_t last_access_ms = 0;
     };
 
     struct HandlePoolEntry {
         std::shared_ptr<PooledHandle> pooled;
         std::list<std::string>::iterator lru_it;
+        uint64_t last_access_ms = 0;
     };
 
     struct DataEntry {
         std::vector<uint8_t> bytes;
         std::list<std::string>::iterator lru_it;
+        uint64_t last_access_ms = 0;
     };
 
     bool caching_enabled() const noexcept {
         return inner_ && inner_->is_readonly();
     }
 
+    static uint64_t monotonic_ms() noexcept;
     static std::string normalize_key(const char *path);
     void evict_data_if_needed(size_t incoming);
 

@@ -10,6 +10,7 @@ param(
     [string] $ProductVersion,
     [string] $Output = '',
     [switch] $WithoutArcfmt,
+    [switch] $ExpectDwarfsSectionReader,
     [switch] $RequireSigned,
     [string] $CertificateSha1Thumbprint = '',
     [string] $SignerThumbprint = '',
@@ -149,6 +150,9 @@ function Add-FileEntry(
         Assert-Condition (-not [string]::IsNullOrWhiteSpace($ver)) "缺少 VERSIONINFO: $normRel"
         Assert-Condition ($ver.Trim() -eq $ProductVersion) `
             "VERSIONINFO 版本不匹配: $normRel，实际=$($ver.Trim())，期望=$ProductVersion"
+        $entry['file_version'] = $ver.Trim()
+    }
+    if ($IsPeVersioned -or ($SignRequired -and ($normRel -like '*.exe' -or $normRel -like '*.dll'))) {
         $sig = Get-AuthenticodeSignature -LiteralPath $fullPath
         $sigStatus = $sig.Status.ToString()
         if ($RequireSigned) {
@@ -157,7 +161,6 @@ function Add-FileEntry(
                 Assert-SignerPins $fullPath $CertificateSha1Thumbprint $SignerThumbprint $SpkiSha256
             }
         }
-        $entry['file_version'] = $ver.Trim()
         $entry['signature_status'] = $sigStatus
     }
 
@@ -180,6 +183,11 @@ foreach ($pluginName in $expectedPlugins) {
 
 $null = Add-FileEntry 'bin/plugins/plugins.manifest' 'plugin_manifest' $true 'cover_by_release_signature' $false
 
+if ($ExpectDwarfsSectionReader) {
+    Assert-Condition ($PackageMode -eq 'full') '仅 full 包型允许登记 bin/dwarfs.dll（mit-only 严禁包含 GPL reader）'
+    $null = Add-FileEntry 'bin/dwarfs.dll' 'optional_gpl_reader' $true 'sign' $false
+}
+
 $arcfmtOnlyRuntimeDlls = @(
     'libarchive-13.dll',
     'libb2-1.dll',
@@ -193,6 +201,11 @@ foreach ($rt in @($licManifest.runtime_dlls)) {
         continue
     }
     $null = Add-FileEntry ("bin/$($rt.dll)") 'third_party_runtime' $false 'do_not_resign' $false
+}
+# 新版 MSYS2 zlib 工具链同时产出 libz-1.dll（与 zlib1.dll 同属 mingw-w64-x86_64-zlib）
+if ((Test-Path -LiteralPath (Join-Path $binDir 'libz-1.dll') -PathType Leaf) -and
+    (-not $registeredRelPaths.Contains('bin/libz-1.dll'))) {
+    $null = Add-FileEntry 'bin/libz-1.dll' 'third_party_runtime' $false 'do_not_resign' $false
 }
 
 foreach ($noticeRel in @('LICENSE', 'THIRD_PARTY_NOTICES.txt', 'licenses/package-licenses.json')) {
@@ -215,6 +228,7 @@ $manifestObj = [ordered]@{
     package_mode = $PackageMode
     product_version = $ProductVersion
     signed_release = [bool]$RequireSigned
+    dwarfs_section_reader = [bool]$ExpectDwarfsSectionReader
     manifest_signature_note = 'Non-PE manifests (plugins.manifest, release-manifest.json) require detached release signing or catalog coverage in the protected signing environment (REL-3 §4.2).'
     expected_plugins = @($expectedPlugins)
     files = $sortedEntries

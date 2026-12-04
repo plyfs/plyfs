@@ -11,13 +11,17 @@
 #include "worker_reconnect_server.h"
 #include "../worker/mount_plan_codec.h"
 #include "../contracts/mount_directory_identity.h"
+#include "../security/volume_mount_reparse.h"
 #include "../worker/service_owned_frontend_policy.h"
 #include "../service/persistent_mount_catalog.h"
 #include "../service/bound_mount_definition_codec.h"
 #include "../service/carrier_user_facts_protocol.h"
 #include "../service/source_owner_composition.h"
 
+#include <aclapi.h>
 #include <bcrypt.h>
+#include <shlobj.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
@@ -94,6 +98,1074 @@ bool stop_requested(HANDLE stop_event)
 {
     return stop_event != nullptr &&
            WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0;
+}
+
+bool dacl_allows_local_service(const std::wstring &path, DWORD required_mask)
+{
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const DWORD sec_err = GetNamedSecurityInfoW(
+        path.c_str(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        &dacl,
+        nullptr,
+        &sd);
+    if (sec_err != ERROR_SUCCESS) {
+        if (sd != nullptr) LocalFree(sd);
+        return false;
+    }
+    if (dacl == nullptr) {
+        LocalFree(sd);
+        return true;
+    }
+
+    BYTE local_service_sid[SECURITY_MAX_SID_SIZE]{};
+    BYTE world_sid[SECURITY_MAX_SID_SIZE]{};
+    BYTE auth_users_sid[SECURITY_MAX_SID_SIZE]{};
+    BYTE builtin_users_sid[SECURITY_MAX_SID_SIZE]{};
+    DWORD cb1 = sizeof(local_service_sid);
+    DWORD cb2 = sizeof(world_sid);
+    DWORD cb3 = sizeof(auth_users_sid);
+    DWORD cb4 = sizeof(builtin_users_sid);
+    const bool sids_ok =
+        CreateWellKnownSid(WinLocalServiceSid, nullptr, local_service_sid, &cb1) != FALSE &&
+        CreateWellKnownSid(WinWorldSid, nullptr, world_sid, &cb2) != FALSE &&
+        CreateWellKnownSid(WinAuthenticatedUserSid, nullptr, auth_users_sid, &cb3) != FALSE &&
+        CreateWellKnownSid(WinBuiltinUsersSid, nullptr, builtin_users_sid, &cb4) != FALSE;
+    if (!sids_ok) {
+        LocalFree(sd);
+        return false;
+    }
+    const auto matches_local_service_group = [&](PSID sid) -> bool {
+        return sid != nullptr &&
+               (EqualSid(sid, local_service_sid) != FALSE ||
+                EqualSid(sid, world_sid) != FALSE ||
+                EqualSid(sid, auth_users_sid) != FALSE ||
+                EqualSid(sid, builtin_users_sid) != FALSE);
+    };
+
+    ACL_SIZE_INFORMATION acl_info{};
+    if (GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation) == FALSE) {
+        LocalFree(sd);
+        return false;
+    }
+    static constexpr GENERIC_MAPPING k_file_generic_mapping{
+        FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE,
+        FILE_GENERIC_EXECUTE,
+        FILE_ALL_ACCESS
+    };
+    DWORD granted_mask = 0;
+    for (DWORD i = 0; i < acl_info.AceCount; ++i) {
+        LPVOID ace_ptr = nullptr;
+        if (GetAce(dacl, i, &ace_ptr) == FALSE || ace_ptr == nullptr) continue;
+        const auto *header = static_cast<const ACE_HEADER *>(ace_ptr);
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) continue;
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            const auto *ace = static_cast<const ACCESS_DENIED_ACE *>(ace_ptr);
+            DWORD mask = ace->Mask;
+            GENERIC_MAPPING mapping = k_file_generic_mapping;
+            MapGenericMask(&mask, &mapping);
+            if (matches_local_service_group(const_cast<DWORD *>(&ace->SidStart)) &&
+                (mask & required_mask) != 0) {
+                LocalFree(sd);
+                return false;
+            }
+        } else if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            const auto *ace = static_cast<const ACCESS_ALLOWED_ACE *>(ace_ptr);
+            if (matches_local_service_group(const_cast<DWORD *>(&ace->SidStart))) {
+                DWORD mask = ace->Mask;
+                GENERIC_MAPPING mapping = k_file_generic_mapping;
+                MapGenericMask(&mask, &mapping);
+                granted_mask |= mask;
+            }
+        }
+    }
+    LocalFree(sd);
+    return (granted_mask & required_mask) == required_mask;
+}
+
+/*
+ * 当且仅当 source_path 是当前用户可读、非 reparse 的真实本地文件或目录，但
+ * NT AUTHORITY\LocalService 缺乏读取/元数据权限（如 C:\Users\<user>\Desktop|Downloads|Documents）
+ * 时返回 true。若 LocalService 本身已有权限，则保持严格 fail-closed，不绕过 Service 拒绝。
+ */
+bool source_requires_user_session_worker(const std::wstring &source_path)
+{
+    if (source_path.empty()) return false;
+    HANDLE handle = CreateFileW(
+        source_path.c_str(),
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+
+    const DWORD file_type = GetFileType(handle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool info_ok = file_type == FILE_TYPE_DISK &&
+                         GetFileInformationByHandle(handle, &info) != FALSE &&
+                         (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    const bool is_dir = info_ok && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    CloseHandle(handle);
+    if (!info_ok) return false;
+
+    if (!is_dir) {
+        HANDLE read_handle = CreateFileW(
+            source_path.c_str(),
+            FILE_READ_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (read_handle == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(read_handle);
+    }
+
+    const DWORD target_mask = is_dir
+        ? (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        : (FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL);
+    if (!dacl_allows_local_service(source_path, target_mask)) {
+        return true;
+    }
+
+    std::wstring current = source_path;
+    while (current.size() > 3) {
+        const size_t slash = current.find_last_of(L"\\/");
+        if (slash == std::wstring::npos || slash < 2) break;
+        if (slash == 2 && current[1] == L':') {
+            current.resize(3);
+            if (!dacl_allows_local_service(current, FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+                return true;
+            }
+            break;
+        }
+        current.resize(slash);
+        if (!dacl_allows_local_service(current, FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t map_mount_state_to_operation_state(uint32_t mount_state) noexcept
+{
+    switch (mount_state) {
+    case FASTFS_MOUNT_STATE_CREATED:
+    case FASTFS_MOUNT_STATE_STARTING:
+        return FASTFS_MANAGER_OPERATION_IN_PROGRESS;
+    case FASTFS_MOUNT_STATE_READY:
+        return FASTFS_MANAGER_OPERATION_READY;
+    case FASTFS_MOUNT_STATE_DRAINING:
+        return FASTFS_MANAGER_OPERATION_REMOVING;
+    case FASTFS_MOUNT_STATE_STOPPED:
+        return FASTFS_MANAGER_OPERATION_REMOVED;
+    default:
+        return FASTFS_MANAGER_OPERATION_FAILED;
+    }
+}
+
+uint32_t map_mount_state_to_terminal_state(uint32_t mount_state) noexcept
+{
+    switch (mount_state) {
+    case FASTFS_MOUNT_STATE_CREATED:
+    case FASTFS_MOUNT_STATE_STARTING:
+        return FASTFS_OPERATION_TERMINAL_PENDING;
+    case FASTFS_MOUNT_STATE_READY:
+        return FASTFS_OPERATION_TERMINAL_READY;
+    case FASTFS_MOUNT_STATE_DRAINING:
+        return FASTFS_OPERATION_TERMINAL_REMOVING;
+    case FASTFS_MOUNT_STATE_STOPPED:
+        return FASTFS_OPERATION_TERMINAL_REMOVED;
+    default:
+        return FASTFS_OPERATION_TERMINAL_FAILED;
+    }
+}
+
+std::wstring to_extended_path_local(const std::wstring &path)
+{
+    if (path.empty()) return path;
+    if (path.rfind(L"\\\\?\\", 0) == 0 || path.rfind(L"\\\\.\\", 0) == 0) {
+        return path;
+    }
+    std::wstring norm = path;
+    for (wchar_t &ch : norm) {
+        if (ch == L'/') ch = L'\\';
+    }
+    if (norm.rfind(L"\\\\", 0) == 0) {
+        return L"\\\\?\\UNC\\" + norm.substr(2);
+    }
+    if (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\') {
+        return L"\\\\?\\" + norm;
+    }
+    return norm;
+}
+
+bool is_safe_regular_directory(const std::wstring &path)
+{
+    const std::wstring ext = to_extended_path_local(path);
+    const DWORD attrs = GetFileAttributesW(ext.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+constexpr ULONG k_projfs_reparse_tag = 0x9000001Cu;
+constexpr ULONG k_projfs_tombstone_tag = 0x90000020u;
+
+bool is_projfs_reparse_tag_local(ULONG tag) noexcept
+{
+    return tag == k_projfs_reparse_tag || tag == k_projfs_tombstone_tag;
+}
+
+struct ReparseDeleteHeaderLocal final {
+    ULONG ReparseTag;
+    USHORT ReparseDataLength;
+    USHORT Reserved;
+};
+
+bool query_object_attr_tag_local(const std::wstring &ext_path,
+                                 DWORD *attrs_out,
+                                 ULONG *tag_out)
+{
+    if (attrs_out != nullptr) *attrs_out = 0;
+    if (tag_out != nullptr) *tag_out = 0;
+    HANDLE h = CreateFileW(
+        ext_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    const BOOL ok = GetFileInformationByHandleEx(
+        h, FileAttributeTagInfo, &info, sizeof(info));
+    CloseHandle(h);
+    if (ok == FALSE) return false;
+    if (attrs_out != nullptr) *attrs_out = info.FileAttributes;
+    if (tag_out != nullptr) {
+        *tag_out = ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            ? info.ReparseTag : 0u;
+    }
+    return true;
+}
+
+bool is_safe_reparse_for_cleanup_handle(HANDLE h, bool expect_dir, bool allow_dokan_root = false)
+{
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (GetFileInformationByHandleEx(
+            h, FileAttributeTagInfo, &info, sizeof(info)) == FALSE) {
+        return false;
+    }
+    const bool is_dir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (is_dir != expect_dir) return false;
+    if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        !is_projfs_reparse_tag_local(info.ReparseTag)) {
+        if (expect_dir && allow_dokan_root &&
+            fastfs::security::is_dokan_volume_mount_point_handle(h)) {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+/*
+ * 解锁已退役 carrier leaf 及其子项的受保护只读 DACL (0x001e00a9)：
+ * - 绝不跟随任何非 ProjFS 重解析点（symlink/junction），仅在叶子目录显式允许 Dokan 卷挂载点本体；
+ * - 若 require_exclusive_probe=true，先以无共享模式探测 FILE_LIST_DIRECTORY | READ_CONTROL，
+ *   一旦仍有活跃 Worker/Manager/Explorer 句柄占用即刻放弃，绝不改动活跃挂载 ACL；
+ * - 通过有效空 ACL + UNPROTECTED_DACL_SECURITY_INFORMATION 解除 SE_DACL_PROTECTED，
+ *   恢复父目录 mounts 的 (OI)(CI) 继承权限（SY/BA/PlyFS/当前用户 Full Control）。
+ */
+bool unlock_retired_carrier_acl_no_follow(const std::wstring &ext_path,
+                                          bool expect_dir,
+                                          bool require_exclusive_probe,
+                                          bool force_unlock,
+                                          bool *did_unlock_out = nullptr,
+                                          bool allow_dokan_root = false)
+{
+    if (did_unlock_out != nullptr) *did_unlock_out = false;
+    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
+                        (expect_dir ? FILE_FLAG_BACKUP_SEMANTICS : 0u);
+    if (require_exclusive_probe) {
+        HANDLE probe = CreateFileW(
+            ext_path.c_str(),
+            (expect_dir ? FILE_LIST_DIRECTORY : FILE_READ_DATA) | READ_CONTROL,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            flags,
+            nullptr);
+        if (probe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        const bool safe = is_safe_reparse_for_cleanup_handle(probe, expect_dir, allow_dokan_root);
+        CloseHandle(probe);
+        if (!safe) return false;
+    }
+
+    HANDLE h = CreateFileW(
+        ext_path.c_str(),
+        WRITE_DAC | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        flags,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    if (!is_safe_reparse_for_cleanup_handle(h, expect_dir, allow_dokan_root)) {
+        CloseHandle(h);
+        return false;
+    }
+
+    bool need_unlock = force_unlock;
+    if (!need_unlock) {
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                            nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS &&
+            sd != nullptr) {
+            SECURITY_DESCRIPTOR_CONTROL control = 0;
+            DWORD revision = 0;
+            if (GetSecurityDescriptorControl(sd, &control, &revision) != FALSE &&
+                (control & SE_DACL_PROTECTED) != 0) {
+                need_unlock = true;
+            }
+            LocalFree(sd);
+        } else {
+            need_unlock = true;
+        }
+    }
+
+    bool ok = true;
+    if (need_unlock) {
+        ACL empty_dacl{};
+        if (InitializeAcl(&empty_dacl, sizeof(empty_dacl), ACL_REVISION) == FALSE) {
+            ok = false;
+        } else {
+            const DWORD rc = SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                &empty_dacl,
+                nullptr);
+            ok = (rc == ERROR_SUCCESS);
+            if (ok && did_unlock_out != nullptr) *did_unlock_out = true;
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+bool clear_projfs_reparse_tag_local(const std::wstring &ext_path,
+                                    ULONG tag,
+                                    bool expect_dir,
+                                    bool allow_acl_unlock)
+{
+    if (!is_projfs_reparse_tag_local(tag)) return false;
+    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
+                        (expect_dir ? FILE_FLAG_BACKUP_SEMANTICS : 0u);
+    auto try_delete = [&]() -> DWORD {
+        HANDLE h = CreateFileW(
+            ext_path.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            flags,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return GetLastError();
+        }
+        if (!is_safe_reparse_for_cleanup_handle(h, expect_dir)) {
+            CloseHandle(h);
+            return ERROR_ACCESS_DENIED;
+        }
+        ReparseDeleteHeaderLocal req{tag, 0, 0};
+        DWORD dummy = 0;
+        const BOOL ok = DeviceIoControl(
+            h, FSCTL_DELETE_REPARSE_POINT, &req, sizeof(req), nullptr, 0, &dummy, nullptr);
+        const DWORD err = ok != FALSE ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(h);
+        return err;
+    };
+
+    DWORD err = try_delete();
+    if (err == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+        if (unlock_retired_carrier_acl_no_follow(ext_path, expect_dir, false, true)) {
+            err = try_delete();
+        }
+    }
+    return err == ERROR_SUCCESS ||
+           err == ERROR_NOT_A_REPARSE_POINT ||
+           err == ERROR_FILE_NOT_FOUND ||
+           err == ERROR_PATH_NOT_FOUND;
+}
+
+bool remove_file_for_cleanup_local(const std::wstring &ext_file,
+                                   DWORD attrs,
+                                   ULONG reparse_tag,
+                                   bool allow_acl_unlock)
+{
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        !is_projfs_reparse_tag_local(reparse_tag)) {
+        return false;
+    }
+    const DWORD clear_mask = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN;
+    if ((attrs & clear_mask) != 0) {
+        if (SetFileAttributesW(ext_file.c_str(), attrs & ~clear_mask) == FALSE &&
+            GetLastError() == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+            (void)unlock_retired_carrier_acl_no_follow(ext_file, false, false, true);
+            (void)SetFileAttributesW(ext_file.c_str(), attrs & ~clear_mask);
+        }
+    }
+    if (DeleteFileW(ext_file.c_str()) != FALSE) return true;
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+    if (err == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+        if (unlock_retired_carrier_acl_no_follow(ext_file, false, false, true)) {
+            if ((attrs & clear_mask) != 0) {
+                (void)SetFileAttributesW(ext_file.c_str(), attrs & ~clear_mask);
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                is_projfs_reparse_tag_local(reparse_tag)) {
+                (void)clear_projfs_reparse_tag_local(ext_file, reparse_tag, false, false);
+            }
+            if (DeleteFileW(ext_file.c_str()) != FALSE) return true;
+            err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        }
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        is_projfs_reparse_tag_local(reparse_tag)) {
+        (void)clear_projfs_reparse_tag_local(ext_file, reparse_tag, false, allow_acl_unlock);
+        if (DeleteFileW(ext_file.c_str()) != FALSE) return true;
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+    }
+    return false;
+}
+
+bool remove_plyfs_temp_dir_recursive(const std::wstring &dir_path,
+                                     int depth,
+                                     bool allow_acl_unlock,
+                                     bool require_exclusive_probe,
+                                     bool parent_acl_unlocked = false)
+{
+    if (depth > 96 || dir_path.empty()) return false;
+    const std::wstring ext_dir = to_extended_path_local(dir_path);
+    DWORD attrs = 0;
+    ULONG tag = 0;
+    if (!query_object_attr_tag_local(ext_dir, &attrs, &tag)) {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        !is_projfs_reparse_tag_local(tag)) {
+        // 仅在根叶子（depth == 0）允许清理已悬空的 Dokan 卷挂载点本体；
+        // 绝不递归进入挂载点，绝不触碰普通用户目录联接（\??\C:\...）。
+        if (depth != 0 || tag != IO_REPARSE_TAG_MOUNT_POINT) {
+            return false;
+        }
+        HANDLE rh = CreateFileW(
+            ext_dir.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (rh == INVALID_HANDLE_VALUE) return false;
+        const bool is_dokan_mp =
+            fastfs::security::is_dokan_volume_mount_point_handle(rh);
+        CloseHandle(rh);
+        if (!is_dokan_mp) return false;
+
+        if (require_exclusive_probe) {
+            // 若普通打开成功，说明仍有活跃 Dokan 卷在提供服务，立即放弃。
+            HANDLE live = CreateFileW(
+                ext_dir.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                nullptr);
+            if (live != INVALID_HANDLE_VALUE) {
+                CloseHandle(live);
+                return false;
+            }
+            if (!allow_acl_unlock) {
+                HANDLE probe = CreateFileW(
+                    ext_dir.c_str(),
+                    FILE_LIST_DIRECTORY | READ_CONTROL,
+                    0,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    nullptr);
+                if (probe == INVALID_HANDLE_VALUE) return false;
+                const bool safe = is_safe_reparse_for_cleanup_handle(probe, true, true);
+                CloseHandle(probe);
+                if (!safe) return false;
+            } else if (!unlock_retired_carrier_acl_no_follow(
+                           ext_dir, true, true, false, nullptr, true)) {
+                return false;
+            }
+        } else if (allow_acl_unlock) {
+            (void)unlock_retired_carrier_acl_no_follow(
+                ext_dir, true, false, parent_acl_unlocked, nullptr, true);
+        }
+
+        if (RemoveDirectoryW(ext_dir.c_str()) != FALSE) return true;
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        if (err == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+            if (unlock_retired_carrier_acl_no_follow(ext_dir, true, false, true, nullptr, true)) {
+                if (RemoveDirectoryW(ext_dir.c_str()) != FALSE) return true;
+                err = GetLastError();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+            }
+        }
+        return false;
+    }
+
+    bool unlocked_here = false;
+    if (depth == 0 && require_exclusive_probe) {
+        if (!allow_acl_unlock) {
+            HANDLE probe = CreateFileW(
+                ext_dir.c_str(),
+                FILE_LIST_DIRECTORY | READ_CONTROL,
+                0,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (probe == INVALID_HANDLE_VALUE) return false;
+            const bool safe = is_safe_reparse_for_cleanup_handle(probe, true);
+            CloseHandle(probe);
+            if (!safe) return false;
+        } else if (!unlock_retired_carrier_acl_no_follow(
+                       ext_dir, true, true, false, &unlocked_here)) {
+            return false;
+        }
+    } else if (allow_acl_unlock) {
+        // 自顶向下逐层解除 SE_DACL_PROTECTED 或刷新继承 DACL，确保每层子目录在
+        // 清理其子文件前已从父目录继承到 Full Control 权限。
+        (void)unlock_retired_carrier_acl_no_follow(
+            ext_dir, true, false, parent_acl_unlocked, &unlocked_here);
+    }
+    const bool propagate_unlock = parent_acl_unlocked || unlocked_here;
+
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        is_projfs_reparse_tag_local(tag)) {
+        (void)clear_projfs_reparse_tag_local(ext_dir, tag, true, allow_acl_unlock);
+    }
+
+    bool all_children_ok = true;
+    WIN32_FIND_DATAW fd{};
+    const std::wstring pattern = ext_dir + L"\\*";
+    HANDLE find = FindFirstFileExW(
+        pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::wcscmp(fd.cFileName, L".") == 0 ||
+                std::wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            const std::wstring child = ext_dir + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                    !is_projfs_reparse_tag_local(fd.dwReserved0)) {
+                    all_children_ok = false;
+                    continue;
+                }
+                if (!remove_plyfs_temp_dir_recursive(
+                        child, depth + 1, allow_acl_unlock, false, propagate_unlock)) {
+                    all_children_ok = false;
+                }
+            } else {
+                const ULONG child_tag =
+                    ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                        ? fd.dwReserved0 : 0u;
+                if (!remove_file_for_cleanup_local(
+                        child, fd.dwFileAttributes, child_tag, allow_acl_unlock)) {
+                    all_children_ok = false;
+                }
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+
+    DWORD after_attrs = 0;
+    ULONG after_tag = 0;
+    if (!query_object_attr_tag_local(ext_dir, &after_attrs, &after_tag)) {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    if ((after_attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+        if (SetFileAttributesW(ext_dir.c_str(), after_attrs & ~FILE_ATTRIBUTE_READONLY) == FALSE &&
+            GetLastError() == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+            (void)unlock_retired_carrier_acl_no_follow(ext_dir, true, false, true);
+            (void)SetFileAttributesW(ext_dir.c_str(), after_attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+    }
+    if ((after_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        is_projfs_reparse_tag_local(after_tag)) {
+        (void)clear_projfs_reparse_tag_local(ext_dir, after_tag, true, allow_acl_unlock);
+    }
+    if (RemoveDirectoryW(ext_dir.c_str()) != FALSE) return all_children_ok;
+    DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+    if (err == ERROR_ACCESS_DENIED && allow_acl_unlock) {
+        if (unlock_retired_carrier_acl_no_follow(ext_dir, true, false, true)) {
+            if ((after_attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+                (void)SetFileAttributesW(ext_dir.c_str(), after_attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+            if ((after_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                is_projfs_reparse_tag_local(after_tag)) {
+                (void)clear_projfs_reparse_tag_local(ext_dir, after_tag, true, false);
+            }
+            if (RemoveDirectoryW(ext_dir.c_str()) != FALSE) return all_children_ok;
+            err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        }
+    }
+    return false;
+}
+
+bool remove_plyfs_temp_mount_dir(const std::wstring &expected_parent,
+                                 const std::wstring &target_dir,
+                                 bool allow_acl_unlock = true,
+                                 bool require_exclusive_probe = false)
+{
+    if (expected_parent.empty() || target_dir.empty()) return false;
+    if (!is_safe_regular_directory(expected_parent)) return false;
+    std::wstring prefix = expected_parent;
+    while (!prefix.empty() && (prefix.back() == L'\\' || prefix.back() == L'/')) {
+        prefix.pop_back();
+    }
+    if (prefix.empty()) return false;
+    prefix.push_back(L'\\');
+    if (target_dir.size() <= prefix.size()) return false;
+    if (_wcsnicmp(target_dir.c_str(), prefix.c_str(), prefix.size()) != 0) return false;
+    const std::wstring leaf = target_dir.substr(prefix.size());
+    if (leaf.empty() || leaf == L"." || leaf == L".." ||
+        leaf.find(L'\\') != std::wstring::npos ||
+        leaf.find(L'/') != std::wstring::npos) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (remove_plyfs_temp_dir_recursive(
+                target_dir, 0, allow_acl_unlock, require_exclusive_probe)) {
+            return true;
+        }
+        const std::wstring ext = to_extended_path_local(target_dir);
+        if (GetFileAttributesW(ext.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        }
+        if (require_exclusive_probe) {
+            // 独占探测模式遇到占用直接放弃，避免阻塞启动或误碰活跃挂载。
+            return false;
+        }
+        if (attempt + 1 < 3) Sleep(80);
+    }
+    return false;
+}
+
+bool is_strict_32hex_mount_id_local(const std::wstring &name) noexcept
+{
+    if (name.size() != 32) return false;
+    for (wchar_t ch : name) {
+        const bool is_digit = (ch >= L'0' && ch <= L'9');
+        const bool is_lower_hex = (ch >= L'a' && ch <= L'f');
+        if (!is_digit && !is_lower_hex) return false;
+    }
+    return true;
+}
+
+bool resolve_program_data_root_local(std::wstring *out)
+{
+    if (out == nullptr) return false;
+    out->clear();
+    PWSTR known = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &known)) &&
+        known != nullptr && known[0] != L'\0') {
+        *out = known;
+        CoTaskMemFree(known);
+        return true;
+    }
+    if (known != nullptr) CoTaskMemFree(known);
+    wchar_t buf[32768]{};
+    const DWORD len = GetEnvironmentVariableW(L"ProgramData", buf, 32768);
+    if (len > 0 && len < 32768) {
+        out->assign(buf, len);
+        return true;
+    }
+    return false;
+}
+
+std::wstring sanitize_readable_mount_stem(const std::wstring &source_path)
+{
+    std::wstring s = source_path;
+    const size_t hash_pos = s.find(L'#');
+    if (hash_pos != std::wstring::npos) s.resize(hash_pos);
+    while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    const size_t slash = s.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? s : s.substr(slash + 1);
+    const size_t dot = name.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        name.resize(dot);
+    }
+    std::wstring out;
+    out.reserve(std::min<size_t>(name.size(), 32));
+    for (wchar_t ch : name) {
+        if (out.size() >= 32) break;
+        if (ch < 32 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
+            ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') {
+            out.push_back(L'_');
+        } else {
+            out.push_back(ch);
+        }
+    }
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'.')) out.pop_back();
+    while (!out.empty() && (out.front() == L' ' || out.front() == L'.')) out.erase(out.begin());
+    if (out.empty()) return L"mount";
+    std::wstring upper = out;
+    for (wchar_t &ch : upper) ch = static_cast<wchar_t>(std::towupper(ch));
+    if (upper == L"CON" || upper == L"PRN" || upper == L"AUX" || upper == L"NUL" ||
+        (upper.size() == 4 && (upper.compare(0, 3, L"COM") == 0 || upper.compare(0, 3, L"LPT") == 0) &&
+         upper[3] >= L'1' && upper[3] <= L'9')) {
+        return L"mount";
+    }
+    return out;
+}
+
+using CanonicalSourceIdentity = ManagerHost::CanonicalSourceIdentity;
+
+CanonicalSourceIdentity capture_canonical_source_identity(const std::wstring &raw_source)
+{
+    CanonicalSourceIdentity id{};
+    if (raw_source.empty() || raw_source.find(L"://") != std::wstring::npos) return id;
+    std::wstring path = raw_source;
+    std::wstring fragment;
+    const size_t hash_pos = path.find(L'#');
+    if (hash_pos != std::wstring::npos) {
+        fragment = path.substr(hash_pos + 1);
+        path.resize(hash_pos);
+    }
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return id;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileType(h) == FILE_TYPE_DISK &&
+                    GetFileInformationByHandle(h, &info) != FALSE;
+    CloseHandle(h);
+    if (!ok) return id;
+    id.valid = true;
+    id.volume_serial = info.dwVolumeSerialNumber;
+    id.file_index_high = info.nFileIndexHigh;
+    id.file_index_low = info.nFileIndexLow;
+    id.file_size_high = info.nFileSizeHigh;
+    id.file_size_low = info.nFileSizeLow;
+    id.mtime_high = info.ftLastWriteTime.dwHighDateTime;
+    id.mtime_low = info.ftLastWriteTime.dwLowDateTime;
+    id.fragment = std::move(fragment);
+    return id;
+}
+
+bool canonical_source_identity_equal(const CanonicalSourceIdentity &a,
+                                     const CanonicalSourceIdentity &b) noexcept
+{
+    return a.valid && b.valid &&
+           a.volume_serial == b.volume_serial &&
+           a.file_index_high == b.file_index_high &&
+           a.file_index_low == b.file_index_low &&
+           a.file_size_high == b.file_size_high &&
+           a.file_size_low == b.file_size_low &&
+           a.mtime_high == b.mtime_high &&
+           a.mtime_low == b.mtime_low &&
+           a.fragment == b.fragment;
+}
+
+bool path_inaccessible_to_local_service(const std::wstring &target_path)
+{
+    if (target_path.empty()) return false;
+    std::wstring current = target_path;
+    while (!current.empty() && (current.back() == L'\\' || current.back() == L'/')) {
+        if (current.size() <= 3 && current.size() >= 2 && current[1] == L':') break;
+        current.pop_back();
+    }
+    // 找到已存在的目录或最近已存在的父目录
+    while (!current.empty()) {
+        const DWORD attrs = GetFileAttributesW(current.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+            if (!dacl_allows_local_service(
+                    current, FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
+                             FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+                return true;
+            }
+            break;
+        }
+        const size_t slash = current.find_last_of(L"\\/");
+        if (slash == std::wstring::npos || slash < 2) break;
+        if (slash == 2 && current[1] == L':') {
+            current.resize(3);
+            break;
+        }
+        current.resize(slash);
+    }
+    while (current.size() > 3) {
+        const size_t slash = current.find_last_of(L"\\/");
+        if (slash == std::wstring::npos || slash < 2) break;
+        if (slash == 2 && current[1] == L':') {
+            current.resize(3);
+            if (!dacl_allows_local_service(current, FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+                return true;
+            }
+            break;
+        }
+        current.resize(slash);
+        if (!dacl_allows_local_service(current, FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string sanitize_tsv_field(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (char ch : in) {
+        if (ch == '\t' || ch == '\r' || ch == '\n') out.push_back(' ');
+        else out.push_back(ch);
+    }
+    return out;
+}
+
+std::string bytes_to_hex_utf8(const uint8_t *bytes, size_t count)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(count * 2);
+    for (size_t i = 0; i < count; ++i) {
+        out.push_back(kHex[(bytes[i] >> 4) & 0xFu]);
+        out.push_back(kHex[bytes[i] & 0xFu]);
+    }
+    return out;
+}
+
+std::string mount_id_hex_utf8(const fastfs_mount_id &id)
+{
+    return bytes_to_hex_utf8(id.bytes, sizeof(id.bytes));
+}
+
+std::string request_key_hex_utf8(const fastfs_request_key &key)
+{
+    return bytes_to_hex_utf8(key.client_id.bytes, sizeof(key.client_id.bytes)) + ":" +
+           bytes_to_hex_utf8(key.request_id.bytes, sizeof(key.request_id.bytes));
+}
+
+bool hex_to_bytes(const std::string &hex, uint8_t *out, size_t count)
+{
+    if (hex.size() != count * 2) return false;
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < count; ++i) {
+        const int hi = val(hex[i * 2]);
+        const int lo = val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+bool parse_mount_id_hex_utf8(const std::string &hex, fastfs_mount_id *out)
+{
+    if (out == nullptr) return false;
+    fastfs_runtime_id_init(out);
+    return hex_to_bytes(hex, out->bytes, sizeof(out->bytes)) &&
+           fastfs_runtime_id_is_valid(out) && !fastfs_runtime_id_is_zero(out);
+}
+
+bool parse_request_key_hex_utf8(const std::string &text, fastfs_request_key *out)
+{
+    if (out == nullptr) return false;
+    const size_t colon = text.find(':');
+    if (colon == std::string::npos) return false;
+    std::memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(*out);
+    out->abi_version = FASTFS_CONTRACT_ABI_VERSION;
+    return hex_to_bytes(text.substr(0, colon), out->client_id.bytes, sizeof(out->client_id.bytes)) &&
+           hex_to_bytes(text.substr(colon + 1), out->request_id.bytes, sizeof(out->request_id.bytes)) &&
+           fastfs_request_key_is_valid(out);
+}
+
+bool write_text_file_atomic(const std::wstring &path, const std::string &content)
+{
+    const std::wstring tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
+                             L"." + std::to_wstring(GetCurrentThreadId());
+    HANDLE h = CreateFileW(
+        tmp.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = content.empty() ||
+                    (WriteFile(h, content.data(), static_cast<DWORD>(content.size()),
+                               &written, nullptr) != FALSE &&
+                     written == content.size());
+    CloseHandle(h);
+    if (!ok) {
+        (void)DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        (void)DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool read_text_file_utf8(const std::wstring &path, std::string *out)
+{
+    if (out == nullptr) return false;
+    out->clear();
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > 4 * 1024 * 1024) {
+        CloseHandle(h);
+        return false;
+    }
+    std::string buf(static_cast<size_t>(sz.QuadPart), '\0');
+    DWORD got = 0;
+    const BOOL ok = buf.empty() ||
+                    (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) != FALSE &&
+                     got == buf.size());
+    CloseHandle(h);
+    if (!ok) return false;
+    *out = std::move(buf);
+    return true;
+}
+
+std::vector<std::string> split_tsv_line(const std::string &line)
+{
+    std::vector<std::string> cols;
+    size_t start = 0;
+    for (;;) {
+        const size_t tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            cols.push_back(line.substr(start));
+            break;
+        }
+        cols.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+    return cols;
+}
+
+bool create_user_session_mount_dir(
+    const std::wstring &runtime_root,
+    const std::wstring &id_hex,
+    const std::wstring &excluded_source,
+    std::wstring *out_path,
+    fastfs_mount_directory_identity_v1 *out_identity)
+{
+    if (out_path == nullptr || out_identity == nullptr ||
+        runtime_root.empty() || id_hex.empty()) {
+        return false;
+    }
+    out_path->clear();
+    fastfs_mount_directory_identity_v1_init(out_identity);
+    if (!is_safe_regular_directory(runtime_root)) return false;
+
+    const std::wstring user_mounts_root = runtime_root + L"\\user-mounts";
+    if (!CreateDirectoryW(user_mounts_root.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+    }
+    if (!is_safe_regular_directory(user_mounts_root)) return false;
+    if (!excluded_source.empty() &&
+        !manager_mount_root_excludes(user_mounts_root, {excluded_source}, nullptr)) {
+        return false;
+    }
+
+    const std::wstring stem = sanitize_readable_mount_stem(excluded_source);
+    const std::wstring short_id = id_hex.size() >= 8 ? id_hex.substr(0, 8) : id_hex;
+    std::wstring leaf_path = user_mounts_root + L"\\" + stem + L"-" + short_id;
+    if (!CreateDirectoryW(leaf_path.c_str(), nullptr)) {
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+        leaf_path = user_mounts_root + L"\\" + stem + L"-" + id_hex;
+        if (!CreateDirectoryW(leaf_path.c_str(), nullptr)) {
+            return false;
+        }
+    }
+    HANDLE dir_handle = CreateFileW(
+        leaf_path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (dir_handle == INVALID_HANDLE_VALUE) {
+        (void)RemoveDirectoryW(leaf_path.c_str());
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(dir_handle, &info) != FALSE &&
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                    fastfs::contracts::capture_mount_directory_identity_from_handle(
+                        dir_handle, out_identity, nullptr);
+    CloseHandle(dir_handle);
+    if (!ok) {
+        (void)RemoveDirectoryW(leaf_path.c_str());
+        fastfs_mount_directory_identity_v1_init(out_identity);
+        return false;
+    }
+    *out_path = leaf_path;
+    return true;
 }
 
 bool capture_manager_pipe_caller_token(HANDLE pipe, HANDLE *out)
@@ -836,6 +1908,10 @@ struct ManagerHost::MountRuntime final {
     bool terminal = false;
     bool stopping = false;
     bool bootstrap_failed = false;
+    std::wstring user_mount_dir;
+    bool temporary_session = false;
+    bool user_persistent = false;
+    ManagerHost::CanonicalSourceIdentity source_identity;
     ManagerHost::MountStopReason stop_reason =
         ManagerHost::MountStopReason::None;
     ManagerHost::MountStopPhase stop_phase =
@@ -993,6 +2069,8 @@ bool ManagerHost::start()
         report_start_failure("refresh-mount-state", error);
         return false;
     }
+    load_mount_metadata_store();
+    sweep_orphan_user_mount_dirs();
     /*
      * FA06.07 恢复门禁：在公开 pipe 与发布 READY 前，必须完整交付整表
      * Reserved 占用并安装成唯一 live 租约表。任一损坏、目录替换、identity
@@ -1006,6 +2084,7 @@ bool ManagerHost::start()
         report_start_failure("mount-request-recovery", error);
         return false;
     }
+    sweep_orphan_carrier_mount_dirs();
     {
         std::lock_guard<std::mutex> registration_lock(registration_mutex_);
         registration_ = ManagerRegistrationLease{};
@@ -1101,6 +2180,15 @@ bool ManagerHost::start()
         last_error_.store(ERROR_NOT_ENOUGH_MEMORY);
         abort_start();
         return false;
+    }
+    write_active_mounts_snapshot(nullptr);
+    if (service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
+        instance_namespace_suffix_.empty()) {
+        try {
+            user_persistent_restore_thread_ =
+                std::thread(&ManagerHost::restore_user_persistent_mounts, this);
+        } catch (...) {
+        }
     }
     return true;
 }
@@ -1979,15 +3067,32 @@ ManagerMountRequestAuthorityDecision ManagerHost::decide_mount_request_authority
         }
         return false;
     };
-    const auto revalidate_lease = [&](const fastfs_mount_id &mid,
-                                      const fastfs_request_key &k,
+    const auto has_active_user_open_mount = [&](const fastfs_request_key &k) -> bool {
+        std::lock_guard<std::mutex> mlock(mount_mutex_);
+        for (const auto &candidate : mount_workers_) {
+            if (!candidate || candidate->user_mount_dir.empty() ||
+                !fastfs_request_key_equal(&candidate->request_key, &k)) {
+                continue;
+            }
+            std::lock_guard<std::mutex> slock(candidate->state_mutex);
+            return !candidate->terminal && !candidate->stopping;
+        }
+        return false;
+    };
+    const auto revalidate_lease = [&](const ManagerMountRequestRecord &rec,
                                       std::string *err) -> fastfs_status_t {
-        if (is_bound_record(k)) {
+        if (is_bound_record(rec.lease.request_key) ||
+            rec.lease.carrier_binding.has_value()) {
             return carrier_leaf_leases_
-                ? carrier_leaf_leases_->revalidate(mid, k, err)
+                ? carrier_leaf_leases_->revalidate(
+                      rec.lease.mount_id, rec.lease.request_key, err)
                 : FASTFS_STATUS_BUSY;
         }
-        return mount_point_leases_->revalidate(mid, k, err);
+        if (has_active_user_open_mount(rec.lease.request_key)) {
+            return FASTFS_STATUS_OK;
+        }
+        return mount_point_leases_->revalidate(
+            rec.lease.mount_id, rec.lease.request_key, err);
     };
     /*
      * 1) 同 key：跨消息类型或原始 payload 改变都是稳定冲突；只有类型相同、
@@ -2004,7 +3109,7 @@ ManagerMountRequestAuthorityDecision ManagerHost::decide_mount_request_authority
             if (error != nullptr) *error = "同 key 原始请求已发布且不可覆盖";
             return ManagerMountRequestAuthorityDecision::AlreadyExists;
         }
-        return revalidate_lease(record.lease.mount_id, record.lease.request_key, error) ==
+        return revalidate_lease(record, error) ==
                        FASTFS_STATUS_OK
             ? ManagerMountRequestAuthorityDecision::Replay
             : ManagerMountRequestAuthorityDecision::Busy;
@@ -2024,7 +3129,7 @@ ManagerMountRequestAuthorityDecision ManagerHost::decide_mount_request_authority
             }
             if (retired) continue;
             if (!manager_mount_paths_equal(record.lease.path, *mount_point)) continue;
-            if (revalidate_lease(record.lease.mount_id, record.lease.request_key, error) !=
+            if (revalidate_lease(record, error) !=
                 FASTFS_STATUS_OK) {
                 return ManagerMountRequestAuthorityDecision::Busy;
             }
@@ -2056,8 +3161,7 @@ ManagerMountRequestAuthorityDecision ManagerHost::decide_mount_request_authority
                 const bool same_identity = record.lease.directory == probe.directory;
                 const bool same_target = manager_mount_paths_equal(record.lease.path, probe.final_path);
                 if (!same_identity && !same_target) continue;
-                if (revalidate_lease(
-                        record.lease.mount_id, record.lease.request_key, error) !=
+                if (revalidate_lease(record, error) !=
                     FASTFS_STATUS_OK) {
                     return ManagerMountRequestAuthorityDecision::Busy;
                 }
@@ -2150,6 +3254,11 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
         reply->facts.status = FASTFS_STATUS_INVALID_ARGUMENT;
         return;
     }
+    if (service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
+        instance_namespace_suffix_.empty() &&
+        try_reuse_active_temporary_open(wide_source, open_request.key, reply)) {
+        return;
+    }
     MountPointLeaseSnapshot lease;
     bool reserved_replay = false;
     std::optional<CarrierLeafLeaseSnapshot> bound_leaf_snapshot;
@@ -2204,7 +3313,7 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
     fastfs_manager_mount_request operation;
     fastfs_manager_mount_request_init(&operation);
     operation.request_key = open_request.key;
-    operation.frontend = FASTFS_FRONTEND_PROJFS;
+    operation.frontend = fastfs::worker::resolve_configured_default_frontend_id(false);
     operation.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
     operation.flags = FASTFS_MOUNT_FLAG_READ_ONLY;
     operation.required_capabilities = 0;
@@ -2311,8 +3420,128 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
             0, k_bound_temporary_required_roles, 30000, &bound_reply, &service_status, &service_error);
         if (!submitted || service_status != FASTFS_STATUS_OK ||
             bound_reply.status != FASTFS_STATUS_OK) {
-            reply->facts.status = service_status != FASTFS_STATUS_OK ? service_status :
-                (bound_reply.status != FASTFS_STATUS_OK ? bound_reply.status : FASTFS_STATUS_IO);
+            const fastfs_status_t reject_status = service_status != FASTFS_STATUS_OK
+                ? service_status
+                : (bound_reply.status != FASTFS_STATUS_OK
+                       ? bound_reply.status : FASTFS_STATUS_IO);
+            if (reject_status == FASTFS_STATUS_ACCESS_DENIED &&
+                service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
+                source_requires_user_session_worker(wide_source)) {
+                std::fprintf(stderr,
+                             "fastfs-manager: OPEN source inaccessible to LocalService; "
+                             "starting user-session worker on user mount directory\n");
+                {
+                    std::lock_guard<std::mutex> lock(mount_request_mutex_);
+                    if (carrier_leaf_leases_) {
+                        carrier_leaf_leases_->release(
+                            definition.mount_id, open_request.key, true, nullptr);
+                    }
+                }
+                if (bound_leaf_snapshot && !bound_leaf_snapshot->binding.leaf_path.empty()) {
+                    const std::wstring &fallback_leaf = bound_leaf_snapshot->binding.leaf_path;
+                    const size_t slash = fallback_leaf.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) {
+                        const std::wstring parent = fallback_leaf.substr(0, slash);
+                        if (!remove_plyfs_temp_mount_dir(parent, fallback_leaf, true, false)) {
+                            queue_pending_retired_leaf_cleanup(parent, fallback_leaf);
+                        }
+                    }
+                }
+                std::wstring user_mount_dir;
+                fastfs_mount_directory_identity_v1 user_dir_id{};
+                std::string user_mount_utf8;
+                fastfs_manager_mount_reply local_reply;
+                fastfs_manager_mount_reply_init(&local_reply);
+                local_reply.status = FASTFS_STATUS_IO;
+                bool started_local = false;
+                if (create_user_session_mount_dir(
+                        runtime_paths_.root,
+                        runtime_id_hex(definition.mount_id),
+                        wide_source,
+                        &user_mount_dir,
+                        &user_dir_id) &&
+                    utf8_text(user_mount_dir, &user_mount_utf8) &&
+                    !user_mount_utf8.empty()) {
+                    fastfs_manager_mount_request user_op;
+                    fastfs_manager_mount_request_init(&user_op);
+                    user_op.request_key = open_request.key;
+                    user_op.frontend = fastfs::worker::resolve_configured_default_frontend_id(false);
+                    user_op.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
+                    user_op.flags = FASTFS_MOUNT_FLAG_READ_ONLY;
+                    user_op.required_capabilities = 0;
+                    user_op.lifetime_mode = FASTFS_MANAGER_MOUNT_LIFETIME_TEMPORARY;
+                    const size_t u_base = sizeof(user_op);
+                    const size_t u_src_off = u_base;
+                    const size_t u_mnt_off = u_src_off + source_text.size();
+                    fastfs_wire_span_init(&user_op.source, u_src_off, source_text.size());
+                    fastfs_wire_span_init(&user_op.mount_point, u_mnt_off, user_mount_utf8.size());
+                    std::vector<uint8_t> user_op_payload(u_mnt_off + user_mount_utf8.size(), 0);
+                    std::memcpy(user_op_payload.data(), &user_op, sizeof(user_op));
+                    std::memcpy(user_op_payload.data() + u_src_off,
+                                source_text.data(), source_text.size());
+                    std::memcpy(user_op_payload.data() + u_mnt_off,
+                                user_mount_utf8.data(), user_mount_utf8.size());
+                    {
+                        std::lock_guard<std::mutex> lock(mount_request_mutex_);
+                        for (auto &item : mount_request_records_) {
+                            if (!fastfs_request_key_equal(
+                                    &item.lease.request_key, &open_request.key)) continue;
+                            item.lease.path = user_mount_dir;
+                            item.lease.directory.volume_serial = user_dir_id.volume_serial;
+                            std::memcpy(item.lease.directory.file_id.data(),
+                                        user_dir_id.file_id,
+                                        item.lease.directory.file_id.size());
+                            item.lease.carrier_binding.reset();
+                            break;
+                        }
+                    }
+                    started_local =
+                        start_local_mount_worker(nullptr,
+                                                 user_op,
+                                                 user_op_payload,
+                                                 &definition.mount_id,
+                                                 &user_dir_id,
+                                                 user_mount_dir,
+                                                 true,
+                                                 &local_reply) &&
+                        local_reply.status == FASTFS_STATUS_OK;
+                }
+                if (started_local) {
+                    record_admitted_operation(open_request.key, 1,
+                        registration.service_epoch, true);
+                    record_mount_metadata(definition.mount_id, open_request.key,
+                        source_text, user_mount_utf8, false,
+                        FASTFS_MOUNT_STATE_STARTING);
+                    write_active_mounts_snapshot(nullptr);
+                    reply->facts.status = FASTFS_STATUS_OK;
+                    reply->facts.mount_state = FASTFS_MOUNT_STATE_STARTING;
+                    reply->facts.disposition = FASTFS_MANAGER_OPEN_MOUNT_ACCEPTED_NEW;
+                    reply->facts.mount_id = definition.mount_id;
+                    reply->facts.request_key = open_request.key;
+                    reply->mount_point = user_mount_utf8;
+                    fastfs_wire_span_init(&reply->facts.mount_point, sizeof(reply->facts),
+                        reply->mount_point.size());
+                    return;
+                }
+                if (!user_mount_dir.empty()) {
+                    (void)remove_plyfs_temp_mount_dir(
+                        runtime_paths_.root + L"\\user-mounts", user_mount_dir);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mount_request_mutex_);
+                    mount_request_records_.erase(std::remove_if(
+                        mount_request_records_.begin(), mount_request_records_.end(),
+                        [&open_request](const auto &item) {
+                            return fastfs_request_key_equal(
+                                &item.lease.request_key, &open_request.key);
+                        }), mount_request_records_.end());
+                }
+                reply->facts.status = local_reply.status != FASTFS_STATUS_OK
+                    ? local_reply.status : FASTFS_STATUS_IO;
+                record_admitted_operation(open_request.key, 0, registration.service_epoch, false);
+                return;
+            }
+            reply->facts.status = reject_status;
             record_admitted_operation(open_request.key, 0, registration.service_epoch, false);
             return;
         }
@@ -2327,11 +3556,15 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
         brec.service_epoch = bound_reply.service_epoch;
         brec.leaf_path = bound_leaf_snapshot->binding.leaf_path;
         brec.leaf_identity = bound_leaf_snapshot->binding.leaf_identity;
+        brec.source_identity = capture_canonical_source_identity(wide_source);
         {
             std::lock_guard<std::mutex> lock(mount_request_mutex_);
             bound_temporary_operations_.push_back(std::move(brec));
             service_temporary_operations_.push_back(open_request.key);
         }
+        record_mount_metadata(bound_reply.mount_id, bound_reply.request_key,
+            source_text, mount_text, false, FASTFS_MOUNT_STATE_STARTING);
+        write_active_mounts_snapshot(nullptr);
     } else {
         fastfs::worker::MountWorkerPlan plan;
         plan.mount_id = definition.mount_id;
@@ -2413,6 +3646,17 @@ bool ManagerHost::replay_open_mount(const OpenMountRequest &open_request,
     MountPointLeaseSnapshot lease;
     BoundTemporaryOperationRecord bound_record;
     bool is_bound = false;
+    bool local_user_open = false;
+    {
+        std::lock_guard<std::mutex> lock(mount_mutex_);
+        for (const auto &candidate : mount_workers_) {
+            if (candidate && !candidate->user_mount_dir.empty() &&
+                fastfs_request_key_equal(&candidate->request_key, &open_request.key)) {
+                local_user_open = true;
+                break;
+            }
+        }
+    }
     const auto collect = [&]() -> bool {
         std::lock_guard<std::mutex> lock(mount_request_mutex_);
         is_bound = false;
@@ -2423,7 +3667,7 @@ bool ManagerHost::replay_open_mount(const OpenMountRequest &open_request,
                 break;
             }
         }
-        if (!is_bound && !mount_point_leases_) return false;
+        if (!is_bound && !local_user_open && !mount_point_leases_) return false;
         bool record_found = false;
         for (const auto &item : mount_request_records_) {
             if (!fastfs_request_key_equal(&item.lease.request_key, &open_request.key)) continue;
@@ -2453,6 +3697,8 @@ bool ManagerHost::replay_open_mount(const OpenMountRequest &open_request,
                 return false;
             }
             lease = record.lease;
+        } else if (local_user_open) {
+            lease = record.lease;
         } else {
             if (mount_point_leases_->revalidate(record.lease.mount_id,
                     open_request.key, nullptr) != FASTFS_STATUS_OK ||
@@ -2470,7 +3716,33 @@ bool ManagerHost::replay_open_mount(const OpenMountRequest &open_request,
     if (!registration.valid || registration.service_epoch == 0 ||
         registration.service_epoch != admitted.service_epoch) return false;
     uint32_t observed_op_state = 0;
-    if (is_bound) {
+    if (local_user_open) {
+        std::shared_ptr<MountRuntime> local_mount;
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &candidate : mount_workers_) {
+                if (candidate && !candidate->user_mount_dir.empty() &&
+                    fastfs_request_key_equal(&candidate->request_key, &open_request.key)) {
+                    local_mount = candidate;
+                    break;
+                }
+            }
+        }
+        if (!local_mount) return false;
+        uint32_t local_state = FASTFS_MOUNT_STATE_FAILED;
+        {
+            std::lock_guard<std::mutex> lock(local_mount->state_mutex);
+            if (local_mount->terminal || local_mount->stopping) return false;
+            local_state = local_mount->reply.mount_state;
+        }
+        if (local_state != FASTFS_MOUNT_STATE_STARTING &&
+            local_state != FASTFS_MOUNT_STATE_READY) {
+            return false;
+        }
+        observed_op_state = local_state == FASTFS_MOUNT_STATE_READY
+            ? FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_READY
+            : FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_IN_PROGRESS;
+    } else if (is_bound) {
         fastfs_service_bound_mount_operation_lifecycle_reply bound_reply;
         fastfs_service_bound_mount_operation_lifecycle_reply_init(&bound_reply);
         fastfs_status_t service_status = FASTFS_STATUS_INTERNAL;
@@ -2613,11 +3885,18 @@ bool ManagerHost::retire_mount_request(const fastfs_mount_id &mount,
         return false;
     }
     std::string registry_error;
+    std::wstring retired_bound_leaf_path;
     if (is_bound) {
         if (!carrier_leaf_leases_ ||
             carrier_leaf_leases_->revalidate(mount, key, &registry_error) != FASTFS_STATUS_OK) {
             if (error != nullptr) *error = "v2 carrier 租约无法复核：" + registry_error;
             return false;
+        }
+        for (const auto &b : bound_temporary_operations_) {
+            if (fastfs_request_key_equal(&b.ref.request_key, &key)) {
+                retired_bound_leaf_path = b.leaf_path;
+                break;
+            }
         }
         bound_temporary_operations_.erase(
             std::remove_if(bound_temporary_operations_.begin(), bound_temporary_operations_.end(),
@@ -2625,6 +3904,16 @@ bool ManagerHost::retire_mount_request(const fastfs_mount_id &mount,
                                return fastfs_request_key_equal(&b.ref.request_key, &key);
                            }),
             bound_temporary_operations_.end());
+        (void)carrier_leaf_leases_->release(mount, key, false, nullptr);
+        if (!retired_bound_leaf_path.empty()) {
+            const size_t slash = retired_bound_leaf_path.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                const std::wstring parent = retired_bound_leaf_path.substr(0, slash);
+                if (!remove_plyfs_temp_mount_dir(parent, retired_bound_leaf_path, true, false)) {
+                    queue_pending_retired_leaf_cleanup(parent, retired_bound_leaf_path);
+                }
+            }
+        }
     } else {
         auto status = mount_point_leases_->transition(mount, key,
             MountPointLeaseState::ReleasePending, &registry_error);
@@ -2679,6 +3968,7 @@ bool ManagerHost::retire_mount_request(const fastfs_mount_id &mount,
         }
     }
     mount_request_retirements_.push_back(published);
+    remove_mount_metadata(mount);
     if (error != nullptr) error->clear();
     return true;
 }
@@ -3072,6 +4362,9 @@ void ManagerHost::stop()
     for (auto &watcher : reconnect_watchers) {
         if (watcher.joinable()) watcher.join();
     }
+    if (user_persistent_restore_thread_.joinable()) {
+        user_persistent_restore_thread_.join();
+    }
     stop_service_temporary_mounts();
     stop_mount_workers();
     stop_mount_lifecycle();
@@ -3107,6 +4400,7 @@ bool ManagerHost::write_state(uint32_t state)
 void ManagerHost::stop_service_temporary_mounts()
 {
     // listener 已 join；不会和 SUBMIT 的单写者并发。不杀 Worker、不猜测 owner。
+    std::vector<std::wstring> retired_bound_leaf_paths;
     const auto registration = registration_snapshot();
     if (registration.valid) {
         const ULONGLONG deadline = GetTickCount64() + 15000;
@@ -3128,7 +4422,7 @@ void ManagerHost::stop_service_temporary_mounts()
                     const ULONGLONG cur = GetTickCount64();
                     if (cur >= deadline) break;
                     Sleep(25);
-                    if (!query_bound_mount_operation_status_with_service(
+                    if (!remove_bound_mount_operation_with_service(
                             service_pipe_name_, registration, bound.ref,
                             static_cast<uint32_t>(std::max<ULONGLONG>(1, deadline - cur)),
                             &reply, &status, &error) || status != FASTFS_STATUS_OK) {
@@ -3140,6 +4434,8 @@ void ManagerHost::stop_service_temporary_mounts()
                     (reply.operation_state != FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVED &&
                      reply.operation_state != FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_CANCELLED)) {
                     last_error_.store(ERROR_IO_INCOMPLETE);
+                } else if (!bound.leaf_path.empty()) {
+                    retired_bound_leaf_paths.push_back(bound.leaf_path);
                 }
                 continue;
             }
@@ -3164,6 +4460,14 @@ void ManagerHost::stop_service_temporary_mounts()
     }
     carrier_leaf_leases_.reset();
     carrier_broker_epoch_ = 0;
+    for (const auto &leaf_path : retired_bound_leaf_paths) {
+        const size_t slash = leaf_path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            (void)remove_plyfs_temp_mount_dir(
+                leaf_path.substr(0, slash), leaf_path, true, false);
+        }
+    }
+    flush_pending_retired_leaf_cleanups(false);
 }
 
 std::wstring ManagerHost::pipe_name() const
@@ -3913,6 +5217,33 @@ bool ManagerHost::send_mount_status_reply(
         break;
     }
 
+    if (reply.status == FASTFS_STATUS_NOT_FOUND) {
+        std::shared_ptr<MountRuntime> local_mount;
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &candidate : mount_workers_) {
+                if (candidate &&
+                    fastfs_runtime_id_equal(&candidate->mount_id,
+                                            &control_request.mount_id)) {
+                    local_mount = candidate;
+                    break;
+                }
+            }
+        }
+        if (local_mount) {
+            std::lock_guard<std::mutex> lock(local_mount->state_mutex);
+            reply.record.mount_id_valid = 1;
+            reply.record.mount_id = local_mount->mount_id;
+            reply.record.mount_state = local_mount->reply.mount_state;
+            reply.record.observation =
+                (local_mount->reply.mount_state == FASTFS_MOUNT_STATE_STOPPED ||
+                 local_mount->reply.mount_state == FASTFS_MOUNT_STATE_FAILED)
+                ? FASTFS_MANAGER_MOUNT_OBSERVATION_TERMINAL
+                : FASTFS_MANAGER_MOUNT_OBSERVATION_RUNNING;
+            reply.status = FASTFS_STATUS_OK;
+        }
+    }
+
     /*
      * Service-owned persistent mounts deliberately do not appear in the
      * Manager-owned session scan.  They still need a public mount-ID status
@@ -3928,9 +5259,11 @@ bool ManagerHost::send_mount_status_reply(
             reply.status = FASTFS_STATUS_NOT_FOUND;
         } else {
             BoundTemporaryOperationRecord bound;
-            if (!find_bound_temporary_operation(control_request.request_key, &bound)) {
-                (void)find_bound_temporary_operation_by_mount(control_request.mount_id, &bound);
-            }
+            const bool is_bound =
+                find_bound_temporary_operation(control_request.request_key, &bound) ||
+                find_bound_temporary_operation_by_mount(control_request.mount_id, &bound);
+            const fastfs_request_key expected_key =
+                is_bound ? bound.ref.request_key : control_request.request_key;
             fastfs_status_t service_status = FASTFS_STATUS_INTERNAL;
             std::string service_error;
             fastfs_status_t reply_status = FASTFS_STATUS_INTERNAL;
@@ -3938,7 +5271,7 @@ bool ManagerHost::send_mount_status_reply(
             fastfs_mount_id reply_mount_id{};
             uint32_t reply_op_state = 0;
             bool queried = false;
-            if (fastfs_request_key_is_valid(&bound.ref.request_key)) {
+            if (is_bound && fastfs_request_key_is_valid(&bound.ref.request_key)) {
                 fastfs_service_bound_mount_operation_lifecycle_reply bound_reply;
                 fastfs_service_bound_mount_operation_lifecycle_reply_init(&bound_reply);
                 queried = query_bound_mount_operation_status_with_service(
@@ -3968,7 +5301,7 @@ bool ManagerHost::send_mount_status_reply(
                     ? service_status : reply_status;
             } else if (!fastfs_request_key_equal(
                            &reply_key,
-                           &control_request.request_key) ||
+                           &expected_key) ||
                        !fastfs_runtime_id_equal(
                            &reply_mount_id,
                            &control_request.mount_id) ||
@@ -3981,7 +5314,7 @@ bool ManagerHost::send_mount_status_reply(
                 reply.record.mount_id = control_request.mount_id;
                 reply.record.observation =
                     FASTFS_MANAGER_MOUNT_OBSERVATION_UNTRUSTED;
-                reply.request_key = reply_key;
+                reply.request_key = control_request.request_key;
                 reply.status = FASTFS_STATUS_OK;
             }
         }
@@ -4013,8 +5346,58 @@ bool ManagerHost::send_operation_status_reply(
     } else if (!registration.valid) {
         reply.status = FASTFS_STATUS_NOT_FOUND;
     } else {
+        fastfs_request_key effective_status_key = status_request.request_key;
+        bool is_aliased_open = false;
+        {
+            std::lock_guard<std::mutex> lock(metadata_mutex_);
+            for (const auto &alias : open_key_aliases_) {
+                if (fastfs_request_key_equal(&alias.alias_key,
+                                             &status_request.request_key)) {
+                    effective_status_key = alias.target_key;
+                    is_aliased_open = true;
+                    break;
+                }
+            }
+        }
+        std::shared_ptr<MountRuntime> local_mount;
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &candidate : mount_workers_) {
+                if (candidate &&
+                    (candidate->temporary_session || candidate->user_persistent) &&
+                    fastfs_request_key_equal(&candidate->request_key,
+                                             &effective_status_key)) {
+                    local_mount = candidate;
+                    break;
+                }
+            }
+        }
+        if (local_mount) {
+            uint32_t local_state = FASTFS_MOUNT_STATE_FAILED;
+            {
+                std::lock_guard<std::mutex> lock(local_mount->state_mutex);
+                local_state = local_mount->reply.mount_state;
+            }
+            reply.status = FASTFS_STATUS_OK;
+            reply.operation_state = map_mount_state_to_operation_state(local_state);
+            reply.terminal_state = map_mount_state_to_terminal_state(local_state);
+            reply.journal_revision = 1;
+            reply.target_revision = 1;
+            reply.request_key = status_request.request_key;
+            reply.mount_id = local_mount->mount_id;
+            reply.record_service_epoch = registration.service_epoch;
+            reply.current_service_epoch = registration.service_epoch;
+            reply.registration_epoch =
+                local_state == FASTFS_MOUNT_STATE_READY ? registration.service_epoch : 0;
+            const bool is_terminal =
+                local_state == FASTFS_MOUNT_STATE_STOPPED ||
+                local_state == FASTFS_MOUNT_STATE_FAILED;
+            reply.owner_released = is_terminal ? 1u : 0u;
+            reply.claim_released = is_terminal ? 1u : 0u;
+            return send_payload_reply(pipe, request, &reply, sizeof(reply), false);
+        }
         BoundTemporaryOperationRecord bound;
-        const bool is_bound = find_bound_temporary_operation(status_request.request_key, &bound);
+        const bool is_bound = find_bound_temporary_operation(effective_status_key, &bound);
         fastfs_status_t service_status = FASTFS_STATUS_INTERNAL;
         std::string service_error;
         fastfs_status_t reply_status = FASTFS_STATUS_INTERNAL;
@@ -4040,7 +5423,7 @@ bool ManagerHost::send_operation_status_reply(
             fastfs_service_persistent_mount_operation_reply service_reply;
             fastfs_service_persistent_mount_operation_reply_init(&service_reply);
             queried = query_persistent_mount_operation_status_with_service(
-                service_pipe_name_, registration, status_request.request_key,
+                service_pipe_name_, registration, effective_status_key,
                 30000, &service_reply, &service_status, &service_error);
             reply_status = service_reply.status;
             op_state = service_reply.operation_state;
@@ -4054,7 +5437,7 @@ bool ManagerHost::send_operation_status_reply(
             reply.status = service_status != FASTFS_STATUS_OK
                 ? service_status : reply_status;
         } else if (!fastfs_request_key_equal(&reply_key,
-                                            &status_request.request_key) ||
+                                            &effective_status_key) ||
                    !fastfs_runtime_id_is_valid(&reply_mount_id) ||
                    fastfs_runtime_id_is_zero(&reply_mount_id) ||
                    op_state < FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_ACCEPTED ||
@@ -4065,8 +5448,12 @@ bool ManagerHost::send_operation_status_reply(
             reply.operation_state = op_state;
             reply.journal_revision = journal_rev;
             reply.target_revision = target_rev;
-            reply.request_key = reply_key;
+            reply.request_key = is_aliased_open ? status_request.request_key : reply_key;
             reply.mount_id = reply_mount_id;
+            if (op_state == FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_READY) {
+                update_mount_metadata_state(reply_mount_id, FASTFS_MOUNT_STATE_READY);
+                write_active_mounts_snapshot(nullptr);
+            }
             fastfs_service_persistent_mount_operation_terminal_reply terminal_reply;
             fastfs_service_persistent_mount_operation_terminal_reply_init(
                 &terminal_reply);
@@ -4084,7 +5471,7 @@ bool ManagerHost::send_operation_status_reply(
                 }
             } else {
                 terminal_ok = query_persistent_mount_operation_terminal_with_service(
-                    service_pipe_name_, registration, status_request.request_key,
+                    service_pipe_name_, registration, effective_status_key,
                     30000, &terminal_reply, &terminal_status, &terminal_error);
             }
             if (terminal_ok && terminal_reply.status == FASTFS_STATUS_OK) {
@@ -4102,8 +5489,14 @@ bool ManagerHost::send_operation_status_reply(
             }
             if (reply.status == FASTFS_STATUS_OK) {
                 std::string retire_reason;
-                try_retire_mount_request_if_terminal(status_request.request_key,
+                try_retire_mount_request_if_terminal(effective_status_key,
                     &terminal_reply, journal_rev, &retire_reason);
+                if (op_state == FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVED ||
+                    op_state == FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_CANCELLED ||
+                    op_state == FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_FAILED) {
+                    remove_mount_metadata(reply_mount_id);
+                    write_active_mounts_snapshot(nullptr);
+                }
             }
         }
     }
@@ -4130,6 +5523,32 @@ bool ManagerHost::send_operation_cancel_reply(
     } else if (!registration.valid) {
         reply.status = FASTFS_STATUS_NOT_FOUND;
     } else {
+        std::shared_ptr<MountRuntime> local_mount;
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &candidate : mount_workers_) {
+                if (candidate &&
+                    (candidate->temporary_session || candidate->user_persistent) &&
+                    fastfs_request_key_equal(&candidate->request_key,
+                                             &cancel_request.request_key)) {
+                    local_mount = candidate;
+                    break;
+                }
+            }
+        }
+        if (local_mount) {
+            (void)submit_mount_stop(local_mount,
+                                    MountStopReason::ExplicitUnmount,
+                                    false,
+                                    true);
+            reply.status = FASTFS_STATUS_OK;
+            reply.operation_state = FASTFS_MANAGER_OPERATION_CANCELLED;
+            reply.journal_revision = 1;
+            reply.target_revision = 1;
+            reply.request_key = cancel_request.request_key;
+            reply.mount_id = local_mount->mount_id;
+            return send_payload_reply(pipe, request, &reply, sizeof(reply), false);
+        }
         BoundTemporaryOperationRecord bound;
         const bool is_bound = find_bound_temporary_operation(cancel_request.request_key, &bound);
         fastfs_status_t service_status = FASTFS_STATUS_INTERNAL;
@@ -4210,6 +5629,7 @@ bool ManagerHost::send_mount_unmount_reply(
     const ManagerRegistrationLease registration = registration_snapshot();
 
     std::shared_ptr<MountRuntime> mount;
+    bool matched_by_mount_id = false;
     {
         std::lock_guard<std::mutex> lock(mount_mutex_);
         for (const auto &candidate : mount_workers_) {
@@ -4220,20 +5640,35 @@ bool ManagerHost::send_mount_unmount_reply(
                 break;
             }
         }
+        if (!mount && !fastfs_runtime_id_is_zero(&control_request.mount_id)) {
+            for (const auto &candidate : mount_workers_) {
+                if (candidate &&
+                    fastfs_runtime_id_equal(&candidate->mount_id,
+                                            &control_request.mount_id)) {
+                    mount = candidate;
+                    matched_by_mount_id = true;
+                    break;
+                }
+            }
+        }
     }
     if (!mount) {
         /* The durable persistent operation is owned by Service, not by this
          * Manager's Worker registry.  Forward UNMOUNT as operation-key REMOVE
          * only after rechecking the OS-authenticated public-pipe peer. */
         uint64_t remove_revision = 0;
+        fastfs_request_key effective_key = control_request.request_key;
         if (!instance_.pipe_peer_matches(pipe)) {
             reply.status = FASTFS_STATUS_ACCESS_DENIED;
         } else if (!registration.valid) {
             reply.status = FASTFS_STATUS_NOT_FOUND;
         } else {
             BoundTemporaryOperationRecord bound;
-            if (!find_bound_temporary_operation(control_request.request_key, &bound)) {
-                (void)find_bound_temporary_operation_by_mount(control_request.mount_id, &bound);
+            const bool is_bound =
+                find_bound_temporary_operation(control_request.request_key, &bound) ||
+                find_bound_temporary_operation_by_mount(control_request.mount_id, &bound);
+            if (is_bound && fastfs_request_key_is_valid(&bound.ref.request_key)) {
+                effective_key = bound.ref.request_key;
             }
             fastfs_status_t service_status = FASTFS_STATUS_INTERNAL;
             std::string service_error;
@@ -4242,12 +5677,39 @@ bool ManagerHost::send_mount_unmount_reply(
             fastfs_request_key reply_key{};
             fastfs_mount_id reply_mount_id{};
             bool removed = false;
-            if (fastfs_request_key_is_valid(&bound.ref.request_key)) {
+            if (is_bound && fastfs_request_key_is_valid(&bound.ref.request_key)) {
                 fastfs_service_bound_mount_operation_lifecycle_reply bound_reply;
                 fastfs_service_bound_mount_operation_lifecycle_reply_init(&bound_reply);
                 removed = remove_bound_mount_operation_with_service(
                     service_pipe_name_, registration, bound.ref, 30000,
                     &bound_reply, &service_status, &service_error);
+                if (removed && service_status == FASTFS_STATUS_OK &&
+                    bound_reply.status == FASTFS_STATUS_OK &&
+                    bound_reply.operation_state ==
+                        FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVING) {
+                    // 短时间等待 Service 侧 Worker 停稳，确保即时触发终态退役与载体叶目录清理。
+                    const ULONGLONG drain_deadline = GetTickCount64() + 5000;
+                    while (bound_reply.operation_state ==
+                               FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVING &&
+                           GetTickCount64() < drain_deadline) {
+                        Sleep(25);
+                        fastfs_service_bound_mount_operation_lifecycle_reply poll_reply;
+                        fastfs_service_bound_mount_operation_lifecycle_reply_init(&poll_reply);
+                        fastfs_status_t poll_status = FASTFS_STATUS_INTERNAL;
+                        std::string poll_error;
+                        const ULONGLONG now = GetTickCount64();
+                        const uint32_t rem_ms = now < drain_deadline
+                            ? static_cast<uint32_t>(drain_deadline - now) : 1u;
+                        if (!remove_bound_mount_operation_with_service(
+                                service_pipe_name_, registration, bound.ref, rem_ms,
+                                &poll_reply, &poll_status, &poll_error) ||
+                            poll_status != FASTFS_STATUS_OK ||
+                            poll_reply.status != FASTFS_STATUS_OK) {
+                            break;
+                        }
+                        bound_reply = poll_reply;
+                    }
+                }
                 remove_revision = bound_reply.journal_revision;
                 reply_status = bound_reply.status;
                 op_state = bound_reply.operation_state;
@@ -4275,7 +5737,7 @@ bool ManagerHost::send_mount_unmount_reply(
                     ? service_status : reply_status;
             } else if (!fastfs_request_key_equal(
                            &reply_key,
-                           &control_request.request_key) ||
+                           &effective_key) ||
                        !fastfs_runtime_id_equal(
                            &reply_mount_id,
                            &control_request.mount_id) ||
@@ -4292,8 +5754,8 @@ bool ManagerHost::send_mount_unmount_reply(
         if (reply.status == FASTFS_STATUS_OK && reply.mount_state == FASTFS_MOUNT_STATE_STOPPED) {
             service_temporary_operations_.erase(std::remove_if(
                 service_temporary_operations_.begin(), service_temporary_operations_.end(),
-                [&control_request](const auto &key) {
-                    return fastfs_request_key_equal(&key, &control_request.request_key);
+                [&effective_key](const auto &key) {
+                    return fastfs_request_key_equal(&key, &effective_key);
                 }), service_temporary_operations_.end());
         }
         /*
@@ -4302,8 +5764,15 @@ bool ManagerHost::send_mount_unmount_reply(
          */
         if (reply.status == FASTFS_STATUS_OK) {
             std::string retire_reason;
-            try_retire_mount_request_if_terminal(control_request.request_key, nullptr,
+            try_retire_mount_request_if_terminal(effective_key, nullptr,
                 remove_revision, &retire_reason);
+            if (reply.mount_state == FASTFS_MOUNT_STATE_STOPPED) {
+                remove_mount_metadata(reply.mount_id);
+            } else {
+                update_mount_metadata_state(reply.mount_id, reply.mount_state);
+            }
+            write_active_mounts_snapshot(nullptr);
+            flush_pending_retired_leaf_cleanups(true);
         }
         return send_payload_reply(pipe,
                                   request,
@@ -4346,6 +5815,9 @@ bool ManagerHost::send_mount_unmount_reply(
     }
 
     if (accept) {
+        if (mount->user_persistent) {
+            remove_user_persistent_mount(mount->mount_id);
+        }
         if (!submit_mount_stop(mount,
                                 MountStopReason::ExplicitUnmount,
                                 false,
@@ -4357,7 +5829,12 @@ bool ManagerHost::send_mount_unmount_reply(
         } else {
             reply = snapshot_mount_reply(mount);
             reply.manager_state = state_.load();
+            update_mount_metadata_state(mount->mount_id, reply.mount_state);
+            write_active_mounts_snapshot(nullptr);
         }
+    }
+    if (matched_by_mount_id) {
+        reply.request_key = control_request.request_key;
     }
     return send_payload_reply(pipe,
                               request,
@@ -4370,6 +5847,7 @@ bool ManagerHost::send_mount_list_reply(
     HANDLE pipe,
     const fastfs_ipc_frame_header &request)
 {
+    flush_pending_retired_leaf_cleanups(true);
     fastfs_manager_mount_list_reply header;
     fastfs_manager_mount_list_reply_init(&header);
     header.manager_state = state_.load();
@@ -4383,6 +5861,40 @@ bool ManagerHost::send_mount_list_reply(
             fastfs_manager_mount_record record;
             to_wire_record(local, &record);
             records.push_back(record);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &candidate : mount_workers_) {
+                if (!candidate) continue;
+                uint32_t local_state = FASTFS_MOUNT_STATE_FAILED;
+                bool is_terminal = true;
+                {
+                    std::lock_guard<std::mutex> state_lock(candidate->state_mutex);
+                    local_state = candidate->reply.mount_state;
+                    is_terminal = candidate->terminal ||
+                                  local_state == FASTFS_MOUNT_STATE_STOPPED ||
+                                  local_state == FASTFS_MOUNT_STATE_FAILED;
+                }
+                if (is_terminal) continue;
+                const bool already_listed = std::any_of(
+                    records.begin(), records.end(),
+                    [&candidate](const auto &item) {
+                        return item.mount_id_valid &&
+                               fastfs_runtime_id_equal(&item.mount_id,
+                                                       &candidate->mount_id);
+                    });
+                if (already_listed) continue;
+                if (records.size() >= FASTFS_MANAGER_MAX_MOUNTS) {
+                    return FASTFS_STATUS_BUSY;
+                }
+                fastfs_manager_mount_record record;
+                fastfs_manager_mount_record_init(&record);
+                record.mount_id_valid = 1;
+                record.mount_id = candidate->mount_id;
+                record.mount_state = local_state;
+                record.observation = FASTFS_MANAGER_MOUNT_OBSERVATION_RUNNING;
+                records.push_back(record);
+            }
         }
         std::vector<CallerMountControl> controls;
         if (!scan_manager_mount_controls(runtime_paths_, instance_.identity(), &controls, nullptr))
@@ -4484,6 +5996,7 @@ bool ManagerHost::send_mount_list_reply(
     catch (...) { header.status = FASTFS_STATUS_INTERNAL; }
     // 错误回复不带部分记录，客户端不会把它当作完整成功列表。
     if (header.status != FASTFS_STATUS_OK) records.clear();
+    else write_active_mounts_snapshot(&records);
     header.record_count = static_cast<uint32_t>(records.size());
     std::vector<uint8_t> payload(sizeof(header) +
                                  records.size() *
@@ -4562,11 +6075,38 @@ bool ManagerHost::start_mount_worker(
         reply->status = FASTFS_STATUS_UNSUPPORTED;
         return true;
     }
-    const bool service_temporary =
+    bool service_temporary =
         request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_TEMPORARY &&
         (request.flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0 &&
         (request.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) == 0;
-    if (request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT ||
+    bool temporary_user_fallback = false;
+    bool persistent_user_fallback = false;
+    if (service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
+        (request.flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0 &&
+        (request.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) == 0) {
+        std::wstring wide_source;
+        std::wstring wide_mount;
+        const bool has_src = mount_text_from_span(payload, request.source, &wide_source);
+        const bool has_mnt = mount_text_from_span(payload, request.mount_point, &wide_mount);
+        const bool inaccessible =
+            (has_src && source_requires_user_session_worker(wide_source)) ||
+            (has_mnt && path_inaccessible_to_local_service(wide_mount));
+        if (service_temporary && inaccessible) {
+            std::fprintf(stderr,
+                         "fastfs-manager: MOUNT source/target inaccessible to LocalService; "
+                         "using user-session worker\n");
+            service_temporary = false;
+            temporary_user_fallback = true;
+        } else if (request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT &&
+                   inaccessible) {
+            std::fprintf(stderr,
+                         "fastfs-manager: persistent MOUNT source/target inaccessible to LocalService; "
+                         "using user-session persistent worker\n");
+            persistent_user_fallback = true;
+        }
+    }
+    if ((request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT &&
+         !persistent_user_fallback) ||
         service_temporary) {
         /*
          * Persistent MOUNT is a caller-facing alias for the Service
@@ -4699,6 +6239,8 @@ bool ManagerHost::start_mount_worker(
             service_reply.status != FASTFS_STATUS_OK) {
             /* 把三层失败结果分开打印：request_key/定义冲突、journal 结果与 Service
              * 拒绝此前都折成同一个 BUSY，现场无法区分是哪一层拒绝。 */
+            const fastfs_status_t effective_status =
+                service_status != FASTFS_STATUS_OK ? service_status : service_reply.status;
             std::fprintf(stderr,
                          "fastfs-manager: MOUNT submit submitted=%d service_status=%u "
                          "reply_status=%u operation_state=%u journal_revision=%llu\n",
@@ -4707,48 +6249,179 @@ bool ManagerHost::start_mount_worker(
                          static_cast<unsigned>(service_reply.status),
                          static_cast<unsigned>(service_reply.operation_state),
                          static_cast<unsigned long long>(service_reply.journal_revision));
-            reply->status = service_status != FASTFS_STATUS_OK
-                ? service_status : service_reply.status;
+            if (service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
+                request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT &&
+                (request.flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0 &&
+                (request.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) == 0 &&
+                effective_status == FASTFS_STATUS_ACCESS_DENIED) {
+                std::fprintf(stderr,
+                             "fastfs-manager: Service denied persistent MOUNT (status=5); "
+                             "falling back to user-session persistent worker\n");
+                persistent_user_fallback = true;
+            } else {
+                reply->status = effective_status;
+                return true;
+            }
+        }
+        if (!persistent_user_fallback) {
+            if (!fastfs_request_key_equal(&service_reply.request_key,
+                                          &request.request_key) ||
+                !fastfs_runtime_id_equal(&service_reply.mount_id,
+                                         &definition.mount_id)) {
+                reply->status = FASTFS_STATUS_PROTOCOL;
+                return true;
+            }
+            reply->mount_id = service_reply.mount_id;
+            switch (service_reply.operation_state) {
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_FAILED:
+                reply->status = FASTFS_STATUS_IO;
+                reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
+                return true;
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_ACCEPTED:
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_IN_PROGRESS:
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_RECOVERY_PENDING:
+                reply->mount_state = FASTFS_MOUNT_STATE_STARTING;
+                break;
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_READY:
+                reply->mount_state = FASTFS_MOUNT_STATE_READY;
+                break;
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVING:
+                reply->status = FASTFS_STATUS_BUSY;
+                reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
+                fastfs_runtime_id_init(&reply->mount_id);
+                return true;
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_CANCELLED:
+            case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVED:
+                reply->status = FASTFS_STATUS_NOT_FOUND;
+                reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
+                fastfs_runtime_id_init(&reply->mount_id);
+                return true;
+            default:
+                reply->status = FASTFS_STATUS_PROTOCOL;
+                reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
+                fastfs_runtime_id_init(&reply->mount_id);
+                return true;
+            }
+            record_mount_metadata(
+                reply->mount_id,
+                request.request_key,
+                definition.source,
+                definition.mount_point,
+                request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT,
+                reply->mount_state);
+            write_active_mounts_snapshot(nullptr);
             return true;
         }
-        if (!fastfs_request_key_equal(&service_reply.request_key,
-                                      &request.request_key) ||
-            !fastfs_runtime_id_equal(&service_reply.mount_id,
-                                     &definition.mount_id)) {
-            reply->status = FASTFS_STATUS_PROTOCOL;
+    }
+
+    fastfs_mount_directory_identity_v1 explicit_dir_identity{};
+    fastfs_mount_directory_identity_v1_init(&explicit_dir_identity);
+    const fastfs_mount_directory_identity_v1 *explicit_dir_identity_ptr = nullptr;
+    fastfs_mount_id persistent_fixed_mount_id{};
+    const fastfs_mount_id *fixed_mount_id_ptr = nullptr;
+    std::string local_source_utf8;
+    std::string local_mount_utf8;
+    if (persistent_user_fallback) {
+        fastfs::service::PersistentMountDefinition pdef;
+        fastfs_status_t pdef_status = FASTFS_STATUS_INVALID_ARGUMENT;
+        if (!build_persistent_mount_definition(request, payload, &pdef, &pdef_status)) {
+            reply->status = pdef_status;
             return true;
         }
-        reply->mount_id = service_reply.mount_id;
-        switch (service_reply.operation_state) {
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_FAILED:
-            reply->status = FASTFS_STATUS_IO;
-            reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
-            return true;
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_ACCEPTED:
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_IN_PROGRESS:
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_RECOVERY_PENDING:
-            reply->mount_state = FASTFS_MOUNT_STATE_STARTING;
-            break;
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_READY:
-            reply->mount_state = FASTFS_MOUNT_STATE_READY;
-            break;
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVING:
-            reply->status = FASTFS_STATUS_BUSY;
-            reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
-            fastfs_runtime_id_init(&reply->mount_id);
-            return true;
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_CANCELLED:
-        case FASTFS_SERVICE_PERSISTENT_MOUNT_OPERATION_REMOVED:
-            reply->status = FASTFS_STATUS_NOT_FOUND;
-            reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
-            fastfs_runtime_id_init(&reply->mount_id);
-            return true;
-        default:
-            reply->status = FASTFS_STATUS_PROTOCOL;
-            reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
-            fastfs_runtime_id_init(&reply->mount_id);
-            return true;
+        persistent_fixed_mount_id = pdef.mount_id;
+        fixed_mount_id_ptr = &persistent_fixed_mount_id;
+        local_source_utf8 = pdef.source;
+        local_mount_utf8 = pdef.mount_point;
+    } else {
+        std::wstring ws, wm;
+        if (mount_text_from_span(payload, request.source, &ws)) (void)utf8_text(ws, &local_source_utf8);
+        if (mount_text_from_span(payload, request.mount_point, &wm)) (void)utf8_text(wm, &local_mount_utf8);
+    }
+    if (temporary_user_fallback || persistent_user_fallback) {
+        std::wstring wide_mount;
+        if (mount_text_from_span(payload, request.mount_point, &wide_mount) &&
+            !wide_mount.empty()) {
+            if (persistent_user_fallback &&
+                GetFileAttributesW(wide_mount.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                (void)CreateDirectoryW(wide_mount.c_str(), nullptr);
+            }
+            HANDLE dir_handle = CreateFileW(
+                wide_mount.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (dir_handle != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION info{};
+                const bool ok = GetFileInformationByHandle(dir_handle, &info) != FALSE &&
+                                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                                fastfs::contracts::capture_mount_directory_identity_from_handle(
+                                    dir_handle, &explicit_dir_identity, nullptr);
+                CloseHandle(dir_handle);
+                if (!ok) {
+                    reply->status = FASTFS_STATUS_ACCESS_DENIED;
+                    return true;
+                }
+                explicit_dir_identity_ptr = &explicit_dir_identity;
+            }
         }
+    }
+
+    const bool started = start_local_mount_worker(
+        requester_pipe,
+        request,
+        payload,
+        fixed_mount_id_ptr,
+        explicit_dir_identity_ptr,
+        std::wstring(),
+        temporary_user_fallback,
+        reply,
+        persistent_user_fallback);
+    if (started && reply->status == FASTFS_STATUS_OK) {
+        record_mount_metadata(
+            reply->mount_id,
+            request.request_key,
+            local_source_utf8,
+            local_mount_utf8,
+            persistent_user_fallback,
+            reply->mount_state);
+        if (persistent_user_fallback) {
+            save_user_persistent_mount(
+                reply->mount_id,
+                request.request_key,
+                local_source_utf8,
+                local_mount_utf8,
+                request.frontend,
+                request.flags);
+            ensure_manager_autostart_registered();
+        }
+        write_active_mounts_snapshot(nullptr);
+    }
+    return started;
+}
+
+bool ManagerHost::start_local_mount_worker(
+    HANDLE requester_pipe,
+    const fastfs_manager_mount_request &request,
+    const std::vector<uint8_t> &payload,
+    const fastfs_mount_id *fixed_mount_id,
+    const fastfs_mount_directory_identity_v1 *fixed_directory_identity,
+    const std::wstring &user_mount_dir,
+    bool temporary_session,
+    fastfs_manager_mount_reply *reply,
+    bool user_persistent)
+{
+    if (reply == nullptr) return false;
+    fastfs_manager_mount_reply_init(reply);
+    reply->manager_state = state_.load();
+    reply->request_key = request.request_key;
+    reply->mount_state = FASTFS_MOUNT_STATE_FAILED;
+    const ManagerRegistrationLease registration = registration_snapshot();
+    if (!registration.valid) {
+        reply->status = FASTFS_STATUS_BUSY;
         return true;
     }
 
@@ -4762,12 +6435,27 @@ bool ManagerHost::start_mount_worker(
     }
     mount->request_key = request.request_key;
     mount->required_capabilities = request.required_capabilities;
+    mount->user_mount_dir = user_mount_dir;
+    mount->temporary_session = temporary_session;
+    mount->user_persistent = user_persistent;
+    {
+        std::wstring wide_src;
+        if (mount_text_from_span(payload, request.source, &wide_src)) {
+            mount->source_identity = capture_canonical_source_identity(wide_src);
+        }
+    }
     fastfs_manager_mount_reply_init(&mount->reply);
     mount->reply.manager_state = state_.load();
     mount->reply.request_key = request.request_key;
     mount->reply.mount_state = FASTFS_MOUNT_STATE_FAILED;
-    if (!random_runtime_id(&mount->mount_id) ||
-        !random_runtime_id(&mount->worker_id)) {
+    if (fixed_mount_id != nullptr) {
+        mount->mount_id = *fixed_mount_id;
+        if (!random_runtime_id(&mount->worker_id)) {
+            reply->status = FASTFS_STATUS_INTERNAL;
+            return true;
+        }
+    } else if (!random_runtime_id(&mount->mount_id) ||
+               !random_runtime_id(&mount->worker_id)) {
         reply->status = FASTFS_STATUS_INTERNAL;
         return true;
     }
@@ -4895,6 +6583,9 @@ bool ManagerHost::start_mount_worker(
     plan.requested_budget_bytes = request.requested_budget_bytes;
     plan.exposure_mode = request.exposure_mode;
     plan.required_capabilities = request.required_capabilities;
+    if (fixed_directory_identity != nullptr) {
+        plan.directory_identity = *fixed_directory_identity;
+    }
     /* descriptor 与 shared-base capability 都只由明确受支持的只读计划声明。 */
     const bool descriptor_probe =
         (request.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) == 0 &&
@@ -4905,7 +6596,16 @@ bool ManagerHost::start_mount_worker(
         request.upper_path.size == 0;
     const bool shared_import = (request.flags &
         FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) != 0;
-    plan.supported_capabilities = descriptor_probe
+    const bool temporary_disconnect =
+        temporary_session &&
+        request.exposure_mode == FASTFS_EXPOSURE_NORMAL_MOUNT &&
+        request.flags == FASTFS_MOUNT_FLAG_READ_ONLY &&
+        !shared_import &&
+        request.upper_path.size == 0 &&
+        request.required_capabilities == 0 &&
+        request.requested_budget_bytes == 0;
+    plan.stop_on_control_disconnect = temporary_disconnect;
+    plan.supported_capabilities = (descriptor_probe && !temporary_disconnect)
         ? FASTFS_RUNTIME_CAP_OBJECT_DESCRIPTOR
         : 0;
     if (shared_import)
@@ -5249,31 +6949,35 @@ bool ManagerHost::promote_ready_mount(
     /* Worker Ready、session 身份、registration、descriptor proof（或
      * 明确的 legacy zero reference）和 claim 全部成立后才投影 OK。
      * Manager 只保存已验证的 immutable reference，不生成或改写 ID。 */
-    std::lock_guard<std::mutex> lock(mount->state_mutex);
-    if (mount->stop_phase != MountStopPhase::None ||
-        mount->stopping || mount->terminal) {
-        /* claim 可能恰好在 stop 入队前完成；此处在同一把 state 锁下
-         * 释放，避免把已排队的卸载变成一个残留 claim。 */
-        mount->claim.release();
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(mount->state_mutex);
+        if (mount->stop_phase != MountStopPhase::None ||
+            mount->stopping || mount->terminal) {
+            /* claim 可能恰好在 stop 入队前完成；此处在同一把 state 锁下
+             * 释放，避免把已排队的卸载变成一个残留 claim。 */
+            mount->claim.release();
+            return false;
+        }
+        mount->reply.status = FASTFS_STATUS_OK;
+        mount->reply.mount_state = FASTFS_MOUNT_STATE_READY;
+        mount->reply.view_id_valid = 0;
+        mount->reply.generation_id_valid = 0;
+        fastfs_runtime_id_init(&mount->reply.view_id);
+        fastfs_runtime_id_init(&mount->reply.generation_id);
+        mount->descriptor = status.view_id_valid != 0
+            ? inspection.snapshot.descriptor
+            : fastfs_worker_descriptor_ref{};
+        if ((mount->required_capabilities & FASTFS_RUNTIME_CAP_PROCESS_PLAN) != 0 &&
+            status.view_id_valid != 0 && status.generation_id_valid != 0 &&
+            descriptor_verified) {
+            /* Worker 已发布并由 Manager 复核同一 descriptor 后，才把 staged
+             * Process Plane 能力投影给 public RUN admission。 */
+            mount->worker_supported_capabilities |=
+                FASTFS_RUNTIME_CAP_PROCESS_PLAN;
+        }
     }
-    mount->reply.status = FASTFS_STATUS_OK;
-    mount->reply.mount_state = FASTFS_MOUNT_STATE_READY;
-    mount->reply.view_id_valid = 0;
-    mount->reply.generation_id_valid = 0;
-    fastfs_runtime_id_init(&mount->reply.view_id);
-    fastfs_runtime_id_init(&mount->reply.generation_id);
-    mount->descriptor = status.view_id_valid != 0
-        ? inspection.snapshot.descriptor
-        : fastfs_worker_descriptor_ref{};
-    if ((mount->required_capabilities & FASTFS_RUNTIME_CAP_PROCESS_PLAN) != 0 &&
-        status.view_id_valid != 0 && status.generation_id_valid != 0 &&
-        descriptor_verified) {
-        /* Worker 已发布并由 Manager 复核同一 descriptor 后，才把 staged
-         * Process Plane 能力投影给 public RUN admission。 */
-        mount->worker_supported_capabilities |=
-            FASTFS_RUNTIME_CAP_PROCESS_PLAN;
-    }
+    update_mount_metadata_state(mount->mount_id, FASTFS_MOUNT_STATE_READY);
+    write_active_mounts_snapshot(nullptr);
     /* P02：保留已验证的 immutable plan 作为 Manager 重启后的控制面恢复
      * 锚点。它不携带 registration token，停止回收仍由后续显式清理策略负责；
      * 不能在 Ready 晋级时删除，否则新 Manager 无法重建 RUN/STOP/UNMOUNT
@@ -5468,6 +7172,40 @@ void ManagerHost::reclaim_mount_worker(
     {
         std::lock_guard<std::mutex> state_lock(mount->state_mutex);
         mount->claim.release();
+    }
+    if (!mount->user_mount_dir.empty()) {
+        {
+            std::lock_guard<std::mutex> req_lock(mount_request_mutex_);
+            mount_request_records_.erase(std::remove_if(
+                mount_request_records_.begin(), mount_request_records_.end(),
+                [&mount](const auto &item) {
+                    return fastfs_request_key_equal(
+                        &item.lease.request_key, &mount->request_key);
+                }), mount_request_records_.end());
+            admitted_mount_operations_.erase(std::remove_if(
+                admitted_mount_operations_.begin(), admitted_mount_operations_.end(),
+                [&mount](const auto &item) {
+                    return fastfs_request_key_equal(
+                        &item.request_key, &mount->request_key);
+                }), admitted_mount_operations_.end());
+        }
+        (void)remove_plyfs_temp_mount_dir(
+            runtime_paths_.root + L"\\user-mounts", mount->user_mount_dir);
+    }
+    remove_mount_metadata(mount->mount_id);
+    write_active_mounts_snapshot(nullptr);
+    if (mount->temporary_session) {
+        if (!mount->plan_path.empty()) {
+            (void)DeleteFileW(mount->plan_path.c_str());
+        }
+        fastfs::worker::WorkerSessionPaths session_paths;
+        fastfs_status_t retire_status = FASTFS_STATUS_INTERNAL;
+        std::string retire_error;
+        if (fastfs::worker::resolve_worker_session_paths(
+                mount->mount_id, &session_paths, &retire_status, &retire_error)) {
+            (void)fastfs::worker::retire_worker_session_after_exact_death(
+                session_paths, &retire_status, &retire_error);
+        }
     }
 }
 
@@ -5926,6 +7664,710 @@ bool ManagerHost::write_exact_until(HANDLE pipe,
         completed += written;
     }
     return true;
+}
+
+void ManagerHost::record_mount_metadata(const fastfs_mount_id &mount_id,
+                                        const fastfs_request_key &key,
+                                        const std::string &source_utf8,
+                                        const std::string &mount_point_utf8,
+                                        bool persistent,
+                                        uint32_t state)
+{
+    if (!fastfs_runtime_id_is_valid(&mount_id) || fastfs_runtime_id_is_zero(&mount_id)) return;
+    const std::string id_hex = mount_id_hex_utf8(mount_id);
+    const std::string key_hex = request_key_hex_utf8(key);
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    for (auto &entry : mount_metadata_) {
+        if (entry.mount_id_hex == id_hex) {
+            if (!key_hex.empty()) entry.request_key_hex = key_hex;
+            if (!source_utf8.empty()) entry.source_utf8 = sanitize_tsv_field(source_utf8);
+            if (!mount_point_utf8.empty()) entry.mount_point_utf8 = sanitize_tsv_field(mount_point_utf8);
+            entry.lifetime = persistent ? "persistent" : "temporary";
+            entry.state = state;
+            save_mount_metadata_store_locked();
+            return;
+        }
+    }
+    MountMetadataEntry entry;
+    entry.mount_id_hex = id_hex;
+    entry.request_key_hex = key_hex;
+    entry.source_utf8 = sanitize_tsv_field(source_utf8);
+    entry.mount_point_utf8 = sanitize_tsv_field(mount_point_utf8);
+    entry.lifetime = persistent ? "persistent" : "temporary";
+    entry.state = state;
+    mount_metadata_.push_back(std::move(entry));
+    save_mount_metadata_store_locked();
+}
+
+void ManagerHost::update_mount_metadata_state(const fastfs_mount_id &mount_id,
+                                              uint32_t state)
+{
+    if (!fastfs_runtime_id_is_valid(&mount_id) || fastfs_runtime_id_is_zero(&mount_id)) return;
+    const std::string id_hex = mount_id_hex_utf8(mount_id);
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    for (auto &entry : mount_metadata_) {
+        if (entry.mount_id_hex == id_hex) {
+            entry.state = state;
+            save_mount_metadata_store_locked();
+            return;
+        }
+    }
+}
+
+void ManagerHost::remove_mount_metadata(const fastfs_mount_id &mount_id)
+{
+    if (!fastfs_runtime_id_is_valid(&mount_id) || fastfs_runtime_id_is_zero(&mount_id)) return;
+    const std::string id_hex = mount_id_hex_utf8(mount_id);
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    const auto old_size = mount_metadata_.size();
+    mount_metadata_.erase(
+        std::remove_if(mount_metadata_.begin(), mount_metadata_.end(),
+                       [&](const MountMetadataEntry &e) { return e.mount_id_hex == id_hex; }),
+        mount_metadata_.end());
+    open_key_aliases_.erase(
+        std::remove_if(open_key_aliases_.begin(), open_key_aliases_.end(),
+                       [&](const OpenKeyAlias &a) {
+                           return fastfs_runtime_id_equal(&a.target_mount_id, &mount_id);
+                       }),
+        open_key_aliases_.end());
+    if (mount_metadata_.size() != old_size) {
+        save_mount_metadata_store_locked();
+    }
+}
+
+void ManagerHost::load_mount_metadata_store()
+{
+    if (runtime_paths_.root.empty()) return;
+    std::string content;
+    if (!read_text_file_utf8(runtime_paths_.root + L"\\mount-meta.v1.tsv", &content)) {
+        return;
+    }
+    std::vector<MountMetadataEntry> loaded;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find('\n', pos);
+        if (end == std::string::npos) end = content.size();
+        std::string line = content.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_tsv_line(line);
+        if (cols.size() < 6) continue;
+        MountMetadataEntry e;
+        e.mount_id_hex = cols[0];
+        e.request_key_hex = cols[1];
+        e.state = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+        e.lifetime = cols[3].empty() ? "temporary" : cols[3];
+        e.source_utf8 = cols[4];
+        e.mount_point_utf8 = cols[5];
+        loaded.push_back(std::move(e));
+    }
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    mount_metadata_ = std::move(loaded);
+}
+
+void ManagerHost::save_mount_metadata_store_locked() const
+{
+    if (runtime_paths_.root.empty()) return;
+    std::string out = "# plyfs-mount-meta-v1\n";
+    for (const auto &e : mount_metadata_) {
+        out += e.mount_id_hex;
+        out.push_back('\t');
+        out += e.request_key_hex;
+        out.push_back('\t');
+        out += std::to_string(e.state);
+        out.push_back('\t');
+        out += e.lifetime;
+        out.push_back('\t');
+        out += sanitize_tsv_field(e.source_utf8);
+        out.push_back('\t');
+        out += sanitize_tsv_field(e.mount_point_utf8);
+        out.push_back('\n');
+    }
+    (void)write_text_file_atomic(runtime_paths_.root + L"\\mount-meta.v1.tsv", out);
+}
+
+void ManagerHost::write_active_mounts_snapshot(
+    const std::vector<fastfs_manager_mount_record> *authoritative_records)
+{
+    if (runtime_paths_.root.empty()) return;
+    std::string out = "# plyfs-active-mounts-v1\n";
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    auto is_active_state = [](uint32_t st) -> bool {
+        return st == FASTFS_MOUNT_STATE_CREATED ||
+               st == FASTFS_MOUNT_STATE_STARTING ||
+               st == FASTFS_MOUNT_STATE_READY ||
+               st == FASTFS_MOUNT_STATE_DRAINING;
+    };
+    if (authoritative_records != nullptr) {
+        std::vector<std::string> live_ids;
+        live_ids.reserve(authoritative_records->size());
+        for (const auto &rec : *authoritative_records) {
+            if (!rec.mount_id_valid || !is_active_state(rec.mount_state)) continue;
+            const std::string id_hex = mount_id_hex_utf8(rec.mount_id);
+            live_ids.push_back(id_hex);
+            const MountMetadataEntry *meta = nullptr;
+            for (auto &e : mount_metadata_) {
+                if (e.mount_id_hex == id_hex) {
+                    e.state = rec.mount_state;
+                    meta = &e;
+                    break;
+                }
+            }
+            out += id_hex;
+            out.push_back('\t');
+            out += meta ? meta->request_key_hex : "";
+            out.push_back('\t');
+            out += std::to_string(rec.mount_state);
+            out.push_back('\t');
+            out += meta ? meta->lifetime : "temporary";
+            out.push_back('\t');
+            out += meta ? sanitize_tsv_field(meta->source_utf8) : "";
+            out.push_back('\t');
+            out += meta ? sanitize_tsv_field(meta->mount_point_utf8) : "";
+            out.push_back('\n');
+        }
+        // 清理已不在 live 列表中的非持久元数据条目
+        const auto old_sz = mount_metadata_.size();
+        mount_metadata_.erase(
+            std::remove_if(mount_metadata_.begin(), mount_metadata_.end(),
+                           [&](const MountMetadataEntry &e) {
+                               if (e.lifetime == "persistent") return false;
+                               return std::find(live_ids.begin(), live_ids.end(), e.mount_id_hex) == live_ids.end();
+                           }),
+            mount_metadata_.end());
+        if (mount_metadata_.size() != old_sz) {
+            save_mount_metadata_store_locked();
+        }
+    } else {
+        for (const auto &e : mount_metadata_) {
+            if (!is_active_state(e.state)) continue;
+            out += e.mount_id_hex;
+            out.push_back('\t');
+            out += e.request_key_hex;
+            out.push_back('\t');
+            out += std::to_string(e.state);
+            out.push_back('\t');
+            out += e.lifetime;
+            out.push_back('\t');
+            out += sanitize_tsv_field(e.source_utf8);
+            out.push_back('\t');
+            out += sanitize_tsv_field(e.mount_point_utf8);
+            out.push_back('\n');
+        }
+    }
+    (void)write_text_file_atomic(runtime_paths_.root + L"\\active-mounts.v1.tsv", out);
+}
+
+void ManagerHost::sweep_orphan_user_mount_dirs()
+{
+    if (runtime_paths_.root.empty()) return;
+    const std::wstring user_mounts_root = runtime_paths_.root + L"\\user-mounts";
+    if (!is_safe_regular_directory(user_mounts_root)) return;
+    std::vector<std::wstring> active_id_tokens;
+    for (const auto &rec : mount_records_) {
+        if (!rec.mount_id_valid) continue;
+        if (rec.inspection.disposition != fastfs::worker::WorkerSessionDisposition::Running) continue;
+        const std::wstring hex = runtime_id_hex(rec.mount_id);
+        if (!hex.empty()) {
+            active_id_tokens.push_back(hex);
+            if (hex.size() >= 8) active_id_tokens.push_back(hex.substr(0, 8));
+        }
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileExW(
+        (user_mounts_root + L"\\*").c_str(),
+        FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 ||
+            std::wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        const std::wstring name(fd.cFileName);
+        bool keep = false;
+        for (const auto &tok : active_id_tokens) {
+            if (name.find(tok) != std::wstring::npos) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            (void)remove_plyfs_temp_mount_dir(
+                user_mounts_root, user_mounts_root + L"\\" + name);
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+void ManagerHost::queue_pending_retired_leaf_cleanup(
+    const std::wstring &expected_parent,
+    const std::wstring &leaf_path)
+{
+    if (expected_parent.empty() || leaf_path.empty()) return;
+    std::lock_guard<std::mutex> lock(pending_leaf_cleanup_mutex_);
+    for (const auto &item : pending_retired_leaf_cleanups_) {
+        if (_wcsicmp(item.leaf_path.c_str(), leaf_path.c_str()) == 0) return;
+    }
+    if (pending_retired_leaf_cleanups_.size() >= 128) return;
+    pending_retired_leaf_cleanups_.push_back(PendingLeafCleanup{expected_parent, leaf_path});
+}
+
+void ManagerHost::flush_pending_retired_leaf_cleanups(bool require_exclusive_probe)
+{
+    std::vector<PendingLeafCleanup> batch;
+    {
+        std::lock_guard<std::mutex> lock(pending_leaf_cleanup_mutex_);
+        if (pending_retired_leaf_cleanups_.empty()) return;
+        batch.swap(pending_retired_leaf_cleanups_);
+    }
+    std::vector<PendingLeafCleanup> remaining;
+    for (auto &item : batch) {
+        if (!remove_plyfs_temp_mount_dir(
+                item.expected_parent, item.leaf_path, true, require_exclusive_probe)) {
+            remaining.push_back(std::move(item));
+        }
+    }
+    if (!remaining.empty()) {
+        std::lock_guard<std::mutex> lock(pending_leaf_cleanup_mutex_);
+        for (auto &item : remaining) {
+            bool dup = false;
+            for (const auto &existing : pending_retired_leaf_cleanups_) {
+                if (_wcsicmp(existing.leaf_path.c_str(), item.leaf_path.c_str()) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && pending_retired_leaf_cleanups_.size() < 128) {
+                pending_retired_leaf_cleanups_.push_back(std::move(item));
+            }
+        }
+    }
+}
+
+void ManagerHost::sweep_orphan_carrier_mount_dirs()
+{
+    const std::wstring &user_sid = instance_.identity().user_sid_text;
+    if (user_sid.empty()) return;
+    std::wstring base_root;
+#if defined(FASTFS_CARRIER_BOOTSTRAP_FIXTURE)
+    if (!test_carrier_fixture_root_.empty()) {
+        base_root = test_carrier_fixture_root_;
+    } else
+#endif
+    {
+        if (!resolve_program_data_root_local(&base_root)) return;
+    }
+    while (!base_root.empty() && (base_root.back() == L'\\' || base_root.back() == L'/')) {
+        base_root.pop_back();
+    }
+    if (base_root.empty()) return;
+
+    const std::wstring carriers_dir = base_root + L"\\PlyFS-MountCarriers";
+    const std::wstring v2_dir = carriers_dir + L"\\v2";
+    const std::wstring user_dir = v2_dir + L"\\" + user_sid;
+    const std::wstring mounts_dir = user_dir + L"\\mounts";
+    if (!is_safe_regular_directory(carriers_dir) ||
+        !is_safe_regular_directory(v2_dir) ||
+        !is_safe_regular_directory(user_dir) ||
+        !is_safe_regular_directory(mounts_dir)) {
+        return;
+    }
+
+    std::vector<std::wstring> protected_ids;
+    auto protect_hex = [&](const std::wstring &hex) {
+        if (hex.empty()) return;
+        std::wstring lower = hex;
+        for (wchar_t &c : lower) c = static_cast<wchar_t>(std::towlower(c));
+        protected_ids.push_back(std::move(lower));
+    };
+    for (const auto &rec : mount_records_) {
+        if (!rec.mount_id_valid) continue;
+        if (rec.inspection.disposition != fastfs::worker::WorkerSessionDisposition::Running) continue;
+        protect_hex(runtime_id_hex(rec.mount_id));
+    }
+    {
+        std::lock_guard<std::mutex> lock(mount_request_mutex_);
+        for (const auto &b : bound_temporary_operations_) {
+            protect_hex(runtime_id_hex(b.ref.mount_id));
+        }
+        for (const auto &req : mount_request_records_) {
+            bool retired = false;
+            for (const auto &ret : mount_request_retirements_) {
+                if (fastfs_request_key_equal(&ret.request_key, &req.lease.request_key)) {
+                    retired = true;
+                    break;
+                }
+            }
+            if (!retired && !fastfs_runtime_id_is_zero(&req.lease.mount_id)) {
+                protect_hex(runtime_id_hex(req.lease.mount_id));
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        for (const auto &meta : mount_metadata_) {
+            if (meta.state == FASTFS_MOUNT_STATE_STARTING ||
+                meta.state == FASTFS_MOUNT_STATE_READY ||
+                meta.state == FASTFS_MOUNT_STATE_DRAINING) {
+                std::wstring wid(meta.mount_id_hex.begin(), meta.mount_id_hex.end());
+                protect_hex(wid);
+            }
+        }
+    }
+
+    WIN32_FIND_DATAW fd{};
+    const std::wstring pattern = to_extended_path_local(mounts_dir) + L"\\*";
+    HANDLE find = FindFirstFileExW(
+        pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (std::wcscmp(fd.cFileName, L".") == 0 ||
+            std::wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        const std::wstring name(fd.cFileName);
+        if (!is_strict_32hex_mount_id_local(name)) continue;
+        bool keep = false;
+        for (const auto &pid : protected_ids) {
+            if (name == pid) {
+                keep = true;
+                break;
+            }
+        }
+        if (keep) continue;
+        const std::wstring leaf_path = mounts_dir + L"\\" + name;
+        if (!remove_plyfs_temp_mount_dir(mounts_dir, leaf_path, true, true)) {
+            queue_pending_retired_leaf_cleanup(mounts_dir, leaf_path);
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
+bool remove_retired_carrier_mount_dir(const std::wstring &expected_parent,
+                                      const std::wstring &target_dir,
+                                      bool allow_acl_unlock,
+                                      bool require_exclusive_probe)
+{
+    return remove_plyfs_temp_mount_dir(
+        expected_parent, target_dir, allow_acl_unlock, require_exclusive_probe);
+}
+
+bool ManagerHost::try_reuse_active_temporary_open(
+    const std::wstring &wide_source,
+    const fastfs_request_key &caller_key,
+    OpenMountReply *reply)
+{
+    if (reply == nullptr) return false;
+    const CanonicalSourceIdentity wanted = capture_canonical_source_identity(wide_source);
+    if (!wanted.valid) return false;
+
+    fastfs_mount_id matched_mount_id{};
+    fastfs_request_key matched_key{};
+    std::string matched_mount_point;
+    uint32_t matched_state = FASTFS_MOUNT_STATE_FAILED;
+    bool found = false;
+
+    // 1. 检查活跃的用户会话临时 Worker
+    {
+        std::lock_guard<std::mutex> lock(mount_mutex_);
+        for (const auto &worker : mount_workers_) {
+            if (!worker || !worker->temporary_session || worker->user_mount_dir.empty()) {
+                continue;
+            }
+            uint32_t st = FASTFS_MOUNT_STATE_FAILED;
+            bool active = false;
+            {
+                std::lock_guard<std::mutex> slock(worker->state_mutex);
+                st = worker->reply.mount_state;
+                active = !worker->stopping && !worker->terminal &&
+                         worker->stop_phase == MountStopPhase::None &&
+                         (st == FASTFS_MOUNT_STATE_STARTING || st == FASTFS_MOUNT_STATE_READY);
+            }
+            if (!active) continue;
+            if (GetFileAttributesW(worker->user_mount_dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
+            if (!canonical_source_identity_equal(wanted, worker->source_identity)) {
+                continue;
+            }
+            std::string mnt_utf8;
+            if (!utf8_text(worker->user_mount_dir, &mnt_utf8) || mnt_utf8.empty()) continue;
+            matched_mount_id = worker->mount_id;
+            matched_key = worker->request_key;
+            matched_mount_point = std::move(mnt_utf8);
+            matched_state = st;
+            found = true;
+            break;
+        }
+    }
+
+    // 2. 检查活跃的 Service Bound Temporary 挂载
+    if (!found) {
+        std::vector<BoundTemporaryOperationRecord> bound_copy;
+        {
+            std::lock_guard<std::mutex> lock(mount_request_mutex_);
+            bound_copy = bound_temporary_operations_;
+        }
+        std::lock_guard<std::mutex> mlock(metadata_mutex_);
+        for (const auto &b : bound_copy) {
+            if (b.leaf_path.empty() ||
+                GetFileAttributesW(b.leaf_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
+            if (!canonical_source_identity_equal(wanted, b.source_identity)) {
+                continue;
+            }
+            const std::string id_hex = mount_id_hex_utf8(b.ref.mount_id);
+            for (const auto &meta : mount_metadata_) {
+                if (meta.mount_id_hex != id_hex || meta.lifetime != "temporary") continue;
+                if (meta.state != FASTFS_MOUNT_STATE_STARTING &&
+                    meta.state != FASTFS_MOUNT_STATE_READY) {
+                    continue;
+                }
+                std::string leaf_utf8;
+                if (!utf8_text(b.leaf_path, &leaf_utf8) || leaf_utf8.empty()) continue;
+                matched_mount_id = b.ref.mount_id;
+                matched_key = b.ref.request_key;
+                matched_mount_point = std::move(leaf_utf8);
+                matched_state = meta.state;
+                found = true;
+                break;
+            }
+            if (found) break;
+        }
+    }
+
+    if (!found) return false;
+    {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        if (open_key_aliases_.size() >= 128) {
+            open_key_aliases_.erase(open_key_aliases_.begin());
+        }
+        open_key_aliases_.push_back(OpenKeyAlias{caller_key, matched_key, matched_mount_id});
+    }
+    reply->facts.status = FASTFS_STATUS_OK;
+    reply->facts.mount_state = matched_state;
+    reply->facts.disposition = FASTFS_MANAGER_OPEN_MOUNT_REPLAYED;
+    reply->facts.mount_id = matched_mount_id;
+    reply->facts.request_key = caller_key;
+    reply->mount_point = matched_mount_point;
+    fastfs_wire_span_init(&reply->facts.mount_point, sizeof(reply->facts),
+                          reply->mount_point.size());
+    return true;
+}
+
+void ManagerHost::save_user_persistent_mount(const fastfs_mount_id &mount_id,
+                                             const fastfs_request_key &key,
+                                             const std::string &source_utf8,
+                                             const std::string &mount_point_utf8,
+                                             uint32_t frontend,
+                                             uint64_t flags)
+{
+    if (runtime_paths_.root.empty()) return;
+    const std::wstring store_path = runtime_paths_.root + L"\\user-persistent-mounts.v1.tsv";
+    const std::string id_hex = mount_id_hex_utf8(mount_id);
+    const std::string key_hex = request_key_hex_utf8(key);
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    std::string content;
+    (void)read_text_file_utf8(store_path, &content);
+    std::string out = "# plyfs-user-persistent-mounts-v1\n";
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find('\n', pos);
+        if (end == std::string::npos) end = content.size();
+        std::string line = content.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_tsv_line(line);
+        if (cols.size() >= 6 && cols[0] == id_hex) continue;
+        out += line;
+        out.push_back('\n');
+    }
+    out += id_hex + "\t" + key_hex + "\t" + std::to_string(frontend) + "\t" +
+           std::to_string(static_cast<unsigned long long>(flags)) + "\t" +
+           sanitize_tsv_field(source_utf8) + "\t" +
+           sanitize_tsv_field(mount_point_utf8) + "\n";
+    (void)write_text_file_atomic(store_path, out);
+}
+
+void ManagerHost::remove_user_persistent_mount(const fastfs_mount_id &mount_id)
+{
+    if (runtime_paths_.root.empty()) return;
+    const std::wstring store_path = runtime_paths_.root + L"\\user-persistent-mounts.v1.tsv";
+    const std::string id_hex = mount_id_hex_utf8(mount_id);
+    std::lock_guard<std::mutex> lock(metadata_mutex_);
+    std::string content;
+    if (!read_text_file_utf8(store_path, &content)) return;
+    std::string out = "# plyfs-user-persistent-mounts-v1\n";
+    size_t remaining = 0;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find('\n', pos);
+        if (end == std::string::npos) end = content.size();
+        std::string line = content.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_tsv_line(line);
+        if (cols.size() >= 6 && cols[0] == id_hex) continue;
+        out += line;
+        out.push_back('\n');
+        ++remaining;
+    }
+    (void)write_text_file_atomic(store_path, out);
+    if (remaining == 0 && instance_namespace_suffix_.empty() &&
+        service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME) {
+        HKEY run_key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                          0, KEY_SET_VALUE, &run_key) == ERROR_SUCCESS) {
+            (void)RegDeleteValueW(run_key, L"PlyFSManager");
+            RegCloseKey(run_key);
+        }
+    }
+}
+
+void ManagerHost::ensure_manager_autostart_registered()
+{
+    if (!instance_namespace_suffix_.empty() ||
+        service_pipe_name_ != FASTFS_SERVICE_PIPE_NAME) {
+        return;
+    }
+    wchar_t exe_buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+    if (len == 0 || len >= std::size(exe_buf)) return;
+    const std::wstring exe_path(exe_buf, len);
+    const size_t slash = exe_path.find_last_of(L"\\/");
+    const std::wstring base = (slash == std::wstring::npos) ? exe_path : exe_path.substr(slash + 1);
+    if (_wcsicmp(base.c_str(), L"plyfs-manager.exe") != 0) return;
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+    const std::wstring cmd = L"\"" + exe_path + L"\"";
+    (void)RegSetValueExW(key, L"PlyFSManager", 0, REG_SZ,
+                         reinterpret_cast<const BYTE *>(cmd.c_str()),
+                         static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
+
+void ManagerHost::restore_user_persistent_mounts()
+{
+    if (runtime_paths_.root.empty()) return;
+    const std::wstring store_path = runtime_paths_.root + L"\\user-persistent-mounts.v1.tsv";
+    std::string content;
+    if (!read_text_file_utf8(store_path, &content)) return;
+
+    // 登录后最多等待 5 秒让 Service registration 就绪
+    for (int i = 0; i < 25; ++i) {
+        if (!running_.load()) return;
+        if (registration_snapshot().valid) break;
+        if (stop_event_ != nullptr &&
+            WaitForSingleObject(stop_event_, 200) == WAIT_OBJECT_0) {
+            return;
+        }
+    }
+    if (!running_.load() || !registration_snapshot().valid) return;
+
+    size_t pos = 0;
+    while (pos < content.size() && running_.load()) {
+        size_t end = content.find('\n', pos);
+        if (end == std::string::npos) end = content.size();
+        std::string line = content.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_tsv_line(line);
+        if (cols.size() < 6) continue;
+        fastfs_mount_id mid{};
+        fastfs_request_key key{};
+        if (!parse_mount_id_hex_utf8(cols[0], &mid) ||
+            !parse_request_key_hex_utf8(cols[1], &key)) {
+            continue;
+        }
+        const uint32_t frontend = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+        const uint64_t flags = static_cast<uint64_t>(std::strtoull(cols[3].c_str(), nullptr, 10));
+        const std::string &src_utf8 = cols[4];
+        const std::string &mnt_utf8 = cols[5];
+        std::wstring wide_src, wide_mnt;
+        if (!fastfs::worker::utf8_to_wide(src_utf8, &wide_src) ||
+            !fastfs::worker::utf8_to_wide(mnt_utf8, &wide_mnt) ||
+            wide_src.empty() || wide_mnt.empty()) {
+            continue;
+        }
+        if (GetFileAttributesW(wide_src.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(wide_mnt.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            (void)CreateDirectoryW(wide_mnt.c_str(), nullptr);
+        }
+        // 已在运行则跳过
+        bool already_active = false;
+        {
+            std::lock_guard<std::mutex> lock(mount_mutex_);
+            for (const auto &w : mount_workers_) {
+                if (w && fastfs_runtime_id_equal(&w->mount_id, &mid)) {
+                    already_active = true;
+                    break;
+                }
+            }
+        }
+        if (already_active) continue;
+
+        fastfs_mount_directory_identity_v1 dir_id{};
+        fastfs_mount_directory_identity_v1_init(&dir_id);
+        const fastfs_mount_directory_identity_v1 *dir_id_ptr = nullptr;
+        HANDLE dh = CreateFileW(
+            wide_mnt.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (dh != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (GetFileInformationByHandle(dh, &info) != FALSE &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                fastfs::contracts::capture_mount_directory_identity_from_handle(dh, &dir_id, nullptr)) {
+                dir_id_ptr = &dir_id;
+            }
+            CloseHandle(dh);
+        }
+        fastfs_manager_mount_request req{};
+        fastfs_manager_mount_request_init(&req);
+        req.request_key = key;
+        req.frontend = frontend == 0
+            ? fastfs::worker::resolve_configured_default_frontend_id(false)
+            : frontend;
+        req.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
+        req.flags = flags == 0 ? FASTFS_MOUNT_FLAG_READ_ONLY : flags;
+        req.lifetime_mode = FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT;
+        const size_t base = sizeof(req);
+        const size_t src_off = base;
+        const size_t mnt_off = src_off + src_utf8.size();
+        fastfs_wire_span_init(&req.source, src_off, src_utf8.size());
+        fastfs_wire_span_init(&req.mount_point, mnt_off, mnt_utf8.size());
+        std::vector<uint8_t> payload(mnt_off + mnt_utf8.size(), 0);
+        std::memcpy(payload.data(), &req, sizeof(req));
+        std::memcpy(payload.data() + src_off, src_utf8.data(), src_utf8.size());
+        std::memcpy(payload.data() + mnt_off, mnt_utf8.data(), mnt_utf8.size());
+
+        fastfs_manager_mount_reply reply{};
+        fastfs_manager_mount_reply_init(&reply);
+        if (start_local_mount_worker(nullptr, req, payload, &mid, dir_id_ptr,
+                                     std::wstring(), false, &reply, true) &&
+            reply.status == FASTFS_STATUS_OK) {
+            record_mount_metadata(mid, key, src_utf8, mnt_utf8, true, reply.mount_state);
+            write_active_mounts_snapshot(nullptr);
+        }
+    }
 }
 
 } // namespace fastfs::manager

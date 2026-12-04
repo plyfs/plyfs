@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-01",
+  "note": "Optional remote mirror prefix list hosted at https://plyfs.github.io/mirrors.json. Only HTTPS URL prefixes are consumed; SHA-256 hashes are never trusted from this file.",
+  "github_mirrors": [
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://gh.ddlc.top/",
+    "https://hk.gh-proxy.com/",
+    "https://ghfast.top/"
+  ]
+}

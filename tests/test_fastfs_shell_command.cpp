@@ -170,8 +170,30 @@ int main()
     CHECK("QueryInterface 不支持接口清空输出", command->QueryInterface(IID_IClassFactory, &unsupported) == E_NOINTERFACE && unsupported == nullptr);
 
     LPWSTR title = nullptr; EXPCMDFLAGS flags{}; GUID canonical{};
-    CHECK("GetTitle/GetFlags/GetCanonicalName", SUCCEEDED(command->GetTitle(nullptr, &title)) && title && SUCCEEDED(command->GetFlags(&flags)) && flags == ECF_DEFAULT && SUCCEEDED(command->GetCanonicalName(&canonical)) && canonical == kCommandClsid);
+    CHECK("GetTitle/GetFlags/GetCanonicalName", SUCCEEDED(command->GetTitle(nullptr, &title)) && title && SUCCEEDED(command->GetFlags(&flags)) && flags == ECF_HASSUBCOMMANDS && SUCCEEDED(command->GetCanonicalName(&canonical)) && canonical == kCommandClsid);
     CoTaskMemFree(title);
+    IEnumExplorerCommand *sub_enum = nullptr;
+    CHECK("EnumSubCommands 返回级联子菜单枚举器", SUCCEEDED(command->EnumSubCommands(&sub_enum)) && sub_enum);
+    IExplorerCommand *subs[4]{};
+    ULONG fetched = 0;
+    CHECK("子菜单包含 3 项 (Open/Pin/Unmount)", sub_enum && SUCCEEDED(sub_enum->Next(3, subs, &fetched)) && fetched == 3 && subs[0] && subs[1] && subs[2]);
+    for (ULONG i = 0; i < fetched; ++i) {
+        LPWSTR sub_title = nullptr; EXPCMDFLAGS sub_flags{};
+        CHECK("子命令 Title/Flags 有效", SUCCEEDED(subs[i]->GetTitle(nullptr, &sub_title)) && sub_title && *sub_title && SUCCEEDED(subs[i]->GetFlags(&sub_flags)) && sub_flags == ECF_DEFAULT);
+        CoTaskMemFree(sub_title);
+        subs[i]->Release();
+    }
+    if (sub_enum) sub_enum->Release();
+    IClassFactory *dir_factory = nullptr;
+    IExplorerCommand *dir_cmd = nullptr;
+    CHECK("DirUnmount CLSID factory & command", SUCCEEDED(get_factory(kDirUnmountClsid, IID_IClassFactory, reinterpret_cast<void **>(&dir_factory))) && dir_factory && SUCCEEDED(dir_factory->CreateInstance(nullptr, IID_IExplorerCommand, reinterpret_cast<void **>(&dir_cmd))) && dir_cmd);
+    if (dir_factory) dir_factory->Release();
+    if (dir_cmd) {
+        LPWSTR dt = nullptr; EXPCMDFLAGS df{}; GUID dc{};
+        CHECK("DirUnmount Title/Flags/CanonicalName", SUCCEEDED(dir_cmd->GetTitle(nullptr, &dt)) && dt && *dt && SUCCEEDED(dir_cmd->GetFlags(&df)) && df == ECF_DEFAULT && SUCCEEDED(dir_cmd->GetCanonicalName(&dc)) && dc == kDirUnmountClsid);
+        CoTaskMemFree(dt);
+        dir_cmd->Release();
+    }
     EXPCMDSTATE state{};
     CHECK("空 selection GetState 隐藏", SUCCEEDED(command->GetState(nullptr, FALSE, &state)) && state == ECS_HIDDEN);
     CHECK("空 selection Invoke 拒绝", FAILED(command->Invoke(nullptr, nullptr)));

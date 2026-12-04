@@ -30,8 +30,10 @@ $v2Stage = Join-Path $WorkRoot 'stage-v2'
 $v2BadStage = Join-Path $WorkRoot 'stage-v2-tampered'
 Copy-Item -LiteralPath $V1Prefix -Destination $v1Stage -Recurse -Force
 Copy-Item -LiteralPath $V2Prefix -Destination $v2Stage -Recurse -Force
-& $writeScript -Prefix $v1Stage -PackageMode mit-only -ProductVersion 0.1.0.0 | Out-Null
-& $writeScript -Prefix $v2Stage -PackageMode full -ProductVersion 0.1.0.0 | Out-Null
+$v1Version = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $v1Stage 'bin\plyfs.exe')).FileVersion.Trim()
+$v2Version = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $v2Stage 'bin\plyfs.exe')).FileVersion.Trim()
+& $writeScript -Prefix $v1Stage -PackageMode mit-only -ProductVersion $v1Version | Out-Null
+& $writeScript -Prefix $v2Stage -PackageMode full -ProductVersion $v2Version | Out-Null
 
 Copy-Item -LiteralPath $v2Stage -Destination $v2BadStage -Recurse -Force
 $tamperTarget = Join-Path $v2BadStage 'bin\plugins\winfsp-frontend.dll'

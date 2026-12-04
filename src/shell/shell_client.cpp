@@ -204,6 +204,7 @@ bool submit_open(const std::wstring &source, const ClientOptions &options,
         if (!manager::prepare_open_mount_exchange(key, bytes, frame_id, &request)) return false;
         manager::UserSessionIdentity identity;
         if (!manager::capture_current_user_session(&identity)) return false;
+        bool manager_ready = false;
         for (int attempt = 0; attempt < 2 && deadline.left(); ++attempt) {
             Connection connection;
             if (!connection.connect(options, identity, deadline, attempt == 0) ||
@@ -211,6 +212,7 @@ bool submit_open(const std::wstring &source, const ClientOptions &options,
                 if (connection.protocol_error) break;
                 continue;
             }
+            manager_ready = true;
             fastfs_ipc_frame_header response{};
             std::vector<uint8_t> body;
             if (!connection.exchange(FASTFS_MANAGER_MESSAGE_OPEN_MOUNT, request.payload.data(),
@@ -226,6 +228,12 @@ bool submit_open(const std::wstring &source, const ClientOptions &options,
             out->mount_point = std::move(reply.mount_point);
             return true;
         }
+        if (error) {
+            if (!deadline.left()) *error = "Shell OPEN 受理超时";
+            else if (manager_ready) *error = "Shell OPEN 被拒绝或响应无效";
+            else *error = "PlyFS 服务或 Manager 未就绪";
+        }
+        return false;
     } catch (...) { }
     if (error) *error = deadline.left() ? "Shell OPEN 被拒绝或响应无效" : "Shell OPEN 受理超时";
     return false;

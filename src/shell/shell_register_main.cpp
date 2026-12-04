@@ -173,9 +173,10 @@ int wmain(int argc, wchar_t **argv) {
             }
             ext_count = fastfs::manifest::list_shell_visible_extensions(pm).size();
         }
-        std::wprintf(L"PASS: x64 Shell/Manager package versions match.\nProduct: %ls\nCLSID: %ls\nVerb: %ls\nShellExtensions: %zu\n",
+        std::wprintf(L"PASS: x64 Shell/Manager package versions match.\nProduct: %ls\nCLSID: %ls\nVerb: %ls\nDirUnmountCLSID: %ls\nDirUnmountVerb: %ls\nShellExtensions: %zu\n",
                      request.product_directory.c_str(), fastfs::shell::kCommandClsidText,
-                     fastfs::shell::kRegistrationVerbKey, ext_count);
+                     fastfs::shell::kRegistrationVerbKey, fastfs::shell::kDirUnmountClsidText,
+                     fastfs::shell::kDirUnmountVerbKey, ext_count);
         return 0;
     }
     request.action = action == L"register" ? fastfs::shell::RegistrationAction::Register :

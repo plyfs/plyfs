@@ -29,7 +29,8 @@ public:
     bool open(const std::wstring &path, bool allow_create,
               bool require_provider_write, std::string *error,
               bool use_current_service_provider = false,
-              const int *reparse_policy_override = nullptr);
+              const int *reparse_policy_override = nullptr,
+              bool skip_children_if_projfs_root = false);
     bool revalidate(std::string *error) const;
     void reset() noexcept;
 

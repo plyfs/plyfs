@@ -1,4 +1,5 @@
 #include "carrier_namespace.h"
+#include "volume_mount_reparse.h"
 #include "../contracts/mount_directory_identity.h"
 #include <aclapi.h>
 #include <sddl.h>
@@ -81,9 +82,13 @@ bool regular_directory(HANDLE handle)
 bool regular_or_projfs_leaf_directory(HANDLE handle)
 {
     FILE_ATTRIBUTE_TAG_INFO info{};
-    return GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof(info)) &&
-        (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-        (!(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.ReparseTag == kProjfsTag);
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof(info)) ||
+        (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return false;
+    }
+    if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return true;
+    return is_managed_mount_root_reparse_handle(handle);
 }
 bool canonical_path(HANDLE handle, std::wstring *out)
 {
@@ -277,7 +282,9 @@ bool CarrierNamespaceAnchor::validate_object(CarrierNamespaceRole role, const st
         }
     }
     fastfs_mount_directory_identity_v1 observed{};
-    if (!fastfs::contracts::capture_mount_directory_identity_from_handle(handles_.back(), &observed, error) ||
+    if (!fastfs::contracts::capture_mount_directory_identity_from_handle(
+            handles_.back(), &observed, error,
+            role == CarrierNamespaceRole::Leaf) ||
         !fastfs_mount_directory_identity_v1_equal(&observed, &identity_))
         return fail(error, "namespace pinned anchor identity changed");
     LocalDescriptor sd;

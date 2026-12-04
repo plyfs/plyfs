@@ -1,6 +1,7 @@
 #include "manager_carrier_broker.h"
 #include "../security/carrier_bootstrap_native.h"
 #include "../service/service_pipe_security.h"
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
 #include <shellapi.h>
@@ -105,6 +106,47 @@ bool scm_matches(HANDLE process, DWORD pid) {
     const bool ok = argc > 0 && QueryFullProcessImageNameW(process, 0, image, &count) && count && !_wcsicmp(image, argv[0]);
     LocalFree(argv); return ok;
 }
+bool pipe_owner_is_trusted_service(HANDLE pipe, const std::wstring &provider_sid) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                        &owner, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS) {
+        return false;
+    }
+    const std::wstring text = sid_text(owner);
+    if (sd != nullptr) LocalFree(sd);
+    return !text.empty() && (text == L"S-1-5-19" || text == provider_sid);
+}
+bool scm_matches_non_elevated(DWORD pid, const std::wstring &provider_sid, bool verify_config) {
+    Scm scm; scm.value = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT); if (!scm.value) return false;
+    const DWORD access = verify_config ? (SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG) : SERVICE_QUERY_STATUS;
+    Scm service; service.value = OpenServiceW(scm.value, FASTFS_SERVICE_NAME, access);
+    if (!service.value) return false;
+    SERVICE_STATUS_PROCESS status{}; DWORD size = 0;
+    if (!QueryServiceStatusEx(service.value, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE *>(&status), sizeof(status), &size) ||
+        status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId != pid || status.dwServiceType != SERVICE_WIN32_OWN_PROCESS) {
+        return false;
+    }
+    if (!verify_config) return true;
+    std::vector<uint8_t> derived;
+    if (!derive_fastfs_service_sid(&derived) || sid_text(derived.data()) != provider_sid) return false;
+    QueryServiceConfigW(service.value, nullptr, 0, &size);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size < sizeof(QUERY_SERVICE_CONFIGW) || size > 65536) return false;
+    std::vector<uint8_t> config_buf(size);
+    if (!QueryServiceConfigW(service.value, reinterpret_cast<QUERY_SERVICE_CONFIGW *>(config_buf.data()), size, &size)) return false;
+    const auto *cfg = reinterpret_cast<const QUERY_SERVICE_CONFIGW *>(config_buf.data());
+    if (!cfg->lpBinaryPathName || !*cfg->lpBinaryPathName ||
+        !cfg->lpServiceStartName || _wcsicmp(cfg->lpServiceStartName, L"NT AUTHORITY\\LocalService") != 0) {
+        return false;
+    }
+    SERVICE_SID_INFO sid_info{};
+    if (!QueryServiceConfig2W(service.value, SERVICE_CONFIG_SERVICE_SID_INFO,
+                              reinterpret_cast<BYTE *>(&sid_info), sizeof(sid_info), &size) ||
+        sid_info.dwServiceSidType != SERVICE_SID_TYPE_UNRESTRICTED) {
+        return false;
+    }
+    return true;
+}
 bool equal_records(const std::vector<security::CarrierBootstrapRecord> &a, const std::vector<security::CarrierBootstrapRecord> &b) {
     if (a.size() != 4 || b.size() != 4) return false;
     for (size_t i = 0; i < 4; ++i) {
@@ -124,6 +166,7 @@ struct ManagerCarrierBroker::State final {
     fastfs_service_carrier_prepare_request request{};
     CarrierBrokerResult result{};
     bool usable = true;
+    bool scm_verified_only = false;
 #if defined(FASTFS_CARRIER_BOOTSTRAP_FIXTURE)
     bool fixture = false;
 #endif
@@ -137,11 +180,34 @@ struct ManagerCarrierBroker::State final {
                 if (!expected || expected == INVALID_HANDLE_VALUE || GetProcessId(expected) != actual ||
                     !DuplicateHandle(GetCurrentProcess(), expected, GetCurrentProcess(), &process.value,
                         PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0)) return false;
+                pid = GetProcessId(process.value); process_creation = creation(process.value);
+                scm_verified_only = false;
             } else
 #endif
-            process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, actual);
-            if (!process.value || process.value == INVALID_HANDLE_VALUE) return false;
-            pid = GetProcessId(process.value); process_creation = creation(process.value);
+            {
+                process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, actual);
+                if (process.value && process.value != INVALID_HANDLE_VALUE) {
+                    pid = GetProcessId(process.value); process_creation = creation(process.value);
+                    scm_verified_only = false;
+                } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+                    // 非提权用户进程无法 OpenProcess(Session 0 LocalService)；
+                    // 通过内核管道 Owner SID (S-1-5-19 / NT SERVICE\PlyFS) + SCM 权威状态/配置完成闭环证明。
+                    if (!pipe_owner_is_trusted_service(pipe.value, installation.provider_sid) ||
+                        !scm_matches_non_elevated(actual, installation.provider_sid, true)) {
+                        return false;
+                    }
+                    pid = actual;
+                    scm_verified_only = true;
+                    return true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if (scm_verified_only) {
+            return pid == actual &&
+                pipe_owner_is_trusted_service(pipe.value, installation.provider_sid) &&
+                scm_matches_non_elevated(pid, installation.provider_sid, false);
         }
         if (pid != actual || !process_creation || creation(process.value) != process_creation || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) return false;
 #if defined(FASTFS_CARRIER_BOOTSTRAP_FIXTURE)

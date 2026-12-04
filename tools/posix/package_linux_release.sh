@@ -9,7 +9,7 @@ set -eu
 NO_FUSE_MOUNT=0
 MIT_ONLY=0
 BUILD_DEB=0
-PKG_VER="0.1.1"
+PKG_VER="0.2.0"
 OUT_DIR=""
 REPO=""
 

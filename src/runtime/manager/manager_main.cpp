@@ -6,6 +6,7 @@
  */
 
 #include "manager_host.h"
+#include "../config/plyfs_config.h"
 #include "../service/service_protocol.h"
 
 #include <windows.h>
@@ -153,5 +154,6 @@ int wmain(int argc, wchar_t **argv)
         print_usage();
         return static_cast<int>(fastfs::manager::ManagerExitCode::Usage);
     }
+    plyfs::config::load_and_apply_runtime_config(false);
     return run_console(stop_event_name, service_pipe_name);
 }

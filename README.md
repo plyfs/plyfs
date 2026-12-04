@@ -10,10 +10,27 @@
 > - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (Installer): download `plyfs-setup-0.1.2-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.1.2_amd64.deb` / `sudo dnf install ./plyfs-0.1.2-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.1.2-x86_64.apk`
+> - Windows (Installer): download `plyfs-setup-0.2.0-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.0_amd64.deb` / `sudo dnf install ./plyfs-0.2.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.0-x86_64.apk`
 
 ![plyfs Live Demo (Animated WebP)](assets/demo-wave1.webp)
+
+## Pick Your Use Case (10-Second Entry)
+
+One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examples, and benchmarks:
+
+| Use Case | Status | One-Line Example | Dedicated Guide |
+|---|---|---|---|
+| **Large Games & Modpack Zero-Extract Mount** (`.dwarfs` / `.squashfs`, 0 B disk write on Dokany + COW saves) | **Ready (`v0.2.0`)** | `plyfs mount EUV-fast.dwarfs` | [**Gaming Guide**](https://plyfs.github.io/gaming/) |
+| **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.2.0`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
+| **Archives & Chained Disk Images** (`HTTP Range -> QCOW2/VHDX/DMG -> GPT -> APFS/Ext4/ISO/WIM/ZIP`) | **Ready (`v0.2.0`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
+| **Driverless SFTP / SSHFS for Windows** (modern `sshfs-win` replacement via ProjFS, OpenSSH 9+ ready) | **Coming (`v0.2.1`)** | `plyfs mount sftp://user@host/app ./mnt` | [**SSHFS Preview & Vote**](https://plyfs.github.io/sshfs/) |
+| **CowGit & Parallel AI Agent CoW Sandboxes** (zero-copy `node_modules` + 1-second rollback + MCP) | **Roadmap Preview** | `plyfs sandbox spawn --share node_modules` | [**AI Agent Sandbox Preview**](https://plyfs.github.io/agents/) |
+
+> **v0.2.0 Platform Readiness**:
+> - **Windows x64**: Full desktop release (wizard installer, Explorer context menu, Dokany zero-write primary engine + ProjFS/WinFsp, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`).
+> - **Linux (`x86_64` / `arm64`, glibc & musl)**: FUSE3 pure-MIT preview (`.tar.gz`/`.deb`/`.rpm`/`.apk`, WSL2 real `/dev/fuse` mount verified; GPL plugins not yet included on Linux).
+> - **macOS (`arm64`)**: Experimental C/C++ SDK (`libplyfs.dylib` + pure-MIT backend libraries; system mount frontend not yet included).
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`), unified Windows FUSE (`ProjFS` / optional `WinFsp` / `Dokany`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`) for archive and disk-image mounting (`ZIP`, `TAR`, `ISO`, `DMG`, `QCOW2`, `VHDX`, `APFS`, `Ext4`, `SquashFS`, optional `DwarFS`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
 
@@ -40,8 +57,8 @@ flowchart LR
 
 | Edition | License | Distribution Channel | Highlights |
 |---|---|---|---|
-| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.1.2`), Scoop, WinGet (*Pending PR*), `.deb`/`.rpm`/`.apk` | Pure-MIT SDK + CLI (`plyfs`) + Windows ProjFS / Linux FUSE3 + 25+ MIT engines (`plyfs-backends`) |
-| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.1.2` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, DwarFS, `ntfs-3g`, `fuse2fs` |
+| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.2.0`), Scoop, WinGet (*Pending PR*), `.deb`/`.rpm`/`.apk` | Pure-MIT SDK + CLI (`plyfs`) + Windows ProjFS / Linux FUSE3 + 25+ MIT engines (`plyfs-backends`) |
+| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.2.0` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, static MSVC `dwarfs.dll`, `ntfs-3g`, `fuse2fs` |
 | **Desktop GUI & Solid-Archive Engine** *(In Development)* | Roadmap | Website / Releases *(upcoming)* | Visual mount manager and fast random-read engine for large solid archives (7z / RAR5 / Zstd seekable) |
 
 ## 28+ Format & Plugin Ecosystem Overview
@@ -105,9 +122,9 @@ cmake --install build --prefix /usr/local
 ```
 
 Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://github.com/plyfs/plyfs/releases)):
-- **Windows (MIT)**: `plyfs-setup-0.1.1-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, portable `plyfs-windows-x64-mit-0.1.1.zip`, or `winget install PlyFS.PlyFS` (*Pending winget-pkgs PR*)
-- **Windows (Full GPLv3)**: `plyfs-windows-x64-full-gpl-0.1.1.zip` (or optional `plyfs-plugins-gpl-windows-x64-0.1.1.zip`, opt-in selectable in `plyfs-setup-0.1.1-x64.exe`)
-- **Linux (MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc`/`musl`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.1.1-x86_64-{glibc,musl}.tar.gz`
+- **Windows (MIT)**: `plyfs-setup-0.2.0-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, portable `plyfs-windows-x64-mit-0.2.0.zip`, or `winget install PlyFS.PlyFS` (*Pending winget-pkgs PR*)
+- **Windows (Full GPLv3)**: `plyfs-windows-x64-full-gpl-0.2.0.zip` (with static MSVC `dwarfs.dll`, or optional `plyfs-plugins-gpl-windows-x64-0.2.0.zip`, opt-in selectable in `plyfs-setup-0.2.0-x64.exe`)
+- **Linux (MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc`/`musl`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.2.0-x86_64-{glibc,musl}.tar.gz`
 
 ## 2-Line Compound Image Playground (14 KB Demo)
 

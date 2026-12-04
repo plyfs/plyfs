@@ -5,19 +5,22 @@ param(
     [string] $FullBuildDir = '',
     [string] $OutDir = '',
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.1.2',
+    [string] $Version = '0.2.0',
     [string] $FullInstallPrefix = '',
     [string] $WinFspRoot = 'C:\Program Files (x86)\WinFsp',
     [switch] $WithArcfmt,
     [switch] $WithoutArcfmt,
     [switch] $MitOnly,
     [switch] $FullOnly,
+    [switch] $ExpectDwarfsSectionReader,
+    [string] $DwarfsSectionReaderDll = '',
     [switch] $RequireSigned
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $excludeArcfmt = -not $WithArcfmt.IsPresent -or $WithoutArcfmt.IsPresent
+$bundleDwarfsReader = $ExpectDwarfsSectionReader.IsPresent -or (-not [string]::IsNullOrWhiteSpace($DwarfsSectionReaderDll))
 
 function Assert-Condition([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "Wave-1 Windows 打包失败: $Message" }
@@ -234,8 +237,8 @@ $gplSpecs = @(
     },
     @{
         Dll = 'dwarfs-backend.dll'
-        Spdx = 'MIT bridge + external GPL-3.0-or-later dwarfs.dll'
-        ExternalPrereq = 'dwarfs.dll built from upstream dwarfs / libdwarfs (not bundled)'
+        Spdx = 'MIT bridge + GPL-3.0-or-later dwarfs.dll'
+        ExternalPrereq = $(if ($bundleDwarfsReader) { 'Bundled bin/dwarfs.dll (static MSVC x64 reader; zero third-party runtime DLLs)' } else { 'dwarfs.dll built from upstream dwarfs / libdwarfs (not bundled)' })
         Licenses = @(
             @{ Name = 'dwarfs-NOTICE.txt'; Candidates = @((Join-Path $repoRoot 'third_party\licenses\dwarfs-NOTICE.txt')) }
         )
@@ -296,6 +299,36 @@ foreach ($spec in $gplSpecs) {
 
 Assert-Condition ($bundledPlugins.Count -ge 1) "FullBuildDir 中未发现任何 copyleft 可选插件 DLL: $FullBuildDir"
 
+$bundledReaderInfo = $null
+if ($bundleDwarfsReader) {
+    $readerCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($DwarfsSectionReaderDll)) {
+        $readerCandidates += $DwarfsSectionReaderDll
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
+        $readerCandidates += (Join-Path $FullInstallPrefix 'bin\dwarfs.dll')
+    }
+    $readerSrc = $readerCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    Assert-Condition ($null -ne $readerSrc) '启用 ExpectDwarfsSectionReader 但未找到 dwarfs.dll'
+    $gplBinDir = Join-Path $gplStage 'bin'
+    New-Item -ItemType Directory -Path $gplBinDir -Force | Out-Null
+    $gplReaderDst = Join-Path $gplBinDir 'dwarfs.dll'
+    Copy-Item -LiteralPath $readerSrc -Destination $gplReaderDst -Force
+    $readerItem = Get-Item -LiteralPath $gplReaderDst -Force
+    $gplLicSrc = Join-Path $repoRoot 'third_party\licenses\dwarfs-GPL-3.0.txt'
+    Assert-Condition (Test-Path -LiteralPath $gplLicSrc -PathType Leaf) "缺少 DwarFS GPL-3.0 许可文本: $gplLicSrc"
+    Copy-Item -LiteralPath $gplLicSrc -Destination (Join-Path $gplLicDir 'dwarfs-GPL-3.0.txt') -Force
+    $bundledReaderInfo = [ordered]@{
+        dll = 'dwarfs.dll'
+        rel_path = 'bin/dwarfs.dll'
+        spdx = 'GPL-3.0-or-later'
+        size = [int64]$readerItem.Length
+        sha256 = (Get-LowerSha256 $gplReaderDst)
+        upstream_source = 'https://github.com/mhx/dwarfs (v0.15.6, commit a566e54d37c323d725fa16574f74218eccf7fa4d)'
+        licenses = @('licenses/dwarfs-NOTICE.txt', 'licenses/dwarfs-GPL-3.0.txt')
+    }
+}
+
 $readmeLines = @(
     "plyfs-plugins-gpl (Windows x64 Copyleft Optional Plugin Pack v$Version)"
     "========================================================================"
@@ -322,6 +355,9 @@ $gplManifestObj = [ordered]@{
     schema = 'fastfs-gpl-plugin-pack-v1'
     product_version = $peVersion
     plugins = @($bundledPlugins)
+}
+if ($null -ne $bundledReaderInfo) {
+    $gplManifestObj['section_reader'] = $bundledReaderInfo
 }
 [IO.File]::WriteAllText(
     (Join-Path $gplStage 'gpl-plugins-manifest.json'),
@@ -359,6 +395,7 @@ if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
         ExpectNtfs3g = $true
         ExpectFuse2fs = $true
     }
+    if ($bundleDwarfsReader) { $fullVerifyParams['ExpectDwarfsSectionReader'] = $true }
     if ($excludeArcfmt) { $fullVerifyParams['WithoutArcfmt'] = $true }
     if ($RequireSigned) { $fullVerifyParams['RequireSigned'] = $true }
     & (Join-Path $repoRoot 'tests\verify_fastfs_install.ps1') @fullVerifyParams
@@ -369,6 +406,7 @@ if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
         PackageMode = 'full'
         ProductVersion = $peVersion
     }
+    if ($bundleDwarfsReader) { $fullWriteParams['ExpectDwarfsSectionReader'] = $true }
     if ($excludeArcfmt) { $fullWriteParams['WithoutArcfmt'] = $true }
     if ($RequireSigned) { $fullWriteParams['RequireSigned'] = $true }
     & (Join-Path $repoRoot 'tools\release\write-fastfs-release-manifest.ps1') @fullWriteParams

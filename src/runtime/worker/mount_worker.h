@@ -183,6 +183,8 @@ private:
      * section 和已就绪前端共同证明；不能把单个 open_section 成功当作 READY。 */
     bool shared_attachment_ready_for_worker_ready() const noexcept;
     bool activate_mount(fastfs_status_t *status);
+    void acquire_source_read_lock(const std::wstring &raw_source) noexcept;
+    void release_source_read_lock() noexcept;
     bool prepare_view_generation(fastfs_status_t *status);
     bool stop_mount();
     static fastfs_status_t status_from_errno(int value) noexcept;
@@ -226,6 +228,7 @@ private:
     bool shared_cleanup_complete_ = true;
     HANDLE control_pipe_ = INVALID_HANDLE_VALUE;
     HANDLE job_pin_handle_ = nullptr;
+    HANDLE source_lock_handle_ = INVALID_HANDLE_VALUE;
     std::mutex control_write_mutex_;
     std::unique_ptr<NormalProcessControlOwner> process_control_owner_;
     NormalProcessOwner process_owner_;

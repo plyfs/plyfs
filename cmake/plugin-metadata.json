@@ -73,7 +73,7 @@
           "tier": "fs",
           "priority": 200,
           "shell_visible": true,
-          "extensions": [".dwarfs"]
+          "extensions": [".dwarfs", ".dfs"]
         }
       ]
     },
@@ -83,10 +83,10 @@
       "backends": [
         {
           "name": "fat",
-          "caps": ["ro", "rw"],
+          "caps": ["ro", "rw", "shell"],
           "tier": "fs",
           "priority": 140,
-          "shell_visible": false,
+          "shell_visible": true,
           "extensions": [".fat", ".vfat", ".fat32"]
         }
       ]
@@ -94,7 +94,7 @@
     "ext2-backend.dll": {
       "kind": "backend",
       "license": "mit",
-      "container_extensions": [".vhdx", ".vhd", ".qcow2"],
+      "container_extensions": [".vhdx", ".vhd", ".qcow2", ".img", ".raw"],
       "backends": [
         {
           "name": "ext2",
@@ -152,10 +152,10 @@
       "backends": [
         {
           "name": "exfat",
-          "caps": ["ro", "rw", "container"],
+          "caps": ["ro", "rw", "container", "shell"],
           "tier": "fs",
           "priority": 140,
-          "shell_visible": false,
+          "shell_visible": true,
           "extensions": [".exfat"],
           "options": [
             {
@@ -358,10 +358,10 @@
       "backends": [
         {
           "name": "ntfs-image",
-          "caps": ["ro", "rw", "container"],
+          "caps": ["ro", "rw", "container", "shell"],
           "tier": "fs",
           "priority": 130,
-          "shell_visible": false,
+          "shell_visible": true,
           "extensions": [".ntfs"],
           "options": [
             {

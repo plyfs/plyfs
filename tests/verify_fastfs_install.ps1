@@ -10,6 +10,7 @@ param(
     [switch]$ExpectNtfs3g,
     [switch]$ExpectFuse2fs,
     [switch]$ExpectDwarfsSectionReader,
+    [string[]]$AllowedReaderRuntimeDlls = @(),
     [switch]$WithoutArcfmt,
     [switch]$RequireSigned
 )
@@ -268,10 +269,57 @@ foreach ($emb in $licManifest.static_embedded) {
     }
 }
 
-if (-not $ExpectDwarfsSectionReader) {
-    $installedBinDlls = @(Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File | ForEach-Object { $_.Name })
-    foreach ($dllName in $installedBinDlls) {
-        Assert-Condition ($allowedBinDlls.Contains($dllName)) "bin/ 含未登记第三方 DLL: $dllName"
+if (Test-Path -LiteralPath (Join-Path $bin 'libz-1.dll') -PathType Leaf) {
+    [void]$allowedBinDlls.Add('libz-1.dll')
+}
+if ($ExpectDwarfsSectionReader) {
+    [void]$allowedBinDlls.Add('dwarfs.dll')
+    foreach ($extraReaderDll in @($AllowedReaderRuntimeDlls)) {
+        if (-not [string]::IsNullOrWhiteSpace($extraReaderDll)) {
+            [void]$allowedBinDlls.Add($extraReaderDll.Trim())
+        }
+    }
+}
+# 始终执行未知 DLL 反向扫描，绝不因启用 Dwarfs section reader 而跳过扫描。
+$installedBinDlls = @(Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File | ForEach-Object { $_.Name })
+foreach ($dllName in $installedBinDlls) {
+    Assert-Condition ($allowedBinDlls.Contains($dllName)) "bin/ 含未登记第三方 DLL: $dllName"
+}
+
+# PE 导入表闭包门禁：若本机有 objdump，校验 bin/*.exe、bin/*.dll、bin/plugins/*.dll
+# 不缺失任何非系统第三方运行时 DLL（例如 MSYS2 切换 zlib1.dll -> libz-1.dll）。
+$objdumpCmd = Get-Command 'objdump.exe' -ErrorAction SilentlyContinue
+if (-not $objdumpCmd) {
+    $objdumpCmd = Get-Command 'objdump' -ErrorAction SilentlyContinue
+}
+if ($objdumpCmd) {
+    $presentBinDlls = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($f in @(Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File)) {
+        [void]$presentBinDlls.Add($f.Name)
+    }
+    $allowedExternalDlls = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($ext in @(
+        'kernel32.dll','user32.dll','advapi32.dll','msvcrt.dll','ntdll.dll',
+        'bcrypt.dll','shell32.dll','ole32.dll','shlwapi.dll','rpcrt4.dll',
+        'ws2_32.dll','winhttp.dll','crypt32.dll','secur32.dll','projectedfslib.dll',
+        'ucrtbase.dll','comctl32.dll','gdi32.dll','oleaut32.dll','version.dll','xmllite.dll',
+        'propsys.dll','netapi32.dll','userenv.dll','wtsapi32.dll','iphlpapi.dll',
+        'mpr.dll','ktmw32.dll','psapi.dll','dokan2.dll','winfsp-x64.dll','dwarfs.dll'
+    )) { [void]$allowedExternalDlls.Add($ext) }
+
+    $peTargets = @()
+    $peTargets += @(Get-ChildItem -LiteralPath $bin -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+    $peTargets += @(Get-ChildItem -LiteralPath (Join-Path $bin 'plugins') -Filter '*.dll' -File)
+    foreach ($pe in $peTargets) {
+        $imports = & $objdumpCmd.Source -p $pe.FullName 2>$null | Select-String 'DLL Name:' | ForEach-Object {
+            ($_ -replace '.*DLL Name:\s*', '').Trim()
+        }
+        foreach ($imp in $imports) {
+            if ([string]::IsNullOrWhiteSpace($imp)) { continue }
+            if ($imp -like 'api-ms-*' -or $imp -like 'ext-ms-*') { continue }
+            if ($allowedExternalDlls.Contains($imp) -or $presentBinDlls.Contains($imp)) { continue }
+            Assert-Condition $false "PE 运行时依赖缺失: $($pe.Name) 需要 $imp，但 bin/ 中未包含该 DLL"
+        }
     }
 }
 
@@ -311,8 +359,16 @@ if ($ExpectDokan) {
 if ($ExpectDwarfs -or $ExpectDwarfsSectionReader) {
     Assert-NonEmptyRegularFile (Join-Path $pluginsLicDir 'dwarfs-NOTICE.txt')
     Assert-Condition ($noticesText.Contains('dwarfs-backend.dll')) 'notices 缺少 dwarfs-backend.dll'
+    if ($ExpectDwarfsSectionReader) {
+        Assert-NonEmptyRegularFile (Join-Path $pluginsLicDir 'dwarfs-GPL-3.0.txt')
+        Assert-Condition ($noticesText.Contains('bin/dwarfs.dll')) 'notices 缺少 bin/dwarfs.dll'
+        Assert-Condition ($noticesText.Contains('GPL-3.0-or-later')) 'notices 缺少 GPL-3.0-or-later 声明'
+    } else {
+        Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $pluginsLicDir 'dwarfs-GPL-3.0.txt'))) '未打包 dwarfs.dll 时禁止存在 dwarfs-GPL-3.0.txt'
+    }
 } else {
     Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $pluginsLicDir 'dwarfs-NOTICE.txt'))) '未预期 Dwarfs 时禁止存在 dwarfs-NOTICE.txt'
+    Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $pluginsLicDir 'dwarfs-GPL-3.0.txt'))) '未预期 Dwarfs 时禁止存在 dwarfs-GPL-3.0.txt'
 }
 
 if ($ExpectNtfs3g) {

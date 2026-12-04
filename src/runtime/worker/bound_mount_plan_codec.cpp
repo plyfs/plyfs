@@ -1,4 +1,5 @@
 #include "bound_mount_plan_codec.h"
+#include "service_owned_frontend_policy.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -276,7 +277,7 @@ bool validate_bound_mount_worker_plan(
         return false;
     }
     if (inner.shared_base_section ||
-        inner.frontend != FASTFS_FRONTEND_PROJFS ||
+        !service_owned_frontend_request_allowed(inner.frontend) ||
         inner.exposure_mode != FASTFS_EXPOSURE_NORMAL_MOUNT ||
         (inner.flags & FASTFS_MOUNT_FLAG_READ_ONLY) == 0 ||
         (inner.flags & FASTFS_MOUNT_FLAG_COPY_ON_WRITE) != 0 ||
@@ -284,7 +285,7 @@ bool validate_bound_mount_worker_plan(
         !inner.shared_object_descriptor.empty() ||
         !fastfs_runtime_id_is_zero(&inner.shared_grant_id) ||
         inner.shared_grant_revision != 0) {
-        set_result(FASTFS_STATUS_UNSUPPORTED, "bound plan only supports readonly non-shared ProjFS Normal Mount", status, error);
+        set_result(FASTFS_STATUS_UNSUPPORTED, "bound plan only supports readonly non-shared service-owned Normal Mount", status, error);
         return false;
     }
     if (!fastfs_mount_directory_identity_v1_is_valid(&inner.directory_identity) ||

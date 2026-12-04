@@ -581,7 +581,18 @@ try {
     BoundAdmissionContextFailure adm_fail;
     if (!coordinator_->is_admission_context_live(key, &adm_fail) ||
         !session->is_admission_live(&adm_fail)) {
-        if (error != nullptr) *error = "admission context not live";
+        if (error != nullptr) {
+            *error = "admission context not live";
+            if (adm_fail.stage != nullptr && adm_fail.stage[0] != '\0') {
+                *error += " (stage=";
+                *error += adm_fail.stage;
+                if (!adm_fail.detail.empty()) {
+                    *error += ": ";
+                    *error += adm_fail.detail;
+                }
+                *error += ")";
+            }
+        }
         return false;
     }
 
@@ -674,8 +685,20 @@ try {
         if (error != nullptr) *error = "disabled";
         return false;
     }
-    if (!coordinator_->is_admission_context_live(key)) {
-        if (error != nullptr) *error = "admission context not live";
+    BoundAdmissionContextFailure adm_fail;
+    if (!coordinator_->is_admission_context_live(key, &adm_fail)) {
+        if (error != nullptr) {
+            *error = "admission context not live";
+            if (adm_fail.stage != nullptr && adm_fail.stage[0] != '\0') {
+                *error += " (stage=";
+                *error += adm_fail.stage;
+                if (!adm_fail.detail.empty()) {
+                    *error += ": ";
+                    *error += adm_fail.detail;
+                }
+                *error += ")";
+            }
+        }
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);

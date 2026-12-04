@@ -693,7 +693,8 @@ void shell_lifecycle(const std::wstring &root, const std::wstring &state,
     Handle write(isolated ? CreateFileW((mount + L"\\payload.txt").c_str(), GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE);
     const DWORD write_error = GetLastError();
-    check("只读挂载拒绝 payload 写权限", ready && isolated && !write.valid() && write_error == ERROR_ACCESS_DENIED);
+    check("只读挂载拒绝 payload 写权限", ready && isolated && !write.valid() &&
+        (write_error == ERROR_ACCESS_DENIED || write_error == ERROR_WRITE_PROTECT));
     if (explorer) check("真实 Explorer 出现当前挂载路径窗口且仅对该窗口 Quit",
         helper_done && helper_exit == 0 && isolated && close_owned_explorer_window(mount));
     const auto hex = [](const fastfs_runtime_id &value) {

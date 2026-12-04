@@ -955,6 +955,26 @@ void run_tests()
         }
         check(listed_ready, "3d. LIST 返回 Bound Temporary 挂载且状态为 READY");
 
+        // 3d2: 真实 CLI 路径 —— 仅凭 mount_id（无 .fplan、无 caller outbox）调用 status_product_manager_entry
+        {
+            ProductManagerMountControlConfig scfg;
+            scfg.mount_id = m_id;
+            scfg.manager_namespace_suffix = ns1;
+            scfg.timeout_ms = 10000;
+            ProductManagerMountControlResult sres{};
+            std::string serr;
+            const bool status_by_id = mounted &&
+                status_product_manager_entry(scfg, &sres, &serr) &&
+                sres.status_reply.status == FASTFS_STATUS_OK &&
+                sres.status_reply.record.mount_state == FASTFS_MOUNT_STATE_READY;
+            if (!status_by_id) {
+                std::printf("    3d2 diag: err=%s st=%u state=%u\n",
+                            serr.c_str(), sres.status_reply.status,
+                            sres.status_reply.record.mount_state);
+            }
+            check(status_by_id, "3d2. 仅凭 mount_id 调用 status_product_manager_entry 返回 READY");
+        }
+
         // 同 request_key + source 对 Manager public pipe 发送相同 OPEN_MOUNT 验证 REPLAYED
         if (mounted) {
             Handle mp_replay{connect_manager_pipe_hello(mpipe)};
@@ -987,37 +1007,30 @@ void run_tests()
 
         bool reached_stopped = false;
         if (mounted) {
-            fastfs_manager_mount_reply last_urep{};
-            bool u_ok = false;
-            const ULONGLONG stop_deadline = GetTickCount64() + 15000;
-            while (GetTickCount64() < stop_deadline) {
-                fastfs_manager_mount_reply urep{};
-                bool sent = false;
-                {
-                    Handle mp_u{connect_manager_pipe_hello(mpipe)};
-                    sent = mp_u.value != INVALID_HANDLE_VALUE &&
-                           send_manager_unmount_wire(mp_u.value, m_key, m_id, &urep);
+            // 真实 CLI 路径：仅凭 mount_id（无 .fplan、无 caller outbox）调用 unmount_product_manager_entry
+            ProductManagerMountControlConfig ucfg;
+            ucfg.mount_id = m_id;
+            ucfg.manager_namespace_suffix = ns1;
+            ucfg.timeout_ms = 15000;
+            ProductManagerMountControlResult ures{};
+            std::string uerr;
+            const bool u_ok = unmount_product_manager_entry(ucfg, &ures, &uerr);
+            if (u_ok && ures.unmount_reply.status == FASTFS_STATUS_OK &&
+                ures.unmount_reply.mount_state == FASTFS_MOUNT_STATE_STOPPED) {
+                std::string probe;
+                if (!read_plain_file(wide_leaf + L"\\unhydrated.txt", &probe)) {
+                    reached_stopped = true;
                 }
-                if (sent) {
-                    u_ok = true;
-                    last_urep = urep;
-                }
-                if (sent && urep.status == FASTFS_STATUS_OK &&
-                    urep.mount_state == FASTFS_MOUNT_STATE_STOPPED) {
-                    std::string probe;
-                    if (!read_plain_file(wide_leaf + L"\\unhydrated.txt", &probe)) {
-                        reached_stopped = true;
-                        break;
-                    }
-                }
-                Sleep(50);
             }
             if (!reached_stopped) {
-                std::printf("    3f poll diag: u_ok=%d st=%u state=%u\n",
-                            u_ok ? 1 : 0, last_urep.status, last_urep.mount_state);
+                std::printf("    3f poll diag: u_ok=%d st=%u state=%u err=%s\n",
+                            u_ok ? 1 : 0, ures.unmount_reply.status,
+                            ures.unmount_reply.mount_state, uerr.c_str());
             }
         }
-        check(reached_stopped, "3f. UNMOUNT cleanly 收敛到 REMOVED 且五项证明退役");
+        check(reached_stopped, "3f. 仅凭 mount_id 调用 unmount_product_manager_entry 收敛到 STOPPED 且五项证明退役");
+        check(mounted && GetFileAttributesW(wide_leaf.c_str()) == INVALID_FILE_ATTRIBUTES,
+              "3f2. 卸载退役后 v2 carrier leaf 目录与水合文件已彻底删除");
         check(catalog_dir_has_no_v1_records(prog_data),
               "3g. 全流程零 v1 .fmo/.fpm catalog 持久化");
     }

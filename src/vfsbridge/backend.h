@@ -77,6 +77,17 @@ struct BackendSnapshotEvidence {
 };
 
 /* ------------------------------------------------------------------ */
+/*  BackendCacheHints — 前端向后端传递的缓存策略提示（PL01）           */
+/* ------------------------------------------------------------------ */
+struct BackendCacheHints {
+    bool     prefer_zero_data_cache = false; // ProjFS 等已有 OS 占位符的前端置 true
+    bool     has_data_cache_mb      = false;
+    size_t   data_cache_mb          = 0;     // 显式指定数据缓存上限（MiB）
+    bool     has_idle_ttl_sec       = false;
+    uint64_t idle_ttl_sec           = 90;    // 空闲清理 TTL（秒），0 表示禁用
+};
+
+/* ------------------------------------------------------------------ */
 /*  Backend — 抽象基类                                                 */
 /* ------------------------------------------------------------------ */
 class Backend {
@@ -184,4 +195,24 @@ public:
     /// @return 0 成功；ENOENT 快照不存在；EROFS 只读后端
     virtual int rollback(const std::wstring &path,
                          const std::wstring &snapshot_name) = 0;
+
+    // ------------------------------------------------------------------
+    // PL01：缓存治理与空闲裁剪钩子（默认空实现，不破坏既有后端插件）
+    // ------------------------------------------------------------------
+
+    /// 前端/宿主在挂载初始化阶段向后端下发缓存策略提示（例如 ProjFS 禁用重复 data cache）。
+    virtual void configure_cache(const BackendCacheHints &hints) {
+        (void)hints;
+    }
+
+    /// 触发空闲缓存回收：回收超过 idle_sec 秒未访问的内存数据与冷元数据条目。
+    /// idle_sec == 0 表示立即强制回收全部可回收缓存。
+    virtual void trim_idle_caches(uint64_t idle_sec) {
+        (void)idle_sec;
+    }
+
+    /// 可选诊断接口：返回后端当前缓存命中/块池统计摘要（用于轻量日志与诊断，默认空串）。
+    virtual std::string format_cache_stats() const {
+        return {};
+    }
 };

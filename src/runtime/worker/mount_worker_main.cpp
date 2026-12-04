@@ -1,4 +1,5 @@
 #include "mount_worker.h"
+#include "../config/plyfs_config.h"
 
 #include <windows.h>
 
@@ -266,6 +267,26 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 #endif
+
+    plyfs::config::load_and_apply_runtime_config(config.service_owned);
+
+    // 默认将挂载 worker 设为 BELOW_NORMAL 优先级，确保后台解压绝不抢占前台游戏主线程算力；
+    // 如需恢复普通优先级可通过 PLYFS_WORKER_PRIORITY=normal 覆盖。
+    {
+        wchar_t prio_buf[32]{};
+        const DWORD n = GetEnvironmentVariableW(
+            L"PLYFS_WORKER_PRIORITY", prio_buf, static_cast<DWORD>(std::size(prio_buf)));
+        bool keep_normal = false;
+        if (n > 0 && n < std::size(prio_buf)) {
+            if (_wcsicmp(prio_buf, L"normal") == 0 ||
+                _wcsicmp(prio_buf, L"above_normal") == 0) {
+                keep_normal = true;
+            }
+        }
+        if (!keep_normal) {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+    }
 
     fastfs::worker::MountWorkerHost worker;
     const fastfs_status_t start_status = worker.start(config);

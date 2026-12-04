@@ -270,8 +270,9 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
     };
 
     // Auto：按优先级选择可用的前端
-    // ProjFS 优先级最高（MIT 纯净、内核原生 COW/tombstone），
-    // 但单层可写或自定义 upper 后端只能由 WinFsp/Dokan 承载。
+    // Dokan 优先级最高（真零盘写入、部分读不触发整文件水合、原生只读/COW）；
+    // ProjFS 作为零三方驱动兜底（preopened_readonly_lower 仍固定要求 ProjFS）；
+    // WinFsp 作为备选。单层可写或自定义 upper 后端不由 ProjFS 承载。
     const bool needs_writable_backend_frontend =
         config.single_layer_writable ||
         (!config.upper_backend_name.empty() &&
@@ -279,15 +280,21 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
 
     FrontendType resolved = type;
     if (type == FrontendType::Auto) {
-        if (!needs_writable_backend_frontend &&
-            frontend_available(FrontendType::ProjFs))
-            resolved = FrontendType::ProjFs;
-        else if (frontend_available(FrontendType::WinFsp))
-            resolved = FrontendType::WinFsp;
-        else if (frontend_available(FrontendType::Dokan))
+        if (config.preopened_readonly_lower) {
+            if (frontend_available(FrontendType::ProjFs))
+                resolved = FrontendType::ProjFs;
+            else
+                return fail("preopened readonly lower requires ProjFS");
+        } else if (frontend_available(FrontendType::Dokan)) {
             resolved = FrontendType::Dokan;
-        else
+        } else if (!needs_writable_backend_frontend &&
+                   frontend_available(FrontendType::ProjFs)) {
+            resolved = FrontendType::ProjFs;
+        } else if (frontend_available(FrontendType::WinFsp)) {
+            resolved = FrontendType::WinFsp;
+        } else {
             return fail("no filesystem frontend available");
+        }
     }
 
     if (needs_writable_backend_frontend && resolved == FrontendType::ProjFs)

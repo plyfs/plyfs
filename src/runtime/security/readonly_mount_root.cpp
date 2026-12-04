@@ -1,9 +1,11 @@
 #include "readonly_mount_root.h"
+#include "volume_mount_reparse.h"
 #include "mount_policy.h"
 #include "../contracts/mount_directory_identity.h"
 #include "../service/service_protocol.h"
 
 #include <aclapi.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -299,6 +301,45 @@ bool open_reparse_target(const std::wstring &child,
     return true;
 }
 
+bool is_projfs_reparse_handle(HANDLE handle)
+{
+    // Windows prjflt.sys 在活动 ProjFS 虚拟化根上会隐藏 FileAttributeTagInfo 中的
+    // FILE_ATTRIBUTE_REPARSE_POINT 与 ReparseTag（返回 0x0），必须通过
+    // FSCTL_GET_REPARSE_POINT 读取真实 reparse tag 才能识别活动挂载根。
+    alignas(DWORD) unsigned char buf[1024]{};
+    DWORD bytes = 0;
+    if (DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                        buf, sizeof(buf), &bytes, nullptr)) {
+        if (bytes < sizeof(DWORD)) return false;
+        DWORD tag = 0;
+        std::memcpy(&tag, buf, sizeof(tag));
+        return tag == kProjfsTag;
+    }
+    const DWORD err = GetLastError();
+    if (err != ERROR_MORE_DATA && err != ERROR_INSUFFICIENT_BUFFER) {
+        return false;
+    }
+    std::vector<unsigned char> large(16384, 0);
+    if (!DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0,
+                         large.data(), static_cast<DWORD>(large.size()),
+                         &bytes, nullptr) ||
+        bytes < sizeof(DWORD)) {
+        return false;
+    }
+    DWORD tag = 0;
+    std::memcpy(&tag, large.data(), sizeof(tag));
+    return tag == kProjfsTag;
+}
+
+std::wstring to_win32_long_path(const std::wstring &path)
+{
+    if (path.size() < 240 || path.rfind(L"\\\\?\\", 0) == 0) return path;
+    if (path.size() >= 3 && path[1] == L':' && path[2] == L'\\') {
+        return L"\\\\?\\" + path;
+    }
+    return path;
+}
+
 bool path_already_visited(const std::vector<std::wstring> *visited,
                            const std::wstring &path)
 {
@@ -459,7 +500,8 @@ bool ReadonlyMountRoot::audit_existing_children(const std::wstring &path,
         return true;
     }
     WIN32_FIND_DATAW data{};
-    HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+    const std::wstring find_pattern = to_win32_long_path(path + L"\\*");
+    HANDLE find = FindFirstFileW(find_pattern.c_str(), &data);
     if (find == INVALID_HANDLE_VALUE) return reject(error, "enumerate readonly carrier failed");
     bool ok = true;
     do {
@@ -471,7 +513,8 @@ bool ReadonlyMountRoot::audit_existing_children(const std::wstring &path,
         }
         ++scanned_entries_;
         const std::wstring child = path + L"\\" + data.cFileName;
-        HANDLE handle = CreateFileW(child.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+        const std::wstring child_open = to_win32_long_path(child);
+        HANDLE handle = CreateFileW(child_open.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (handle == INVALID_HANDLE_VALUE) { ok = false; break; }
@@ -540,7 +583,8 @@ bool ReadonlyMountRoot::audit_existing_children(const std::wstring &path,
 bool ReadonlyMountRoot::open(const std::wstring &input, bool allow_create,
     bool require_provider_write, std::string *error,
     bool use_current_service_provider,
-    const int *reparse_policy_override)
+    const int *reparse_policy_override,
+    bool skip_children_if_projfs_root)
 {
     reset();
     if (error) error->clear();
@@ -564,6 +608,7 @@ bool ReadonlyMountRoot::open(const std::wstring &input, bool allow_create,
         ? *reparse_policy_override
         : static_cast<int>(policy.reparse);
     const ReparsePolicy reparse = effective_reparse_policy();
+    bool root_is_projfs = false;
     size_t end = 2;
     while (true) {
         const std::wstring component = end == 2 ? path_.substr(0, 3) : path_.substr(0, end);
@@ -598,12 +643,14 @@ bool ReadonlyMountRoot::open(const std::wstring &input, bool allow_create,
             return reject(error, "readonly carrier rejects non-directory path components");
         }
         if (is_reparse) {
-            const bool projfs_root_ok = final && info.ReparseTag == kProjfsTag;
-            if (!projfs_root_ok && reparse == ReparsePolicy::kFail) {
+            const bool managed_root_ok = final &&
+                is_managed_mount_root_reparse_handle(handle);
+            if (managed_root_ok) root_is_projfs = true;
+            if (!managed_root_ok && reparse == ReparsePolicy::kFail) {
                 CloseHandle(handle); reset();
-                return reject(error, "readonly carrier rejects reparse ancestors or non-ProjFS root");
+                return reject(error, "readonly carrier rejects reparse ancestors or unmanaged reparse root");
             }
-            if (!projfs_root_ok) {
+            if (!managed_root_ok) {
                 // warn/ignore：解析并固定 canonical target，重写剩余路径，让 pin 与
                 // revalidate()/ACL 核查都锚定在解析后的真实目录上。
                 std::wstring resolved;
@@ -636,6 +683,9 @@ bool ReadonlyMountRoot::open(const std::wstring &input, bool allow_create,
                 }
             }
         }
+        if (final && skip_children_if_projfs_root && !root_is_projfs) {
+            root_is_projfs = is_managed_mount_root_reparse_handle(handle);
+        }
         handles_.push_back(handle);
         if (final) break;
         end = path_.find(L'\\', end + 1);
@@ -644,10 +694,15 @@ bool ReadonlyMountRoot::open(const std::wstring &input, bool allow_create,
     size_t remaining = policy.max_existing_entries;
     scanned_entries_ = 0;
     // 审计链：用于 reparse target 的防环判定。
+    // 当该目录已作为活动 ProjFS 虚拟化根（IO_REPARSE_TAG_PROJFS）进入 revalidate 时，
+    // 绝不递归调用 FindFirstFileW 遍历虚拟目录树——否则会触发 Provider 枚举整个镜像、
+    // 批量实体化海量占位文件，并在深路径/大型镜像（如 7GB 游戏包）上超时或触发 MAX_PATH 失败。
+    // 根及全祖先句柄 pin、身份与受保护只读 DACL 仍严格完整校验。
     std::vector<std::wstring> visited;
     visited.push_back(path_);
     if (!audit_handle(handles_.back(), error) ||
-        !audit_existing_children(path_, &remaining, error, 0, &visited)) {
+        (!(skip_children_if_projfs_root && root_is_projfs) &&
+         !audit_existing_children(path_, &remaining, error, 0, &visited))) {
         reset();
         return false;
     }
@@ -676,7 +731,7 @@ bool ReadonlyMountRoot::directory_identity(
     if (handles_.empty()) return false;
     std::string error;
     if (!fastfs::contracts::capture_mount_directory_identity_from_handle(
-            handles_.back(), out, &error)) {
+            handles_.back(), out, &error, true)) {
         fastfs_mount_directory_identity_v1_clear(out);
         return false;
     }

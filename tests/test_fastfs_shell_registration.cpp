@@ -128,6 +128,7 @@ struct Fixture {
         if (seed_neighbours) {
             write_value(root.value, L"CLSID\\OtherProduct", L"Keep", L"class-neighbour");
             write_value(root.value, L"*\\shell\\OtherProduct", L"Keep", L"verb-neighbour");
+            write_value(root.value, L"Directory\\shell\\OtherProduct", L"Keep", L"dir-verb-neighbour");
         }
         std::wprintf(L"TEST_ROOT HKCU\\%ls\n", path.c_str());
     }
@@ -321,6 +322,8 @@ int wmain(int argc, wchar_t **argv) {
         run("CLSID registration and runtime identifiers agree", [] {
             wchar_t text[64]; CHECK(StringFromGUID2(kCommandClsid, text, 64));
             CHECK(_wcsicmp(text, kCommandClsidText) == 0);
+            CHECK(StringFromGUID2(kDirUnmountClsid, text, 64));
+            CHECK(_wcsicmp(text, kDirUnmountClsidText) == 0);
         });
         run("empty Classes ancestors roll back / exact uninstall preserves containers", [&] {
             Fixture fixture(L"empty", false);
@@ -334,6 +337,7 @@ int wmain(int argc, wchar_t **argv) {
             Tree containers;
             containers[L"\\"] = {}; containers[L"\\CLSID\\"] = {};
             containers[L"\\*\\"] = {}; containers[L"\\*\\shell\\"] = {};
+            containers[L"\\Directory\\"] = {}; containers[L"\\Directory\\shell\\"] = {};
             CHECK(snapshot(fixture.root.value) == containers);
             CHECK(apply(fixture.root.value, request(RegistrationAction::Unregister, v1)) == 0);
             CHECK(snapshot(fixture.root.value) == containers);

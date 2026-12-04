@@ -458,8 +458,8 @@ int main() {
                  fastfs_ctrl_get_system_directories(client, &sys_j) == FASTFS_CTRL_OK &&
                  sys_j &&
                  std::strstr(sys_j, "custom_cache") != nullptr &&
-                 std::strstr(sys_j, "Program Files\\\\FastFS") != nullptr &&
-                 std::strstr(sys_j, "ProgramData\\\\FastFS") != nullptr &&
+                 std::strstr(sys_j, "Program Files\\\\PlyFS") != nullptr &&
+                 std::strstr(sys_j, "ProgramData\\\\PlyFS") != nullptr &&
                  std::strstr(sys_j, "ProgramData\\\\FastGit") != nullptr);
         fastfs_ctrl_string_free(sys_j);
 

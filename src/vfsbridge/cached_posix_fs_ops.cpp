@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 
 namespace plyfs {
@@ -24,11 +25,100 @@ std::string CachedPosixFsOps::normalize_key(const char *path) {
     return out;
 }
 
+uint64_t CachedPosixFsOps::monotonic_ms() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 PosixCacheStats CachedPosixFsOps::cache_stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     PosixCacheStats copy = stats_;
     copy.cached_data_bytes = data_bytes_;
+    copy.meta_entries = meta_map_.size();
+    copy.handle_entries = handle_map_.size();
+    copy.data_entries = data_map_.size();
     return copy;
+}
+
+size_t CachedPosixFsOps::trim_idle_ms(uint64_t idle_ms) {
+    if (idle_ms == 0) {
+        size_t total = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            total = meta_map_.size() + handle_map_.size() + data_map_.size();
+        }
+        clear_cache();
+        return total;
+    }
+
+    const uint64_t now = monotonic_ms();
+    std::vector<std::shared_ptr<PooledHandle>> to_close;
+    size_t evicted = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!data_lru_.empty()) {
+            const std::string &victim = data_lru_.back();
+            auto it = data_map_.find(victim);
+            if (it == data_map_.end()) {
+                data_lru_.pop_back();
+                continue;
+            }
+            if (now >= it->second.last_access_ms &&
+                (now - it->second.last_access_ms) >= idle_ms) {
+                data_bytes_ = (data_bytes_ >= it->second.bytes.size())
+                    ? (data_bytes_ - it->second.bytes.size())
+                    : 0;
+                data_map_.erase(it);
+                data_lru_.pop_back();
+                ++evicted;
+            } else {
+                break;
+            }
+        }
+        while (!handle_lru_.empty()) {
+            const std::string &victim = handle_lru_.back();
+            auto it = handle_map_.find(victim);
+            if (it == handle_map_.end()) {
+                handle_lru_.pop_back();
+                continue;
+            }
+            if (now >= it->second.last_access_ms &&
+                (now - it->second.last_access_ms) >= idle_ms) {
+                to_close.push_back(std::move(it->second.pooled));
+                handle_map_.erase(it);
+                handle_lru_.pop_back();
+                ++evicted;
+            } else {
+                break;
+            }
+        }
+        while (!meta_lru_.empty()) {
+            const std::string &victim = meta_lru_.back();
+            auto it = meta_map_.find(victim);
+            if (it == meta_map_.end()) {
+                meta_lru_.pop_back();
+                continue;
+            }
+            if (now >= it->second.last_access_ms &&
+                (now - it->second.last_access_ms) >= idle_ms) {
+                meta_map_.erase(it);
+                meta_lru_.pop_back();
+                ++evicted;
+            } else {
+                break;
+            }
+        }
+    }
+    return evicted;
+}
+
+void CachedPosixFsOps::trim_idle_caches(uint64_t idle_sec) {
+    trim_idle_ms(idle_sec * 1000ULL);
+    if (inner_) {
+        inner_->trim_idle_caches(idle_sec);
+    }
 }
 
 void CachedPosixFsOps::clear_cache() {
@@ -68,10 +158,12 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
     if (!caching_enabled())
         return inner_->stat(key.c_str(), out);
+    const uint64_t now = monotonic_ms();
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = meta_map_.find(key);
         if (it != meta_map_.end()) {
+            it->second.last_access_ms = now;
             meta_lru_.splice(meta_lru_.begin(), meta_lru_, it->second.lru_it);
             ++stats_.meta_hits;
             if (out) *out = it->second.st;
@@ -86,6 +178,7 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
         return rc;
 
     if (config_.meta_capacity > 0) {
+        const uint64_t store_now = monotonic_ms();
         std::lock_guard<std::mutex> lk(mu_);
         auto it = meta_map_.find(key);
         if (it == meta_map_.end()) {
@@ -95,9 +188,10 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
                 meta_map_.erase(victim);
             }
             meta_lru_.push_front(key);
-            meta_map_[key] = MetaEntry{st, meta_lru_.begin()};
+            meta_map_[key] = MetaEntry{st, meta_lru_.begin(), store_now};
         } else {
             it->second.st = st;
+            it->second.last_access_ms = store_now;
             meta_lru_.splice(meta_lru_.begin(), meta_lru_, it->second.lru_it);
         }
     }
@@ -120,6 +214,7 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
     uint64_t known_size = 0;
     bool has_size = false;
 
+    const uint64_t now = monotonic_ms();
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto mit = meta_map_.find(key);
@@ -129,6 +224,7 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
         }
         auto hit = handle_map_.find(key);
         if (hit != handle_map_.end()) {
+            hit->second.last_access_ms = now;
             handle_lru_.splice(handle_lru_.begin(), handle_lru_, hit->second.lru_it);
             pooled = hit->second.pooled;
             ++stats_.handle_hits;
@@ -149,6 +245,7 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
         pooled = fresh;
 
         if (config_.handle_capacity > 0) {
+            const uint64_t store_now = monotonic_ms();
             std::lock_guard<std::mutex> lk(mu_);
             auto hit = handle_map_.find(key);
             if (hit == handle_map_.end()) {
@@ -162,7 +259,7 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
                     }
                 }
                 handle_lru_.push_front(key);
-                handle_map_[key] = HandlePoolEntry{pooled, handle_lru_.begin()};
+                handle_map_[key] = HandlePoolEntry{pooled, handle_lru_.begin(), store_now};
             }
         }
     }
@@ -203,9 +300,11 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
 
     // 1. 尝试命中 data LRU 缓存
     {
+        const uint64_t now = monotonic_ms();
         std::lock_guard<std::mutex> lk(mu_);
         auto it = data_map_.find(oh->path);
         if (it != data_map_.end()) {
+            it->second.last_access_ms = now;
             data_lru_.splice(data_lru_.begin(), data_lru_, it->second.lru_it);
             ++stats_.data_hits;
             const auto &vec = it->second.bytes;
@@ -263,12 +362,13 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
             if (bytes_read) *bytes_read = take;
         }
 
+        const uint64_t store_now = monotonic_ms();
         std::lock_guard<std::mutex> lk(mu_);
         if (data_map_.find(oh->path) == data_map_.end()) {
             evict_data_if_needed(full.size());
             data_bytes_ += full.size();
             data_lru_.push_front(oh->path);
-            data_map_[oh->path] = DataEntry{std::move(full), data_lru_.begin()};
+            data_map_[oh->path] = DataEntry{std::move(full), data_lru_.begin(), store_now};
         }
         return 0;
     }

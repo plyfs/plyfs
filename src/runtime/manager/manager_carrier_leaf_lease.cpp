@@ -202,6 +202,31 @@ try {
     return current == entry->value.binding && entry->validate(error) ? FASTFS_STATUS_OK : FASTFS_STATUS_BUSY;
 } catch (const std::bad_alloc &) { return FASTFS_STATUS_OUT_OF_MEMORY; }
 
+bool ManagerCarrierLeafLeases::release(const fastfs_mount_id &mount,
+                                       const fastfs_request_key &key,
+                                       bool remove_directory,
+                                       std::string *error)
+try {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (error) error->clear();
+    for (auto it = state_->entries.begin(); it != state_->entries.end(); ++it) {
+        const auto &entry = *it;
+        if (!fastfs_runtime_id_equal(&entry->value.binding.mount_id, &mount) ||
+            !fastfs_request_key_equal(&entry->value.request_key, &key)) {
+            continue;
+        }
+        const std::wstring leaf_path = entry->value.binding.leaf_path;
+        state_->entries.erase(it);
+        if (remove_directory && !leaf_path.empty()) {
+            (void)RemoveDirectoryW(leaf_path.c_str());
+        }
+        return true;
+    }
+    return false;
+} catch (...) {
+    return false;
+}
+
 fastfs_status_t ManagerCarrierLeafLeases::snapshot(const fastfs_mount_id &mount, const fastfs_request_key &key, CarrierLeafLeaseSnapshot *out) const
 try {
     std::lock_guard<std::mutex> lock(state_->mutex);

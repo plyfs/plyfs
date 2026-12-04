@@ -238,11 +238,12 @@ struct WorkerCarrierBindingAudit::State final {
             return fail_out(failure, FASTFS_STATUS_ACCESS_DENIED, "leaf-audit", err);
         }
 
-        // revalidate 同样新开 ReadonlyMountRoot 完整递归只读审计，不使用 ReadonlyMountRoot::revalidate 仅根检查。
+        // revalidate 对普通目录保持完整递归审计；若 leaf 已处于活动 ProjFS 虚拟化根状态，
+        // 跳过虚拟子树遍历以避免触发 Provider 枚举并批量实体化占位。
         auto fresh = std::make_unique<security::ReadonlyMountRoot>();
         const int policy = options.reparse.has_value() ? static_cast<int>(*options.reparse) : 0;
         const int *override_ptr = options.reparse.has_value() ? &policy : nullptr;
-        if (!fresh->open(b.leaf_path, false, !fixture(), &err, !fixture(), override_ptr)) {
+        if (!fresh->open(b.leaf_path, false, !fixture(), &err, !fixture(), override_ptr, !initial)) {
             return fail_out(failure, FASTFS_STATUS_ACCESS_DENIED, "readonly-content-audit", err);
         }
 

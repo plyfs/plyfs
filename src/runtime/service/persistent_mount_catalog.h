@@ -225,14 +225,18 @@ enum class PersistentMountOperationWorkerObservation : uint32_t {
     IdentityMismatch = 4
 };
 
-/* 自动选择与 durable codec 共用准入谓词，避免把既有 AUTO/Dokan 请求
- * 升级到尚未验收的新启动协议。它不验证 PID，也不提供任何恢复授权。 */
+/* 自动选择与 durable codec 共用准入谓词；支持 ProjFS/Dokan/AUTO 只读临时挂载。
+ * 它不验证 PID，也不提供任何恢复授权。 */
 inline bool persistent_mount_supports_temporary_job_scope(
     const PersistentMountOperationRecord &record) noexcept
 {
     const auto &d = record.target_definition;
+    const bool supported_frontend =
+        d.frontend == FASTFS_FRONTEND_PROJFS ||
+        d.frontend == FASTFS_FRONTEND_DOKAN ||
+        d.frontend == FASTFS_FRONTEND_AUTO;
     return d.lifetime == MountLifetime::Temporary && !d.shared_base_section &&
-        d.frontend == FASTFS_FRONTEND_PROJFS &&
+        supported_frontend &&
         d.exposure_mode == FASTFS_EXPOSURE_NORMAL_MOUNT &&
         d.flags == FASTFS_MOUNT_FLAG_READ_ONLY && d.upper_path.empty() &&
         d.requested_budget_bytes == 0 && d.required_capabilities == 0 &&

@@ -179,6 +179,15 @@ add_library(fastfs-cache-root STATIC
 )
 target_include_directories(fastfs-cache-root PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+# PL01：统一运行时配置底座（config.toml 解析与环境变量优先级合并，纯 MIT）
+add_library(plyfs-runtime-config STATIC
+    src/runtime/config/plyfs_config.cpp
+)
+target_include_directories(plyfs-runtime-config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(WIN32)
+    target_link_libraries(plyfs-runtime-config PUBLIC shell32 ole32)
+endif()
+
 if(NOT _UNIONFS_EXTERNAL_PLYFS)
     set_target_properties(vfsbridge PROPERTIES
         OUTPUT_NAME "plyfs"

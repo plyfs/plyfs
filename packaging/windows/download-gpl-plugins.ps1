@@ -2,16 +2,22 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $InstallDir,
-    [string] $Version = '0.1.2',
+    [string] $Version = '0.2.0',
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs',
+    [string] $MirrorPrefix = '',
+    [switch] $NoMirror,
+    [string] $LocalArchivePath = '',
+    [string] $ExpectedSha256 = '',
+    [string] $MirrorsJsonUrl = '',
     [switch] $Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
-if (-not $Force) {
+if (-not $Force -and [string]::IsNullOrWhiteSpace($LocalArchivePath)) {
     $existingPlugin = Join-Path $InstallDir 'bin\plugins\winfsp-frontend.dll'
     $manifestPath = Join-Path $InstallDir 'release-manifest.json'
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
@@ -29,6 +35,191 @@ if (-not $Force) {
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Normalize-MirrorPrefix([string]$Prefix) {
+    if ([string]::IsNullOrWhiteSpace($Prefix)) { return '' }
+    $p = $Prefix.Trim()
+    if ($p -notmatch '^https://[^\s"''<>]{3,120}$') { return '' }
+    if (-not $p.EndsWith('/')) { $p += '/' }
+    return $p
+}
+
+function Get-DynamicMirrorPrefixes([string]$JsonUrl) {
+    $result = @()
+    if ([string]::IsNullOrWhiteSpace($JsonUrl)) { return $result }
+    try {
+        $req = [Net.HttpWebRequest]::Create($JsonUrl)
+        $req.Method = 'GET'
+        $req.Timeout = 2500
+        $req.ReadWriteTimeout = 2500
+        $req.UserAgent = 'PlyFS-Setup/0.2.0'
+        $resp = $req.GetResponse()
+        try {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+            $raw = $reader.ReadToEnd()
+            $reader.Close()
+        } finally {
+            $resp.Close()
+        }
+        $parsed = $raw | ConvertFrom-Json
+        if ($null -ne $parsed -and $null -ne $parsed.github_mirrors) {
+            foreach ($item in $parsed.github_mirrors) {
+                $norm = Normalize-MirrorPrefix ([string]$item)
+                if ($norm -and ($result -notcontains $norm)) {
+                    $result += $norm
+                    if ($result.Count -ge 6) { break }
+                }
+            }
+        }
+    } catch {
+        # Dynamic mirror config is strictly optional.
+    }
+    return $result
+}
+
+function Get-CandidatePrefixes {
+    param(
+        [string] $CustomPrefix,
+        [bool] $DisableMirror,
+        [string] $ConfigUrl
+    )
+    $list = New-Object System.Collections.Generic.List[string]
+    $addUnique = {
+        param([string]$Val)
+        if (-not $list.Contains($Val)) { $list.Add($Val) }
+    }
+
+    if ($DisableMirror) {
+        & $addUnique ''
+        return $list.ToArray()
+    }
+
+    $userMirror = Normalize-MirrorPrefix $CustomPrefix
+    if ($userMirror) { & $addUnique $userMirror }
+
+    $uiName = ''
+    try { $uiName = [Globalization.CultureInfo]::CurrentUICulture.Name } catch {}
+    $preferMirrorFirst = ($uiName -like 'zh-CN*' -or $uiName -like 'zh-Hans*')
+
+    $dynamic = @(Get-DynamicMirrorPrefixes $ConfigUrl)
+    $builtin = @(
+        'https://gh-proxy.org/',
+        'https://gh-proxy.com/',
+        'https://gh.ddlc.top/',
+        'https://hk.gh-proxy.com/',
+        'https://ghfast.top/'
+    )
+
+    if (-not $preferMirrorFirst -and -not $userMirror) {
+        & $addUnique ''
+    }
+    foreach ($m in $dynamic) { & $addUnique $m }
+    foreach ($m in $builtin) { & $addUnique $m }
+    & $addUnique ''
+    return $list.ToArray()
+}
+
+function Download-FileFast {
+    param(
+        [Parameter(Mandatory = $true)][string] $Url,
+        [Parameter(Mandatory = $true)][string] $OutPath,
+        [int] $TimeoutMs = 20000
+    )
+    $req = [Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = 30000
+    $req.AllowAutoRedirect = $true
+    $req.UserAgent = 'PlyFS-Setup/0.2.0'
+    $resp = $req.GetResponse()
+    try {
+        $inStream = $resp.GetResponseStream()
+        $outStream = [IO.File]::Create($OutPath)
+        try {
+            $buf = New-Object byte[] 65536
+            while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $outStream.Write($buf, 0, $read)
+            }
+        } finally {
+            $outStream.Close()
+            $inStream.Close()
+        }
+    } finally {
+        $resp.Close()
+    }
+}
+
+function Fetch-TextFast {
+    param(
+        [Parameter(Mandatory = $true)][string] $Url,
+        [int] $TimeoutMs = 6000
+    )
+    $req = [Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
+    $req.AllowAutoRedirect = $true
+    $req.UserAgent = 'PlyFS-Setup/0.2.0'
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
+        $text = $reader.ReadToEnd()
+        $reader.Close()
+        return $text
+    } finally {
+        $resp.Close()
+    }
+}
+
+function Resolve-ExpectedSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string] $CanonicalShaUrl,
+        [Parameter(Mandatory = $true)][string[]] $Prefixes,
+        [string] $PinnedHex = ''
+    )
+    if ($PinnedHex -match '^[0-9a-fA-F]{64}$') {
+        return $PinnedHex.ToLowerInvariant()
+    }
+
+    # Prefer authoritative direct GitHub for the tiny .sha256 checksum first (short timeout).
+    try {
+        $raw = Fetch-TextFast -Url $CanonicalShaUrl -TimeoutMs 4000
+        $hex = (($raw.Trim()) -split '\s+')[0].ToLowerInvariant()
+        if ($hex -match '^[0-9a-f]{64}$') {
+            return $hex
+        }
+    } catch {
+        # Direct GitHub unreachable; fall back to mirror lookup with cross-check when possible.
+    }
+
+    $foundHex = ''
+    $foundCount = 0
+    foreach ($p in $Prefixes) {
+        if ([string]::IsNullOrEmpty($p)) { continue }
+        try {
+            $raw = Fetch-TextFast -Url "$p$CanonicalShaUrl" -TimeoutMs 6000
+            $hex = (($raw.Trim()) -split '\s+')[0].ToLowerInvariant()
+            if ($hex -match '^[0-9a-f]{64}$') {
+                if ($foundHex -eq '') {
+                    $foundHex = $hex
+                    $foundCount = 1
+                } elseif ($foundHex -eq $hex) {
+                    $foundCount++
+                    break
+                } else {
+                    throw "Inconsistent SHA-256 reported by mirrors ($foundHex vs $hex); refusing untrusted checksum"
+                }
+            }
+        } catch {
+            if ($_.Exception.Message -like 'Inconsistent SHA-256*') { throw }
+        }
+    }
+
+    if ($foundHex -match '^[0-9a-f]{64}$') {
+        return $foundHex
+    }
+    throw "Unable to retrieve valid SHA-256 checksum for $CanonicalShaUrl"
+}
 
 function Expand-TarXzWithBundledLibLzma {
     param(
@@ -183,57 +374,101 @@ function Download-AndVerifyAsset {
     param(
         [Parameter(Mandatory = $true)][string] $BaseUrl,
         [Parameter(Mandatory = $true)][string] $AssetName,
-        [Parameter(Mandatory = $true)][string] $TempWorkDir
+        [Parameter(Mandatory = $true)][string] $TempWorkDir,
+        [Parameter(Mandatory = $true)][string[]] $Prefixes,
+        [string] $PinnedHex = ''
     )
-    $assetPath = Join-Path $TempWorkDir $AssetName
-    $shaPath = "$assetPath.sha256"
-    Write-Host "Downloading optional Full GPL/LGPL plugin bundle ($AssetName) ..."
-    Invoke-WebRequest -Uri "$BaseUrl/$AssetName" -OutFile $assetPath -UseBasicParsing -TimeoutSec 180
-    Invoke-WebRequest -Uri "$BaseUrl/$AssetName.sha256" -OutFile $shaPath -UseBasicParsing -TimeoutSec 60
+    $canonicalUrl = "$BaseUrl/$AssetName"
+    $expectedHex = Resolve-ExpectedSha256 -CanonicalShaUrl "$canonicalUrl.sha256" -Prefixes $Prefixes -PinnedHex $PinnedHex
 
-    $expectedHex = ((Get-Content -LiteralPath $shaPath -Raw -Encoding UTF8).Trim() -split '\s+')[0].ToLowerInvariant()
-    $actualHex = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($expectedHex -notmatch '^[0-9a-f]{64}$' -or $actualHex -ne $expectedHex) {
-        throw "SHA-256 verification failed for $AssetName (expected=$expectedHex, actual=$actualHex)"
+    $assetPath = Join-Path $TempWorkDir $AssetName
+    $lastErr = ''
+    foreach ($p in $Prefixes) {
+        $candidateUrl = if ($p) { "$p$canonicalUrl" } else { $canonicalUrl }
+        $label = if ($p) { $p } else { 'github.com (direct)' }
+        try {
+            Write-Host "Downloading optional GPL/LGPL plugin bundle ($AssetName) via $label ..."
+            if (Test-Path -LiteralPath $assetPath) {
+                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+            }
+            Download-FileFast -Url $candidateUrl -OutPath $assetPath
+            $actualHex = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHex -ne $expectedHex) {
+                Remove-Item -LiteralPath $assetPath -Force -ErrorAction SilentlyContinue
+                throw "SHA-256 verification failed (expected=$expectedHex, actual=$actualHex)"
+            }
+            return @{ Path = $assetPath; Sha256 = $actualHex; Name = $AssetName }
+        } catch {
+            $lastErr = "$label -> $($_.Exception.Message)"
+            Write-Host "  source failed ($lastErr); trying next source..."
+        }
     }
-    return @{ Path = $assetPath; Sha256 = $actualHex; Name = $AssetName }
+    throw "All download sources failed for $AssetName. Last error: $lastErr"
+}
+
+if ([string]::IsNullOrWhiteSpace($MirrorPrefix) -and -not [string]::IsNullOrWhiteSpace($env:PLYFS_MIRROR_PREFIX)) {
+    $MirrorPrefix = $env:PLYFS_MIRROR_PREFIX
+}
+$disableMirrors = $NoMirror.IsPresent -or ($env:PLYFS_NO_MIRROR -eq '1')
+if ([string]::IsNullOrWhiteSpace($MirrorsJsonUrl)) {
+    $MirrorsJsonUrl = if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_MIRRORS_URL)) {
+        $env:PLYFS_MIRRORS_URL
+    } else {
+        'https://plyfs.github.io/mirrors.json'
+    }
 }
 
 $tempWork = Join-Path ([IO.Path]::GetTempPath()) ("plyfs-gpl-dl-" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
 New-Item -ItemType Directory -Force -Path $tempWork | Out-Null
 
 try {
-    # Pure-MIT plyfs.exe enforces UNIONFS_PACKAGE_MIT_ONLY at compile time;
-    # opting into copyleft plugins upgrades bin\ + plugins\ + plugins.manifest
-    # cleanly from the matching full-gpl release bundle (SHA-256 verified).
-    # Prefer solid .tar.xz (~50% smaller, decompressed via bundled bin\liblzma-5.dll + Windows tar.exe),
-    # with seamless fallback to .zip if .tar.xz is unavailable or extraction fails.
-    $baseUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version"
     $extractDir = Join-Path $tempWork 'extract'
     $actualHex = ''
     $libLzmaDll = Join-Path $InstallDir 'bin\liblzma-5.dll'
     $extractedOk = $false
 
-    if (Test-Path -LiteralPath $libLzmaDll -PathType Leaf) {
-        try {
-            $tarXzName = "plyfs-windows-x64-full-gpl-$Version.tar.xz"
-            $dl = Download-AndVerifyAsset -BaseUrl $baseUrl -AssetName $tarXzName -TempWorkDir $tempWork
-            Expand-TarXzWithBundledLibLzma -LibLzmaDll $libLzmaDll -XzFilePath $dl.Path -DestDir $extractDir
-            $actualHex = $dl.Sha256
-            $extractedOk = $true
-        } catch {
-            Write-Host "Compact .tar.xz bundle unavailable or extraction failed ($($_.Exception.Message)); falling back to .zip ..."
-            if (Test-Path -LiteralPath $extractDir) {
-                Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($LocalArchivePath)) {
+        if (-not (Test-Path -LiteralPath $LocalArchivePath -PathType Leaf)) {
+            throw "LocalArchivePath not found: $LocalArchivePath"
+        }
+        $actualHex = (Get-FileHash -LiteralPath $LocalArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ExpectedSha256 -match '^[0-9a-fA-F]{64}$' -and $actualHex -ne $ExpectedSha256.ToLowerInvariant()) {
+            throw "SHA-256 verification failed for local archive (expected=$ExpectedSha256, actual=$actualHex)"
+        }
+        if ($LocalArchivePath.ToLowerInvariant().EndsWith('.tar.xz')) {
+            Expand-TarXzWithBundledLibLzma -LibLzmaDll $libLzmaDll -XzFilePath $LocalArchivePath -DestDir $extractDir
+        } else {
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($LocalArchivePath, $extractDir)
+        }
+        $extractedOk = $true
+    } else {
+        # Pure-MIT plyfs.exe enforces UNIONFS_PACKAGE_MIT_ONLY at compile time;
+        # opting into copyleft plugins upgrades bin\ + plugins\ + plugins.manifest
+        # cleanly from the matching full-gpl release bundle (SHA-256 verified).
+        $baseUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version"
+        $prefixes = Get-CandidatePrefixes -CustomPrefix $MirrorPrefix -DisableMirror $disableMirrors -ConfigUrl $MirrorsJsonUrl
+
+        if (Test-Path -LiteralPath $libLzmaDll -PathType Leaf) {
+            try {
+                $tarXzName = "plyfs-windows-x64-full-gpl-$Version.tar.xz"
+                $dl = Download-AndVerifyAsset -BaseUrl $baseUrl -AssetName $tarXzName -TempWorkDir $tempWork -Prefixes $prefixes -PinnedHex $ExpectedSha256
+                Expand-TarXzWithBundledLibLzma -LibLzmaDll $libLzmaDll -XzFilePath $dl.Path -DestDir $extractDir
+                $actualHex = $dl.Sha256
+                $extractedOk = $true
+            } catch {
+                Write-Host "Compact .tar.xz bundle unavailable or extraction failed ($($_.Exception.Message)); falling back to .zip ..."
+                if (Test-Path -LiteralPath $extractDir) {
+                    Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
         }
-    }
 
-    if (-not $extractedOk) {
-        $zipName = "plyfs-windows-x64-full-gpl-$Version.zip"
-        $dl = Download-AndVerifyAsset -BaseUrl $baseUrl -AssetName $zipName -TempWorkDir $tempWork
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($dl.Path, $extractDir)
-        $actualHex = $dl.Sha256
+        if (-not $extractedOk) {
+            $zipName = "plyfs-windows-x64-full-gpl-$Version.zip"
+            $dl = Download-AndVerifyAsset -BaseUrl $baseUrl -AssetName $zipName -TempWorkDir $tempWork -Prefixes $prefixes -PinnedHex $ExpectedSha256
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($dl.Path, $extractDir)
+            $actualHex = $dl.Sha256
+        }
     }
 
     $srcBin = Join-Path $extractDir 'bin'
@@ -243,7 +478,7 @@ try {
             $extractDir = $subDirs[0].FullName
             $srcBin = Join-Path $extractDir 'bin'
         } else {
-            throw "Unexpected archive layout in $zipName (missing bin\)"
+            throw "Unexpected archive layout (missing bin\)"
         }
     }
 
@@ -263,7 +498,7 @@ try {
         $stagedSvcDir = Join-Path $commonFiles 'PlyFS\service'
         if (Test-Path -LiteralPath (Join-Path $stagedSvcDir 'plyfs-service.exe') -PathType Leaf) {
             Write-Host "Syncing updated minimal service closure to $stagedSvcDir ..."
-            & robocopy (Join-Path $InstallDir 'bin') $stagedSvcDir /MIR /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            & robocopy (Join-Path $InstallDir 'bin') $stagedSvcDir /MIR /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
             if ($LASTEXITCODE -gt 7) {
                 throw "robocopy to $stagedSvcDir failed (exit=$LASTEXITCODE)"
             }

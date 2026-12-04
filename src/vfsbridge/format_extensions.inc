@@ -1,5 +1,6 @@
 // 共享扩展名提示清单；只描述可能支持，内容与最终能力由统一 resolver 判定。
 VFSBRIDGE_FORMAT_EXTENSION(Dwarfs, L".dwarfs")
+VFSBRIDGE_FORMAT_EXTENSION(Dwarfs, L".dfs")
 VFSBRIDGE_FORMAT_EXTENSION(SquashFS, L".squashfs")
 VFSBRIDGE_FORMAT_EXTENSION(SquashFS, L".sqsh")
 VFSBRIDGE_FORMAT_EXTENSION(Archive, L".7z")

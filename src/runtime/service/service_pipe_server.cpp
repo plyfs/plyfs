@@ -12,6 +12,7 @@
 #include "runtime/resources/shared_content_store/machine_store_root.h"
 #include "runtime/resources/shared_content_store/owner_pin_journal.h"
 #include "runtime/security/readonly_mount_root.h"
+#include "runtime/security/volume_mount_reparse.h"
 #include "runtime/security/mount_policy.h"
 #include "runtime/security/carrier_bootstrap_native.h"
 #include "carrier_broker_codec.h"
@@ -536,10 +537,9 @@ bool caller_can_open_path(HANDLE caller_token,
         object, FileAttributeTagInfo, &tag, sizeof(tag)) != FALSE;
     const bool is_reparse = queried &&
         (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    const bool accepted_projfs = allow_projfs_root && has_tag &&
-        tag.ReparseTag == 0x9000001cu;
-    const bool accepted_plain = allow_plain_reparse && has_tag &&
-        tag.ReparseTag != 0x9000001cu;
+    const bool accepted_projfs = allow_projfs_root && is_reparse &&
+        fastfs::security::is_managed_mount_root_reparse_handle(object);
+    const bool accepted_plain = allow_plain_reparse && has_tag && !accepted_projfs;
     CloseHandle(object);
     if (!queried || (is_reparse && !accepted_projfs && !accepted_plain))
         return false;

@@ -1,5 +1,6 @@
 #include "manager_mount_control_index.h"
 #include "../worker/mount_plan_codec.h"
+#include "../worker/service_owned_frontend_policy.h"
 
 #include <aclapi.h>
 #include <algorithm>
@@ -98,7 +99,7 @@ bool scan_manager_mount_controls(
             !owner_matches(file.value, identity, true) ||
             !fastfs::worker::read_mount_worker_plan(path, &plan, &status, error) ||
             !fastfs_runtime_id_equal(&mount, &plan.mount_id)) { ok = false; break; }
-        if (plan.frontend != FASTFS_FRONTEND_PROJFS ||
+        if (!fastfs::worker::service_owned_frontend_request_allowed(plan.frontend) ||
             plan.exposure_mode != FASTFS_EXPOSURE_NORMAL_MOUNT ||
             !(plan.flags & FASTFS_MOUNT_FLAG_READ_ONLY) ||
             (plan.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION)) continue;

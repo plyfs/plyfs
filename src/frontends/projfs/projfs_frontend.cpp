@@ -314,8 +314,19 @@ public:
             // 预打开后端本身就是唯一 lower。路径可省略；即便为了兼容
             // 传入一个占位路径，也绝不对它 probe/open 或依赖它读取。
             // Backend 及其 pin guard 必须活到 ProjFS 停止回调后。
+            idle_ttl_sec_ = read_projfs_idle_ttl_sec();
+            BackendCacheHints hints;
+            hints.prefer_zero_data_cache = true;
+            hints.has_idle_ttl_sec = true;
+            hints.idle_ttl_sec = idle_ttl_sec_;
+            config_.preopened_readonly_lower->configure_cache(hints);
             lowers_.push_back(config_.preopened_readonly_lower);
         } else {
+            idle_ttl_sec_ = read_projfs_idle_ttl_sec();
+            BackendCacheHints hints;
+            hints.prefer_zero_data_cache = true;
+            hints.has_idle_ttl_sec = true;
+            hints.idle_ttl_sec = idle_ttl_sec_;
             // 逐层使用统一 FormatProbe 创建后端。插件是否已加载只由 plan
             // 的 backend 决定，不能在此复制后缀判断。
             for (const auto &lp : lower_paths) {
@@ -345,6 +356,7 @@ public:
                         " (err=" + std::to_string(GetLastError()) + ")";
                     return 1;
                 }
+                bk->configure_cache(hints);
                 lowers_.push_back(std::shared_ptr<Backend>(std::move(bk)));
             }
         }
@@ -620,7 +632,24 @@ public:
     int run() override {
         if (!mounted_)
             return 1;
-        WaitForSingleObject(stop_event_, INFINITE);
+        // PL01: 复用 run() 等待循环定期驱动空闲缓存回收，不增加额外线程。
+        const DWORD interval_ms = 30000;
+        for (;;) {
+            const DWORD wr = WaitForSingleObject(stop_event_, interval_ms);
+            if (wr == WAIT_OBJECT_0)
+                break;
+            if (wr == WAIT_TIMEOUT) {
+                if (idle_ttl_sec_ > 0) {
+                    cache_trim_idle(idle_ttl_sec_ * 1000ULL);
+                    for (auto &lower : lowers_) {
+                        if (lower)
+                            lower->trim_idle_caches(idle_ttl_sec_);
+                    }
+                }
+                continue;
+            }
+            break;
+        }
         return 0;
     }
 
@@ -799,16 +828,47 @@ private:
         std::wstring path;
         int lower_idx = -1;
         std::shared_ptr<HandleGuard> guard;
+        uint64_t last_access_ms = 0;
     };
 
     static constexpr size_t MAX_CACHED_HANDLES = 64;
 
+    static uint64_t monotonic_ms() noexcept {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    static uint64_t read_projfs_idle_ttl_sec() noexcept {
+        wchar_t buf[64]{};
+        const DWORD n = GetEnvironmentVariableW(
+            L"PLYFS_CACHE_IDLE_TTL_SEC", buf, static_cast<DWORD>(std::size(buf)));
+        if (n == 0 || n >= std::size(buf))
+            return 90;
+        uint64_t val = 0;
+        bool has_digit = false;
+        for (DWORD i = 0; i < n; ++i) {
+            const wchar_t ch = buf[i];
+            if (ch == L' ' || ch == L'\t') continue;
+            if (ch < L'0' || ch > L'9') return 90;
+            has_digit = true;
+            const uint64_t d = static_cast<uint64_t>(ch - L'0');
+            if (val > (UINT64_MAX - d) / 10ULL) return 90;
+            val = val * 10ULL + d;
+        }
+        if (!has_digit) return 90;
+        return std::min<uint64_t>(val, 86400ULL);
+    }
+
     // 尝试从缓存中获取 handle，返回带生命周期保护的 shared_ptr
     std::shared_ptr<HandleGuard> cache_get_handle(const std::wstring &path, int lower_idx) {
         std::lock_guard<std::mutex> lk(handle_cache_mutex_);
+        const uint64_t now = monotonic_ms();
         for (auto it = handle_cache_.begin(); it != handle_cache_.end(); ++it) {
             if (it->path == path && it->lower_idx == lower_idx) {
                 auto guard = it->guard;
+                it->last_access_ms = now;
                 // LRU：移到末尾（最近使用）
                 handle_cache_.splice(handle_cache_.end(), handle_cache_, it);
                 return guard;
@@ -821,6 +881,7 @@ private:
     void cache_put_handle(const std::wstring &path, int lower_idx,
                           std::shared_ptr<HandleGuard> guard) {
         std::vector<std::shared_ptr<HandleGuard>> evicted;
+        const uint64_t now = monotonic_ms();
         {
             std::lock_guard<std::mutex> lk(handle_cache_mutex_);
             for (auto it = handle_cache_.begin(); it != handle_cache_.end(); ++it) {
@@ -834,7 +895,26 @@ private:
                 evicted.push_back(std::move(handle_cache_.front().guard));
                 handle_cache_.pop_front();
             }
-            handle_cache_.push_back({path, lower_idx, std::move(guard)});
+            handle_cache_.push_back({path, lower_idx, std::move(guard), now});
+        }
+    }
+
+    // 按空闲 TTL 清理陈旧句柄（锁外释放，避免在锁内调用 backend->close）
+    void cache_trim_idle(uint64_t idle_ms) {
+        std::vector<std::shared_ptr<HandleGuard>> evicted;
+        const uint64_t now = monotonic_ms();
+        {
+            std::lock_guard<std::mutex> lk(handle_cache_mutex_);
+            while (!handle_cache_.empty()) {
+                const auto &front = handle_cache_.front();
+                if (idle_ms == 0 ||
+                    (now >= front.last_access_ms && (now - front.last_access_ms) >= idle_ms)) {
+                    evicted.push_back(std::move(handle_cache_.front().guard));
+                    handle_cache_.pop_front();
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -1168,6 +1248,7 @@ private:
     std::atomic<bool> prefetch_done_{false};
     std::mutex handle_cache_mutex_;
     std::list<CachedHandle> handle_cache_;  // LRU handle 缓存
+    uint64_t idle_ttl_sec_ = 90;
     std::mutex sessions_mutex_;
     std::mutex view_mutex_;
     std::shared_ptr<ProjFsViewSource> view_source_;

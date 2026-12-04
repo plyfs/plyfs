@@ -78,6 +78,7 @@ target_link_libraries(dwarfs-union PRIVATE
     fastfs-format-probe
     fastfs-manager-client
     fastfs-projfs-preflight
+    plyfs-runtime-config
     ole32 advapi32 shlwapi z shell32 bcrypt
 )
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
@@ -160,6 +161,7 @@ target_link_libraries(fastfsctl PRIVATE
     fastfs-readonly-mount-root
     fastfs-projfs-preflight
     fastfs-control-sdk-static
+    plyfs-runtime-config
 )
 target_link_options(fastfsctl PRIVATE -municode)
 set_target_properties(fastfsctl PROPERTIES
@@ -185,6 +187,7 @@ target_link_libraries(plyfs PRIVATE
     fastfs-readonly-mount-root
     fastfs-projfs-preflight
     fastfs-control-sdk-static
+    plyfs-runtime-config
 )
 target_link_options(plyfs PRIVATE -municode)
 set_target_properties(plyfs PROPERTIES

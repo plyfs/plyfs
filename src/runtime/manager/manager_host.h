@@ -88,6 +88,18 @@ public:
     void wait_for_stop() const;
     void stop();
 
+    struct CanonicalSourceIdentity final {
+        bool valid = false;
+        DWORD volume_serial = 0;
+        DWORD file_index_high = 0;
+        DWORD file_index_low = 0;
+        DWORD file_size_high = 0;
+        DWORD file_size_low = 0;
+        DWORD mtime_high = 0;
+        DWORD mtime_low = 0;
+        std::wstring fragment;
+    };
+
     bool running() const noexcept { return running_.load(); }
     uint32_t state() const noexcept { return state_.load(); }
     DWORD last_platform_error() const noexcept { return last_error_.load(); }
@@ -329,6 +341,16 @@ private:
         const fastfs_manager_mount_request &request,
         const std::vector<uint8_t> &payload,
         fastfs_manager_mount_reply *reply);
+    bool start_local_mount_worker(
+        HANDLE requester_pipe,
+        const fastfs_manager_mount_request &request,
+        const std::vector<uint8_t> &payload,
+        const fastfs_mount_id *fixed_mount_id,
+        const fastfs_mount_directory_identity_v1 *fixed_directory_identity,
+        const std::wstring &user_mount_dir,
+        bool temporary_session,
+        fastfs_manager_mount_reply *reply,
+        bool user_persistent = false);
     /*
      * FA06.09：显式 MOUNT / OPEN 共用的 authority 消费门禁。只读查表并重验
      * identity；不发布、不创建、不修改磁盘记录。mount_point 仅在请求携带
@@ -368,7 +390,51 @@ private:
         uint64_t service_epoch = 0;
         std::wstring leaf_path;
         MountDirectoryIdentity leaf_identity;
+        CanonicalSourceIdentity source_identity;
     };
+    struct MountMetadataEntry final {
+        std::string mount_id_hex;
+        std::string request_key_hex;
+        std::string source_utf8;
+        std::string mount_point_utf8;
+        std::string lifetime; // "temporary" or "persistent"
+        uint32_t state = FASTFS_MOUNT_STATE_STARTING;
+    };
+    struct OpenKeyAlias final {
+        fastfs_request_key alias_key{};
+        fastfs_request_key target_key{};
+        fastfs_mount_id target_mount_id{};
+    };
+    void record_mount_metadata(const fastfs_mount_id &mount_id,
+                               const fastfs_request_key &key,
+                               const std::string &source_utf8,
+                               const std::string &mount_point_utf8,
+                               bool persistent,
+                               uint32_t state);
+    void update_mount_metadata_state(const fastfs_mount_id &mount_id,
+                                     uint32_t state);
+    void remove_mount_metadata(const fastfs_mount_id &mount_id);
+    void load_mount_metadata_store();
+    void save_mount_metadata_store_locked() const;
+    void write_active_mounts_snapshot(
+        const std::vector<fastfs_manager_mount_record> *authoritative_records = nullptr);
+    void sweep_orphan_user_mount_dirs();
+    void sweep_orphan_carrier_mount_dirs();
+    void queue_pending_retired_leaf_cleanup(const std::wstring &expected_parent,
+                                            const std::wstring &leaf_path);
+    void flush_pending_retired_leaf_cleanups(bool require_exclusive_probe);
+    bool try_reuse_active_temporary_open(const std::wstring &wide_source,
+                                         const fastfs_request_key &caller_key,
+                                         OpenMountReply *reply);
+    void save_user_persistent_mount(const fastfs_mount_id &mount_id,
+                                    const fastfs_request_key &key,
+                                    const std::string &source_utf8,
+                                    const std::string &mount_point_utf8,
+                                    uint32_t frontend,
+                                    uint64_t flags);
+    void remove_user_persistent_mount(const fastfs_mount_id &mount_id);
+    void restore_user_persistent_mounts();
+    void ensure_manager_autostart_registered();
     bool ensure_bound_carrier_ready(uint32_t timeout_ms, std::string *error);
     bool find_bound_temporary_operation(const fastfs_request_key &key,
                                         BoundTemporaryOperationRecord *out) const;
@@ -419,6 +485,10 @@ private:
     /* Test hosts may inject an additional capability; product main uses default. */
     fastfs_runtime_capabilities_t capabilities_ = FASTFS_MANAGER_CAPABILITIES;
     ManagerRuntimePaths runtime_paths_;
+    mutable std::mutex metadata_mutex_;
+    std::vector<MountMetadataEntry> mount_metadata_;
+    std::vector<OpenKeyAlias> open_key_aliases_;
+    std::thread user_persistent_restore_thread_;
     ManagerRegistrationLease registration_;
     fastfs_status_t registration_status_ = FASTFS_STATUS_IO;
     mutable std::mutex registration_mutex_;
@@ -443,7 +513,18 @@ private:
     bool lifecycle_accepting_ = false;
     bool lifecycle_stopping_ = false;
     std::atomic<uint64_t> terminal_sequence_{0};
+    struct PendingLeafCleanup {
+        std::wstring expected_parent;
+        std::wstring leaf_path;
+    };
+    mutable std::mutex pending_leaf_cleanup_mutex_;
+    std::vector<PendingLeafCleanup> pending_retired_leaf_cleanups_;
 };
+
+bool remove_retired_carrier_mount_dir(const std::wstring &expected_parent,
+                                      const std::wstring &target_dir,
+                                      bool allow_acl_unlock = true,
+                                      bool require_exclusive_probe = false);
 
 } // namespace fastfs::manager
 

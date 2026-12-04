@@ -100,6 +100,13 @@ foreach ($plg in $expectedPlugins) {
     $null = Assert-NonReparseRegularFile $p
     [void]$signTargets.Add($p)
 }
+if ($PackageMode -eq 'full') {
+    $dwarfsReaderPath = Join-Path $binDir 'dwarfs.dll'
+    if (Test-Path -LiteralPath $dwarfsReaderPath -PathType Leaf) {
+        $null = Assert-NonReparseRegularFile $dwarfsReaderPath
+        [void]$signTargets.Add($dwarfsReaderPath)
+    }
+}
 
 $excludedThirdParty = New-Object System.Collections.ArrayList
 $signSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -108,11 +115,16 @@ $arcfmtOnlyRuntimeDlls = @(
     'libarchive-13.dll', 'libb2-1.dll', 'libbz2-1.dll',
     'libexpat-1.dll', 'libiconv-2.dll', 'liblz4.dll'
 )
-foreach ($rt in @($licManifest.runtime_dlls)) {
-    if ($WithoutArcfmt -and ($arcfmtOnlyRuntimeDlls -contains $rt.dll)) {
+$runtimeDlls = @($licManifest.runtime_dlls | ForEach-Object { $_.dll })
+if ((Test-Path -LiteralPath (Join-Path $binDir 'libz-1.dll') -PathType Leaf) -and
+    ($runtimeDlls -notcontains 'libz-1.dll')) {
+    $runtimeDlls += 'libz-1.dll'
+}
+foreach ($dll in $runtimeDlls) {
+    if ($WithoutArcfmt -and ($arcfmtOnlyRuntimeDlls -contains $dll)) {
         continue
     }
-    $p = Join-Path $binDir $rt.dll
+    $p = Join-Path $binDir $dll
     $null = Assert-NonReparseRegularFile $p
     if ($signSet.Contains($p)) {
         throw "内部错误：第三方运行时 DLL 误入待签集合: $p"

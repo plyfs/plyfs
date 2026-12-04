@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(dwarfs-union
-    VERSION 0.1.2
+    VERSION 0.2.0
     DESCRIPTION "PlyFS / Windows Overlay Filesystem (vfsbridge + unionfs-win + plyfs)"
     LANGUAGES CXX C
 )
@@ -87,6 +87,12 @@ foreach(_shell_variant IN ITEMS product test)
         src/shell/shell_command.cpp src/shell/shell_command.def)
     set_target_properties(fastfs-shell-command${_shell_suffix} PROPERTIES PREFIX "")
     target_link_libraries(fastfs-shell-command${_shell_suffix} PRIVATE fastfs-shell-runtime${_shell_suffix})
+    if(MINGW)
+        # 避免 explorer.exe 加载 MinGW 运行时 DLL，减少升级/卸载时的文件占用与其他扩展冲突。
+        # 不用 --whole-archive，防止把 libwinpthread.a 中的 version.o 合并进 DLL 导致 .rsrc VERSION 冲突。
+        target_link_options(fastfs-shell-command${_shell_suffix} PRIVATE -static-libgcc -static-libstdc++)
+        target_link_libraries(fastfs-shell-command${_shell_suffix} PRIVATE -Wl,-Bstatic stdc++ winpthread -Wl,-Bdynamic)
+    endif()
     add_executable(fastfs-shell-open${_shell_suffix} src/shell/shell_open_main.cpp)
     target_link_options(fastfs-shell-open${_shell_suffix} PRIVATE -municode)
     target_link_libraries(fastfs-shell-open${_shell_suffix} PRIVATE fastfs-shell-runtime${_shell_suffix} user32)

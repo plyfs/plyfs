@@ -6,7 +6,9 @@
 #include "runtime/manager/manager_mount_request_journal.h"
 #include "runtime/manager/manager_open_mount_codec.h"
 #include "runtime/service/persistent_mount_catalog.h"
+#include <aclapi.h>
 #include <sddl.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -426,6 +428,182 @@ int main()
         check("P4 孤儿终态事实使整表门禁失败，不交付部分表",
               !host.start() && host.state() == FASTFS_MANAGER_STATE_FAILED &&
               host.mount_request_lease_count() == 0 && host.mount_request_retirement_count() == 0);
+    }
+
+    { // P5：退役 v2 carrier leaf 受保护只读 DACL (0x001e00a9) 解锁清理、独占探测护航与非 ProjFS Junction 防护。
+        const std::wstring p5_root = root + L"\\p5-carrier-cleanup";
+        const std::wstring mounts_dir = p5_root + L"\\mounts";
+        const std::wstring leaf_dir = mounts_dir + L"\\0123456789abcdef0123456789abcdef";
+        const std::wstring sub_dir = leaf_dir + L"\\nested\\deep";
+        const std::wstring ro_file = sub_dir + L"\\hydrated.bin";
+        const std::wstring plain_file = sub_dir + L"\\plain.txt";
+        check("P5 创建父目录与 mounts (UserControl 等价 DACL)",
+              directory(p5_root, identity) && directory(mounts_dir, identity));
+        check("P5 创建模拟水合子树与只读文件",
+              CreateDirectoryW(leaf_dir.c_str(), nullptr) != FALSE &&
+              CreateDirectoryW((leaf_dir + L"\\nested").c_str(), nullptr) != FALSE &&
+              CreateDirectoryW(sub_dir.c_str(), nullptr) != FALSE);
+        {
+            HANDLE f = CreateFileW(ro_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            const char data[] = "hydrated-payload";
+            const bool wrote = f != INVALID_HANDLE_VALUE &&
+                               WriteFile(f, data, sizeof(data) - 1, &written, nullptr) != FALSE;
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            HANDLE f2 = CreateFileW(plain_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            const bool wrote2 = f2 != INVALID_HANDLE_VALUE &&
+                                WriteFile(f2, data, sizeof(data) - 1, &written, nullptr) != FALSE;
+            if (f2 != INVALID_HANDLE_VALUE) CloseHandle(f2);
+            check("P5 写入模拟水合文件（含只读与普通文件）",
+                  wrote && wrote2 &&
+                  SetFileAttributesW(ro_file.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+        }
+        auto apply_leaf_readonly_dacl = [&](const std::wstring &target) -> bool {
+            // 模拟非提升 plyfs-manager 视角：仅授予当前用户 0x001e00a9 (RX, WDAC, WO) 且受保护，
+            // 避免提升测试 shell 通过 BA:FA 旁路权限检查。
+            const std::wstring sddl =
+                L"D:P(A;OICI;FA;;;SY)(A;OICI;0x001e00a9;;;" +
+                identity.user_sid_text + L")";
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
+                return false;
+            }
+            BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+            PACL dacl = nullptr;
+            const bool ok = GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) != FALSE &&
+                            dacl_present && dacl != nullptr &&
+                            SetNamedSecurityInfoW(
+                                const_cast<LPWSTR>(target.c_str()),
+                                SE_FILE_OBJECT,
+                                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                                nullptr, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+            LocalFree(sd);
+            return ok;
+        };
+        auto is_dacl_protected = [](const std::wstring &target) -> bool {
+            HANDLE h = CreateFileW(
+                target.c_str(), READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            PACL dacl = nullptr;
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            const DWORD rc = GetSecurityInfo(
+                h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, &dacl, nullptr, &sd);
+            CloseHandle(h);
+            if (rc != ERROR_SUCCESS || !sd) return false;
+            SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+            DWORD rev = 0;
+            const bool ok = GetSecurityDescriptorControl(sd, &ctrl, &rev) != FALSE &&
+                            (ctrl & SE_DACL_PROTECTED) != 0;
+            LocalFree(sd);
+            return ok;
+        };
+        check("P5 施加真实 Leaf 受保护只读 DACL (0x001e00a9)",
+              apply_leaf_readonly_dacl(ro_file) &&
+              apply_leaf_readonly_dacl(plain_file) &&
+              apply_leaf_readonly_dacl(sub_dir) &&
+              apply_leaf_readonly_dacl(leaf_dir + L"\\nested") &&
+              apply_leaf_readonly_dacl(leaf_dir));
+        check("P5 解锁前普通文件与只读文件 DeleteFileW 均返回 ACCESS_DENIED",
+              DeleteFileW(plain_file.c_str()) == FALSE && GetLastError() == ERROR_ACCESS_DENIED &&
+              DeleteFileW(ro_file.c_str()) == FALSE && GetLastError() == ERROR_ACCESS_DENIED);
+        check("P5 remove_retired_carrier_mount_dir 解锁并彻底删除整棵水合树",
+              fm::remove_retired_carrier_mount_dir(mounts_dir, leaf_dir, true, false) &&
+              GetFileAttributesW(leaf_dir.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+        // P5b：独占探测（孤儿清扫路径）必须跳过正在被活跃句柄占用的 leaf，且绝不改动其只读 ACL。
+        const std::wstring active_leaf = mounts_dir + L"\\fedcba9876543210fedcba9876543210";
+        const std::wstring active_file = active_leaf + L"\\locked.txt";
+        check("P5b 创建模拟活跃挂载 leaf",
+              CreateDirectoryW(active_leaf.c_str(), nullptr) != FALSE);
+        {
+            HANDLE f = CreateFileW(active_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            check("P5b 写入测试文件并施加 0x001e00a9 只读 DACL",
+                  f != INVALID_HANDLE_VALUE &&
+                  apply_leaf_readonly_dacl(active_file) &&
+                  apply_leaf_readonly_dacl(active_leaf));
+        }
+        HANDLE active_anchor = CreateFileW(
+            active_leaf.c_str(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        check("P5b 模拟 CarrierNamespaceAnchor 持有活跃句柄",
+              active_anchor != INVALID_HANDLE_VALUE);
+        check("P5b require_exclusive_probe=true 跳过活跃 leaf 且目录存在",
+              !fm::remove_retired_carrier_mount_dir(mounts_dir, active_leaf, true, true) &&
+              GetFileAttributesW(active_leaf.c_str()) != INVALID_FILE_ATTRIBUTES);
+        check("P5b 跳过活跃 leaf 后 SE_DACL_PROTECTED 保持完好",
+              is_dacl_protected(active_leaf));
+        check("P5b 跳过活跃 leaf 后其子文件仍受 0x001e00a9 保护 (ACCESS_DENIED)",
+              DeleteFileW(active_file.c_str()) == FALSE && GetLastError() == ERROR_ACCESS_DENIED);
+        if (active_anchor != INVALID_HANDLE_VALUE) CloseHandle(active_anchor);
+        check("P5b 释放活跃句柄后 require_exclusive_probe=true 成功清理",
+              fm::remove_retired_carrier_mount_dir(mounts_dir, active_leaf, true, true) &&
+              GetFileAttributesW(active_leaf.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+        // P5c：绝不跟随非 ProjFS Junction，也不接受越界/非单层路径。
+        const std::wstring victim_dir = p5_root + L"\\victim";
+        const std::wstring victim_file = victim_dir + L"\\keep.txt";
+        const std::wstring junc_leaf = mounts_dir + L"\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        check("P5c 创建外部受害目录与文件",
+              CreateDirectoryW(victim_dir.c_str(), nullptr) != FALSE);
+        {
+            HANDLE f = CreateFileW(victim_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            check("P5c 外部受害文件已创建", f != INVALID_HANDLE_VALUE);
+        }
+        bool junc_created = false;
+        if (CreateDirectoryW(junc_leaf.c_str(), nullptr) != FALSE) {
+            HANDLE jh = CreateFileW(
+                junc_leaf.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (jh != INVALID_HANDLE_VALUE) {
+                const std::wstring nt_target = L"\\??\\" + victim_dir;
+                const USHORT sub_bytes = static_cast<USHORT>(nt_target.size() * sizeof(wchar_t));
+                const USHORT prt_bytes = static_cast<USHORT>(victim_dir.size() * sizeof(wchar_t));
+                const size_t data_len = 8 + sub_bytes + sizeof(wchar_t) + prt_bytes + sizeof(wchar_t);
+                std::vector<uint8_t> buf(8 + data_len, 0);
+                *reinterpret_cast<ULONG *>(buf.data()) = IO_REPARSE_TAG_MOUNT_POINT;
+                *reinterpret_cast<USHORT *>(buf.data() + 4) = static_cast<USHORT>(data_len);
+                *reinterpret_cast<USHORT *>(buf.data() + 8) = 0;
+                *reinterpret_cast<USHORT *>(buf.data() + 10) = sub_bytes;
+                *reinterpret_cast<USHORT *>(buf.data() + 12) = static_cast<USHORT>(sub_bytes + sizeof(wchar_t));
+                *reinterpret_cast<USHORT *>(buf.data() + 14) = prt_bytes;
+                std::memcpy(buf.data() + 16, nt_target.data(), sub_bytes);
+                std::memcpy(buf.data() + 16 + sub_bytes + sizeof(wchar_t), victim_dir.data(), prt_bytes);
+                DWORD bytes = 0;
+                junc_created = DeviceIoControl(
+                    jh, FSCTL_SET_REPARSE_POINT, buf.data(), static_cast<DWORD>(buf.size()),
+                    nullptr, 0, &bytes, nullptr) != FALSE;
+                CloseHandle(jh);
+            }
+        }
+        check("P5c 拒绝清理非 ProjFS Junction 且外部受害文件完好无损",
+              junc_created &&
+              !fm::remove_retired_carrier_mount_dir(mounts_dir, junc_leaf, true, false) &&
+              GetFileAttributesW(victim_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+        check("P5c 拒绝越界路径与多层子路径",
+              !fm::remove_retired_carrier_mount_dir(mounts_dir, victim_dir, true, false) &&
+              !fm::remove_retired_carrier_mount_dir(mounts_dir, mounts_dir + L"\\a\\b", true, false) &&
+              GetFileAttributesW(victim_file.c_str()) != INVALID_FILE_ATTRIBUTES);
+        (void)RemoveDirectoryW(junc_leaf.c_str());
+        (void)DeleteFileW(victim_file.c_str());
+        (void)RemoveDirectoryW(victim_dir.c_str());
+        (void)RemoveDirectoryW(mounts_dir.c_str());
+        (void)RemoveDirectoryW(p5_root.c_str());
     }
 
     std::printf("RESULT %d passed %d failed\n", passed, failed);

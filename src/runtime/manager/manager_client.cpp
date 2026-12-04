@@ -6,6 +6,7 @@
 #include "manager_open_mount_codec.h"
 #include "../worker/mount_plan_codec.h"
 #include "../worker/mount_worker_protocol.h"
+#include "../worker/service_owned_frontend_policy.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -856,16 +857,30 @@ private:
             ManagerRuntimePaths paths;
             CallerMountOutboxEntry entry;
             std::string outbox_error;
-            if (!resolve_manager_runtime_paths(&paths, &outbox_error) ||
-                !load_caller_mount_outbox_by_mount_id(
+            if (resolve_manager_runtime_paths(&paths, &outbox_error) &&
+                load_caller_mount_outbox_by_mount_id(
                     paths, identity_, control_mount_id_, &entry,
                     &outbox_error)) {
-                if (error_ != nullptr && !outbox_error.empty())
-                    *error_ = outbox_error;
-                return false;
+                mount_key_ = entry.request_key;
+                mount_id_ = entry.persistent_mount_id;
+            } else {
+                /* Bound temporary mounts (created by `plyfs mount <archive>` or
+                 * Explorer shell OPEN) live strictly inside the running same-user
+                 * Manager without `.fplan` or persistent outbox.  Allow connecting
+                 * ONLY to an already-running Manager to query/unmount by mount_id
+                 * without ever spawning a fresh Manager process. */
+                fastfs_request_key lookup_key{};
+                lookup_key.struct_size = sizeof(lookup_key);
+                lookup_key.abi_version = FASTFS_CONTRACT_ABI_VERSION;
+                lookup_key.client_id = client_id_;
+                if (!random_runtime_id(&lookup_key.request_id)) {
+                    set_win_error(error_, "无法生成临时挂载控制 request ID", GetLastError());
+                    return false;
+                }
+                mount_key_ = lookup_key;
+                require_existing_manager_ = true;
+                if (error_ != nullptr) error_->clear();
             }
-            mount_key_ = entry.request_key;
-            mount_id_ = entry.persistent_mount_id;
         }
         // 从临时控制 plan 成功取回 key 的分支也必须绑定 mount ID。
         mount_id_ = control_mount_id_;
@@ -946,6 +961,12 @@ private:
                                       &existing)) {
             pipe_ = existing;
             return true;
+        }
+
+        if (require_existing_manager_) {
+            set_error(error_,
+                      "未找到对应挂载：同用户 plyfs-manager 未运行，且无持久挂载记录");
+            return false;
         }
 
         if (!manager_namespace_suffix_.empty()) {
@@ -1068,7 +1089,9 @@ private:
             set_error(error_, "无法生成 MOUNT request ID");
             return false;
         }
-        request.frontend = FASTFS_FRONTEND_PROJFS;
+        request.frontend = executable_path_.empty()
+            ? fastfs::worker::resolve_configured_default_frontend_id(false)
+            : FASTFS_FRONTEND_PROJFS;
         request.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
         // FA10 第 2 票：产品固定 READ_ONLY；调用方只能追加 per-mount
         // reparse 策略位（其它位不被接受）。
@@ -1756,6 +1779,7 @@ private:
     ProductManagerOperationCancelResult *operation_cancel_result_ = nullptr;
     bool operation_cancel_mode_ = false;
     bool cancel_request_attempted_ = false;
+    bool require_existing_manager_ = false;
     ProductManagerListResult *list_result_ = nullptr;
     std::string *error_ = nullptr;
     UserSessionIdentity identity_;

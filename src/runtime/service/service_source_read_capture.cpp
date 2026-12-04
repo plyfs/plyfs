@@ -1,6 +1,7 @@
 #include "service_source_read_capture.h"
 #include "service_peer_capture_internal.h"
 #include "registered_source_read.h"
+#include "../security/volume_mount_reparse.h"
 
 #include <bcrypt.h>
 #include <cstring>
@@ -78,7 +79,8 @@ bool mount_object(HANDLE value, FILE_ID_INFO &identity)
     if (!GetFileInformationByHandleEx(value, FileAttributeTagInfo, &info, sizeof(info))) return false;
     const bool is_dir = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     const bool is_reparse = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-    const bool accepted_projfs = is_reparse && info.ReparseTag == 0x9000001cu;
+    const bool accepted_projfs = is_reparse &&
+        fastfs::security::is_managed_mount_root_reparse_handle(value);
     if (!is_dir || (is_reparse && !accepted_projfs) || (!is_reparse && info.ReparseTag != 0)) {
         SetLastError(ERROR_NOT_SUPPORTED);
         return false;

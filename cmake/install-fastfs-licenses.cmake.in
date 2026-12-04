@@ -177,6 +177,13 @@ if(_rel4_build_dwarfs)
         "${_rel4_plugins_root}/dwarfs-NOTICE.txt"
         "Dwarfs 插件 notice"
     )
+    if(NOT _rel4_dwarfs_reader_dll STREQUAL "" OR EXISTS "${_rel4_bindir}/dwarfs.dll")
+        _rel4_install_exact(
+            "${_rel4_src_root}/third_party/licenses/dwarfs-GPL-3.0.txt"
+            "${_rel4_plugins_root}/dwarfs-GPL-3.0.txt"
+            "Dwarfs GPL-3.0-or-later 原文"
+        )
+    endif()
 endif()
 if(_rel4_build_ntfs3g)
     _rel4_install_exact(
@@ -206,6 +213,7 @@ set(_rel4_known_bin_dlls
     "liblzma-5.dll"
     "libzstd.dll"
     "zlib1.dll"
+    "libz-1.dll"
     "liblz4.dll"
 )
 if(_rel4_enable_arcfmt)
@@ -278,17 +286,35 @@ if(_rel4_plugin_section STREQUAL "")
 endif()
 
 if(NOT _rel4_dwarfs_reader_dll STREQUAL "" OR _rel4_extra_reader_dlls)
-    set(_rel4_reader_section
-"Optional external section reader closure detected in bin/:
-  Enabled via UNIONFS_DWARFS_SECTION_READER_DLL=${_rel4_dwarfs_reader_dll}
-  External / extra DLLs installed alongside dwarfs.dll:\n")
+    set(_rel4_reader_extra_non_reader)
     foreach(_extra_dll IN LISTS _rel4_extra_reader_dlls)
-        string(APPEND _rel4_reader_section "    - bin/${_extra_dll}\n")
+        if(NOT _extra_dll STREQUAL "dwarfs.dll")
+            list(APPEND _rel4_reader_extra_non_reader "${_extra_dll}")
+        endif()
     endforeach()
-    string(APPEND _rel4_reader_section
+    set(_rel4_reader_section
+"Optional GPL-3.0-or-later DwarFS section reader bundled in bin/:
+  - bin/dwarfs.dll
+      License         : GPL-3.0-or-later
+      Notice          : licenses/plugins/dwarfs-NOTICE.txt
+      Text            : licenses/plugins/dwarfs-GPL-3.0.txt
+      Upstream Source : https://github.com/mhx/dwarfs (v0.15.6, commit a566e54d37c323d725fa16574f74218eccf7fa4d)
+      Wrapper Source  : src/dwarfs/wrap_dwarfs.{h,cpp}, src/dwarfs/CMakeLists.txt, src/dwarfs/build_release_reader.ps1
+      Enabled via     : UNIONFS_DWARFS_SECTION_READER_DLL=${_rel4_dwarfs_reader_dll}\n")
+    if(_rel4_reader_extra_non_reader)
+        string(APPEND _rel4_reader_section "  Additional transitive DLLs installed alongside dwarfs.dll:\n")
+        foreach(_extra_dll IN LISTS _rel4_reader_extra_non_reader)
+            string(APPEND _rel4_reader_section "    - bin/${_extra_dll}\n")
+        endforeach()
+        string(APPEND _rel4_reader_section
 "  Action required prior to public distribution: Verify upstream licenses,
-  copyrights, and corresponding source availability for dwarfs.dll and every
-  transitive DLL listed above.\n")
+  copyrights, and corresponding source availability for every transitive DLL
+  listed above.\n")
+    else()
+        string(APPEND _rel4_reader_section
+"  Transitive third-party runtime DLLs: none (static MSVC x64 /MT reader;
+  imports Windows system DLLs only).\n")
+    endif()
 else()
     set(_rel4_reader_section
 "  No external dwarfs.dll section reader is bundled in this installation prefix.\n")

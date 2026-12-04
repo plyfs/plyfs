@@ -25,6 +25,8 @@ public:
         const std::vector<std::wstring> &excluded_paths, CarrierLeafLeaseSnapshot *out,
         bool *replayed, std::string *error = nullptr);
     fastfs_status_t revalidate(const fastfs_mount_id &, const fastfs_request_key &, std::string *error = nullptr);
+    bool release(const fastfs_mount_id &, const fastfs_request_key &,
+                 bool remove_directory = false, std::string *error = nullptr);
     // 诊断快照不是复核；失败后仍保留先前预留和 pin，不从快照恢复。
     fastfs_status_t snapshot(const fastfs_mount_id &, const fastfs_request_key &, CarrierLeafLeaseSnapshot *out) const;
     size_t size() const;

@@ -1,6 +1,7 @@
 #include "mount_worker.h"
 
 #include "../security/mount_policy.h"
+#include "../security/volume_mount_reparse.h"
 #include "../contracts/mount_directory_identity.h"
 #include "../service/service_protocol.h"
 #include "normal_process_command.h"
@@ -1093,6 +1094,7 @@ bool MountWorkerHost::abort_or_release_budget() noexcept
 
 void MountWorkerHost::close_handles()
 {
+    release_source_read_lock();
     std::lock_guard<std::mutex> lock(control_write_mutex_);
     if (control_pipe_ != INVALID_HANDLE_VALUE) {
         CloseHandle(control_pipe_);
@@ -1142,6 +1144,7 @@ bool MountWorkerHost::stop_mount()
         frontend_->unmount();
         frontend_.reset();
     }
+    release_source_read_lock();
     frontend_mounted_ = false;
     frontend_ready_ = false;
     frontend_run_completed_ = false;
@@ -1396,6 +1399,44 @@ bool MountWorkerHost::stop_process_plane()
     return stopped;
 }
 
+void MountWorkerHost::release_source_read_lock() noexcept
+{
+    if (source_lock_handle_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(source_lock_handle_);
+        source_lock_handle_ = INVALID_HANDLE_VALUE;
+    }
+}
+
+void MountWorkerHost::acquire_source_read_lock(const std::wstring &raw_source) noexcept
+{
+    release_source_read_lock();
+    if (raw_source.empty()) return;
+    if (raw_source.find(L"://") != std::wstring::npos) return;
+    std::wstring path = raw_source;
+    const size_t hash_pos = path.find(L'#');
+    if (hash_pos != std::wstring::npos) {
+        path.resize(hash_pos);
+    }
+    if (path.empty()) return;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    // 持有只读共享锁（仅 FILE_SHARE_READ，禁用 FILE_SHARE_WRITE 与 FILE_SHARE_DELETE）：
+    // 防止挂载期间源文件被原地覆写导致索引/缓存错乱，或被删除/移入回收站。
+    HANDLE handle = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        source_lock_handle_ = handle;
+    }
+}
+
 bool MountWorkerHost::activate_mount(fastfs_status_t *status)
 {
     if (status != nullptr) *status = FASTFS_STATUS_INTERNAL;
@@ -1456,8 +1497,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         probe_options.want_writable =
             (plan_.flags & FASTFS_MOUNT_FLAG_READ_ONLY) == 0;
         probe_options.is_projfs =
-            plan_.frontend == FASTFS_FRONTEND_PROJFS ||
-            plan_.frontend == FASTFS_FRONTEND_AUTO;
+            plan_.frontend == FASTFS_FRONTEND_PROJFS;
         probe_options.allow_remote_http = false;
         probe_options.service_or_shell_context =
             config_.service_owned || config_.service_owned_provider;
@@ -1466,6 +1506,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
             if (status != nullptr) *status = FASTFS_STATUS_INVALID_DATA;
             return false;
         }
+        acquire_source_read_lock(source);
     }
     if (plan_.shared_base_section) {
         if (backend_plan_.backend != BackendType::Dwarfs ||
@@ -1525,8 +1566,22 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         }
     };
 
-    if (plan_.frontend != FASTFS_FRONTEND_AUTO) {
-        const wchar_t *plugin = frontend_plugin_name(plan_.frontend);
+    const bool auto_requires_projfs =
+        plan_.shared_base_section ||
+        ((plan_.supported_capabilities | plan_.required_capabilities) &
+         (FASTFS_RUNTIME_CAP_OBJECT_DESCRIPTOR |
+          FASTFS_RUNTIME_CAP_PROCESS_PLAN)) != 0;
+    uint32_t effective_frontend = plan_.frontend;
+    if (effective_frontend == FASTFS_FRONTEND_AUTO && auto_requires_projfs) {
+        /* verified OBJECT_DESCRIPTOR / PROCESS_PLAN / shared_base_section
+         * 依赖 ProjFsViewSource::snapshot_evidence() 与 ProjFS 专用契约，
+         * Auto 模式下固定路由到 ProjFS。 */
+        effective_frontend = FASTFS_FRONTEND_PROJFS;
+    }
+
+    FrontendType selected_frontend_type = FrontendType::Auto;
+    if (effective_frontend != FASTFS_FRONTEND_AUTO) {
+        const wchar_t *plugin = frontend_plugin_name(effective_frontend);
         if (plugin == nullptr ||
             !fastfs::runtime::PluginLoader::is_allowed_name(plugin)) {
             if (status != nullptr) *status = FASTFS_STATUS_UNSUPPORTED;
@@ -1538,27 +1593,51 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
             if (status != nullptr) *status = FASTFS_STATUS_NOT_FOUND;
             return false;
         }
+        selected_frontend_type =
+            effective_frontend == FASTFS_FRONTEND_PROJFS
+                ? FrontendType::ProjFs
+                : effective_frontend == FASTFS_FRONTEND_WINFSP
+                    ? FrontendType::WinFsp
+                    : FrontendType::Dokan;
     } else {
-        /* 按 Auto 工厂相同的优先级逐个尝试。已经找到可用前端后，不再
-         * 加载低优先级插件，避免无关可选前端的运行库缺失阻断当前挂载。 */
+        /* 按 Auto 工厂相同的优先级逐个尝试（默认 Dokan > ProjFS > WinFsp；
+         * 若显式设置了 PLYFS_DEFAULT_FRONTEND，则把指定前端排到首位）。
+         * 已经找到可用前端后，不再加载低优先级插件；对于依赖外部驱动 DLL 的
+         * Dokan，先探测 System32 dokan2.dll 与运行态驱动，避免未装 Dokan 的
+         * 机器触发 PluginLoader LoadLibrary 硬错误而阻断回退 ProjFS。 */
         struct FrontendCandidate final {
             const wchar_t *plugin;
             FrontendType type;
+            uint32_t id;
         };
-        const FrontendCandidate candidates[] = {
-            {L"projfs-frontend.dll", FrontendType::ProjFs},
-            {L"winfsp-frontend.dll", FrontendType::WinFsp},
-            {L"dokany-frontend.dll", FrontendType::Dokan},
+        std::vector<FrontendCandidate> candidates = {
+            {L"dokany-frontend.dll", FrontendType::Dokan, FASTFS_FRONTEND_DOKAN},
+            {L"projfs-frontend.dll", FrontendType::ProjFs, FASTFS_FRONTEND_PROJFS},
+            {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP},
         };
+        const uint32_t env_preferred =
+            resolve_configured_default_frontend_id(!config_.service_owned);
+        if (env_preferred == FASTFS_FRONTEND_PROJFS ||
+            env_preferred == FASTFS_FRONTEND_WINFSP ||
+            env_preferred == FASTFS_FRONTEND_DOKAN) {
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (candidates[i].id == env_preferred && i > 0) {
+                    FrontendCandidate first = candidates[i];
+                    candidates.erase(candidates.begin() +
+                                     static_cast<std::ptrdiff_t>(i));
+                    candidates.insert(candidates.begin(), first);
+                    break;
+                }
+            }
+        }
         for (const FrontendCandidate &candidate : candidates) {
-            const uint32_t frontend =
-                candidate.type == FrontendType::ProjFs
-                    ? FASTFS_FRONTEND_PROJFS
-                    : candidate.type == FrontendType::WinFsp
-                        ? FASTFS_FRONTEND_WINFSP
-                        : FASTFS_FRONTEND_DOKAN;
+            const uint32_t frontend = candidate.id;
             if (config_.service_owned &&
                 !service_owned_auto_frontend_candidate_allowed(frontend)) {
+                continue;
+            }
+            if (candidate.type == FrontendType::Dokan &&
+                !fastfs::security::probe_dokany_runtime().ready()) {
                 continue;
             }
             if (!fastfs::runtime::PluginLoader::is_allowed_name(
@@ -1574,6 +1653,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
             }
             if (result != fastfs::runtime::PluginLoadResult::Missing &&
                 vfsbridge_available(candidate.type)) {
+                selected_frontend_type = candidate.type;
                 break;
             }
         }
@@ -1670,13 +1750,7 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         config_.service_owned && registration_.valid;
     std::string frontend_error;
     frontend_ = create_vfsbridge(
-        plan_.frontend == FASTFS_FRONTEND_AUTO
-            ? FrontendType::Auto
-            : plan_.frontend == FASTFS_FRONTEND_PROJFS
-                ? FrontendType::ProjFs
-                : plan_.frontend == FASTFS_FRONTEND_WINFSP
-                    ? FrontendType::WinFsp
-                    : FrontendType::Dokan,
+        selected_frontend_type,
         config,
         &frontend_error);
     if (frontend_ == nullptr) {
@@ -1882,7 +1956,10 @@ bool MountWorkerHost::prepare_view_generation(fastfs_status_t *status)
     /* PROCESS_PLAN 是 staged capability：初始 plan 只携带 descriptor
      * support，待 immutable view/generation 已完成 reopen/provenance
      * 校验后，Worker 才把 process plane 交给 READY/owner。 */
-    if (plan_.frontend == FASTFS_FRONTEND_PROJFS &&
+    if ((plan_.frontend == FASTFS_FRONTEND_PROJFS ||
+         (plan_.frontend == FASTFS_FRONTEND_AUTO &&
+          frontend_ != nullptr &&
+          std::strcmp(frontend_->name(), "ProjFS") == 0)) &&
         plan_.exposure_mode == FASTFS_EXPOSURE_NORMAL_MOUNT &&
         (plan_.required_capabilities & FASTFS_RUNTIME_CAP_PROCESS_PLAN) != 0) {
         plan_.supported_capabilities |= FASTFS_RUNTIME_CAP_PROCESS_PLAN;

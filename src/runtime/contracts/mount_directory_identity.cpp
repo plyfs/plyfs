@@ -9,6 +9,7 @@
  */
 
 #include "mount_directory_identity.h"
+#include "../security/volume_mount_reparse.h"
 
 #include <cstring>
 
@@ -25,7 +26,8 @@ void set_error(std::string *error, const char *message)
 bool capture_mount_directory_identity_from_handle(
     HANDLE directory,
     fastfs_mount_directory_identity_v1 *out,
-    std::string *error)
+    std::string *error,
+    bool allow_managed_mount_root)
 {
     if (out == nullptr) return false;
     fastfs_mount_directory_identity_v1_clear(out);
@@ -40,9 +42,14 @@ bool capture_mount_directory_identity_from_handle(
         return false;
     }
     if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        /* 挂载点不能是 reparse/junction 的落点；链接目标不是挂载点本身。 */
-        set_error(error, "mount point is a reparse point");
-        return false;
+        /* 挂载前一律拒绝 reparse/junction；仅挂载后复核受管挂载根时，
+         * 允许 ProjFS 虚拟化根或已校验的 Dokan 卷联接（底层 NTFS 目录
+         * 128-bit FileIdInfo 在挂载期间保持不变）。 */
+        if (!allow_managed_mount_root ||
+            !fastfs::security::is_managed_mount_root_reparse_handle(directory)) {
+            set_error(error, "mount point is a reparse point");
+            return false;
+        }
     }
     if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         set_error(error, "mount point is not a directory");

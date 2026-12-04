@@ -107,11 +107,12 @@ struct CarrierBindingAudit::State {
         const auto &b = observed.binding;
         if ((initial && !leaf.open(b.leaf_path, wire_identity(b.leaf_identity), error)) ||
             !leaf.validate_object(CarrierNamespaceRole::Leaf, b.user_sid, b.provider_sid, error)) return false;
-        // revalidate 也新开递归审计，不使用旧 ReadonlyMountRoot::revalidate 的仅根检查。
+        // revalidate 对普通目录保持完整递归审计；若 leaf 已处于活动 ProjFS 虚拟化根状态
+        // （IO_REPARSE_TAG_PROJFS），跳过虚拟子树遍历以避免触发 Provider 枚举并批量实体化占位。
         auto fresh = std::make_unique<ReadonlyMountRoot>();
         int policy = options.reparse ? static_cast<int>(*options.reparse) : 0;
         const int *override = options.reparse ? &policy : nullptr;
-        if (!fresh->open(b.leaf_path, false, !fixture(), error, !fixture(), override)) return false;
+        if (!fresh->open(b.leaf_path, false, !fixture(), error, !fixture(), override, !initial)) return false;
         fastfs_mount_directory_identity_v1 actual{};
         if (!fresh->directory_identity(&actual) || !same_identity(b.leaf_identity, actual) ||
             !leaf.validate_object(CarrierNamespaceRole::Leaf, b.user_sid, b.provider_sid, error) || !provider(error)) return false;

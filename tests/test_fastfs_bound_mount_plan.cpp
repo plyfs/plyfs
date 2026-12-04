@@ -204,7 +204,7 @@ int main()
         {"COW rejected", [](auto &p) { p.inner_plan.flags = FASTFS_MOUNT_FLAG_COPY_ON_WRITE; p.inner_plan.upper_path = "D:\\upper"; }},
         {"non-empty upper rejected", [](auto &p) { p.inner_plan.upper_path = "D:\\upper"; }},
         {"shared base rejected", [](auto &p) { p.inner_plan.shared_base_section = true; p.inner_plan.flags |= FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION; p.inner_plan.shared_object_descriptor = {1, 2}; }},
-        {"non-ProjFS frontend rejected", [](auto &p) { p.inner_plan.frontend = FASTFS_FRONTEND_DOKAN; }},
+        {"non-service-owned WinFsp frontend rejected", [](auto &p) { p.inner_plan.frontend = FASTFS_FRONTEND_WINFSP; }},
         {"absent directory identity rejected", [](auto &p) { fastfs_mount_directory_identity_v1_clear(&p.inner_plan.directory_identity); }},
         {"binding leaf identity mismatch rejected", [](auto &p) { p.binding.leaf_identity.file_id[0] ^= 0x80; }},
         {"binding mount_id mismatch rejected", [](auto &p) { p.binding.mount_id.bytes[5] ^= 1; }},

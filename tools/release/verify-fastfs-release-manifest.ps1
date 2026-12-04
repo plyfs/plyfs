@@ -94,6 +94,14 @@ foreach ($entry in @($manifest.files)) {
         Assert-Condition ($entry.sign_required -eq $false -and $entry.resign_policy -eq 'do_not_resign') `
             "第三方运行时 DLL 必须标记不重签: $normRel"
     }
+    if ($entry.category -eq 'optional_gpl_reader') {
+        Assert-Condition ($manifest.package_mode -eq 'full') `
+            "optional_gpl_reader 仅允许出现在 full 包型中: $normRel"
+        Assert-Condition ($normRel -eq 'bin/dwarfs.dll') `
+            "optional_gpl_reader 仅允许登记 bin/dwarfs.dll，实际: $normRel"
+        Assert-Condition ($entry.sign_required -eq $true -and $entry.resign_policy -eq 'sign') `
+            "bin/dwarfs.dll 必须标记自有构建签名分类 (sign_required=true, resign_policy=sign): $normRel"
+    }
 
     if ($RequireSigned -and $entry.sign_required -and ($normRel -like '*.exe' -or $normRel -like '*.dll')) {
         $sig = Get-AuthenticodeSignature -LiteralPath $fullPath

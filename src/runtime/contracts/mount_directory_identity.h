@@ -41,11 +41,16 @@ bool capture_mount_directory_identity(const std::wstring &path,
 /*
  * 在已打开的目录句柄上捕获 identity；调用方负责句柄生命周期。
  * 供"需要同时持有目录句柄以阻止替换"的调用点使用。
+ *
+ * allow_managed_mount_root 默认 false（fail-closed）：挂载前所有路径均严格拒绝
+ * 任何 reparse point；仅挂载后对受管挂载根复核时允许传 true，此时也仅放行
+ * ProjFS 虚拟化根与经过校验的 Dokan 卷联接（仍拒绝任意用户目录联接/符号链接）。
  */
 bool capture_mount_directory_identity_from_handle(
     HANDLE directory,
     fastfs_mount_directory_identity_v1 *out,
-    std::string *error);
+    std::string *error,
+    bool allow_managed_mount_root = false);
 
 /*
  * 重开目录并比对 identity：目录被替换、变成 reparse 或 identity 不一致时

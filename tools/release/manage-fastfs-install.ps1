@@ -133,6 +133,9 @@ function Invoke-VerifyPrefix([string]$PrefixDir, [string]$Probe) {
     if ($expectedPlugins -contains 'winfsp-frontend.dll') { $verifyInstallArgs['ExpectWinFsp'] = $true }
     if ($expectedPlugins -contains 'dokany-frontend.dll') { $verifyInstallArgs['ExpectDokan'] = $true }
     if ($expectedPlugins -contains 'dwarfs-backend.dll') { $verifyInstallArgs['ExpectDwarfs'] = $true }
+    if (@($manifest.files | Where-Object { $_.rel_path -eq 'bin/dwarfs.dll' }).Count -gt 0) {
+        $verifyInstallArgs['ExpectDwarfsSectionReader'] = $true
+    }
     if ($expectedPlugins -contains 'ntfs-backend.dll') { $verifyInstallArgs['ExpectNtfs3g'] = $true }
     if ($expectedPlugins -contains 'fuse2fs-backend.dll') { $verifyInstallArgs['ExpectFuse2fs'] = $true }
     if ($RequireSigned) { $verifyInstallArgs['RequireSigned'] = $true }

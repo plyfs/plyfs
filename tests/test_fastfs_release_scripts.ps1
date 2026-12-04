@@ -42,16 +42,35 @@ $mitCopy = Join-Path $WorkRoot 'mit-copy'
 Copy-Item -LiteralPath $FullPrefix -Destination $fullCopy -Recurse -Force
 Copy-Item -LiteralPath $MitOnlyPrefix -Destination $mitCopy -Recurse -Force
 
+$fullVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $fullCopy 'bin\plyfs.exe')).FileVersion.Trim()
+$mitVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $mitCopy 'bin\plyfs.exe')).FileVersion.Trim()
+
+$fullHasDwarfsReader = Test-Path -LiteralPath (Join-Path $fullCopy 'bin\dwarfs.dll') -PathType Leaf
+
 # 2. 正向生成并校验 full 与 mit-only manifest
-& $writeScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0
+$fullWriteArgs = @{
+    Prefix = $fullCopy
+    PackageMode = 'full'
+    ProductVersion = $fullVersion
+}
+if ($fullHasDwarfsReader) { $fullWriteArgs['ExpectDwarfsSectionReader'] = $true }
+& $writeScript @fullWriteArgs
 & $verifyScript -Prefix $fullCopy
 
-& $writeScript -Prefix $mitCopy -PackageMode mit-only -ProductVersion 0.1.1.0
+& $writeScript -Prefix $mitCopy -PackageMode mit-only -ProductVersion $mitVersion
 & $verifyScript -Prefix $mitCopy
 
 $fullManifest = Get-Content -LiteralPath (Join-Path $fullCopy 'release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$fullLicenses = Get-Content -LiteralPath (Join-Path $fullCopy 'licenses\package-licenses.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$expectedRuntimePaths = @($fullLicenses.runtime_dlls | ForEach-Object { "bin/$($_.dll)" })
+if ((Test-Path -LiteralPath (Join-Path $fullCopy 'bin\libz-1.dll') -PathType Leaf) -and
+    ($expectedRuntimePaths -notcontains 'bin/libz-1.dll')) {
+    $expectedRuntimePaths += 'bin/libz-1.dll'
+}
 $runtimeEntries = @($fullManifest.files | Where-Object { $_.category -eq 'third_party_runtime' })
-Assert-Condition ($runtimeEntries.Count -eq 14) "第三方运行时 DLL 应为 14 个，实际=$($runtimeEntries.Count)"
+$runtimePaths = @($runtimeEntries | ForEach-Object { $_.rel_path })
+$runtimeDifference = @(Compare-Object -ReferenceObject $expectedRuntimePaths -DifferenceObject $runtimePaths)
+Assert-Condition ($runtimeDifference.Count -eq 0) "第三方运行时 DLL 清单不匹配: $($runtimeDifference -join ', ')"
 foreach ($rt in $runtimeEntries) {
     Assert-Condition ($rt.sign_required -eq $false -and $rt.resign_policy -eq 'do_not_resign') `
         "第三方 DLL 标记错误: $($rt.rel_path)"
@@ -60,17 +79,18 @@ foreach ($rt in $runtimeEntries) {
 # 3. Dry-Run 签名与引脚校验
 $validSha1 = '1111111111111111111111111111111111111111'
 $validPin = '2222222222222222222222222222222222222222222222222222222222222222'
-$dryJson = (& $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0 `
+$dryJson = (& $signScript -Prefix $fullCopy -PackageMode full -ProductVersion $fullVersion `
     -CertificateSha1Thumbprint $validSha1 -SignerThumbprint $validPin -SpkiSha256 $validPin -DryRun | Out-String)
 $dryObj = $dryJson | ConvertFrom-Json
-$ownBinCount = @((Get-Content -LiteralPath (Join-Path $fullCopy 'licenses\package-licenses.json') -Raw -Encoding UTF8 | ConvertFrom-Json).own_bin_files).Count
-$expectedFullSignCount = $ownBinCount + @($fullManifest.expected_plugins).Count
-Assert-Condition ($dryObj.sign_target_count -eq $expectedFullSignCount) "full 待签 PE 数应为 $expectedFullSignCount ($ownBinCount 自有+$(@($fullManifest.expected_plugins).Count)插件)，实际=$($dryObj.sign_target_count)"
-Assert-Condition ($dryObj.excluded_third_party_count -eq 14) "排除不重签的第三方 DLL 应为 14"
+$ownBinCount = @($fullLicenses.own_bin_files).Count
+$expectedFullSignCount = $ownBinCount + @($fullManifest.expected_plugins).Count + $(if ($fullHasDwarfsReader) { 1 } else { 0 })
+Assert-Condition ($dryObj.sign_target_count -eq $expectedFullSignCount) "full 待签 PE 数应为 $expectedFullSignCount ($ownBinCount 自有+$(@($fullManifest.expected_plugins).Count)插件+$(if ($fullHasDwarfsReader) { 1 } else { 0 })reader)，实际=$($dryObj.sign_target_count)"
+Assert-Condition ($dryObj.excluded_third_party_count -eq $expectedRuntimePaths.Count) `
+    "排除不重签的第三方 DLL 应为 $($expectedRuntimePaths.Count)，实际=$($dryObj.excluded_third_party_count)"
 
 $zeroPinFailed = $false
 try {
-    & $signScript -Prefix $fullCopy -PackageMode full -ProductVersion 0.1.1.0 `
+    & $signScript -Prefix $fullCopy -PackageMode full -ProductVersion $fullVersion `
         -CertificateSha1Thumbprint ('0' * 40) -SignerThumbprint $validPin -SpkiSha256 $validPin -DryRun 2>$null | Out-Null
 } catch {
     $zeroPinFailed = $true
@@ -110,5 +130,13 @@ try {
     $extraFailed = $true
 }
 Assert-Condition $extraFailed '混入未登记 DLL 后 manifest 校验未失败'
+
+$mitReaderFailed = $false
+try {
+    & $writeScript -Prefix $mitCopy -PackageMode mit-only -ProductVersion $mitVersion -ExpectDwarfsSectionReader 2>$null | Out-Null
+} catch {
+    $mitReaderFailed = $true
+}
+Assert-Condition $mitReaderFailed 'mit-only 包型允许 -ExpectDwarfsSectionReader 必须被拒绝'
 
 Write-Host "PASS: REL-3 发布 manifest 与签名脚本回归全部通过 ($WorkRoot)"

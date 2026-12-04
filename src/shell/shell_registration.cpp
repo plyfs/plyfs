@@ -6,10 +6,15 @@
 
 namespace fastfs::shell {
 namespace {
-constexpr wchar_t kTitle[] = L"\u4f7f\u7528 PlyFS \u6253\u5f00\u4e3a\u6587\u4ef6\u5939";
+constexpr wchar_t kTitle[] = L"PlyFS";
+constexpr wchar_t kDirUnmountTitle[] = L"PlyFS Unmount";
+constexpr wchar_t kV1Title[] = L"\u4f7f\u7528 PlyFS \u6253\u5f00\u4e3a\u6587\u4ef6\u5939";
+constexpr wchar_t kV1Owner[] = L"PlyFS.Shell.v1";
 constexpr wchar_t kLegacyVerbKey[] = L"*\\shell\\FastArchive.OpenAsFolder";
 constexpr wchar_t kLegacyOwner[] = L"FastArchive.Shell.v1";
 constexpr wchar_t kInprocKey[] = L"CLSID\\{15BE20FA-C4C0-458E-8BCF-6C90455AD271}\\InprocServer32";
+constexpr wchar_t kDirUnmountInprocKey[] =
+    L"CLSID\\{7C6A58B2-3E49-4F91-9A2E-4D12F8B50C94}\\InprocServer32";
 constexpr wchar_t kDll[] = L"\\plyfs-shell-command.dll";
 constexpr REGSAM kAccess = KEY_READ | KEY_WRITE | DELETE | KEY_WOW64_64KEY;
 #ifdef FASTFS_SHELL_REGISTRATION_TEST_HOOKS
@@ -109,24 +114,41 @@ DWORD shape(HKEY key, DWORD values, const wchar_t *child) {
     }
     return ERROR_SUCCESS;
 }
-DWORD snapshot(HKEY cls, HKEY inproc, HKEY verb, std::wstring *directory) {
+DWORD snapshot_pair(HKEY cls, HKEY inproc, HKEY verb,
+                    const wchar_t *expected_title,
+                    const wchar_t *expected_owner,
+                    const wchar_t *expected_clsid_text,
+                    std::wstring *directory) {
     DWORD code = shape(cls, 3, L"InprocServer32");
     if (!code) code = shape(inproc, 2, nullptr);
     if (!code) code = shape(verb, 5, nullptr);
-    if (!code) code = exact_value(cls, L"", kTitle);
-    if (!code) code = exact_value(cls, L"PlyFSOwner", kRegistrationOwner);
+    if (!code) code = exact_value(cls, L"", expected_title);
+    if (!code) code = exact_value(cls, L"PlyFSOwner", expected_owner);
     if (!code) code = string_value(cls, L"PlyFSProductDirectory", directory);
     if (!code && !directory_valid(*directory)) code = ERROR_INVALID_DATA;
     if (!code) code = exact_value(inproc, L"ThreadingModel", L"Both");
-    if (!code) code = exact_value(verb, L"", kTitle);
-    if (!code) code = exact_value(verb, L"PlyFSOwner", kRegistrationOwner);
-    if (!code) code = exact_value(verb, L"ExplorerCommandHandler", kCommandClsidText);
+    if (!code) code = exact_value(verb, L"", expected_title);
+    if (!code) code = exact_value(verb, L"PlyFSOwner", expected_owner);
+    if (!code) code = exact_value(verb, L"ExplorerCommandHandler", expected_clsid_text);
     if (!code) code = exact_value(verb, L"MultiSelectModel", L"Single");
     std::wstring value;
     if (!code) code = string_value(verb, L"PlyFSProductDirectory", &value);
     if (!code && !same_directory(value, *directory)) code = ERROR_INVALID_DATA;
     if (!code) code = string_value(inproc, L"", &value);
     if (!code && !same_directory(value, *directory + kDll)) code = ERROR_INVALID_DATA;
+    return code;
+}
+DWORD snapshot_v2(HKEY cls, HKEY inproc, HKEY verb,
+                  HKEY dir_cls, HKEY dir_inproc, HKEY dir_verb,
+                  std::wstring *directory) {
+    DWORD code = snapshot_pair(cls, inproc, verb, kTitle, kRegistrationOwner,
+                               kCommandClsidText, directory);
+    std::wstring dir_directory;
+    if (!code) {
+        code = snapshot_pair(dir_cls, dir_inproc, dir_verb, kDirUnmountTitle,
+                             kRegistrationOwner, kDirUnmountClsidText, &dir_directory);
+    }
+    if (!code && !same_directory(*directory, dir_directory)) code = ERROR_INVALID_DATA;
     return code;
 }
 DWORD set(HKEY key, const wchar_t *name, const std::wstring &value) {
@@ -140,6 +162,26 @@ DWORD create(HKEY root, const wchar_t *path, HANDLE transaction, Key *key) {
                                         kAccess, nullptr, &key->value, &disposition, transaction, nullptr);
     // 初读为缺失的叶键必须仍是本事务创建；不覆盖并发出现的未知内容。
     return code ? code : disposition == REG_CREATED_NEW_KEY ? ERROR_SUCCESS : ERROR_ALREADY_EXISTS;
+}
+DWORD write_pair(HKEY classes_root, HANDLE transaction,
+                 const wchar_t *cls_path, const wchar_t *inproc_path, const wchar_t *verb_path,
+                 const wchar_t *title, const wchar_t *clsid_text,
+                 const std::wstring &product_directory,
+                 Key *cls, Key *inproc, Key *verb) {
+    DWORD code = create(classes_root, cls_path, transaction, cls);
+    if (!code) code = create(classes_root, inproc_path, transaction, inproc);
+    if (!code) code = create(classes_root, verb_path, transaction, verb);
+    if (!code) code = set(cls->value, L"", title);
+    if (!code) code = set(cls->value, L"PlyFSOwner", kRegistrationOwner);
+    if (!code) code = set(cls->value, L"PlyFSProductDirectory", product_directory);
+    if (!code) code = set(inproc->value, L"", product_directory + kDll);
+    if (!code) code = set(inproc->value, L"ThreadingModel", L"Both");
+    if (!code) code = set(verb->value, L"", title);
+    if (!code) code = set(verb->value, L"PlyFSOwner", kRegistrationOwner);
+    if (!code) code = set(verb->value, L"PlyFSProductDirectory", product_directory);
+    if (!code) code = set(verb->value, L"ExplorerCommandHandler", clsid_text);
+    if (!code) code = set(verb->value, L"MultiSelectModel", L"Single");
+    return code;
 }
 } // namespace
 
@@ -158,14 +200,22 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
         transaction.value = CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr);
         if (transaction.value == INVALID_HANDLE_VALUE)
             return result(GetLastError(), detail, L"无法创建注册事务，未执行非事务回退");
-        Key cls, inproc, verb;
+        Key cls, inproc, verb, dir_cls, dir_inproc, dir_verb;
         bool cls_exists = false, inproc_exists = false, verb_exists = false;
+        bool dir_cls_exists = false, dir_inproc_exists = false, dir_verb_exists = false;
         DWORD code = open_key(classes_root, kRegistrationClassKey, transaction.value, &cls, &cls_exists);
         if (!code) code = open_key(classes_root, kInprocKey, transaction.value, &inproc, &inproc_exists);
         if (!code) code = open_key(classes_root, kRegistrationVerbKey, transaction.value, &verb, &verb_exists);
+        if (!code) code = open_key(classes_root, kDirUnmountClassKey, transaction.value, &dir_cls, &dir_cls_exists);
+        if (!code) code = open_key(classes_root, kDirUnmountInprocKey, transaction.value, &dir_inproc, &dir_inproc_exists);
+        if (!code) code = open_key(classes_root, kDirUnmountVerbKey, transaction.value, &dir_verb, &dir_verb_exists);
         if (code) return result(code, detail, L"读取注册快照失败，事务已回滚");
-        const bool empty = !cls_exists && !inproc_exists && !verb_exists;
+        const bool file_all = cls_exists && inproc_exists && verb_exists;
+        const bool dir_none = !dir_cls_exists && !dir_inproc_exists && !dir_verb_exists;
+        const bool dir_all = dir_cls_exists && dir_inproc_exists && dir_verb_exists;
+        const bool empty = !cls_exists && !inproc_exists && !verb_exists && dir_none;
         bool migrated_legacy = false;
+        bool is_v1_layout = false;
         if (request.action == RegistrationAction::Register &&
             request.migrate_legacy_or_relocate) {
             Key legacy_verb;
@@ -189,11 +239,21 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
                 migrated_legacy = true;
             }
         }
-        if (!migrated_legacy && !empty && !(cls_exists && inproc_exists && verb_exists))
-            return result(ERROR_INVALID_DATA, detail, L"发现不完整旧注册，保留全部原内容");
         std::wstring previous;
         if (!empty && !migrated_legacy) {
-            code = snapshot(cls.value, inproc.value, verb.value, &previous);
+            if (file_all && dir_all) {
+                code = snapshot_v2(cls.value, inproc.value, verb.value,
+                                   dir_cls.value, dir_inproc.value, dir_verb.value, &previous);
+            } else if (file_all && dir_none &&
+                       (request.migrate_legacy_or_relocate || request.action == RegistrationAction::Unregister)) {
+                code = snapshot_pair(cls.value, inproc.value, verb.value,
+                                     kV1Title, kV1Owner, kCommandClsidText, &previous);
+                if (code == ERROR_SUCCESS) {
+                    is_v1_layout = true;
+                }
+            } else {
+                return result(ERROR_INVALID_DATA, detail, L"发现不完整旧注册，保留全部原内容");
+            }
             if (code) return result(code, detail, L"旧注册归属、固定值或子键形状不匹配，未写入");
             if (!request.expected_previous_directory.empty() &&
                 !same_directory(previous, request.expected_previous_directory))
@@ -206,24 +266,27 @@ DWORD apply_registration(HKEY classes_root, const RegistrationRequest &request, 
             return result(ERROR_REVISION_MISMATCH, detail, L"预期旧注册不存在，未写入");
         }
         if (request.action == RegistrationAction::Register) {
-            code = create(classes_root, kRegistrationClassKey, transaction.value, &cls);
-            if (!code) code = create(classes_root, kInprocKey, transaction.value, &inproc);
-            if (!code) code = create(classes_root, kRegistrationVerbKey, transaction.value, &verb);
-            if (!code) code = set(cls.value, L"", kTitle);
-            if (!code) code = set(cls.value, L"PlyFSOwner", kRegistrationOwner);
-            if (!code) code = set(cls.value, L"PlyFSProductDirectory", request.product_directory);
-            if (!code) code = set(inproc.value, L"", request.product_directory + kDll);
-            if (!code) code = set(inproc.value, L"ThreadingModel", L"Both");
-            if (!code) code = set(verb.value, L"", kTitle);
-            if (!code) code = set(verb.value, L"PlyFSOwner", kRegistrationOwner);
-            if (!code) code = set(verb.value, L"PlyFSProductDirectory", request.product_directory);
-            if (!code) code = set(verb.value, L"ExplorerCommandHandler", kCommandClsidText);
-            if (!code) code = set(verb.value, L"MultiSelectModel", L"Single");
+            code = write_pair(classes_root, transaction.value,
+                              kRegistrationClassKey, kInprocKey, kRegistrationVerbKey,
+                              kTitle, kCommandClsidText, request.product_directory,
+                              &cls, &inproc, &verb);
+            if (!code) {
+                code = write_pair(classes_root, transaction.value,
+                                  kDirUnmountClassKey, kDirUnmountInprocKey, kDirUnmountVerbKey,
+                                  kDirUnmountTitle, kDirUnmountClsidText, request.product_directory,
+                                  &dir_cls, &dir_inproc, &dir_verb);
+            }
         } else if (!empty) {
             inproc.close(); cls.close(); verb.close();
+            dir_inproc.close(); dir_cls.close(); dir_verb.close();
             code = RegDeleteKeyTransactedW(classes_root, kInprocKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
             if (!code) code = RegDeleteKeyTransactedW(classes_root, kRegistrationClassKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
             if (!code) code = RegDeleteKeyTransactedW(classes_root, kRegistrationVerbKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+            if (!is_v1_layout) {
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountInprocKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountClassKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+                if (!code) code = RegDeleteKeyTransactedW(classes_root, kDirUnmountVerbKey, KEY_WOW64_64KEY, 0, transaction.value, nullptr);
+            }
         }
         if (code) return result(code, detail, L"注册写入或卸载失败，事务已回滚");
 #ifdef FASTFS_SHELL_REGISTRATION_TEST_HOOKS

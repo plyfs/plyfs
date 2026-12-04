@@ -1,6 +1,7 @@
 #include "caller_mount_outbox.h"
 
 #include "manager_protocol.h"
+#include "../worker/service_owned_frontend_policy.h"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -1163,7 +1164,10 @@ CallerMountOutboxPrepareStatus prepare_caller_persistent_mount_outbox(
         set_win_error(error, "无法生成 caller MOUNT request ID", GetLastError());
         return CallerMountOutboxPrepareStatus::Failed;
     }
-    request.frontend = FASTFS_FRONTEND_PROJFS;
+    request.frontend =
+        (required_capabilities & FASTFS_RUNTIME_CAP_PROCESS_PLAN) != 0
+            ? FASTFS_FRONTEND_PROJFS
+            : fastfs::worker::resolve_configured_default_frontend_id(false);
     request.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
     // FA10 第 2 票：产品固定 READ_ONLY；调用方只能追加 per-mount 策略位。
     request.flags = FASTFS_MOUNT_FLAG_READ_ONLY |

@@ -70,6 +70,11 @@ endif()
 set(RUNTIME_LOAD_DLLS
     libbz2-1.dll liblzma-5.dll libzstd.dll zlib1.dll liblz4.dll
 )
+# 新版 MSYS2 mingw-w64-x86_64-zlib 同时提供 libz-1.dll 且 -lz 导入库指向它；
+# 若工具链存在 libz-1.dll，必须一并纳入运行时闭包，避免 archive/btrfs/squashfs 插件加载失败。
+if(EXISTS "${MSYS2_MINGW64_BIN_DIR}/libz-1.dll")
+    list(APPEND RUNTIME_LOAD_DLLS libz-1.dll)
+endif()
 if(UNIONFS_ENABLE_ARCFMT)
     list(APPEND RUNTIME_LOAD_DLLS
         libarchive-13.dll libb2-1.dll libexpat-1.dll libiconv-2.dll
@@ -274,6 +279,7 @@ if(UNIONFS_ENABLE_ARCFMT)
     add_executable(bench_7z_matrix
         tools/archive/bench_7z_matrix.cpp
         ${ARC_FMT_PLATFORM_SOURCE}
+        src/backends/archive/read_file_remote.cpp
         src/backends/archive/sha256.cpp
         src/backends/archive/blob_generation.cpp
         src/backends/archive/utf8.cpp
@@ -1968,6 +1974,7 @@ target_link_libraries(fastfs-mount-worker PUBLIC
     fastfs-carrier-user-facts-exchange
     fastfs-worker-carrier-binding-audit
     fastfs-service-peer-capture
+    plyfs-runtime-config
     vfsbridge
     bcrypt
 )
@@ -2013,6 +2020,7 @@ target_link_libraries(fastfs-mount-worker-initial-ready-test PUBLIC
     fastfs-carrier-user-facts-exchange
     fastfs-worker-carrier-binding-audit
     fastfs-service-peer-capture
+    plyfs-runtime-config
     vfsbridge
     bcrypt
     fastfs-shared-content-store
@@ -2064,6 +2072,7 @@ target_link_libraries(fastfs-mount-worker-bound-test PUBLIC
     fastfs-carrier-user-facts-exchange-fixture
     fastfs-worker-carrier-binding-audit-fixture
     fastfs-service-peer-capture
+    plyfs-runtime-config
     vfsbridge
     bcrypt
     fastfs-shared-content-store
@@ -2533,6 +2542,7 @@ target_link_libraries(fastfs-manager-core PUBLIC
     fastfs-mount-plan
     fastfs-mount-directory-identity
     fastfs-worker-session
+    plyfs-runtime-config
     bcrypt
     advapi32
 )
@@ -2554,6 +2564,7 @@ target_link_libraries(fastfs-manager-core-bound-test PUBLIC
     fastfs-mount-plan
     fastfs-mount-directory-identity
     fastfs-worker-session
+    plyfs-runtime-config
     bcrypt
     advapi32
 )
@@ -2720,6 +2731,7 @@ target_link_libraries(fastfs-manager-core-capacity-test PUBLIC
     fastfs-mount-plan
     fastfs-mount-directory-identity
     fastfs-worker-session
+    plyfs-runtime-config
     bcrypt
     advapi32
 )
@@ -3599,6 +3611,30 @@ add_custom_command(TARGET test_projfs_recursion POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nested.dwarfs"
             "$<TARGET_FILE_DIR:test_projfs_recursion>/fixtures/"
+)
+endif()
+
+# PL01：内存治理（config.toml、DwarfsCache/DwarfsBackend、WinFsp LRU、CachedPosixFsOps）单元+并发压测
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pl01_memory_governance.cpp")
+set(_pl01_test_sources
+    tests/test_pl01_memory_governance.cpp
+)
+if(UNIONFS_BUILD_DWARFS)
+    list(APPEND _pl01_test_sources src/backends/dwarfs_backend.cpp)
+endif()
+add_executable(test_pl01_memory_governance ${_pl01_test_sources})
+target_include_directories(test_pl01_memory_governance PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(test_pl01_memory_governance PRIVATE
+    PL01_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+if(UNIONFS_BUILD_DWARFS)
+    target_compile_definitions(test_pl01_memory_governance PRIVATE PL01_TEST_HAS_DWARFS=1)
+endif()
+target_link_libraries(test_pl01_memory_governance PRIVATE
+    vfsbridge
+    plyfs-runtime-config
 )
 endif()
 

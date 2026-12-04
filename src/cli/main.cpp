@@ -18,6 +18,8 @@
  */
 
 #include "../backends/common/io_diagnostics.h"
+#include "../contracts/fastfs_runtime_contract.h"
+#include "../runtime/config/plyfs_config.h"
 #include "../runtime/workspace/agent_workspace.h"
 #include "../unionfs/overlay_diff.h"
 #include "../vfsbridge/vfsbridge.h"
@@ -25,12 +27,15 @@
 #include "../runtime/mount_plan/container_inspect.h"
 #include "../runtime/manager/manager_client.h"
 #include "../runtime/plugin/plugin_loader.h"
+#include "../runtime/security/volume_mount_reparse.h"
 #include "../runtime/security/projfs_preflight.h"
+#include "../runtime/worker/service_owned_frontend_policy.h"
 #include "../gitfs/cmd.h"
 #include "../gitfs/host_runtime.h"
 #include <windows.h>
 #include <stdio.h>
 #include <shellapi.h>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -192,7 +197,7 @@ static void usage() {
         "  cleanup-shadow <dir> [--dry-run]  安全清理异常退出残留的未水合 ProjFS placeholder 与根重解析标签\n"
         "\n"
         "options:\n"
-        "  -u Directory   [upper (writable) directory (required for winfsp/dokan; optional for auto/projfs)]\n"
+        "  -u Directory   [upper (writable) directory (optional; omit for readonly on auto/dokan/winfsp)]\n"
         "  -l Path        [lower (read-only) directory or image]\n"
         "  -m MountPoint  [X:|*|directory]\n"
         "  -f Type        [frontend: auto|winfsp|projfs|dokan (default auto)]\n"
@@ -917,6 +922,7 @@ int wmain(int argc, wchar_t **argv) {
     if (argc >= 3 && wcscmp(argv[1], L"gitfs") == 0 && wcscmp(argv[2], L"_fsmonitor") == 0) {
         return gitfs::fastgit_fsmonitor_hook_main(argc - 2, argv + 2);
     }
+    plyfs::config::load_and_apply_runtime_config(false);
     if (argc >= 2 && wcscmp(argv[1], L"doctor") == 0) {
         return run_doctor_command(argc - 2, argv + 2);
     }
@@ -955,6 +961,7 @@ int wmain(int argc, wchar_t **argv) {
     PWSTR mount_point = nullptr;
     std::vector<std::wstring> lower_dirs;   // 多 lower（从底到顶）
     FrontendType frontend_type = FrontendType::Auto;
+    bool explicit_frontend = false;
     std::string upper_backend_name;
 
     for (int i = 1; i < argc; i++) {
@@ -983,33 +990,55 @@ int wmain(int argc, wchar_t **argv) {
             else if (t == L"projfs") frontend_type = FrontendType::ProjFs;
             else if (t == L"dokan") frontend_type = FrontendType::Dokan;
             else { usage(); return 1; }
+            explicit_frontend = true;
             break;
         }
         default:  usage(); return 1;
         }
     }
 
-    if (!upper_dir && mount_point && !lower_dirs.empty() &&
-        (frontend_type == FrontendType::Auto || frontend_type == FrontendType::ProjFs) &&
-        upper_backend_name.empty()) {
-        // P0.2：ProjFS/Auto 在挂载目录承载实体写入，允许省去 -u 降低首日命令行门槛
-        upper_dir = mount_point;
+    if (!explicit_frontend) {
+        const uint32_t cfg_fe = fastfs::worker::resolve_configured_default_frontend_id(true);
+        if (cfg_fe == FASTFS_FRONTEND_DOKAN) frontend_type = FrontendType::Dokan;
+        else if (cfg_fe == FASTFS_FRONTEND_PROJFS) frontend_type = FrontendType::ProjFs;
+        else if (cfg_fe == FASTFS_FRONTEND_WINFSP) frontend_type = FrontendType::WinFsp;
+        else frontend_type = FrontendType::Auto;
     }
-    if (!upper_dir || !mount_point) {
+
+    bool auto_readonly_no_upper = false;
+    if (!upper_dir && mount_point && !lower_dirs.empty() &&
+        (frontend_type == FrontendType::Auto ||
+         frontend_type == FrontendType::ProjFs ||
+         frontend_type == FrontendType::Dokan ||
+         frontend_type == FrontendType::WinFsp) &&
+        upper_backend_name.empty()) {
+        // 未指定 -u 时：Auto/Dokan/WinFsp 走零写入只读挂载（不传 upper，避免递归/写盘）；
+        // 显式 ProjFS 保持在挂载目录承载实体写入的兼容行为。
+        if (frontend_type == FrontendType::ProjFs) {
+            upper_dir = mount_point;
+        } else {
+            auto_readonly_no_upper = true;
+        }
+    }
+    if ((!upper_dir && !auto_readonly_no_upper) || !mount_point) {
         usage();
         return 1;
     }
 
     // 先完成命令/frontend/lower 解析，再按固定名称加载必要插件；
-    // Auto 在 full 包中加载其候选前端，MIT-only 编译则由 package
-    // allowlist 自动排除 WinFsp/Dokan/Dwarfs。
+    // Auto 优先 Dokan（仅当宿主 dokan2 驱动就绪时加载，避免缺 DLL 阻断回退），
+    // 再回退 ProjFS / WinFsp。MIT-only 编译由 allowlist 自动排除非 MIT 插件。
     std::vector<std::wstring> plugins;
     switch (frontend_type) {
     case FrontendType::Auto:
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
+        if (fastfs::security::probe_dokany_runtime().ready()) {
+            append_plugin(&plugins, L"dokany-frontend.dll");
+        }
+#endif
         append_plugin(&plugins, L"projfs-frontend.dll");
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         append_plugin(&plugins, L"winfsp-frontend.dll");
-        append_plugin(&plugins, L"dokany-frontend.dll");
 #endif
         break;
     case FrontendType::WinFsp:
@@ -1037,7 +1066,7 @@ int wmain(int argc, wchar_t **argv) {
     load_plugins(plugins);
 
     fprintf(stdout, "%s: mounting upper=%ls lower[%zu]=%ls mount=%ls frontend=%s\n",
-            PROGNAME, upper_dir,
+            PROGNAME, upper_dir ? upper_dir : L"(readonly)",
             lower_dirs.size(),
             lower_dirs.empty() ? L"(none)" : lower_dirs.back().c_str(),
             mount_point,
@@ -1045,8 +1074,13 @@ int wmain(int argc, wchar_t **argv) {
 
     // 构建配置（lower_paths 从底到顶；单层时兼容 lower_path）
     FrontendConfig cfg;
-    cfg.upper_path = upper_dir;
+    if (upper_dir) {
+        cfg.upper_path = upper_dir;
+    }
     cfg.mount_point = mount_point;
+    if (auto_readonly_no_upper) {
+        cfg.mount_flags |= FASTFS_MOUNT_FLAG_READ_ONLY;
+    }
     cfg.upper_backend_name = upper_backend_name;
     cfg.single_layer_writable =
         lower_dirs.empty() && !upper_backend_name.empty() && upper_backend_name != "ntfs";
@@ -1073,7 +1107,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     fprintf(stdout, "%s: using frontend: %s\n", PROGNAME, frontend->name());
 
-    // 挂载 + 运行（阻塞直到停止）
+    // 挂载 + 运行（阻塞直到停止；安装控制台信号处理确保 Ctrl+C 优雅卸载）
     if (frontend->mount() != 0) {
         fprintf(stderr, "%s: mount failed: %s\n",
                 PROGNAME, frontend->last_error().c_str());
@@ -1085,7 +1119,21 @@ int wmain(int argc, wchar_t **argv) {
         }
         return 1;
     }
+    static std::atomic<VfsFrontend *> g_active_cli_frontend{nullptr};
+    g_active_cli_frontend.store(frontend.get());
+    auto cli_ctrl_handler = [](DWORD ctrl_type) -> BOOL {
+        if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+            ctrl_type == CTRL_CLOSE_EVENT) {
+            if (VfsFrontend *fe = g_active_cli_frontend.load())
+                fe->stop();
+            return TRUE;
+        }
+        return FALSE;
+    };
+    SetConsoleCtrlHandler(cli_ctrl_handler, TRUE);
     int rc = frontend->run();
+    SetConsoleCtrlHandler(cli_ctrl_handler, FALSE);
+    g_active_cli_frontend.store(nullptr);
     frontend->unmount();
     return rc;
 }

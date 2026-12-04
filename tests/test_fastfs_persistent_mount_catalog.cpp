@@ -2156,12 +2156,11 @@ void test_temporary_scoped_launch_schema(const std::wstring &parent,
         bool observed_protocol = false;
         const auto dispatched = dispatcher.dispatch_inline(snapshot, nullptr,
             [&](const PersistentMountOperationRecord &record, const auto &, const auto &, HANDLE) {
-                observed_protocol = record.launch_protocol == (frontend == FASTFS_FRONTEND_PROJFS ?
-                    PersistentMountLaunchProtocol::TemporaryJobScopedV1 :
-                    PersistentMountLaunchProtocol::LegacyUnpinned);
+                observed_protocol = record.launch_protocol ==
+                    PersistentMountLaunchProtocol::TemporaryJobScopedV1;
                 return PersistentMountWorkerLaunchOutcome::NoWorkerCreated;
             });
-        check("SHARE-150 自动协议只升级显式 ProjFS，AUTO/Dokan 保持 legacy", candidate_ready &&
+        check("SHARE-150 自动协议支持 ProjFS/Dokan/AUTO 只读临时挂载升级到 TemporaryJobScopedV1", candidate_ready &&
             observed_protocol && dispatched.launcher_invoked && dispatched.returned_to_accepted);
     }
 }

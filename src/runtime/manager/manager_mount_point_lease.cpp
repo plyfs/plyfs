@@ -1,4 +1,5 @@
 #include "manager_mount_point_lease.h"
+#include "../security/volume_mount_reparse.h"
 #include "../security/readonly_mount_root.h"
 #include "../security/local_mount_path.h"
 #include "../service/service_protocol.h"
@@ -51,10 +52,13 @@ bool normalize(const std::wstring &input, std::wstring *out, bool allow_volume =
 bool directory(HANDLE handle, bool allow_projfs)
 {
     FILE_ATTRIBUTE_TAG_INFO tag{};
-    return GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
-        (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-        (!(tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-         (allow_projfs && tag.ReparseTag == kProjfsTag));
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+        (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return false;
+    }
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return true;
+    return allow_projfs && fastfs::security::is_managed_mount_root_reparse_handle(handle);
 }
 HANDLE open_directory(const std::wstring &path)
 {
@@ -312,7 +316,7 @@ struct MountPointLeaseRegistry::Entry final {
     bool validate(std::string *error) const
     {
         fastfs::security::ReadonlyMountRoot fresh;
-        if (!fresh.open(value.path, false, false, error)) return false;
+        if (!fresh.open(value.path, false, false, error, false, nullptr, true)) return false;
         Handle leaf(open_directory(value.path));
         MountDirectoryIdentity observed;
         std::wstring path;
@@ -352,7 +356,8 @@ fastfs_status_t MountPointLeaseRegistry::insert(const std::wstring &input,
         return fail(FASTFS_STATUS_ACCESS_DENIED, error, "v2 carrier bootstrap 尚未接线；保留绑定与现场");
     if (!caller_matches()) return fail(FASTFS_STATUS_ACCESS_DENIED, error, "租约不属于当前用户/session");
     auto candidate = std::make_unique<Entry>();
-    if (!candidate->carrier.open(path, false, false, error)) return FASTFS_STATUS_ACCESS_DENIED;
+    if (!candidate->carrier.open(path, false, false, error, false, nullptr, saved != nullptr))
+        return FASTFS_STATUS_ACCESS_DENIED;
     Handle leaf(open_directory(path));
     if (leaf.value == INVALID_HANDLE_VALUE || !directory(leaf.value, true) ||
         !capture_identity(leaf.value, &candidate->value.directory) || !final_path(leaf.value, &path))

@@ -2,6 +2,8 @@
 #include "runtime/manifest/plugin_manifest.h"
 #include "runtime/manager/manager_instance.h"
 #include "runtime/manager/manager_open_mount_codec.h"
+#include <knownfolders.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -131,7 +133,177 @@ bool mount_valid(const AcceptedMount &mount) {
                          static_cast<int>(mount.mount_point.size()), path.data(), n);
     return local_path(path) && manager::open_mount_point_path_is_valid(mount.mount_point);
 }
+
+struct ActiveMountCache {
+    std::mutex mu;
+    bool loaded = false;
+    bool present = false;
+    FILETIME mtime{};
+    DWORD size_lo = 0;
+    DWORD size_hi = 0;
+    std::vector<std::wstring> sources;
+    std::vector<std::wstring> mount_points;
+};
+
+ActiveMountCache &active_mount_cache()
+{
+    static ActiveMountCache cache;
+    return cache;
+}
+
+std::wstring normalize_match_path(std::wstring p)
+{
+    for (wchar_t &c : p) {
+        if (c == L'/') c = L'\\';
+    }
+    while (p.size() > 3 && p.back() == L'\\') {
+        p.pop_back();
+    }
+    return p;
+}
+
+std::wstring utf8_to_wide_strict(const std::string &s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::wstring active_mounts_index_path()
+{
+    PWSTR local_app_data = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app_data)) || !local_app_data) {
+        return {};
+    }
+    std::wstring path(local_app_data);
+    CoTaskMemFree(local_app_data);
+    if (path.empty()) return {};
+    if (path.back() != L'\\') path.push_back(L'\\');
+    path += L"PlyFS\\runtime\\active-mounts.v1.tsv";
+    return path;
+}
+
+bool read_active_mounts_cached(std::vector<std::wstring> *sources_out,
+                               std::vector<std::wstring> *mount_points_out)
+{
+    const std::wstring index_path = active_mounts_index_path();
+    if (index_path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(index_path.c_str(), GetFileExInfoStandard, &fad) ||
+        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0)) {
+        auto &cache = active_mount_cache();
+        std::lock_guard<std::mutex> lock(cache.mu);
+        cache.loaded = true;
+        cache.present = false;
+        cache.sources.clear();
+        cache.mount_points.clear();
+        return false;
+    }
+
+    auto &cache = active_mount_cache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.loaded && cache.present &&
+        cache.mtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
+        cache.mtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime &&
+        cache.size_lo == fad.nFileSizeLow &&
+        cache.size_hi == fad.nFileSizeHigh) {
+        if (sources_out) *sources_out = cache.sources;
+        if (mount_points_out) *mount_points_out = cache.mount_points;
+        return !cache.sources.empty() || !cache.mount_points.empty();
+    }
+
+    if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow > 4 * 1024 * 1024) {
+        return false;
+    }
+    HANDLE h = CreateFileW(index_path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::string raw(fad.nFileSizeLow, '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, raw.data(), fad.nFileSizeLow, &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return false;
+    raw.resize(got);
+
+    std::vector<std::wstring> sources;
+    std::vector<std::wstring> mount_points;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t eol = raw.find('\n', pos);
+        if (eol == std::string::npos) eol = raw.size();
+        std::string line = raw.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = (eol < raw.size()) ? eol + 1 : raw.size();
+        if (line.empty()) continue;
+
+        std::vector<std::string> cols;
+        size_t cpos = 0;
+        for (int i = 0; i < 6; ++i) {
+            size_t tab = line.find('\t', cpos);
+            if (tab == std::string::npos) {
+                cols.push_back(line.substr(cpos));
+                break;
+            }
+            cols.push_back(line.substr(cpos, tab - cpos));
+            cpos = tab + 1;
+        }
+        if (cols.size() < 6) continue;
+        if (!cols[4].empty()) {
+            sources.push_back(normalize_match_path(utf8_to_wide_strict(cols[4])));
+        }
+        if (!cols[5].empty()) {
+            mount_points.push_back(normalize_match_path(utf8_to_wide_strict(cols[5])));
+        }
+    }
+
+    cache.loaded = true;
+    cache.present = true;
+    cache.mtime = fad.ftLastWriteTime;
+    cache.size_lo = fad.nFileSizeLow;
+    cache.size_hi = fad.nFileSizeHigh;
+    cache.sources = sources;
+    cache.mount_points = mount_points;
+    if (sources_out) *sources_out = std::move(sources);
+    if (mount_points_out) *mount_points_out = std::move(mount_points);
+    return !cache.sources.empty() || !cache.mount_points.empty();
+}
+
+bool paths_match_ordinal(const std::wstring &a, const std::wstring &b)
+{
+    if (a.empty() || b.empty()) return false;
+    return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()),
+                                b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
 } // namespace
+
+bool is_zh_ui() noexcept {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+}
+
+std::wstring canonicalize_local_path(const std::wstring &path) {
+    if (path.size() < 3) return path;
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return path;
+    std::vector<wchar_t> buf(32768);
+    DWORD n = GetFinalPathNameByHandleW(h, buf.data(), static_cast<DWORD>(buf.size()),
+                                        FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= buf.size()) return path;
+    std::wstring resolved(buf.data(), n);
+    if (resolved.compare(0, 4, L"\\\\?\\") == 0 && resolved.compare(0, 8, L"\\\\?\\UNC\\") != 0) {
+        resolved.erase(0, 4);
+    }
+    return resolved.empty() ? path : resolved;
+}
 
 void set_shell_module(HMODULE module) noexcept {
     g_shell_module.store(module, std::memory_order_relaxed);
@@ -193,6 +365,64 @@ bool selection_path(IShellItemArray *items, std::wstring *out) {
         plugins_dir = mod_dir + L"\\plugins";
     }
     return selection_path_for_plugins_dir(items, plugins_dir, out);
+}
+
+bool selection_directory_path(IShellItemArray *items, std::wstring *out) {
+    if (out) out->clear();
+    if (!items || !out) return false;
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)) || count != 1) return false;
+    IShellItem *item = nullptr;
+    if (FAILED(items->GetItemAt(0, &item)) || !item) return false;
+    SFGAOF attributes = 0;
+    HRESULT status = item->GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM, &attributes);
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(status) && (attributes & SFGAO_FILESYSTEM) &&
+        (attributes & SFGAO_FOLDER) && !(attributes & SFGAO_STREAM)) {
+        status = item->GetDisplayName(SIGDN_FILESYSPATH, &raw);
+    } else {
+        status = E_INVALIDARG;
+    }
+    item->Release();
+    std::wstring path;
+    if (SUCCEEDED(status) && raw) {
+        size_t n = wcsnlen(raw, kMaxPath + 1);
+        if (n <= kMaxPath) path.assign(raw, n);
+    }
+    CoTaskMemFree(raw);
+    if (!local_path(path)) return false;
+    while (path.size() > 3 && path.back() == L'\\') path.pop_back();
+    *out = std::move(path);
+    return true;
+}
+
+bool is_source_currently_mounted(const std::wstring &source_path) {
+    if (source_path.empty()) return false;
+    std::vector<std::wstring> sources;
+    if (!read_active_mounts_cached(&sources, nullptr) || sources.empty()) return false;
+    const std::wstring norm = normalize_match_path(source_path);
+    const std::wstring canon = normalize_match_path(canonicalize_local_path(source_path));
+    for (const auto &entry : sources) {
+        if (paths_match_ordinal(entry, norm) || paths_match_ordinal(entry, canon)) return true;
+        const size_t hash = entry.find(L'#');
+        if (hash != std::wstring::npos) {
+            const std::wstring base = normalize_match_path(entry.substr(0, hash));
+            if (paths_match_ordinal(base, norm) || paths_match_ordinal(base, canon)) return true;
+        }
+    }
+    return false;
+}
+
+bool is_mount_point_currently_mounted(const std::wstring &dir_path) {
+    if (dir_path.empty()) return false;
+    std::vector<std::wstring> mount_points;
+    if (!read_active_mounts_cached(nullptr, &mount_points) || mount_points.empty()) return false;
+    const std::wstring norm = normalize_match_path(dir_path);
+    const std::wstring canon = normalize_match_path(canonicalize_local_path(dir_path));
+    for (const auto &entry : mount_points) {
+        if (paths_match_ordinal(entry, norm) || paths_match_ordinal(entry, canon)) return true;
+    }
+    return false;
 }
 
 bool launch_open_helper(const AcceptedMount &mount, const ClientOptions &options,
@@ -278,6 +508,42 @@ bool launch_notify_error_helper(const std::wstring &product_directory,
                            &startup, &process)) {
             CloseHandle(process.hThread);
             CloseHandle(process.hProcess);
+            return true;
+        }
+    } catch (...) {
+    }
+    return false;
+#endif
+}
+
+bool launch_action_helper(const std::wstring &product_directory,
+                          const wchar_t *flag,
+                          const std::wstring &target_path,
+                          HANDLE *child_process) noexcept {
+    if (child_process) *child_process = nullptr;
+    if (product_directory.empty() || !flag || !*flag || !local_path(target_path)) return false;
+#ifdef FASTFS_SHELL_TEST_HOOKS
+    (void)product_directory;
+    (void)flag;
+    (void)target_path;
+    return false;
+#else
+    try {
+        std::wstring arg = target_path;
+        while (arg.size() > 3 && arg.back() == L'\\') arg.pop_back();
+        // 避免末尾反斜杠转义右引号
+        if (!arg.empty() && arg.back() == L'\\') arg.push_back(L'\\');
+        const std::wstring executable = product_directory + L"\\plyfs-shell-open.exe";
+        std::wstring command = L"\"" + executable + L"\" " + flag + L" \"" + arg + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, product_directory.c_str(),
+                           &startup, &process)) {
+            CloseHandle(process.hThread);
+            if (child_process) *child_process = process.hProcess;
+            else CloseHandle(process.hProcess);
             return true;
         }
     } catch (...) {
