@@ -1,0 +1,90 @@
+#pragma once
+
+/**
+ * @file fuse_ops_adapter.h
+ * @brief Adapter bridging Linux FUSE `plyfs_fuse_operations` callbacks into
+ *        `plyfs::PosixFsOps` (and `plyfs::Backend` via `PosixBackendAdapter`).
+ */
+
+#include "fuse_compat.h"
+#include "posix_backend_adapter.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace plyfs {
+
+struct FuseAdapterOptions {
+    std::string root_utf8 = "/";
+    bool read_only = true;
+    void *user_data = nullptr;     // Initial private_data passed before init()
+    uint32_t uid = 0;
+    uint32_t gid = 0;
+    uint32_t umask = 0022;
+};
+
+/**
+ * Bridges a Linux FUSE2/FUSE3 operations table (`plyfs_fuse_operations`) into
+ * `plyfs::PosixFsOps`. Handles:
+ *   - Path normalization (`""` -> `"/"`, `"a/b"` -> `"/a/b"`);
+ *   - Thread-local `plyfs_fuse_get_context()` lifecycle (`init`/`destroy`);
+ *   - Negative `-errno` to positive `errno` conversion;
+ *   - File handle (`fuse_file_info`) tracking with path preservation for
+ *     stateless FUSE implementations;
+ *   - `readdir` both with inline `stbuf` and lazy `getattr` fallback.
+ */
+class VFSBRIDGE_API FuseOpsAdapter final : public PosixFsOps {
+public:
+    FuseOpsAdapter(const plyfs_fuse_operations &ops,
+                   FuseAdapterOptions options = {});
+    ~FuseOpsAdapter() override;
+
+    FuseOpsAdapter(const FuseOpsAdapter &) = delete;
+    FuseOpsAdapter &operator=(const FuseOpsAdapter &) = delete;
+
+    void *private_data() const noexcept { return private_data_; }
+
+    int stat(const char *path, PosixStat *out) override;
+    int open(const char *path, bool writeable, void **fh_out) override;
+    int create(const char *path, uint32_t mode, void **fh_out) override;
+    int read(void *fh, void *buf, size_t size, uint64_t offset, size_t *bytes_read) override;
+    int write(void *fh, const void *buf, size_t size, uint64_t offset, size_t *bytes_written) override;
+    int close(void *fh) override;
+    int readdir(const char *path, std::vector<PosixDirEntry> *out) override;
+    int mkdir(const char *path, uint32_t mode) override;
+    int unlink(const char *path) override;
+    int rmdir(const char *path) override;
+    int rename(const char *from, const char *to) override;
+    int truncate(const char *path, uint64_t size) override;
+    int link(const char *target, const char *linkpath) override;
+    int symlink(const char *target, const char *linkpath) override;
+    int readlink(const char *path, std::string *target_out) override;
+
+    bool is_readonly() const override { return options_.read_only; }
+    std::string root_utf8() const override { return options_.root_utf8; }
+
+private:
+    struct OpenFuseHandle {
+        std::string fuse_path;
+        plyfs_fuse_file_info fi{};
+    };
+
+    int call_getattr(const std::string &fuse_path,
+                     plyfs_fuse_stat *st_out,
+                     plyfs_fuse_file_info *fi = nullptr) const;
+
+    plyfs_fuse_operations ops_{};
+    FuseAdapterOptions options_{};
+    plyfs_fuse_conn_info conn_{};
+    plyfs_fuse_config cfg_{};
+    void *private_data_ = nullptr;
+    uint32_t pid_ = 0;
+};
+
+/// One-line helper to wrap a `plyfs_fuse_operations` table as a full PlyFS `Backend`.
+VFSBRIDGE_API std::unique_ptr<Backend> make_fuse_backend(
+    const plyfs_fuse_operations &ops,
+    FuseAdapterOptions options = {});
+
+} // namespace plyfs

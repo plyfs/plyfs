@@ -316,12 +316,10 @@ bool is_safe_regular_directory(const std::wstring &path)
            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
-constexpr ULONG k_projfs_reparse_tag = 0x9000001Cu;
-constexpr ULONG k_projfs_tombstone_tag = 0x90000020u;
-
 bool is_projfs_reparse_tag_local(ULONG tag) noexcept
 {
-    return tag == k_projfs_reparse_tag || tag == k_projfs_tombstone_tag;
+    return tag == fastfs::security::kProjfsReparseTag ||
+           tag == fastfs::security::kProjfsTombstoneTag;
 }
 
 struct ReparseDeleteHeaderLocal final {

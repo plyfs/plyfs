@@ -103,12 +103,13 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "常用挂载与浏览:\n"
             "  inspect <source>          免驱动/免权限穿透查看压缩包、磁盘镜像、分区与 WIM 内部结构\n"
-            "  mount <source> [<dir>]    挂载只读虚拟文件夹；加 -d/--direct 可免 Windows 服务前台直挂\n"
-            "  probe <source>            探测目录或镜像格式及对应后端，不启动服务\n"
+            "  mount <source> [<dir|X:>] 挂载只读虚拟文件夹或盘符；加 -d/--direct 免服务前台直挂\n"
+            "  sshfs <host:/path> <dst>  OpenSSH/sshfs 风格只读挂载远程 SFTP（支持 ~/.ssh/config 与盘符）\n"
+            "  probe <source>            探测目录、镜像或 sftp:// 格式及对应后端，不启动服务\n"
             "  run <source> ... -- <exe> 在只读挂载视图中运行指定程序\n"
             "\n"
             "环境诊断与清理:\n"
-            "  doctor [--fix] [-j]       检查 ProjFS / WinFsp / Dokany 就绪状态（--fix 以管理员启用 ProjFS）\n"
+            "  doctor [--fix] [-j]       检查 Dokany 2 / ProjFS / WinFsp 就绪状态（--fix 以管理员启用 ProjFS）\n"
             "  cleanup-shadow <dir> [-n] 清理异常退出残留的未水合 ProjFS 占位符与重解析标记\n"
             "  backends / stats / system-dirs  查看已安装后端插件、I/O 统计与系统目录\n"
             "\n"
@@ -121,7 +122,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "分级帮助（类似 git help）:\n"
             "  plyfs help <command>      查看子命令的完整参数与示例（也可用 plyfs <command> -h）\n"
             "  plyfs help examples       常见挂载与查看场景示例\n"
-            "  plyfs help drive-letter   使用 ProjFS + subst 创建盘符及 WinFsp/Dokany 说明\n"
+            "  plyfs help drive-letter   Dokany / WinFsp 与 ProjFS 内置自动盘符映射说明\n"
             "  plyfs help shell          资源管理器右键菜单与排障指南\n"
             "  plyfs help formats        支持的文件系统、容器与插件边界\n"
             "  提示: 可设置 PLYFS_LANG=en 或 zh 覆盖自动探测的界面语言。\n",
@@ -136,12 +137,13 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "Mount & Browse:\n"
             "  inspect <source>          Driverless inspection of archives, disk images, partitions, and WIM\n"
-            "  mount <source> [<dir>]    Mount a read-only virtual folder; pass -d/--direct to mount without the service\n"
-            "  probe <source>            Detect source format and backend without starting the service\n"
+            "  mount <source> [<dir|X:>] Mount a read-only folder or drive; pass -d/--direct without the service\n"
+            "  sshfs <host:/path> <dst>  OpenSSH/sshfs-compatible read-only SFTP mount (~/.ssh/config & drives)\n"
+            "  probe <source>            Detect source format (local, image, or sftp://) without starting the service\n"
             "  run <source> ... -- <exe> Run an executable against a read-only mounted view\n"
             "\n"
             "Diagnostics & Maintenance:\n"
-            "  doctor [--fix] [-j]       Check ProjFS / WinFsp / Dokany readiness (--fix enables ProjFS as Admin)\n"
+            "  doctor [--fix] [-j]       Check Dokany 2 / ProjFS / WinFsp readiness (--fix enables ProjFS as Admin)\n"
             "  cleanup-shadow <dir> [-n] Clean stale unhydrated ProjFS placeholders after abnormal exit\n"
             "  backends / stats / system-dirs  Show installed backend plugins, I/O stats, and runtime dirs\n"
             "\n"
@@ -154,7 +156,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "Layered Help (git-style):\n"
             "  plyfs help <command>      Detailed options and examples for a command (or: plyfs <command> -h)\n"
             "  plyfs help examples       Common workflow examples\n"
-            "  plyfs help drive-letter   Assigning a drive letter via ProjFS + subst, and WinFsp/Dokany notes\n"
+            "  plyfs help drive-letter   Native drive-letter mounting via Dokany / WinFsp / ProjFS auto-drive\n"
             "  plyfs help shell          Explorer context menu guide and troubleshooting\n"
             "  plyfs help formats        Supported formats and MIT vs optional GPL plugin boundaries\n"
             "  Tip: set PLYFS_LANG=en or zh to override auto-detected language.\n",
@@ -216,33 +218,33 @@ inline bool print_command_or_topic_help(FILE *stream,
         (cmd == L"mount" && (topic == L"drive-letter" || topic == L"drive" || topic == L"subst"))) {
         if (zh) {
             std::fputs(
-                "专题: 在 Windows 上映射盘符（ProjFS + subst 与 WinFsp/Dokany 说明）\n\n"
-                "1. 使用 Windows 原生 ProjFS + subst（推荐，纯 MIT，免第三方驱动、免管理员）:\n"
-                "   ProjFS 虚拟化一个本地目录，可用 Windows 内置命令 `subst` 将它映射为任意盘符:\n\n"
-                "   mkdir C:\\Temp\\mnt-iso\n"
-                "   subst M: C:\\Temp\\mnt-iso\n"
-                "   plyfs mount --direct image.iso C:\\Temp\\mnt-iso\n\n"
-                "   现在可直接访问 M:\\！卸载后解除盘符映射:\n"
-                "   subst M: /D\n\n"
-                "2. 何时需要安装 WinFsp 或 Dokany 2？\n"
-                "   WinFsp / Dokany 2 的核心用途是补充【缺少 Windows 原生 ProjFS 的系统环境】\n"
-                "   （如精简版/特定 LTSC/旧系统或无法启用 Client-ProjFS 的机器），而并非为了创建盘符。\n"
-                "   注意: 使用 WinFsp/Dokany 需要同时安装可选的 GPL/LGPL 插件包。\n",
+                "专题: 在 Windows 上映射盘符（Dokany 优先 / WinFsp / ProjFS 内置自动盘符）\n\n"
+                "1. 直接传入盘符（无需手动调用 subst）:\n"
+                "   plyfs mount -d image.iso X:\n"
+                "   plyfs sshfs user@host:/srv/app X:\n\n"
+                "2. 自动前端优先级:\n"
+                "   - 盘符挂载（如 X:）: Dokany 2（零盘写入优先）> WinFsp > ProjFS 内置自动盘符。\n"
+                "   - 目录挂载（如 D:\\mnt）: Dokany 2 > ProjFS（免驱动兜底）> WinFsp。\n"
+                "   - 可随时通过 `-f/--frontend dokan|projfs|winfsp` 显式指定前端。\n\n"
+                "3. ProjFS 免驱动盘符原理:\n"
+                "   当选择 ProjFS 挂载盘符（或未安装 Dokany/WinFsp 时自动回退到 ProjFS），\n"
+                "   PlyFS 会自动在 %%LOCALAPPDATA%%\\PlyFS\\projfs-drives\\ 创建临时承载目录，\n"
+                "   通过 Win32 DefineDosDeviceW 绑定盘符，并在卸载时自动解绑与清理，无需手动 subst。\n",
                 stream);
         } else {
             std::fputs(
-                "Topic: Drive-Letter Mounts (ProjFS + subst vs WinFsp/Dokany)\n\n"
-                "1. Built-in Windows ProjFS + subst (Recommended, pure MIT, no extra driver/Admin):\n"
-                "   ProjFS virtualizes a real folder, which can be exposed as a drive letter via `subst`:\n\n"
-                "   mkdir C:\\Temp\\mnt-iso\n"
-                "   subst M: C:\\Temp\\mnt-iso\n"
-                "   plyfs mount --direct image.iso C:\\Temp\\mnt-iso\n\n"
-                "   Access files at M:\\, then detach the drive letter after unmounting:\n"
-                "   subst M: /D\n\n"
-                "2. When are WinFsp or Dokany 2 needed?\n"
-                "   WinFsp and Dokany 2 are optional fallback mount drivers for Windows environments\n"
-                "   where built-in ProjFS (Client-ProjFS) is unavailable—not required just for drive letters.\n"
-                "   Note: WinFsp/Dokany require the optional GPL/LGPL plugin pack.\n",
+                "Topic: Drive-Letter Mounts (Dokany Primary / WinFsp / Built-in ProjFS Auto-Drive)\n\n"
+                "1. Pass a drive letter directly (no manual `subst` needed):\n"
+                "   plyfs mount -d image.iso X:\n"
+                "   plyfs sshfs user@host:/srv/app X:\n\n"
+                "2. Automatic frontend priority:\n"
+                "   - Drive letters (e.g. X:): Dokany 2 (zero-disk-write primary) > WinFsp > ProjFS auto-drive.\n"
+                "   - Directories (e.g. D:\\mnt): Dokany 2 > ProjFS (driverless fallback) > WinFsp.\n"
+                "   - Override at any time with `-f/--frontend dokan|projfs|winfsp`.\n\n"
+                "3. How driverless ProjFS drive letters work:\n"
+                "   When ProjFS handles a drive letter, PlyFS automatically creates a staging directory\n"
+                "   under %%LOCALAPPDATA%%\\PlyFS\\projfs-drives\\, binds the drive via DefineDosDeviceW,\n"
+                "   and cleanly unbinds & removes the staging directory on unmount.\n",
                 stream);
         }
         return true;
@@ -332,7 +334,7 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "纯 MIT 内置与标准后端（默认包含）:\n"
                 "  - 压缩包: ZIP (Store/Deflate/BZip2/Zstd), TAR, .tar.{gz,zst,xz,bz2}, ASAR\n"
                 "  - 磁盘与容器: QCOW2, VHD, VHDX, Apple DMG, GPT/MBR, Android Sparse / super, HTTP Range\n"
-                "  - 文件系统: ISO 9660/UDF, WIM, APFS, Ext2/3/4(只读), Btrfs, XFS, EROFS, F2FS, FAT/exFAT, SquashFS, Git\n\n"
+                "  - 文件系统: ISO 9660/UDF, WIM, APFS, Ext2/3/4(只读), Btrfs, XFS, EROFS, F2FS, FAT/exFAT, SquashFS, Git, SFTP (sftp://)\n\n"
                 "可选 GPL/LGPL 插件包（独立发布，按需安装）:\n"
                 "  - 挂载前端: WinFsp (GPLv3+FLOSS), Dokany 2 (LGPLv3)\n"
                 "  - 额外后端: DwarFS (.dwarfs), NTFS (ntfs-3g), Ext4 (fuse2fs)\n\n"
@@ -344,7 +346,7 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "Pure-MIT Core & Backends (included by default):\n"
                 "  - Archives: ZIP (Store/Deflate/BZip2/Zstd), TAR, .tar.{gz,zst,xz,bz2}, ASAR\n"
                 "  - Containers: QCOW2, VHD, VHDX, Apple DMG, GPT/MBR, Android Sparse/super, HTTP Range\n"
-                "  - Filesystems: ISO 9660/UDF, WIM, APFS, Ext2/3/4(ro), Btrfs, XFS, EROFS, F2FS, FAT/exFAT, SquashFS, Git\n\n"
+                "  - Filesystems: ISO 9660/UDF, WIM, APFS, Ext2/3/4(ro), Btrfs, XFS, EROFS, F2FS, FAT/exFAT, SquashFS, Git, SFTP (sftp://)\n\n"
                 "Optional Copyleft Plugin Pack (physically isolated, opt-in):\n"
                 "  - Frontends: WinFsp (GPLv3+FLOSS), Dokany 2 (LGPLv3)\n"
                 "  - Extra backends: DwarFS (.dwarfs), NTFS (ntfs-3g), Ext4 (fuse2fs)\n\n"
@@ -402,9 +404,12 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  默认走 PlyFS Windows 服务托管；传 -d/--direct 可免服务在当前终端前台直挂。\n\n"
                 "选项:\n"
                 "  -m, --mount-point <dir> 指定挂载目录（也可作为第二个位置参数传入）\n"
-                "  -d, --direct            免服务前台直挂模式（免管理员，Ctrl+C 卸载）\n"
-                "  -b, --backend <name>    显式指定后端（如 archive-basic / ext2 / iso / apfs）\n"
+                "  -d, --direct            免服务前台直挂模式（免管理员，Ctrl+C 卸载；支持目录与盘符 X:）\n"
+                "  -f, --frontend <name>   直挂前端选择：auto | dokan | projfs | winfsp\n"
+                "  -b, --backend <name>    显式指定后端（如 archive-basic / ext2 / iso / apfs / sftp）\n"
                 "  -o, --opt <k=v>         传递后端选项，可多次指定（如 -o partition=1）\n"
+                "  --allow-remote          允许挂载 http:// / https:// 远程只读镜像\n"
+                "  --reparse-policy <mode> 重解析点策略：deny | passthrough | follow-readonly\n"
                 "  --mode readonly         挂载模式（当前支持 readonly）\n"
                 "  --wait-ready            等待挂载就绪再返回（默认开启）\n"
                 "  --open                  挂载就绪后自动在资源管理器中打开目录\n"
@@ -419,7 +424,7 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  plyfs mount -d sample.zip C:\\Temp\\mnt\n\n"
                 "进阶三级帮助:\n"
                 "  plyfs help mount direct         直挂模式与服务模式对比\n"
-                "  plyfs help mount drive-letter   如何配合 subst 映射 M:\\ 盘符\n",
+                "  plyfs help mount drive-letter   直接挂载 X: 盘符与前端优先级说明\n",
                 stream);
         } else {
             std::fputs(
@@ -428,9 +433,12 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "Uses the PlyFS Windows Service by default; pass -d/--direct for service-free foreground mount.\n\n"
                 "Options:\n"
                 "  -m, --mount-point <dir> Target mount directory (or pass as second positional argument)\n"
-                "  -d, --direct            Foreground in-process mount without Windows Service (Ctrl+C to unmount)\n"
-                "  -b, --backend <name>    Force a specific backend (e.g., archive-basic, ext2, iso, apfs)\n"
+                "  -d, --direct            Foreground in-process mount without Windows Service (supports dirs & X:)\n"
+                "  -f, --frontend <name>   Direct mount frontend: auto | dokan | projfs | winfsp\n"
+                "  -b, --backend <name>    Force a specific backend (e.g., archive-basic, ext2, iso, apfs, sftp)\n"
                 "  -o, --opt <k=v>         Pass backend option (repeatable, e.g., -o partition=1)\n"
+                "  --allow-remote          Allow http:// or https:// remote read-only images\n"
+                "  --reparse-policy <mode> Reparse point policy: deny | passthrough | follow-readonly\n"
                 "  --mode readonly         Mount mode (currently readonly)\n"
                 "  --wait-ready            Wait until READY before returning (default)\n"
                 "  --open                  Open the mount folder in Explorer once READY\n"
@@ -445,7 +453,61 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  plyfs mount -d sample.zip C:\\Temp\\mnt\n\n"
                 "Subtopics:\n"
                 "  plyfs help mount direct         Direct vs service-managed mount\n"
-                "  plyfs help mount drive-letter   Assigning a drive letter via subst\n",
+                "  plyfs help mount drive-letter   Native drive-letter mounting and frontend priority\n",
+                stream);
+        }
+        return true;
+    }
+
+    if (cmd == L"sshfs") {
+        if (zh) {
+            std::fputs(
+                "用法: plyfs sshfs [options] [user@]host[:/remote/path] <挂载目录或盘符>\n"
+                "      plyfs sshfs [options] sftp://[user@]host[:port][/remote/path] <挂载目录或盘符>\n\n"
+                "说明:\n"
+                "  以 OpenSSH / sshfs 兼容语法只读挂载远程 SFTP 目录（纯 MIT libssh2 实现）。\n"
+                "  自动读取 ~/.ssh/config 与 known_hosts（默认 StrictHostKeyChecking=accept-new），\n"
+                "  支持 ssh-agent / 私钥 / 密码认证与透明断线重连。\n\n"
+                "选项:\n"
+                "  -p, --port <port>          SSH 端口（覆盖 ~/.ssh/config）\n"
+                "  -i, --identity <key_file>  SSH 私钥路径\n"
+                "  -F <ssh_config>            指定 OpenSSH 配置文件（传 none 禁用）\n"
+                "  -f, --frontend <name>      auto | dokan | projfs | winfsp\n"
+                "                             （默认 Dokany 优先，ProjFS 免驱动兜底，均支持直接挂载盘符 X:）\n"
+                "  -o, --opt <k=v[,k2=v2]>    OpenSSH/PlyFS 选项（StrictHostKeyChecking, IdentityFile,\n"
+                "                             UserKnownHostsFile, pool_size, meta_ttl_sec, block_kb, cache_mb）\n"
+                "  --plugins-dir <dir>        自定义插件目录\n"
+                "  --dry-run                  仅打印解析后的 sftp:// URI 与前端选择，不执行挂载\n"
+                "  -V, --version              显示版本\n"
+                "  -h, --help                 显示此帮助\n\n"
+                "示例:\n"
+                "  plyfs sshfs devbox:/srv/app D:\\mnt\\dev\n"
+                "  plyfs sshfs user@10.0.0.5:/data X:\n"
+                "  plyfs-sshfs sftp://alice@host:2222/logs D:\\mnt\\logs --frontend projfs\n",
+                stream);
+        } else {
+            std::fputs(
+                "usage: plyfs sshfs [options] [user@]host[:/remote/path] <mount_dir_or_drive>\n"
+                "       plyfs sshfs [options] sftp://[user@]host[:port][/remote/path] <mount_dir_or_drive>\n\n"
+                "Read-only Windows SSHFS mount using OpenSSH/sshfs-compatible syntax (pure MIT libssh2).\n"
+                "Reads ~/.ssh/config and known_hosts (StrictHostKeyChecking=accept-new by default),\n"
+                "supporting ssh-agent, private keys, password auth, and transparent reconnect.\n\n"
+                "Options:\n"
+                "  -p, --port <port>          SSH port (overrides ~/.ssh/config)\n"
+                "  -i, --identity <key_file>  SSH private key file\n"
+                "  -F <ssh_config>            OpenSSH config file ('none' to disable)\n"
+                "  -f, --frontend <name>      auto | dokan | projfs | winfsp\n"
+                "                             (Dokany primary, ProjFS driverless fallback; both support X:)\n"
+                "  -o, --opt <k=v[,k2=v2]>    OpenSSH/PlyFS options (StrictHostKeyChecking, IdentityFile,\n"
+                "                             UserKnownHostsFile, pool_size, meta_ttl_sec, block_kb, cache_mb)\n"
+                "  --plugins-dir <dir>        Custom plugins directory\n"
+                "  --dry-run                  Print resolved sftp:// URI and frontend without mounting\n"
+                "  -V, --version              Print version\n"
+                "  -h, --help                 Show this help\n\n"
+                "Examples:\n"
+                "  plyfs sshfs devbox:/srv/app D:\\mnt\\dev\n"
+                "  plyfs sshfs user@10.0.0.5:/data X:\n"
+                "  plyfs-sshfs sftp://alice@host:2222/logs D:\\mnt\\logs --frontend projfs\n",
                 stream);
         }
         return true;
@@ -488,7 +550,7 @@ inline bool print_command_or_topic_help(FILE *stream,
             std::fputs(
                 "用法: plyfs doctor [--fix] [-j|--json]\n\n"
                 "说明:\n"
-                "  检查 Windows ProjFS（首选内置驱动）以及可选补充驱动 WinFsp / Dokany 2 的就绪状态。\n\n"
+                "  检查 Dokany 2（零盘写入首选）、Windows ProjFS（免驱动内置兜底）以及 WinFsp 的就绪状态。\n\n"
                 "选项:\n"
                 "  --fix                   以管理员权限执行 dism 启用 Windows 内置 Client-ProjFS 功能\n"
                 "  -j, --json              以 JSON 格式输出\n"
@@ -500,7 +562,7 @@ inline bool print_command_or_topic_help(FILE *stream,
         } else {
             std::fputs(
                 "usage: plyfs doctor [--fix] [-j|--json]\n\n"
-                "Diagnose Windows ProjFS (preferred built-in driver) and optional WinFsp / Dokany 2 availability.\n\n"
+                "Diagnose Dokany 2 (zero-disk-write primary), Windows ProjFS (built-in driverless fallback), and WinFsp.\n\n"
                 "Options:\n"
                 "  --fix                   Enable built-in Windows Client-ProjFS feature via DISM (requires Admin)\n"
                 "  -j, --json              Output JSON\n"

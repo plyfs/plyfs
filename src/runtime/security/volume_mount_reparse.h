@@ -3,14 +3,15 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#include <cstdint>
 #include <cwctype>
 #include <string>
 #include <vector>
 
 namespace fastfs::security {
 
-inline constexpr DWORD kProjfsReparseTag = 0x9000001Cu;
-inline constexpr DWORD kProjfsTombstoneTag = 0x90000020u;
+inline constexpr DWORD kProjfsReparseTag = 0x9000001Cu;    // IO_REPARSE_TAG_PROJFS
+inline constexpr DWORD kProjfsTombstoneTag = 0xA0000022u;  // IO_REPARSE_TAG_PROJFS_TOMBSTONE
 
 inline bool starts_with_ci_w(const std::wstring &text, const wchar_t *prefix) noexcept
 {

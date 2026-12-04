@@ -224,6 +224,7 @@ std::string caps_to_json_array(uint32_t caps)
     if ((caps & BACKEND_CAP_BLOCK_CONTAINER) != 0) items.push_back("block_container");
     if ((caps & BACKEND_CAP_REMOTE_HTTP) != 0) items.push_back("remote_http");
     if ((caps & BACKEND_CAP_SHELL_VISIBLE) != 0) items.push_back("shell_visible");
+    if ((caps & BACKEND_CAP_REMOTE_SFTP) != 0) items.push_back("remote_sftp");
     std::ostringstream oss;
     oss << "[";
     for (size_t i = 0; i < items.size(); ++i) {

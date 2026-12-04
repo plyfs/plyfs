@@ -93,6 +93,7 @@ else()
         src/vfsbridge/vfsbridge.cpp
         src/vfsbridge/vfsbridge_c.cpp
         src/vfsbridge/posix_backend_adapter.cpp
+        src/vfsbridge/fuse_ops_adapter.cpp
         src/vfsbridge/cached_posix_fs_ops.cpp
         src/vfsbridge/frontend_pipeline.cpp
         src/vfsbridge/view_source.cpp
@@ -160,6 +161,7 @@ endif()
 add_library(fastfs-format-probe STATIC
     src/runtime/mount_plan/format_probe.cpp
     src/runtime/mount_plan/container_inspect.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/sftp/sftp_uri.cpp"
 )
 target_include_directories(fastfs-format-probe PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

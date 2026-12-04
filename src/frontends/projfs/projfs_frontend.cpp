@@ -53,6 +53,202 @@ struct RootIdentity final {
     DWORD file_index_low = 0;
 };
 
+bool parse_drive_letter_mount_point(const std::wstring &mp, wchar_t *letter_out) {
+    if (mp.size() != 2 && mp.size() != 3) return false;
+    const wchar_t c = mp[0];
+    if (!((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'))) return false;
+    if (mp[1] != L':') return false;
+    if (mp.size() == 3 && mp[2] != L'\\' && mp[2] != L'/') return false;
+    if (letter_out) {
+        *letter_out = (c >= L'a' && c <= L'z') ? static_cast<wchar_t>(c - L'a' + L'A') : c;
+    }
+    return true;
+}
+
+bool is_drive_letter_in_use(wchar_t letter) {
+    const unsigned bit = static_cast<unsigned>(letter - L'A');
+    if (bit < 26u && (GetLogicalDrives() & (1u << bit)) != 0) {
+        return true;
+    }
+    wchar_t dev[3] = {letter, L':', L'\0'};
+    wchar_t target[1024]{};
+    return QueryDosDeviceW(dev, target, static_cast<DWORD>(std::size(target))) != 0;
+}
+
+bool is_ntfs_volume_path(const std::wstring &dir_path) {
+    if (dir_path.size() < 2 || dir_path[1] != L':') return false;
+    wchar_t root[4] = {dir_path[0], L':', L'\\', L'\0'};
+    wchar_t fs_name[64]{};
+    if (!GetVolumeInformationW(root, nullptr, 0, nullptr, nullptr, nullptr,
+                               fs_name, static_cast<DWORD>(std::size(fs_name)))) {
+        return false;
+    }
+    return _wcsicmp(fs_name, L"NTFS") == 0;
+}
+
+bool ensure_directory_tree(const std::wstring &path) {
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    const size_t sep = path.find_last_of(L"\\/");
+    if (sep != std::wstring::npos && sep > 2) {
+        if (!ensure_directory_tree(path.substr(0, sep))) {
+            return false;
+        }
+    }
+    if (CreateDirectoryW(path.c_str(), nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+bool create_projfs_drive_staging_dir(wchar_t letter,
+                                     std::wstring *dir_out,
+                                     std::string *error_out) {
+    std::vector<std::wstring> bases;
+    wchar_t env_buf[MAX_PATH * 4]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_buf,
+                                      static_cast<DWORD>(std::size(env_buf)));
+    if (n > 0 && n < std::size(env_buf)) {
+        std::wstring b(env_buf, n);
+        while (!b.empty() && (b.back() == L'\\' || b.back() == L'/')) b.pop_back();
+        bases.push_back(b + L"\\PlyFS\\projfs-drives");
+    }
+    n = GetTempPathW(static_cast<DWORD>(std::size(env_buf)), env_buf);
+    if (n > 0 && n < std::size(env_buf)) {
+        std::wstring b(env_buf, n);
+        while (!b.empty() && (b.back() == L'\\' || b.back() == L'/')) b.pop_back();
+        bases.push_back(b + L"\\PlyFS\\projfs-drives");
+    }
+
+    const DWORD pid = GetCurrentProcessId();
+    const ULONGLONG tick = GetTickCount64();
+    for (const auto &base : bases) {
+        if (!is_ntfs_volume_path(base)) continue;
+        if (!ensure_directory_tree(base)) continue;
+        for (unsigned attempt = 0; attempt < 16; ++attempt) {
+            wchar_t leaf[64]{};
+            std::swprintf(leaf, std::size(leaf), L"%lc_%lu_%llu_%u",
+                          letter, static_cast<unsigned long>(pid),
+                          static_cast<unsigned long long>(tick), attempt);
+            const std::wstring candidate = base + L"\\" + leaf;
+            if (CreateDirectoryW(candidate.c_str(), nullptr)) {
+                if (dir_out) *dir_out = candidate;
+                return true;
+            }
+        }
+    }
+    if (error_out) {
+        *error_out = "ProjFS: failed to create temporary NTFS staging directory for drive letter mount";
+    }
+    return false;
+}
+
+void notify_shell_drive_change(wchar_t letter, bool added) {
+    using ShChangeNotifyFn = void(WINAPI *)(LONG, UINT, LPCVOID, LPCVOID);
+    HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+    bool loaded = false;
+    if (!shell32) {
+        shell32 = LoadLibraryW(L"shell32.dll");
+        loaded = (shell32 != nullptr);
+    }
+    if (shell32) {
+        auto fn = reinterpret_cast<ShChangeNotifyFn>(
+            GetProcAddress(shell32, "SHChangeNotify"));
+        if (fn) {
+            constexpr LONG kShcneDriveAdd = 0x00000100L;
+            constexpr LONG kShcneDriveRemoved = 0x00000080L;
+            constexpr UINT kShcnfPathW = 0x0005u;
+            wchar_t drv[4] = {letter, L':', L'\\', L'\0'};
+            fn(added ? kShcneDriveAdd : kShcneDriveRemoved, kShcnfPathW, drv, nullptr);
+        }
+        if (loaded) FreeLibrary(shell32);
+    }
+}
+
+std::wstring strip_trailing_slashes(std::wstring p) {
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) {
+        p.pop_back();
+    }
+    return p;
+}
+
+bool bind_drive_letter_to_dir(wchar_t letter,
+                              const std::wstring &target_dir,
+                              std::string *error_out) {
+    wchar_t dev[3] = {letter, L':', L'\0'};
+    const std::wstring clean_dir = strip_trailing_slashes(target_dir);
+    if (!DefineDosDeviceW(0, dev, clean_dir.c_str())) {
+        if (error_out) {
+            *error_out = "ProjFS: DefineDosDeviceW failed for drive " +
+                         std::string(1, static_cast<char>(letter)) +
+                         ": (err=" + std::to_string(GetLastError()) + ")";
+        }
+        return false;
+    }
+    notify_shell_drive_change(letter, true);
+    return true;
+}
+
+void unbind_drive_letter_from_dir(wchar_t letter, const std::wstring &target_dir) {
+    if (letter == L'\0') return;
+    wchar_t dev[3] = {letter, L':', L'\0'};
+    const std::wstring clean_dir = strip_trailing_slashes(target_dir);
+    bool removed = DefineDosDeviceW(
+        DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, dev, clean_dir.c_str()) != FALSE;
+    if (!removed) {
+        const std::wstring raw_target = L"\\??\\" + clean_dir;
+        removed = DefineDosDeviceW(
+            DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_RAW_TARGET_PATH,
+            dev, raw_target.c_str()) != FALSE;
+        if (!removed) {
+            wchar_t cur[1024]{};
+            if (QueryDosDeviceW(dev, cur, static_cast<DWORD>(std::size(cur))) != 0 &&
+                _wcsicmp(cur, raw_target.c_str()) == 0) {
+                DefineDosDeviceW(DDD_REMOVE_DEFINITION, dev, nullptr);
+            }
+        }
+    }
+    notify_shell_drive_change(letter, false);
+}
+
+void remove_staging_dir_recursive(const std::wstring &dir) {
+    if (dir.empty()) return;
+    const std::wstring clean = strip_trailing_slashes(dir);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((clean + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::wcscmp(fd.cFileName, L".") == 0 ||
+                std::wcscmp(fd.cFileName, L"..") == 0) {
+                continue;
+            }
+            const std::wstring child = clean + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+                SetFileAttributesW(child.c_str(),
+                                   fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            }
+            constexpr DWORD kIoReparseTagProjFs = 0x9000001Cu;
+            const bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            const bool is_projfs_placeholder = is_reparse && fd.dwReserved0 == kIoReparseTagProjFs;
+            if (is_dir && (!is_reparse || is_projfs_placeholder)) {
+                remove_staging_dir_recursive(child);
+            } else if (is_dir) {
+                RemoveDirectoryW(child.c_str());
+            } else {
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    const DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+        SetFileAttributesW(clean.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    RemoveDirectoryW(clean.c_str());
+}
+
 bool capture_root_identity(const std::wstring &path, RootIdentity *out)
 {
     if (out == nullptr) return false;
@@ -362,14 +558,43 @@ public:
         }
 
         // 2. 虚拟化根（mount_point 目录，需含尾部反斜杠供 ProjFS 使用）
+        // 若用户传入盘符（如 X: / X:\），自动分配内部临时 NTFS 虚拟化根并在
+        // PrjStartVirtualizing 成功后通过 Win32 DefineDosDeviceW 绑定盘符，
+        // 卸载时自动精确解绑并清理临时目录（免用户手动 subst）。
         std::wstring root = config_.mount_point;
         if (root.empty()) {
             error_ = "empty ProjFS mount root";
             return 1;
         }
-        // 驱动字母 "P:" → "P:\"
-        if (root.size() == 2 && root[1] == L':' && root.back() != L'\\')
-            root.push_back(L'\\');
+        wchar_t requested_drive = L'\0';
+        if (parse_drive_letter_mount_point(root, &requested_drive)) {
+            if (config_.service_owned_provider) {
+                error_ = "ProjFS: service-owned provider requires a local NTFS directory path, not a drive letter";
+                return 1;
+            }
+            if (is_drive_letter_in_use(requested_drive)) {
+                error_ = "ProjFS: drive " + std::string(1, static_cast<char>(requested_drive)) +
+                         ": is already in use";
+                return 1;
+            }
+            std::wstring staging_dir;
+            if (!create_projfs_drive_staging_dir(requested_drive, &staging_dir, &error_)) {
+                return 1;
+            }
+            subst_drive_letter_ = requested_drive;
+            subst_staging_dir_ = staging_dir;
+            subst_drive_bound_ = false;
+            root = staging_dir;
+        }
+        struct MountStagingRollback {
+            ProjFsFrontend *self = nullptr;
+            bool committed = false;
+            ~MountStagingRollback() {
+                if (!committed && self) {
+                    self->cleanup_subst_drive_resources();
+                }
+            }
+        } staging_rollback{this, false};
         // 目录路径确保尾部反斜杠
         if (root.back() != L'\\')
             root.push_back(L'\\');
@@ -616,6 +841,19 @@ public:
             return 1;
         }
 
+        if (subst_drive_letter_ != L'\0') {
+            if (!bind_drive_letter_to_dir(subst_drive_letter_, subst_staging_dir_, &error_)) {
+                PrjStopVirtualizing(g_ctx_);
+                g_ctx_ = nullptr;
+                mutation_bridge_.close();
+                detach_view_source();
+                strict_mode_ = false;
+                return 1;
+            }
+            subst_drive_bound_ = true;
+        }
+        staging_rollback.committed = true;
+
         mounted_ = true;
 
         // 目录/Git lower 可能被挂载进程之外的 writer 修改；ProjFS
@@ -668,6 +906,12 @@ public:
 
     void unmount() override {
         stop();
+        // 若通过内置 DefineDosDeviceW 绑定了盘符，先解除盘符映射再停止虚拟化，
+        // 避免卸载期间新访问继续落入即将关闭的虚拟根。
+        if (subst_drive_bound_ && subst_drive_letter_ != L'\0') {
+            unbind_drive_letter_from_dir(subst_drive_letter_, subst_staging_dir_);
+            subst_drive_bound_ = false;
+        }
         stop_lower_watchers();
         if (prefetch_thread_.joinable()) {
             prefetch_thread_.join();
@@ -685,6 +929,11 @@ public:
         readonly_root_.reset();
         strict_mode_ = false;
         mounted_ = false;
+        if (!subst_staging_dir_.empty()) {
+            remove_staging_dir_recursive(subst_staging_dir_);
+            subst_staging_dir_.clear();
+        }
+        subst_drive_letter_ = L'\0';
     }
 
     const char *name() const override { return "ProjFS"; }
@@ -1258,6 +1507,21 @@ private:
     PRJ_NOTIFICATION_MAPPING notification_mapping_{};
 
     std::vector<std::thread> lower_watchers_;
+    wchar_t subst_drive_letter_ = L'\0';
+    std::wstring subst_staging_dir_;
+    bool subst_drive_bound_ = false;
+
+    void cleanup_subst_drive_resources() {
+        if (subst_drive_bound_ && subst_drive_letter_ != L'\0') {
+            unbind_drive_letter_from_dir(subst_drive_letter_, subst_staging_dir_);
+            subst_drive_bound_ = false;
+        }
+        if (!subst_staging_dir_.empty()) {
+            remove_staging_dir_recursive(subst_staging_dir_);
+            subst_staging_dir_.clear();
+        }
+        subst_drive_letter_ = L'\0';
+    }
 
     void detach_view_source() {
         std::lock_guard<std::mutex> lock(view_mutex_);

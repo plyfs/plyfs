@@ -23,6 +23,7 @@ inline constexpr uint32_t MANIFEST_CAP_WRITABLE        = 1u << 1;
 inline constexpr uint32_t MANIFEST_CAP_BLOCK_CONTAINER = 1u << 2;
 inline constexpr uint32_t MANIFEST_CAP_REMOTE_HTTP     = 1u << 3;
 inline constexpr uint32_t MANIFEST_CAP_SHELL_VISIBLE   = 1u << 4;
+inline constexpr uint32_t MANIFEST_CAP_REMOTE_SFTP     = 1u << 5;
 
 enum class ManifestProbeTier : uint8_t {
     Transport = 0,
@@ -147,6 +148,20 @@ bool validate_mount_access_policy(
 
 const char *option_type_name(ManifestOptionType type) noexcept;
 const char *probe_tier_name(ManifestProbeTier tier) noexcept;
+
+/// 清单不可用时的离线许可证保守回退（供 format_probe 与 container_inspect 共享）。
+inline const char *fallback_backend_license(const std::string &backend_name) noexcept
+{
+    if (backend_name == "dwarfs" ||
+        backend_name == "ntfs-image" ||
+        backend_name == "fuse2fs") {
+        return "gpl";
+    }
+    if (backend_name == "dokany") {
+        return "lgpl";
+    }
+    return "mit";
+}
 
 } // namespace fastfs::manifest
 

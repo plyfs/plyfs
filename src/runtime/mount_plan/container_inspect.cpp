@@ -7,6 +7,7 @@
 #include "container_inspect.h"
 #include "format_probe.h"
 #include "../manifest/plugin_manifest.h"
+#include "backends/sftp/sftp_uri.h"
 #include "backends/common/android_container.h"
 #include "backends/common/block_image_port.h"
 #include "backends/common/dmg_container.h"
@@ -244,7 +245,7 @@ void populate_leaf_from_manifest(const fastfs::manifest::PluginManifest *manifes
     leaf->format_id = format_id.empty() ? backend_name : format_id;
     leaf->confidence = confidence;
     leaf->plugin_dll = fallback_dll;
-    leaf->license = (backend_name == "dwarfs") ? "gpl" : "mit";
+    leaf->license = fastfs::manifest::fallback_backend_license(backend_name);
 
     std::vector<std::string> required_opts;
     auto push_unique_opt = [](std::vector<std::string> &dst, const std::string &v) {
@@ -488,7 +489,6 @@ bool match_extension_hint(const fastfs::manifest::PluginManifest *manifest_opt,
     if (manifest_loaded && manifest_opt) {
         auto cands = fastfs::manifest::match_backends_by_extension(*manifest_opt, base_path);
         for (const auto &cand : cands) {
-            if (cand.name == "directory") continue;
             hit->backend_name = cand.name;
             hit->format_id = cand.name;
             hit->legacy_type = BackendType::Ntfs;
@@ -523,14 +523,14 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
 
     int effective_slot = options.slot_override;
     bool has_slot = options.has_slot_override;
-    if (has_slot && effective_slot < 0) {
-        set_error(error_out, "inspect: --slot must be a non-negative integer");
+    if (has_slot && (effective_slot < 0 || effective_slot >= 8)) {
+        set_error(error_out, "inspect: --slot must be an integer in range 0..7");
         return false;
     }
     if (!parsed.slot_spec.empty()) {
         int spec_slot = -1;
-        if (!parse_strict_nonneg_int(parsed.slot_spec, &spec_slot)) {
-            set_error(error_out, "inspect: invalid #slot= value in source");
+        if (!parse_strict_nonneg_int(parsed.slot_spec, &spec_slot) || spec_slot >= 8) {
+            set_error(error_out, "inspect: invalid #slot= value in source (expected 0..7)");
             return false;
         }
         if (has_slot && effective_slot != spec_slot) {
@@ -554,6 +554,29 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
     const fastfs::manifest::PluginManifest *manifest_ptr = manifest_loaded ? &manifest : nullptr;
 
     const std::string base_utf8 = wide_to_utf8(parsed.base_path);
+    if (sftp_backend::is_sftp_uri_w(parsed.base_path)) {
+        if (options.service_or_shell_context) {
+            set_error(error_out,
+                      "inspect: remote sftp:// sources are forbidden in Service or Explorer shell context");
+            return false;
+        }
+        sftp_backend::SftpUriSpec parsed_sftp;
+        std::string uri_err;
+        if (!sftp_backend::parse_sftp_uri(base_utf8, &parsed_sftp, &uri_err, false)) {
+            set_error(error_out, "inspect: " + uri_err);
+            return false;
+        }
+        out->transport = "sftp";
+        out->raw_source = sftp_backend::redact_sftp_spec_w(source_spec);
+        out->base_source = sftp_backend::redact_sftp_spec_w(parsed.base_path);
+        const std::string redacted = sftp_backend::redact_sftp_spec(base_utf8);
+        populate_leaf_from_manifest(
+            manifest_ptr, "sftp", "sftp", L"sftp-backend.dll", "sftp",
+            redacted, false, {}, &out->root_filesystem);
+        out->recommended_mount_command = "plyfs mount \"" + redacted + "\" <mount_dir>";
+        return true;
+    }
+
     const bool is_http = is_http_spec(parsed.base_path);
     out->transport = is_http ? "http" : "local";
 

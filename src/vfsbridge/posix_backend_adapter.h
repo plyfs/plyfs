@@ -83,6 +83,11 @@ public:
     virtual bool is_readonly() const = 0;
     virtual std::string root_utf8() const = 0;
 
+    /// PL01：可选缓存策略提示钩子（默认空实现）。
+    virtual void configure_cache(const BackendCacheHints &hints) {
+        (void)hints;
+    }
+
     /// PL01：可选空闲缓存裁剪钩子（默认空实现）。
     virtual void trim_idle_caches(uint64_t idle_sec) {
         (void)idle_sec;
@@ -119,6 +124,7 @@ public:
     int mark_block(const std::wstring &path, uint64_t block_index) override;
     int snapshot(const std::wstring &path, const std::wstring &snap_path) override;
     int rollback(const std::wstring &path, const std::wstring &snap_path) override;
+    void configure_cache(const BackendCacheHints &hints) override;
     void trim_idle_caches(uint64_t idle_sec) override;
 
 private:

@@ -425,6 +425,114 @@
           ]
         }
       ]
+    },
+    "sftp-backend.dll": {
+      "kind": "backend",
+      "license": "mit",
+      "backends": [
+        {
+          "name": "sftp",
+          "caps": ["ro", "sftp"],
+          "tier": "transport",
+          "priority": 220,
+          "shell_visible": false,
+          "extensions": [],
+          "options": [
+            {
+              "name": "key",
+              "type": "string",
+              "description": "SSH private key path (OpenSSH IdentityFile)"
+            },
+            {
+              "name": "passphrase",
+              "type": "secret",
+              "description": "SSH private key passphrase (or PLYFS_SFTP_PASSPHRASE)"
+            },
+            {
+              "name": "password",
+              "type": "secret",
+              "description": "SSH password (or PLYFS_SFTP_PASSWORD)"
+            },
+            {
+              "name": "known_hosts",
+              "type": "string",
+              "description": "OpenSSH known_hosts path (default ~/.ssh/known_hosts)"
+            },
+            {
+              "name": "strict_host_key",
+              "type": "enum",
+              "default": "accept-new",
+              "values": ["yes", "accept-new", "no"],
+              "description": "Host key verification policy (yes|accept-new|no)"
+            },
+            {
+              "name": "ssh_config",
+              "type": "string",
+              "description": "OpenSSH config file path (default ~/.ssh/config, or 'none' to disable)"
+            },
+            {
+              "name": "agent",
+              "type": "boolean",
+              "default": "true",
+              "description": "Enable ssh-agent authentication"
+            },
+            {
+              "name": "follow_symlinks",
+              "type": "boolean",
+              "default": "true",
+              "description": "Follow remote symlinks on stat/readdir"
+            },
+            {
+              "name": "pool_size",
+              "type": "integer",
+              "default": "4",
+              "min": 1,
+              "max": 8,
+              "description": "Max concurrent SFTP sessions in pool (1..8)"
+            },
+            {
+              "name": "meta_ttl_sec",
+              "type": "integer",
+              "default": "10",
+              "min": 0,
+              "max": 3600,
+              "description": "Directory/stat metadata cache TTL in seconds"
+            },
+            {
+              "name": "block_kb",
+              "type": "integer",
+              "default": "64",
+              "min": 4,
+              "max": 1024,
+              "description": "Ranged read cache block size in KiB"
+            },
+            {
+              "name": "cache_mb",
+              "type": "integer",
+              "default": "32",
+              "min": 0,
+              "max": 512,
+              "description": "In-memory block cache budget in MiB"
+            },
+            {
+              "name": "timeout_sec",
+              "type": "integer",
+              "default": "15",
+              "min": 2,
+              "max": 120,
+              "description": "TCP/SSH connect and I/O timeout in seconds"
+            },
+            {
+              "name": "keepalive_sec",
+              "type": "integer",
+              "default": "30",
+              "min": 0,
+              "max": 600,
+              "description": "SSH keepalive interval in seconds"
+            }
+          ]
+        }
+      ]
     }
   }
 }

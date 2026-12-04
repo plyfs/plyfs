@@ -338,6 +338,7 @@ uint32_t parse_caps_array(const JsonValue *caps_val)
         else if (s == "container" || s == "block_container") caps |= MANIFEST_CAP_BLOCK_CONTAINER;
         else if (s == "http" || s == "remote_http") caps |= MANIFEST_CAP_REMOTE_HTTP;
         else if (s == "shell" || s == "shell_visible") caps |= MANIFEST_CAP_SHELL_VISIBLE;
+        else if (s == "sftp" || s == "remote_sftp") caps |= MANIFEST_CAP_REMOTE_SFTP;
     }
     if ((caps & (MANIFEST_CAP_READONLY | MANIFEST_CAP_WRITABLE)) == 0) {
         caps |= MANIFEST_CAP_READONLY;

@@ -855,3 +855,42 @@ if(UNIONFS_BUILD_XFS)
     )
 endif()
 
+if(UNIONFS_BUILD_SFTP)
+    # sftp-core 静态库 + sftp-backend 插件（纯 MIT + BSD-3-Clause libssh2，免驱 Windows SSHFS）
+    add_library(sftp-core STATIC
+        "${PLYFS_BACKENDS_DIR}/src/backends/sftp/sftp_uri.cpp"
+        "${PLYFS_BACKENDS_DIR}/src/backends/sftp/sftp_fs.cpp"
+    )
+    target_include_directories(sftp-core PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
+        ${MSYS2_MINGW64_INCLUDE_DIR}
+    )
+    target_link_libraries(sftp-core PUBLIC
+        vfsbridge
+        ssh2
+        ws2_32
+    )
+
+    add_library(sftp-backend SHARED
+        "${PLYFS_BACKENDS_DIR}/src/backends/sftp_backend_plugin.cpp"
+    )
+    target_include_directories(sftp-backend PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src
+        ${PLYFS_BACKENDS_DIR}/src/backends
+        ${MSYS2_MINGW64_INCLUDE_DIR}
+    )
+    target_link_libraries(sftp-backend PRIVATE
+        sftp-core
+        vfsbridge
+        ssh2
+        ws2_32
+    )
+    set_target_properties(sftp-backend PROPERTIES
+        OUTPUT_NAME "sftp-backend"
+        PREFIX ""
+    )
+endif()
+

@@ -6,6 +6,7 @@ enable_testing()
 add_test(NAME fastfs_layer_boundary
     COMMAND ${CMAKE_COMMAND}
         "-DSRC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DBACKENDS_ROOT=${PLYFS_BACKENDS_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_layer_boundaries.cmake")
 set_tests_properties(fastfs_layer_boundary PROPERTIES TIMEOUT 60)
 
@@ -57,6 +58,10 @@ add_test(NAME test_fa15_04_fuzz COMMAND test_fa15_04_fuzz)
 set_tests_properties(test_fa15_04_fuzz PROPERTIES TIMEOUT 120)
 add_test(NAME test_fa15_13_manifest_discovery COMMAND test_fa15_13_manifest_discovery)
 set_tests_properties(test_fa15_13_manifest_discovery PROPERTIES TIMEOUT 60)
+add_test(NAME test_sftp_backend COMMAND test_sftp_backend)
+set_tests_properties(test_sftp_backend PROPERTIES TIMEOUT 30)
+add_test(NAME test_fuse_ops_adapter COMMAND test_fuse_ops_adapter)
+set_tests_properties(test_fuse_ops_adapter PROPERTIES TIMEOUT 30)
 add_test(NAME test_fa15_05_inspect COMMAND test_fa15_05_inspect)
 set_tests_properties(test_fa15_05_inspect PROPERTIES TIMEOUT 60)
 add_test(NAME test_fa15_14_control_sdk COMMAND test_fa15_14_control_sdk)
@@ -1325,7 +1330,7 @@ foreach(_t IN LISTS _fa15_all_ctests)
     set(_t_labels "")
     if(_t MATCHES "^(fastfs_layer_boundary|test_fastfs_shell_boundary|test_pe_imports)$")
         list(APPEND _t_labels "layer-boundary")
-    elseif(_t MATCHES "^(test_fat_|test_ext2_|test_exfat_|test_fa14_|test_fa15_|test_ntfs_|test_fuse2fs_|test_btrfs_|test_xfs_|test_arcfmt$|test_archive_basic$|test_plyfs$|test_legacy_backend_adapter$|test_fa01_format_probe$)")
+    elseif(_t MATCHES "^(test_fat_|test_ext2_|test_exfat_|test_fa14_|test_fa15_|test_ntfs_|test_fuse2fs_|test_btrfs_|test_xfs_|test_sftp_|test_fuse_ops_adapter$|test_arcfmt$|test_archive_basic$|test_plyfs$|test_legacy_backend_adapter$|test_fa01_format_probe$)")
         list(APPEND _t_labels "backends")
     elseif(_t MATCHES "^test_fastfs_shell_")
         list(APPEND _t_labels "shell")
@@ -1352,6 +1357,7 @@ set(_ci_gate_targets
     fastfs-mount
     fastfsctl
     plyfs
+    plyfs-sshfs
     fastfs-shell-command
     fastfs-shell-open
     fastfs-shell-register
@@ -1386,6 +1392,7 @@ set(_ci_gate_targets
     test_fa15_14_control_sdk
     test_btrfs_backend
     test_xfs_backend
+    test_fuse_ops_adapter
     test_pe_imports
     test_capi
     test_fastfs_runtime_contract
@@ -1394,6 +1401,9 @@ set(_ci_gate_targets
     test_fastfs_shell_registration
     test_projfs_preflight
 )
+if(TARGET test_sftp_backend)
+    list(APPEND _ci_gate_targets test_sftp_backend)
+endif()
 if(TARGET test_pl01_memory_governance)
     list(APPEND _ci_gate_targets test_pl01_memory_governance)
 endif()

@@ -161,6 +161,9 @@ target_include_directories(fastfsctl PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PLYFS_BACKENDS_DIR}/src
 )
+target_compile_definitions(fastfsctl PRIVATE
+    PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+)
 target_link_libraries(fastfsctl PRIVATE
     vfsbridge
     fastfs-format-probe
@@ -183,7 +186,10 @@ target_include_directories(plyfs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PLYFS_BACKENDS_DIR}/src
 )
-target_compile_definitions(plyfs PRIVATE PLYFS_CLI_BRAND=1)
+target_compile_definitions(plyfs PRIVATE
+    PLYFS_CLI_BRAND=1
+    PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+)
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
     target_compile_definitions(plyfs PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)
 endif()
@@ -200,6 +206,24 @@ target_link_libraries(plyfs PRIVATE
 target_link_options(plyfs PRIVATE -municode)
 set_target_properties(plyfs PROPERTIES
     OUTPUT_NAME "plyfs"
+)
+
+add_executable(plyfs-sshfs
+    src/cli/plyfs_sshfs_main.cpp
+)
+target_include_directories(plyfs-sshfs PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
+target_compile_definitions(plyfs-sshfs PRIVATE
+    PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+)
+target_link_libraries(plyfs-sshfs PRIVATE
+    fastfs-format-probe
+)
+target_link_options(plyfs-sshfs PRIVATE -municode)
+set_target_properties(plyfs-sshfs PROPERTIES
+    OUTPUT_NAME "plyfs-sshfs"
 )
 
 # 固定插件 allowlist 的本地 artifact manifest。它不是签名材料，发布时仍
@@ -242,6 +266,10 @@ endif()
 if(UNIONFS_BUILD_XFS)
     list(APPEND UNIONFS_PLUGIN_MANIFEST_TARGETS xfs-backend)
     list(APPEND UNIONFS_PLUGIN_MANIFEST_NAMES xfs-backend.dll)
+endif()
+if(UNIONFS_BUILD_SFTP)
+    list(APPEND UNIONFS_PLUGIN_MANIFEST_TARGETS sftp-backend)
+    list(APPEND UNIONFS_PLUGIN_MANIFEST_NAMES sftp-backend.dll)
 endif()
 string(REPLACE ";" "," UNIONFS_PLUGIN_MANIFEST_NAMES_ARG
     "${UNIONFS_PLUGIN_MANIFEST_NAMES}")
@@ -294,6 +322,9 @@ if(UNIONFS_BUILD_BTRFS)
 endif()
 if(UNIONFS_BUILD_XFS)
     unionfs_install_plugin(xfs-backend)
+endif()
+if(UNIONFS_BUILD_SFTP)
+    unionfs_install_plugin(sftp-backend)
 endif()
 unionfs_install_plugin(archive-backend)
 unionfs_install_plugin(squashfs-backend)

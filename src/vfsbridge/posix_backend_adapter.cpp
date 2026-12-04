@@ -302,6 +302,10 @@ int PosixBackendAdapter::rollback(const std::wstring &, const std::wstring &) {
     return ENOTSUP;
 }
 
+void PosixBackendAdapter::configure_cache(const BackendCacheHints &hints) {
+    if (ops_) ops_->configure_cache(hints);
+}
+
 void PosixBackendAdapter::trim_idle_caches(uint64_t idle_sec) {
     if (ops_) ops_->trim_idle_caches(idle_sec);
 }

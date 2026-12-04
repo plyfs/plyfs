@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(dwarfs-union
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "PlyFS / Windows Overlay Filesystem (vfsbridge + unionfs-win + plyfs)"
     LANGUAGES CXX C
 )
@@ -183,6 +183,7 @@ option(UNIONFS_BUILD_NTFS3G "构建 ntfs-3g GPLv2+ backend/plugin (full 模式)"
 option(UNIONFS_BUILD_FUSE2FS "构建 e2fsprogs/fuse2fs GPLv2+ backend/plugin (full 模式)" ON)
 option(UNIONFS_BUILD_BTRFS "构建 Btrfs 只读 backend/plugin" ON)
 option(UNIONFS_BUILD_XFS "构建 XFS 只读 backend/plugin" ON)
+option(UNIONFS_BUILD_SFTP "构建纯 MIT SFTP 只读 backend/plugin (libssh2)" ON)
 option(UNIONFS_BUILD_INJECT "构建 Inject/Detours 前端与测试" ON)
 option(UNIONFS_ENABLE_ARCFMT "构建完整 arcfmt 随机读引擎（OFF 时使用纯 MIT archive-basic 插件，不依赖 src/backends/archive 与 libarchive）" ON)
 set(UNIONFS_DWARFS_SECTION_READER_DLL "" CACHE FILEPATH
@@ -259,6 +260,16 @@ set(MSYS2_MINGW64_INCLUDE_DIR "" CACHE PATH
 if(NOT MSYS2_MINGW64_INCLUDE_DIR)
     set(MSYS2_MINGW64_INCLUDE_DIR "${UNIONFS_MINGW_PREFIX}/include" CACHE PATH
         "MSYS2 MinGW64 include directory (默认从编译器 prefix 推导)" FORCE)
+endif()
+
+if(UNIONFS_BUILD_SFTP)
+    if(NOT EXISTS "${MSYS2_MINGW64_INCLUDE_DIR}/libssh2.h" OR
+       NOT EXISTS "${MSYS2_MINGW64_INCLUDE_DIR}/libssh2_sftp.h")
+        message(WARNING
+            "未检测到 ${MSYS2_MINGW64_INCLUDE_DIR}/libssh2.h，已自动关闭 UNIONFS_BUILD_SFTP（跳过 sftp-backend）。"
+            "如需启用，请安装 mingw-w64-x86_64-libssh2。")
+        set(UNIONFS_BUILD_SFTP OFF)
+    endif()
 endif()
 
 # ================================================================

@@ -39,7 +39,7 @@ plyfs umount <mount-id>
 | **Level 1 (Overview)** | `plyfs -h` / `plyfs help` | Grouped command summary & topic index |
 | **Level 2 (Command)** | `plyfs help mount` / `plyfs mount -h` | Full flags, short options, and examples for one command |
 | **Level 3 (Deep Topic)** | `plyfs help mount direct` | Service-free direct mount walkthrough |
-| **Level 3 (Topics)** | `plyfs help examples`<br>`plyfs help drive-letter`<br>`plyfs help shell`<br>`plyfs help formats` | Real-world recipes, drive letters (`subst` vs WinFsp/Dokany), Explorer context menu troubleshooting, and MIT vs optional GPL format boundaries |
+| **Level 3 (Topics)** | `plyfs help examples`<br>`plyfs help sshfs`<br>`plyfs help drive-letter`<br>`plyfs help shell`<br>`plyfs help formats` | Real-world recipes, SFTP/SSHFS mounting, drive letters (Dokany/WinFsp & built-in ProjFS auto-drive), Explorer context menu troubleshooting, and MIT vs optional GPL format boundaries |
 
 ---
 
@@ -51,6 +51,7 @@ plyfs umount <mount-id>
 | `-v`, `-V` | `--version` | Top-level |
 | `-j` | `--json` | Every subcommand |
 | `-d` | `--direct` | `mount` |
+| `-f <frontend>` | `--frontend <frontend>` | `mount` (`auto`/`dokan`/`projfs`/`winfsp`) |
 | `-m <dir>` | `--mount-point <dir>` | `mount`, `run` |
 | `-b <name>` | `--backend <name>` | `mount`, `probe` |
 | `-o <k=v>` | `--opt <k=v>` | `mount`, `probe` |
@@ -72,21 +73,41 @@ plyfs inspect install.wim -s 1
 plyfs inspect --allow-remote https://example.com/image.qcow2
 ```
 
-### `plyfs mount <source> [<dir> | -m <dir>] [-d] [-b <name>] [-o <k=v>]... [-j]`
-Mounts a read-only virtual folder view.
+### `plyfs mount <source> [<dir-or-drive> | -m <dir-or-drive>] [-d] [-f <frontend>] [-b <name>] [-o <k=v>]... [-j]`
+Mounts a read-only virtual folder or drive-letter view (supports local archives/images and `sftp://user@host[:port]/path` remote trees).
 
 - **Service-free direct mode (`-d` / `--direct`)**: Runs in the current user process in the foreground; requires no Administrator privileges and no PlyFS Windows Service. Press `Ctrl+C` to unmount.
 - **Managed service mode (default without `-d`)**: Delegates to the PlyFS Windows Service; persists in the background until `plyfs unmount <mount-id>`. If `<dir>` is omitted, PlyFS allocates a temporary directory automatically.
+- **Frontend selector (`-f` / `--frontend`)**: Choose `auto` (default: Dokany 2 primary > Windows ProjFS driverless fallback > WinFsp), `dokan`, `projfs`, or `winfsp`.
 - **Compound source selectors**: Append `#part=<N>` (1-based GPT/MBR partition), `#wim=<index>` (WIM image slot), or `#backend=<name>` directly to `<source>`.
 
 ```powershell
-# Foreground direct mount (user-mode friendly)
+# Foreground direct mount (empty folder or direct drive letter X:)
 plyfs mount -d archive.zip C:\Temp\mnt-zip
+plyfs mount -d archive.zip X:
 plyfs mount -d disk.qcow2#part=1 C:\Temp\mnt-p1
+plyfs mount -d sftp://alice@server.example.com/srv/data X:
+
+# Driverless ProjFS auto-drive mount (no Dokany/WinFsp needed; unbinds automatically on exit)
+plyfs mount -d -f projfs sftp://alice@server.example.com/srv/data X:
 
 # Background managed mount (requires PlyFS Windows Service)
 plyfs mount archive.zip
 plyfs mount archive.zip -m C:\Temp\mnt-zip
+```
+
+### `plyfs sshfs [user@]host:[dir] <drive-or-dir> [-p <port>] [-i <key>] [-o <sshfs-opt>]... [-f <frontend>] [--dry-run]`
+Linux `sshfs`-compatible convenience wrapper (also shipped as standalone `plyfs-sshfs.exe`), backed by the pure-MIT `sftp-backend` (`libssh2`):
+
+- Reads `~/.ssh/config` (`Host`/`HostName`/`User`/`Port`/`IdentityFile`/`StrictHostKeyChecking`) and `~/.ssh/known_hosts` (defaults to `accept-new` TOFU with persistence).
+- Authentication order: `ssh-agent` (OpenSSH Agent / Pageant) -> explicit or default private keys (`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`) -> password option/env.
+- Recognizes common `-o` options: `port=`, `IdentityFile=`, `StrictHostKeyChecking=`, `UserKnownHostsFile=`, `cache_timeout=`, `dcache_timeout=`, `reconnect`, `password_stdin`, `ro`, and more.
+
+```powershell
+# Drop-in replacement for Linux sshfs workflows (drive letter or folder)
+plyfs sshfs alice@devbox:/srv/app X:
+plyfs-sshfs -p 2222 -i ~/.ssh/id_ed25519 prod-alias:/var/log C:\Temp\mnt-log
+plyfs sshfs alice@devbox:/srv/app X: -f projfs   # Driverless ProjFS auto-drive
 ```
 
 ### `plyfs doctor [--fix] [-j]`
@@ -125,21 +146,18 @@ Mounts a read-only view, runs one target executable against it, waits for exit, 
 
 ---
 
-## 5. Drive Letters & Driver Architecture (ProjFS vs WinFsp / Dokany 2)
+## 5. Drive Letters & Driver Architecture (Dokany 2 / ProjFS Auto-Drive / WinFsp)
 
-1. **Windows ProjFS (Built-in, Recommended, Pure MIT)**
-   - Built into Windows 10 (1809+) and Windows 11; requires no third-party kernel driver.
-   - Mounts onto any empty NTFS directory.
-   - Need a drive letter (such as `M:\`)? Map the mounted directory with Windows' built-in `subst`:
-     ```powershell
-     plyfs mount -d archive.zip C:\Temp\mnt-zip
-     subst M: C:\Temp\mnt-zip
-     # Remove drive letter when done:
-     subst M: /D
-     ```
-2. **WinFsp / Dokany 2 (Optional Fallback Drivers)**
-   - Designed primarily as **fallback drivers** for Windows editions/environments where `Client-ProjFS` is unavailable (e.g., stripped enterprise builds or older systems), or when you specifically need a native drive-letter filesystem frontend.
-   - Both require the optional Full GPL/LGPL plugin pack (`winfsp-frontend.dll` / `dokany-frontend.dll`) in addition to the driver itself.
+Default automatic frontend priority is **Dokany 2 (primary) > Windows ProjFS (pure-MIT driverless fallback) > WinFsp (fallback)**. For drive-letter targets (`X:`), priority is **Dokany 2 > WinFsp > ProjFS auto-drive**.
+
+1. **Dokany 2 (Primary Engine, Zero-Disk-Write, LGPL-3.0)**
+   - Natively mounts onto drive letters (`X:`) or empty folders with strict zero disk writes on partial reads — ideal for large images and active SFTP/SSHFS trees.
+   - Requires the optional Full GPL/LGPL plugin pack (`dokany-frontend.dll`) and the Dokany 2 system driver.
+2. **Windows ProjFS (Built-in, Pure MIT, Driverless Fallback + Auto-Drive)**
+   - Built into Windows 10 (1809+) and Windows 11; requires no third-party kernel driver or Administrator privileges.
+   - **Built-in automatic drive letters (`v0.2.1+`)**: Passing a drive letter directly (`plyfs mount -d -f projfs demo.zip X:` or `plyfs sshfs user@host:/dir X:`) creates a managed staging folder under `%LOCALAPPDATA%\PlyFS\projfs-drives\`, binds `X:` via `DefineDosDeviceW`, and unbinds & cleans up automatically on `Ctrl+C` — no manual `subst` required.
+3. **WinFsp (Optional Fallback Driver, GPL-3.0 + FLOSS)**
+   - Native drive-letter fallback for environments with WinFsp installed (`winfsp-frontend.dll`); select explicitly with `-f winfsp`.
 
 ---
 

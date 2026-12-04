@@ -82,6 +82,11 @@ if(UNIONFS_ENABLE_ARCFMT)
         libbrotlidec.dll libbrotlicommon.dll
     )
 endif()
+if(UNIONFS_BUILD_SFTP)
+    list(APPEND RUNTIME_LOAD_DLLS
+        libssh2-1.dll libcrypto-3-x64.dll
+    )
+endif()
 
 # 配置阶段验证 MinGW 头文件、import library 与运行时 DLL 闭包。这样 DLL
 # copy_if_different 不会把缺依赖伪装成“可运行”产物；错误同时给出变量、
@@ -795,6 +800,45 @@ add_dependencies(test_fa15_13_manifest_discovery
     unionfs-plugin-manifest
 )
 unionfs_copy_runtime_dlls(test_fa15_13_manifest_discovery)
+
+# v0.2.1：sftp:// URI/OpenSSH config/format_probe/manifest/plugin 与回环 E2E 测试
+add_executable(test_sftp_backend
+    tests/test_sftp_backend.cpp
+    src/runtime/plugin/plugin_loader.cpp
+)
+target_include_directories(test_sftp_backend PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
+if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
+    target_compile_definitions(test_sftp_backend PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)
+endif()
+target_link_libraries(test_sftp_backend PRIVATE
+    fastfs-plugin-manifest
+    fastfs-format-probe
+    vfsbridge
+    bcrypt
+    ole32
+)
+if(UNIONFS_BUILD_SFTP)
+    target_compile_definitions(test_sftp_backend PRIVATE UNIONFS_HAS_SFTP=1)
+    target_link_libraries(test_sftp_backend PRIVATE sftp-core)
+    add_dependencies(test_sftp_backend sftp-backend)
+endif()
+add_dependencies(test_sftp_backend unionfs-plugin-manifest)
+unionfs_copy_runtime_dlls(test_sftp_backend)
+
+# v0.2.1：Linux fuse_operations -> PosixFsOps 兼容垫片单元测试
+add_executable(test_fuse_ops_adapter
+    tests/test_fuse_ops_adapter.cpp
+)
+target_include_directories(test_fuse_ops_adapter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_fuse_ops_adapter PRIVATE
+    vfsbridge
+)
+unionfs_copy_runtime_dlls(test_fuse_ops_adapter)
 
 # FA15.05：CLI inspect 统一容器结构检视子命令回归测试
 add_executable(test_fa15_05_inspect
@@ -2654,9 +2698,11 @@ unionfs_add_version_resource(ntfs-backend VFT_DLL "ntfs-backend.dll" "ntfs-backe
 unionfs_add_version_resource(fuse2fs-backend VFT_DLL "fuse2fs-backend.dll" "fuse2fs-backend" "FastFS fuse2fs ext4 backend")
 unionfs_add_version_resource(btrfs-backend VFT_DLL "btrfs-backend.dll" "btrfs-backend" "FastFS Btrfs readonly backend")
 unionfs_add_version_resource(xfs-backend VFT_DLL "xfs-backend.dll" "xfs-backend" "FastFS XFS readonly backend")
+unionfs_add_version_resource(sftp-backend VFT_DLL "sftp-backend.dll" "sftp-backend" "PlyFS SFTP readonly backend")
 unionfs_add_version_resource(dwarfs-union VFT_APP "dwarfs-union.exe" "dwarfs-union" "FastFS compatibility CLI")
 unionfs_add_version_resource(fastfsctl VFT_APP "fastfsctl.exe" "fastfsctl" "FastFS product CLI")
 unionfs_add_version_resource(plyfs VFT_APP "plyfs.exe" "plyfs" "PlyFS unified CLI")
+unionfs_add_version_resource(plyfs-sshfs VFT_APP "plyfs-sshfs.exe" "plyfs-sshfs" "PlyFS driverless SSHFS CLI")
 unionfs_add_version_resource(fastfs-service VFT_APP "plyfs-service.exe" "plyfs-service" "PlyFS service host")
 unionfs_add_version_resource(fastfs-mount VFT_APP "plyfs-worker.exe" "plyfs-worker" "PlyFS mount worker")
 unionfs_add_version_resource(fastfs-manager VFT_APP "plyfs-manager.exe" "plyfs-manager" "PlyFS user manager")
@@ -2665,11 +2711,12 @@ target_sources(dwarfs-union PRIVATE
     src/runtime/manager/manager_client.h
 )
 add_dependencies(dwarfs-union fastfs-manager)
-add_dependencies(fastfsctl fastfs-manager fastfs-mount)
+add_dependencies(fastfsctl fastfs-manager fastfs-mount ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
 add_dependencies(plyfs fastfs-manager fastfs-mount ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
+add_dependencies(plyfs-sshfs plyfs)
 if(_UNIONFS_EXTERNAL_PLYFS)
     install(TARGETS unionfs_shared fastfs-mount
-                    fastfs-manager plyfs
+                    fastfs-manager plyfs plyfs-sshfs
                     fastfs-shell-command fastfs-shell-open fastfs-shell-register
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
@@ -2678,7 +2725,7 @@ if(_UNIONFS_EXTERNAL_PLYFS)
     )
 else()
     install(TARGETS vfsbridge unionfs_shared fastfs-mount
-                    fastfs-manager plyfs
+                    fastfs-manager plyfs plyfs-sshfs
                     fastfs-shell-command fastfs-shell-open fastfs-shell-register
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
@@ -3458,7 +3505,10 @@ add_dependencies(test_gitfs_process gitfs-process-helper)
 add_executable(gitfs-cli-helper tests/gitfs_cli_helper.cpp)
 add_executable(test_gitfs_cli_process tests/test_gitfs_cli_process.cpp
     src/gitfs/git_cli.cpp src/gitfs/git_process.cpp src/gitfs/skip_worktree.cpp)
-target_include_directories(test_gitfs_cli_process PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(test_gitfs_cli_process PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
 if(MINGW)
     target_link_options(gitfs-cli-helper PRIVATE -municode)
     target_link_options(test_gitfs_cli_process PRIVATE -municode)

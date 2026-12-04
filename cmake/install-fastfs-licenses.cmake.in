@@ -27,6 +27,7 @@ set(_rel4_build_dokan "@UNIONFS_BUILD_DOKAN@")
 set(_rel4_build_dwarfs "@UNIONFS_BUILD_DWARFS@")
 set(_rel4_build_ntfs3g "@UNIONFS_BUILD_NTFS3G@")
 set(_rel4_build_fuse2fs "@UNIONFS_BUILD_FUSE2FS@")
+set(_rel4_build_sftp "@UNIONFS_BUILD_SFTP@")
 set(_rel4_winfsp_root "@WINFSP_ROOT@")
 if(NOT _rel4_winfsp_root STREQUAL "")
     file(TO_CMAKE_PATH "${_rel4_winfsp_root}" _rel4_winfsp_root)
@@ -206,6 +207,21 @@ if(_rel4_build_fuse2fs)
     )
 endif()
 
+if(_rel4_build_sftp)
+    _rel4_install_first_existing(
+        "${_rel4_runtime_root}/libssh2/LICENSE"
+        "MSYS2 运行时许可 (libssh2/LICENSE)"
+        "${_rel4_msys_licenses}/libssh2/LICENSE"
+        "${_rel4_msys_licenses}/libssh2/COPYING"
+    )
+    _rel4_install_first_existing(
+        "${_rel4_runtime_root}/openssl/LICENSE"
+        "MSYS2 运行时许可 (openssl/LICENSE)"
+        "${_rel4_msys_licenses}/openssl/LICENSE"
+        "${_rel4_msys_licenses}/openssl/LICENSE.txt"
+    )
+endif()
+
 # 5. 可选 dwarfs.dll 外部 reader 闭包盘点（超出已知自有/14个常规运行时 DLL 的项）
 set(_rel4_known_bin_dlls
     "plyfs-control-sdk.dll"
@@ -222,6 +238,12 @@ set(_rel4_known_bin_dlls
     "libz-1.dll"
     "liblz4.dll"
 )
+if(_rel4_build_sftp)
+    list(APPEND _rel4_known_bin_dlls
+        "libssh2-1.dll"
+        "libcrypto-3-x64.dll"
+    )
+endif()
 if(_rel4_enable_arcfmt)
     list(APPEND _rel4_known_bin_dlls
         "libarchive-13.dll"
@@ -393,6 +415,26 @@ else()
         "  - plugins/archive-backend.dll   (MIT archive-basic placeholder: native ZIP/TAR via zlib1.dll; no libarchive/libiconv bundled)")
 endif()
 
+if(_rel4_build_sftp)
+    set(_rel4_sftp_runtime_section
+"  - bin/libssh2-1.dll (mingw-w64-x86_64-libssh2)
+      License : BSD-3-Clause
+      Texts   : licenses/runtime/libssh2/LICENSE
+
+  - bin/libcrypto-3-x64.dll (mingw-w64-x86_64-openssl)
+      License : Apache-2.0
+      Texts   : licenses/runtime/openssl/LICENSE
+      Note    : Transitive crypto runtime imported by libssh2-1.dll.
+
+")
+    set(_rel4_sftp_plugin_line
+"  - plugins/sftp-backend.dll      (MIT + libssh2-1.dll / OpenSSL 3)
+")
+else()
+    set(_rel4_sftp_runtime_section "")
+    set(_rel4_sftp_plugin_line "")
+endif()
+
 set(_rel4_notices_content
 "THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 ==========================================
@@ -411,12 +453,13 @@ formal legal review prior to public or commercial distribution.
 1. Project First-Party Code
 ------------------------------------------------------------------------
   Files  : LICENSE (root)
-  Scope  : bin/plyfs.exe, bin/plyfs-service.exe, bin/plyfs-manager.exe,
-           bin/plyfs-worker.exe, bin/plyfs-shell-command.dll,
+  Scope  : bin/plyfs.exe, bin/plyfs-sshfs.exe, bin/plyfs-service.exe,
+           bin/plyfs-manager.exe, bin/plyfs-worker.exe, bin/plyfs-shell-command.dll,
            bin/plyfs-shell-open.exe, bin/plyfs-shell-register.exe,
            bin/plyfs-control-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
            bin/plugins/projfs-frontend.dll, bin/plugins/archive-backend.dll,
-           bin/plugins/squashfs-backend.dll, bin/plugins/git-backend.dll
+           bin/plugins/squashfs-backend.dll, bin/plugins/git-backend.dll,
+           bin/plugins/sftp-backend.dll and standard MIT filesystem plugins
   License: MIT License (see LICENSE in the installation root)
 
 ------------------------------------------------------------------------
@@ -453,7 +496,7 @@ formal legal review prior to public or commercial distribution.
       License : BSD-2-Clause
       Texts   : licenses/runtime/lz4/lz4-BSD-2-Clause.txt
 
-${_rel4_arcfmt_runtime_section}
+${_rel4_sftp_runtime_section}${_rel4_arcfmt_runtime_section}
 ------------------------------------------------------------------------
 3. Statically Embedded Third-Party Code (inside plugin DLLs)
 ------------------------------------------------------------------------
@@ -469,7 +512,7 @@ ${_rel4_arcfmt_embedded_section}  - libsquash / squashfuse Core Subset (squashfs
 ${_rel4_archive_plugin_line}
   - plugins/squashfs-backend.dll  (MIT + embedded libsquash)
   - plugins/git-backend.dll       (MIT)
-
+${_rel4_sftp_plugin_line}
   Optional plugins present in this installation:
 ${_rel4_plugin_section}
 ------------------------------------------------------------------------

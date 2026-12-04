@@ -1,4 +1,5 @@
 #include "projfs_preflight.h"
+#include "volume_mount_reparse.h"
 
 #include <winioctl.h>
 
@@ -10,8 +11,6 @@
 namespace fastfs::security {
 namespace {
 
-constexpr ULONG kProjfsReparseTag = 0x9000001CUL;
-constexpr ULONG kProjfsTombstoneTag = 0xA0000022UL;
 constexpr UINT32 kPrjStatePlaceholder = 0x00000001U;
 constexpr UINT32 kPrjStateHydratedPlaceholder = 0x00000002U;
 constexpr UINT32 kPrjStateDirtyPlaceholder = 0x00000004U;

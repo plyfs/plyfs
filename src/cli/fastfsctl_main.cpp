@@ -7,6 +7,7 @@
  */
 
 #include "backends/common/io_diagnostics.h"
+#include "backends/sftp/sftp_uri.h"
 #include "runtime/mount_plan/format_probe.h"
 #include "runtime/mount_plan/container_inspect.h"
 #include "runtime/manifest/plugin_manifest.h"
@@ -27,6 +28,7 @@
 #endif
 
 #include "plyfs_cli_help.h"
+#include "sshfs_args.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -269,14 +271,20 @@ BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
 int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &mount_point,
                                FormatProbeOptions probe_options,
-                               bool readonly_mode)
+                               bool readonly_mode,
+                               FrontendType explicit_frontend = FrontendType::Auto)
 {
-    const uint32_t cfg_fe =
-        fastfs::worker::resolve_configured_default_frontend_id(true);
-    FrontendType requested_type = FrontendType::Auto;
-    if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
-    else if (cfg_fe == FASTFS_FRONTEND_PROJFS) requested_type = FrontendType::ProjFs;
-    else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
+    const bool is_sftp = sftp_backend::is_sftp_uri_w(source);
+    const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
+
+    FrontendType requested_type = explicit_frontend;
+    if (requested_type == FrontendType::Auto && !is_drive_mp) {
+        const uint32_t cfg_fe =
+            fastfs::worker::resolve_configured_default_frontend_id(true);
+        if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
+        else if (cfg_fe == FASTFS_FRONTEND_PROJFS) requested_type = FrontendType::ProjFs;
+        else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
+    }
 
     probe_options.is_projfs = (requested_type == FrontendType::ProjFs);
     BackendPlan plan;
@@ -333,30 +341,67 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (!load_frontend_plugin(L"winfsp-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
-    } else {
-        // Auto：按 Dokan（零盘写入优先）> ProjFS（免驱动兜底）> WinFsp 顺序探测，
-        // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发 LoadLibrary 报错。
+    } else if (is_drive_mp) {
+        // 盘符挂载（如 X:）：优先 Dokan > WinFsp，无驱动时自动回退 ProjFS（内置 DefineDosDeviceW 盘符映射）
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (fastfs::security::probe_dokany_runtime().ready() &&
             load_frontend_plugin(L"dokany-frontend.dll", true) &&
             vfsbridge_available(FrontendType::Dokan)) {
+            requested_type = FrontendType::Dokan;
+            frontend_ready = true;
+        }
+        if (!frontend_ready &&
+            load_frontend_plugin(L"winfsp-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
             frontend_ready = true;
         }
 #endif
         if (!frontend_ready &&
             load_frontend_plugin(L"projfs-frontend.dll", true) &&
             vfsbridge_available(FrontendType::ProjFs)) {
+            requested_type = FrontendType::ProjFs;
+            frontend_ready = true;
+        }
+        if (!frontend_ready) {
+            std::fprintf(stderr,
+                         "%s: 盘符挂载 (%ls) 未找到可用前端（Dokany 2 / WinFsp / Windows ProjFS 均不可用）\n",
+                         kCliName, mount_point.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+    } else {
+        // Auto：按 Dokan（零盘写入优先）> ProjFS（免驱备选）> WinFsp 顺序探测，
+        // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发 LoadLibrary 报错。
+        bool frontend_ready = false;
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
+        if (fastfs::security::probe_dokany_runtime().ready() &&
+            load_frontend_plugin(L"dokany-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::Dokan)) {
+            requested_type = FrontendType::Dokan;
+            frontend_ready = true;
+        }
+#endif
+        if (!frontend_ready &&
+            load_frontend_plugin(L"projfs-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::ProjFs)) {
+            requested_type = FrontendType::ProjFs;
             frontend_ready = true;
         }
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (!frontend_ready &&
             load_frontend_plugin(L"winfsp-frontend.dll", true) &&
             vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
             frontend_ready = true;
         }
 #endif
         (void)frontend_ready;
+    }
+
+    if (is_sftp && !is_drive_mp &&
+        GetFileAttributesW(mount_point.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        CreateDirectoryW(mount_point.c_str(), nullptr);
     }
 
     std::wstring effective_spec = !plan.effective_source_path.empty()
@@ -372,7 +417,17 @@ int run_direct_mount_inprocess(const std::wstring &source,
         std::wstring opt_token = L"#opt=";
         opt_token.append(kv.first.begin(), kv.first.end());
         opt_token.push_back(L'=');
-        opt_token.append(kv.second.begin(), kv.second.end());
+        std::wstring wval;
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, kv.second.data(),
+                                       static_cast<int>(kv.second.size()), nullptr, 0);
+        if (wlen > 0) {
+            wval.resize(static_cast<size_t>(wlen));
+            MultiByteToWideChar(CP_UTF8, 0, kv.second.data(),
+                                static_cast<int>(kv.second.size()), &wval[0], wlen);
+        } else {
+            wval.assign(kv.second.begin(), kv.second.end());
+        }
+        opt_token += wval;
         if (effective_spec.find(opt_token) == std::wstring::npos) {
             effective_spec += opt_token;
         }
@@ -404,8 +459,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
+    const std::wstring display_source = is_sftp
+        ? sftp_backend::redact_sftp_spec_w(source)
+        : source;
     std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct, press Ctrl+C to unmount)\n",
-                 kCliName, source.c_str(), mount_point.c_str(), frontend->name());
+                 kCliName, display_source.c_str(), mount_point.c_str(), frontend->name());
+    std::fflush(stdout);
     if (frontend->mount() != 0) {
         std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
                      kCliName, frontend->last_error().c_str());
@@ -1402,6 +1461,9 @@ int run_mount(int argc, wchar_t **argv)
     bool persistent = false;
     bool open_in_explorer = false;
     bool have_reparse_policy = false;
+#ifdef PLYFS_CLI_BRAND
+    FrontendType explicit_frontend = FrontendType::Auto;
+#endif
     // FA10 第 2 票：per-mount reparse 策略覆盖（0 = 未指定，用机器级默认）。
     uint64_t reparse_policy_flags = 0;
     std::wstring operation_id_text;
@@ -1424,6 +1486,27 @@ int run_mount(int argc, wchar_t **argv)
         } else if (std::wcscmp(argv[index], L"--direct") == 0 ||
                    std::wcscmp(argv[index], L"-d") == 0) {
             direct = true;
+        } else if (std::wcscmp(argv[index], L"--allow-remote") == 0) {
+            mount_probe_options.allow_remote_http = true;
+            has_explicit_probe_flags = true;
+#ifdef PLYFS_CLI_BRAND
+        } else if ((std::wcscmp(argv[index], L"--frontend") == 0 ||
+                    std::wcscmp(argv[index], L"-f") == 0) &&
+                   index + 1 < argc) {
+            std::string fe_name;
+            if (!ascii_wide_to_lower_string(argv[++index], &fe_name)) {
+                std::fprintf(stderr, "%s: mount --frontend 参数无效\n", kCliName);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            if (fe_name == "auto") explicit_frontend = FrontendType::Auto;
+            else if (fe_name == "projfs") explicit_frontend = FrontendType::ProjFs;
+            else if (fe_name == "dokan") explicit_frontend = FrontendType::Dokan;
+            else if (fe_name == "winfsp") explicit_frontend = FrontendType::WinFsp;
+            else {
+                std::fprintf(stderr, "%s: mount --frontend 仅支持 auto|projfs|dokan|winfsp\n", kCliName);
+                return static_cast<int>(ExitCode::Usage);
+            }
+#endif
         } else if (std::wcscmp(argv[index], L"--rw") == 0) {
             std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
             print_usage(stderr);
@@ -1527,6 +1610,17 @@ int run_mount(int argc, wchar_t **argv)
         have_mount_point = true;
         mount_point = positional[1];
     }
+    // sftp:// 远程挂载自动路由至进程内直挂（不进入受限本地句柄 Manager/Service 通道）
+    const bool is_sftp_source = sftp_backend::is_sftp_uri_w(source);
+    if (is_sftp_source && kIsPlyfs && !direct) {
+        if (persistent || have_reparse_policy || !operation_id_text.empty()) {
+            std::fprintf(stderr,
+                         "%s: sftp:// 远程挂载当前以交互直挂模式运行，不支持 --persistent/--reparse-policy/--operation-id\n",
+                         kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        direct = true;
+    }
     if (direct) {
         if (source.empty() || !have_mount_point || mount_point.empty() || persistent || have_reparse_policy || !operation_id_text.empty()) {
             std::fprintf(stderr, "%s: mount --direct 需要 <source> 与挂载目录（<mount-point> 或 --mount-point <dir>），不支持 --persistent/--reparse-policy\n", kCliName);
@@ -1535,7 +1629,8 @@ int run_mount(int argc, wchar_t **argv)
         }
 #ifdef PLYFS_CLI_BRAND
         (void)explicit_readonly_mode;
-        return run_direct_mount_inprocess(source, mount_point, mount_probe_options, true);
+        return run_direct_mount_inprocess(
+            source, mount_point, mount_probe_options, true, explicit_frontend);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);
@@ -3030,6 +3125,70 @@ int run_cleanup_shadow(int argc, wchar_t **argv)
     return static_cast<int>(ExitCode::Ok);
 }
 
+#ifdef PLYFS_CLI_BRAND
+int run_sshfs(int argc, wchar_t **argv)
+{
+    std::vector<std::string> args;
+    args.reserve(argc > 0 ? static_cast<size_t>(argc) : 0);
+    for (int i = 0; i < argc; ++i) {
+        std::string u;
+        if (!to_utf8(argv[i], &u)) {
+            std::fprintf(stderr, "%s: sshfs 参数 UTF-8 编码失败\n", kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        args.push_back(std::move(u));
+    }
+    plyfs_cli::SshfsParsedArgs parsed;
+    std::string err;
+    if (!plyfs_cli::parse_sshfs_args(args, &parsed, &err)) {
+        std::fprintf(stderr, "%s: %s\n", kCliName, err.c_str());
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (parsed.show_help) {
+        const std::string prog = std::string(kCliName) + " sshfs";
+        plyfs_cli::print_sshfs_usage(stdout, prog.c_str());
+        return static_cast<int>(ExitCode::Ok);
+    }
+    if (parsed.show_version) {
+        std::printf("%s sshfs %s\n", kCliName,
+#ifdef PLYFS_VERSION_STRING
+                    PLYFS_VERSION_STRING
+#else
+                    "0.2.1"
+#endif
+        );
+        return static_cast<int>(ExitCode::Ok);
+    }
+    if (parsed.dry_run) {
+        plyfs_cli::print_sshfs_dry_run(stdout, parsed);
+        return static_cast<int>(ExitCode::Ok);
+    }
+    auto u8_to_w = [](const std::string &s) -> std::wstring {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return std::wstring(s.begin(), s.end());
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+        return w;
+    };
+    FormatProbeOptions popts;
+    popts.options = parsed.backend_opts;
+    if (!parsed.plugins_dir.empty()) {
+        popts.plugins_dir = u8_to_w(parsed.plugins_dir);
+    }
+    FrontendType fe = FrontendType::Auto;
+    if (parsed.frontend == "projfs") fe = FrontendType::ProjFs;
+    else if (parsed.frontend == "dokan") fe = FrontendType::Dokan;
+    else if (parsed.frontend == "winfsp") fe = FrontendType::WinFsp;
+    return run_direct_mount_inprocess(
+        u8_to_w(parsed.normalized_sftp_uri),
+        u8_to_w(parsed.mount_point),
+        popts,
+        true,
+        fe);
+}
+#endif
+
 } // namespace
 
 int wmain(int argc, wchar_t **argv)
@@ -3046,7 +3205,13 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 2 && (std::wcscmp(argv[1], L"--version") == 0 ||
                       std::wcscmp(argv[1], L"-V") == 0 ||
                       std::wcscmp(argv[1], L"-v") == 0)) {
-        std::printf("%s 0.2.0\n", kCliName);
+        std::printf("%s %s\n", kCliName,
+#ifdef PLYFS_VERSION_STRING
+                    PLYFS_VERSION_STRING
+#else
+                    "0.2.1"
+#endif
+        );
         return static_cast<int>(ExitCode::Ok);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"help") == 0) {
@@ -3086,6 +3251,11 @@ int wmain(int argc, wchar_t **argv)
     if (argc >= 2 && std::wcscmp(argv[1], L"probe") == 0) {
         return run_probe(argc - 2, argv + 2);
     }
+#ifdef PLYFS_CLI_BRAND
+    if (argc >= 2 && std::wcscmp(argv[1], L"sshfs") == 0) {
+        return run_sshfs(argc - 2, argv + 2);
+    }
+#endif
     const bool manager_command = argc >= 2 &&
         (std::wcscmp(argv[1], L"mount") == 0 || std::wcscmp(argv[1], L"run") == 0 ||
          std::wcscmp(argv[1], L"list") == 0 || std::wcscmp(argv[1], L"ls") == 0 ||

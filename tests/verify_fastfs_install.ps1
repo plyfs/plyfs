@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Prefix,
     [string]$ProbeSource,
-    [string]$ExpectedVersion = '0.1.0.0',
+    [string]$ExpectedVersion = '0.2.1.0',
     [switch]$ExpectWinFsp,
     [switch]$ExpectDokan,
     [switch]$ExpectDwarfs,
@@ -56,6 +56,7 @@ Assert-Condition (($prefixItem.Attributes -band [IO.FileAttributes]::ReparsePoin
 $bin = Join-Path $prefixItem.FullName 'bin'
 $expectedFiles = @(
     'plyfs.exe',
+    'plyfs-sshfs.exe',
     'plyfs-service.exe',
     'plyfs-manager.exe',
     'plyfs-worker.exe',
@@ -72,7 +73,9 @@ $expectedFiles = @(
     'liblzma-5.dll',
     'libzstd.dll',
     'zlib1.dll',
-    'liblz4.dll'
+    'liblz4.dll',
+    'libssh2-1.dll',
+    'libcrypto-3-x64.dll'
 )
 if (-not $WithoutArcfmt) {
     $expectedFiles += @(
@@ -87,6 +90,7 @@ if (-not $WithoutArcfmt) {
 if ($ExpectDwarfsSectionReader) { $expectedFiles += 'dwarfs.dll' }
 $versionedFiles = @(
     'plyfs.exe',
+    'plyfs-sshfs.exe',
     'plyfs-service.exe',
     'plyfs-manager.exe',
     'plyfs-worker.exe',
@@ -143,6 +147,7 @@ $expectedPlugins = @(
     'archive-backend.dll',
     'squashfs-backend.dll',
     'git-backend.dll',
+    'sftp-backend.dll',
     'fat-backend.dll',
     'ext2-backend.dll',
     'exfat-backend.dll',
@@ -209,6 +214,10 @@ Assert-Condition ($plyfsHelp -match 'plyfs run') '安装后的 plyfs.exe 未发�
 
 $plyfsVer = (& $plyfsExe --version 2>&1 | Out-String).Trim()
 Assert-Condition ($LASTEXITCODE -eq 0 -and $plyfsVer -like 'plyfs *') "安装后的 plyfs.exe --version 异常: $plyfsVer"
+
+$sshfsExe = Join-Path $bin 'plyfs-sshfs.exe'
+$sshfsVer = (& $sshfsExe --version 2>&1 | Out-String).Trim()
+Assert-Condition ($LASTEXITCODE -eq 0 -and $sshfsVer -like 'plyfs-sshfs *') "安装后的 plyfs-sshfs.exe --version 异常: $sshfsVer"
 
 if (-not [string]::IsNullOrWhiteSpace($ProbeSource)) {
     $probe = (& $plyfsExe probe $ProbeSource --json 2>&1 | Out-String)

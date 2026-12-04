@@ -21,6 +21,16 @@ if(NOT DEFINED SRC_ROOT)
 endif()
 get_filename_component(_root "${SRC_ROOT}" ABSOLUTE)
 
+if(DEFINED BACKENDS_ROOT AND NOT "${BACKENDS_ROOT}" STREQUAL "")
+    get_filename_component(_backends_repo_root "${BACKENDS_ROOT}" ABSOLUTE)
+elseif(IS_DIRECTORY "${_root}/src/backends/common")
+    set(_backends_repo_root "${_root}")
+elseif(IS_DIRECTORY "${_root}/../plyfs-backends/src/backends/common")
+    get_filename_component(_backends_repo_root "${_root}/../plyfs-backends" ABSOLUTE)
+else()
+    set(_backends_repo_root "${_root}")
+endif()
+
 set(_baseline_file "${_root}/cmake/layer_boundary_baseline.txt")
 
 # ---------------------------------------------------------------- 受检范围
@@ -38,6 +48,7 @@ set(_scope_dirs
     "src/backends/f2fs|pure-backend"
     "src/backends/fat|pure-backend"
     "src/backends/iso|pure-backend"
+    "src/backends/sftp|pure-backend"
     "src/backends/udf|pure-backend"
     "src/backends/wim|pure-backend"
     "src/backends/xfs|pure-backend"
@@ -52,12 +63,15 @@ endif()
 # ---------------------------------------------------------------- 规则定义
 # 受检范围之外、属于产品侧的目录（可移植范围不得引用）
 set(_src_root "${_root}/src")
+set(_backends_src_root "${_backends_repo_root}/src")
 set(_vfsbridge_root "${_root}/src/vfsbridge")
-set(_backends_root "${_root}/src/backends")
+set(_backends_root "${_backends_repo_root}/src/backends")
 set(_archive_root "${_root}/src/backends/archive")
 set(_control_sdk_root "${_root}/src/control_sdk")
 set(_include_roots
     "${_root}/src"
+    "${_backends_src_root}"
+    "${_backends_root}"
     "${_root}/src/backends"
     "${_root}/src/backends/archive"
     "${_root}/src/backends/archive/zstd_decompress"
@@ -78,20 +92,21 @@ set(_gpl_backend_roots
     "${_root}/src/backends/fuse_shim"
 )
 set(_pure_backend_prefixes
-    "${_root}/src/backends/common/"
-    "${_root}/src/backends/archive_basic/"
-    "${_root}/src/backends/apfs/"
-    "${_root}/src/backends/asar/"
-    "${_root}/src/backends/btrfs/"
-    "${_root}/src/backends/erofs/"
-    "${_root}/src/backends/exfat/"
-    "${_root}/src/backends/ext2/"
-    "${_root}/src/backends/f2fs/"
-    "${_root}/src/backends/fat/"
-    "${_root}/src/backends/iso/"
-    "${_root}/src/backends/udf/"
-    "${_root}/src/backends/wim/"
-    "${_root}/src/backends/xfs/"
+    "${_backends_root}/common/"
+    "${_backends_root}/archive_basic/"
+    "${_backends_root}/apfs/"
+    "${_backends_root}/asar/"
+    "${_backends_root}/btrfs/"
+    "${_backends_root}/erofs/"
+    "${_backends_root}/exfat/"
+    "${_backends_root}/ext2/"
+    "${_backends_root}/f2fs/"
+    "${_backends_root}/fat/"
+    "${_backends_root}/iso/"
+    "${_backends_root}/sftp/"
+    "${_backends_root}/udf/"
+    "${_backends_root}/wim/"
+    "${_backends_root}/xfs/"
 )
 
 # ---------------------------------------------------------------- vendored 目录
@@ -143,8 +158,16 @@ function(_collect_violations OUT_VAR OUT_UNRESOLVED)
         string(REPLACE "|" ";" _parts "${_entry}")
         list(GET _parts 0 _rel_dir)
         list(GET _parts 1 _role)
-        set(_abs "${_root}/${_rel_dir}")
+        if(_role STREQUAL "pure-backend")
+            set(_abs "${_backends_repo_root}/${_rel_dir}")
+        else()
+            set(_abs "${_root}/${_rel_dir}")
+        endif()
         if(NOT IS_DIRECTORY "${_abs}")
+            if(_role STREQUAL "pure-backend")
+                message(STATUS "未检测到平行后端目录 ${_abs}，跳过 ${_rel_dir}")
+                continue()
+            endif()
             message(FATAL_ERROR "受检目录不存在: ${_rel_dir}")
         endif()
         file(GLOB_RECURSE _files "${_abs}/*.h" "${_abs}/*.c" "${_abs}/*.cpp")
@@ -157,7 +180,12 @@ function(_collect_violations OUT_VAR OUT_UNRESOLVED)
 
     foreach(_file IN LISTS _all_files)
         file(READ "${_file}" _content)
-        file(RELATIVE_PATH _rel "${_root}" "${_file}")
+        string(FIND "${_file}" "${_backends_repo_root}/" _in_backends_repo)
+        if(NOT "${_backends_repo_root}" STREQUAL "${_root}" AND _in_backends_repo EQUAL 0)
+            file(RELATIVE_PATH _rel "${_backends_repo_root}" "${_file}")
+        else()
+            file(RELATIVE_PATH _rel "${_root}" "${_file}")
+        endif()
         string(REPLACE "\\" "/" _rel "${_rel}")
         get_filename_component(_dir "${_file}" DIRECTORY)
 
@@ -209,10 +237,20 @@ function(_collect_violations OUT_VAR OUT_UNRESOLVED)
                 endif()
                 set(_resolved_any TRUE)
 
-                # 不得逃出 src 树
+                # 不得逃出 src 树（含平行 plyfs-backends 仓 src 树）
                 string(LENGTH "${_src_root}" _slen)
                 string(SUBSTRING "${_resolved}" 0 ${_slen} _spre)
-                if(NOT _spre STREQUAL "${_src_root}")
+                set(_in_allowed_src FALSE)
+                if(_spre STREQUAL "${_src_root}")
+                    set(_in_allowed_src TRUE)
+                else()
+                    string(LENGTH "${_backends_src_root}" _bslen)
+                    string(SUBSTRING "${_resolved}" 0 ${_bslen} _bspre)
+                    if(_bspre STREQUAL "${_backends_src_root}")
+                        set(_in_allowed_src TRUE)
+                    endif()
+                endif()
+                if(NOT _in_allowed_src)
                     set(_bad TRUE)
                 endif()
 
@@ -270,7 +308,7 @@ function(_collect_violations OUT_VAR OUT_UNRESOLVED)
                         endif()
                     elseif(_is_control_sdk_file)
                         string(FIND "${_resolved}" "${_archive_root}/" _arc_pos)
-                        string(FIND "${_resolved}" "${_root}/src/backends/common/" _com_pos)
+                        string(FIND "${_resolved}" "${_backends_root}/common/" _com_pos)
                         if(_arc_pos EQUAL 0)
                             set(_bad_r6d TRUE)
                         elseif(NOT _com_pos EQUAL 0)

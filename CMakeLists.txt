@@ -9,7 +9,7 @@ if(PLYFS_BUILD_RUNTIME AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/CMakeLists.runtime.
 endif()
 
 project(plyfs
-    VERSION 0.2.0
+    VERSION 0.2.1
     LANGUAGES C CXX
 )
 
@@ -51,6 +51,7 @@ set(PLYFS_SOURCES
     "${UNIONFS_ROOT}/src/vfsbridge/vfsbridge.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/vfsbridge_c.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/posix_backend_adapter.cpp"
+    "${UNIONFS_ROOT}/src/vfsbridge/fuse_ops_adapter.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/cached_posix_fs_ops.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/frontend_pipeline.cpp"
     "${UNIONFS_ROOT}/src/vfsbridge/view_source.cpp"
@@ -150,6 +151,12 @@ if(PLYFS_BUILD_TESTS)
     )
     target_link_libraries(test_plyfs PRIVATE plyfs::plyfs)
     add_test(NAME test_plyfs COMMAND test_plyfs)
+
+    add_executable(test_fuse_ops_adapter
+        "${UNIONFS_ROOT}/tests/test_fuse_ops_adapter.cpp"
+    )
+    target_link_libraries(test_fuse_ops_adapter PRIVATE plyfs::plyfs)
+    add_test(NAME test_fuse_ops_adapter COMMAND test_fuse_ops_adapter)
 
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/plyfs_c11_check.c"
         "#include \"plyfs_c.h\"\n"

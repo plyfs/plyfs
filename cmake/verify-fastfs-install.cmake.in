@@ -4,6 +4,7 @@
 set(_fastfs_install_bindir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@")
 set(_fastfs_install_expected_files
     plyfs.exe
+    plyfs-sshfs.exe
     plyfs-service.exe
     plyfs-manager.exe
     plyfs-worker.exe
@@ -155,9 +156,12 @@ if(_own_len GREATER 0)
 endif()
 
 set(_fastfs_enable_arcfmt "@UNIONFS_ENABLE_ARCFMT@")
+set(_fastfs_build_sftp "@UNIONFS_BUILD_SFTP@")
 set(_fastfs_arcfmt_only_runtime_dlls
     "libarchive-13.dll" "libb2-1.dll" "libexpat-1.dll"
     "libiconv-2.dll" "libbrotlidec.dll" "libbrotlicommon.dll")
+set(_fastfs_sftp_only_runtime_dlls
+    "libssh2-1.dll" "libcrypto-3-x64.dll")
 set(_fastfs_arcfmt_only_embedded_ids
     "rar5" "blake2" "ppmd7" "zstd_decompress" "bcj_filters" "lizard")
 
@@ -182,6 +186,10 @@ foreach(_i RANGE 0 ${_rt_last})
     endif()
     list(FIND _fastfs_arcfmt_only_runtime_dlls "${_dll_name}" _arcfmt_rt_idx)
     if(NOT _fastfs_enable_arcfmt AND NOT _arcfmt_rt_idx EQUAL -1)
+        continue()
+    endif()
+    list(FIND _fastfs_sftp_only_runtime_dlls "${_dll_name}" _sftp_rt_idx)
+    if(NOT _fastfs_build_sftp AND NOT _sftp_rt_idx EQUAL -1)
         continue()
     endif()
     list(APPEND _fastfs_allowed_bin_dlls "${_dll_name}")

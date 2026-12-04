@@ -7,6 +7,7 @@
 
 #include "format_probe.h"
 #include "../manifest/plugin_manifest.h"
+#include "backends/sftp/sftp_uri.h"
 #include "backends/common/android_container.h"
 #include "backends/common/block_image_port.h"
 #include "backends/common/dmg_container.h"
@@ -28,6 +29,19 @@
 #include <vector>
 
 namespace {
+
+static_assert(fastfs::manifest::MANIFEST_CAP_READONLY == BACKEND_CAP_READONLY,
+              "MANIFEST_CAP_READONLY drifted from BACKEND_CAP_READONLY");
+static_assert(fastfs::manifest::MANIFEST_CAP_WRITABLE == BACKEND_CAP_WRITABLE,
+              "MANIFEST_CAP_WRITABLE drifted from BACKEND_CAP_WRITABLE");
+static_assert(fastfs::manifest::MANIFEST_CAP_BLOCK_CONTAINER == BACKEND_CAP_BLOCK_CONTAINER,
+              "MANIFEST_CAP_BLOCK_CONTAINER drifted from BACKEND_CAP_BLOCK_CONTAINER");
+static_assert(fastfs::manifest::MANIFEST_CAP_REMOTE_HTTP == BACKEND_CAP_REMOTE_HTTP,
+              "MANIFEST_CAP_REMOTE_HTTP drifted from BACKEND_CAP_REMOTE_HTTP");
+static_assert(fastfs::manifest::MANIFEST_CAP_SHELL_VISIBLE == BACKEND_CAP_SHELL_VISIBLE,
+              "MANIFEST_CAP_SHELL_VISIBLE drifted from BACKEND_CAP_SHELL_VISIBLE");
+static_assert(fastfs::manifest::MANIFEST_CAP_REMOTE_SFTP == BACKEND_CAP_REMOTE_SFTP,
+              "MANIFEST_CAP_REMOTE_SFTP drifted from BACKEND_CAP_REMOTE_SFTP");
 
 using unionfs_backends::AndroidSuperBlockImagePort;
 using unionfs_backends::BlockImagePort;
@@ -67,6 +81,29 @@ bool wide_to_ascii_strict(const std::wstring &ws, std::string *out)
         out->push_back(static_cast<char>(wc));
     }
     return true;
+}
+
+bool wide_to_utf8_str(const std::wstring &ws, std::string *out)
+{
+    out->clear();
+    if (ws.empty()) return true;
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                                  nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return false;
+    out->assign(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                        &(*out)[0], len, nullptr, nullptr);
+    return true;
+}
+
+std::wstring utf8_to_wide_str(const std::string &s)
+{
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return std::wstring(s.begin(), s.end());
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &out[0], len);
+    return out;
 }
 
 bool is_http_spec(const std::wstring &path)
@@ -419,7 +456,7 @@ bool parse_source_specifiers(const std::wstring &spec,
         if (hash_pos == std::wstring::npos || hash_pos == 0) break;
         const std::wstring frag_w = out->base_path.substr(hash_pos + 1);
         std::string frag;
-        if (!wide_to_ascii_strict(frag_w, &frag)) break;
+        if (!wide_to_utf8_str(frag_w, &frag)) break;
 
         if (frag.rfind("part=", 0) == 0) {
             const std::string val = frag.substr(5);
@@ -490,7 +527,7 @@ void populate_from_manifest(const fastfs::manifest::PluginManifest &manifest,
     } else {
         plan->plugin_dll = fallback_dll;
         plan->capabilities = BACKEND_CAP_READONLY;
-        plan->license = (plan->backend_name == "dwarfs") ? "gpl" : "mit";
+        plan->license = fastfs::manifest::fallback_backend_license(plan->backend_name);
     }
 }
 
@@ -665,8 +702,58 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, &manifest_error);
 
     // --------------------------------------------------------------
-    // Stage 1: Transport Layer (HTTP vs Directory vs Local File)
+    // Stage 1: Transport Layer (SFTP vs HTTP vs Directory vs Local File)
     // --------------------------------------------------------------
+    const bool is_sftp = sftp_backend::is_sftp_uri_w(parsed.base_path);
+    if (is_sftp) {
+        out->transport = "sftp";
+        if (options.service_or_shell_context) {
+            set_error(error_out,
+                      "format probe: remote sftp:// sources are forbidden in Service or Explorer shell context");
+            return false;
+        }
+        if (options.want_writable) {
+            set_error(error_out, "format probe: remote sftp:// sources are currently read-only");
+            return false;
+        }
+        if (!backend_override.empty() && backend_override != "sftp") {
+            set_error(error_out,
+                      "format probe: sftp:// source only supports backend 'sftp'");
+            return false;
+        }
+        std::string sftp_utf8;
+        if (!wide_to_utf8_str(parsed.base_path, &sftp_utf8)) {
+            set_error(error_out, "format probe: invalid UTF-16 in sftp:// URI");
+            return false;
+        }
+        sftp_backend::SftpUriSpec parsed_sftp;
+        std::string uri_err;
+        if (!sftp_backend::parse_sftp_uri(sftp_utf8, &parsed_sftp, &uri_err, false)) {
+            set_error(error_out, "format probe: " + uri_err);
+            return false;
+        }
+        if (manifest_loaded) {
+            fastfs::manifest::ManifestBackendEntry sftp_entry;
+            if (fastfs::manifest::find_backend(manifest, "sftp", &sftp_entry, false)) {
+                if (!fastfs::manifest::validate_backend_options(sftp_entry, merged_opts, error_out)) {
+                    return false;
+                }
+            }
+        }
+        out->confidence = FormatProbeConfidence::Signature;
+        out->format_id = "sftp";
+        out->explicit_backend_override = !backend_override.empty();
+        populate_from_manifest(manifest, manifest_loaded, "sftp", L"sftp-backend.dll", out);
+        out->capabilities |= BACKEND_CAP_REMOTE_SFTP;
+        std::wstring eff = parsed.base_path;
+        for (const auto &kv : merged_opts) {
+            eff += L"#opt=" + utf8_to_wide_str(kv.first) + L"=" + utf8_to_wide_str(kv.second);
+        }
+        out->effective_source_path = std::move(eff);
+        out->validated_options = merged_opts;
+        return true;
+    }
+
     const bool is_http = is_http_spec(parsed.base_path);
     out->transport = is_http ? "http" : "local";
     if (is_http) {

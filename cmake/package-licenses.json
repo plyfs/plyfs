@@ -8,6 +8,7 @@
   },
   "own_bin_files": [
     "plyfs.exe",
+    "plyfs-sshfs.exe",
     "plyfs-service.exe",
     "plyfs-manager.exe",
     "plyfs-worker.exe",
@@ -117,6 +118,30 @@
       "modes": ["full", "mit-only"],
       "usage": "Imported by archive-backend.dll, squashfs-backend.dll, and libarchive-13.dll.",
       "obligations": "Preserve zlib LICENSE acknowledgement."
+    },
+    {
+      "dll": "libssh2-1.dll",
+      "package": "mingw-w64-x86_64-libssh2",
+      "spdx": "BSD-3-Clause",
+      "source": "msys2",
+      "installed_licenses": [
+        "licenses/runtime/libssh2/LICENSE"
+      ],
+      "modes": ["full", "mit-only"],
+      "usage": "Imported by sftp-backend.dll for SSH2/SFTP transport.",
+      "obligations": "Preserve libssh2 BSD-3-Clause LICENSE notice."
+    },
+    {
+      "dll": "libcrypto-3-x64.dll",
+      "package": "mingw-w64-x86_64-openssl",
+      "spdx": "Apache-2.0",
+      "source": "msys2",
+      "installed_licenses": [
+        "licenses/runtime/openssl/LICENSE"
+      ],
+      "modes": ["full", "mit-only"],
+      "usage": "Transitive crypto runtime imported by libssh2-1.dll.",
+      "obligations": "Preserve OpenSSL 3 Apache-2.0 LICENSE notice."
     },
     {
       "dll": "libb2-1.dll",
@@ -359,6 +384,14 @@
       "spdx": "MIT",
       "installed_licenses": [],
       "notes": "Project MIT 64-bit safe XFS read-only engine linking vfsbridge.dll."
+    },
+    {
+      "dll": "sftp-backend.dll",
+      "mode": "common",
+      "option": "UNIONFS_BUILD_SFTP",
+      "spdx": "MIT",
+      "installed_licenses": [],
+      "notes": "Project MIT SFTP read-only backend linking vfsbridge.dll and libssh2-1.dll (BSD-3-Clause)."
     },
     {
       "dll": "udf-backend.dll",

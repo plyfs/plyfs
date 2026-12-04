@@ -114,6 +114,31 @@ size_t CachedPosixFsOps::trim_idle_ms(uint64_t idle_ms) {
     return evicted;
 }
 
+void CachedPosixFsOps::configure_cache(const BackendCacheHints &hints) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (hints.prefer_zero_data_cache) {
+            config_.data_max_bytes = 0;
+            data_map_.clear();
+            data_lru_.clear();
+            data_bytes_ = 0;
+        } else if (hints.has_data_cache_mb) {
+            const size_t cap = hints.data_cache_mb * 1024ULL * 1024ULL;
+            config_.data_max_bytes = cap;
+            if (cap == 0) {
+                data_map_.clear();
+                data_lru_.clear();
+                data_bytes_ = 0;
+            } else {
+                evict_data_if_needed(0);
+            }
+        }
+    }
+    if (inner_) {
+        inner_->configure_cache(hints);
+    }
+}
+
 void CachedPosixFsOps::trim_idle_caches(uint64_t idle_sec) {
     trim_idle_ms(idle_sec * 1000ULL);
     if (inner_) {
@@ -298,10 +323,14 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
     if (size == 0)
         return 0;
 
-    // 1. 尝试命中 data LRU 缓存
+    // 1. 尝试命中 data LRU 缓存（同时在锁内快照容量阈值，避免与 configure_cache 竞争）
+    size_t data_max_bytes_snap = 0;
+    size_t data_max_per_file_snap = 0;
     {
         const uint64_t now = monotonic_ms();
         std::lock_guard<std::mutex> lk(mu_);
+        data_max_bytes_snap = config_.data_max_bytes;
+        data_max_per_file_snap = config_.data_max_per_file;
         auto it = data_map_.find(oh->path);
         if (it != data_map_.end()) {
             it->second.last_access_ms = now;
@@ -334,9 +363,10 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
     }
 
     if (have_size && file_size > 0 &&
-        file_size <= config_.data_max_per_file &&
-        file_size <= config_.data_max_bytes) {
-        std::vector<uint8_t> full(static_cast<size_t>(file_size));
+        file_size <= data_max_per_file_snap &&
+        file_size <= data_max_bytes_snap) {
+        const size_t expected_size = static_cast<size_t>(file_size);
+        std::vector<uint8_t> full(expected_size);
         size_t total_rd = 0;
         {
             std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
@@ -362,13 +392,17 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
             if (bytes_read) *bytes_read = take;
         }
 
-        const uint64_t store_now = monotonic_ms();
-        std::lock_guard<std::mutex> lk(mu_);
-        if (data_map_.find(oh->path) == data_map_.end()) {
-            evict_data_if_needed(full.size());
-            data_bytes_ += full.size();
-            data_lru_.push_front(oh->path);
-            data_map_[oh->path] = DataEntry{std::move(full), data_lru_.begin(), store_now};
+        // 仅在完整读满预期大小时才写入缓存，防止短读截断被长期污染缓存
+        if (total_rd == expected_size) {
+            const uint64_t store_now = monotonic_ms();
+            std::lock_guard<std::mutex> lk(mu_);
+            if (config_.data_max_bytes >= full.size() &&
+                data_map_.find(oh->path) == data_map_.end()) {
+                evict_data_if_needed(full.size());
+                data_bytes_ += full.size();
+                data_lru_.push_front(oh->path);
+                data_map_[oh->path] = DataEntry{std::move(full), data_lru_.begin(), store_now};
+            }
         }
         return 0;
     }

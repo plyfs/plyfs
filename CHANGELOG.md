@@ -2,6 +2,20 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.1] - 2026-12-05 (`M2.5` SFTP/SSHFS, `FuseOpsAdapter` Shim & Core Normalization)
+
+### Added
+- **Pure-MIT `sftp-backend` (`libssh2`)**: Added read-only SFTP/SSHFS backend in `plyfs-backends` supporting `sftp://user@host[:port]/path`, `~/.ssh/config`, `~/.ssh/known_hosts` (default `accept-new` TOFU), `ssh-agent` / private key / password auth, connection pooling & automatic reconnect, block-aligned ranged LRU cache, and TTL metadata cache.
+- **Linux `sshfs`-Compatible CLI (`plyfs sshfs` & `plyfs-sshfs.exe`)**: Added drop-in `sshfs`-style entrypoint (`[user@]host:[dir] <drive-or-dir>`, `-p`, `-i`, `-o`, `-f`, `--dry-run`) so existing Linux/Windows `sshfs` users can migrate seamlessly.
+- **Built-in ProjFS Automatic Drive Letters (`X:`)**: Mounting onto a drive letter with ProjFS (`-f projfs` or automatic fallback) now creates a managed staging directory under `%LOCALAPPDATA%\PlyFS\projfs-drives\`, binds via `DefineDosDeviceW`, and cleanly unbinds & removes staging placeholders on exit — no manual `subst` required.
+- **Linux `fuse_operations -> plyfs::PosixFsOps` Compatibility Shim**: Added `vfsbridge/fuse_compat.h` and `vfsbridge/fuse_ops_adapter.{h,cpp}` (`FuseOpsAdapter`) with `plyfs::sanitize_relative_vfs_path` containment, thread-local `fuse_get_context()`, and full FUSE2/FUSE3 `filler` / `open` / `readdir` / `readlink` / mutation mapping so upstream Linux FUSE filesystems can be ported cleanly to Windows/macOS/Linux.
+- **Frontend Priority & `-f/--frontend` Selector**: Aligned default Windows frontend priority to **Dokany 2 primary > Windows ProjFS driverless fallback > WinFsp** (drive letters: Dokany 2 > WinFsp > ProjFS auto-drive) and exposed `-f/--frontend` across `plyfs mount` and `plyfs sshfs`.
+
+### Fixed & Normalized
+- **ProjFS Tombstone Reparse Tag Fix**: Fixed a real constant mismatch (`0x90000020` -> Windows SDK `IO_REPARSE_TAG_PROJFS_TOMBSTONE = 0xA0000022u`) and deduplicated reparse constants into `volume_mount_reparse.h`.
+- **Cache Governance Plumbing**: Wired `configure_cache()` end-to-end through `PosixFsOps -> PosixBackendAdapter -> CachedPosixFsOps / SftpFs`, prevented caching short reads in `CachedPosixFsOps::read`, and fixed `SftpFs::trim_idle_caches(0)` to drop idle sessions immediately.
+- **Plugin Export & Manifest Hygiene**: Removed `VFSBRIDGE_API` `dllimport` conflict on `vfsbridge_plugin_init()`, added cross-platform `VFSBRIDGE_PLUGIN_EXPORT`, added 6 `MANIFEST_CAP_* == BACKEND_CAP_*` `static_assert`s, unified `0.2.1` version macros across CMake targets, and restored post-split layer-boundary & install-gate checks.
+
 ## [0.1.2-rc1] - 2026-11-29 (`M2.4` Streaming Archives, East Asian Encoding & Installer Polish)
 
 ### Added

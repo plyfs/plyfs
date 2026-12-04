@@ -38,7 +38,7 @@ plyfs umount <mount-id>
 | **一级（总览）** | `plyfs -h` / `plyfs help` | 按场景分组的命令速查表与专题入口 |
 | **二级（子命令）** | `plyfs help mount` / `plyfs mount -h` | 单个子命令的完整参数、短选项与示例 |
 | **三级（深度专题）** | `plyfs help mount direct` | 免服务前台直挂模式详细说明 |
-| **三级（其他专题）** | `plyfs help examples`<br>`plyfs help drive-letter`<br>`plyfs help shell`<br>`plyfs help formats` | 常见场景示例、盘符映射（`subst` vs WinFsp/Dokany）、右键菜单排错、MIT 与可选 GPL 格式边界 |
+| **三级（其他专题）** | `plyfs help examples`<br>`plyfs help sshfs`<br>`plyfs help drive-letter`<br>`plyfs help shell`<br>`plyfs help formats` | 常见场景示例、SFTP/SSHFS 挂载、盘符映射（Dokany/WinFsp 与 ProjFS 自动盘符）、右键菜单排错、MIT 与可选 GPL 格式边界 |
 
 ---
 
@@ -50,6 +50,7 @@ plyfs umount <mount-id>
 | `-v`, `-V` | `--version` | 顶层 |
 | `-j` | `--json` | 所有子命令 |
 | `-d` | `--direct` | `mount` |
+| `-f <前端>` | `--frontend <前端>` | `mount`（`auto`/`dokan`/`projfs`/`winfsp`） |
 | `-m <目录>` | `--mount-point <目录>` | `mount`, `run` |
 | `-b <名称>` | `--backend <名称>` | `mount`, `probe` |
 | `-o <k=v>` | `--opt <k=v>` | `mount`, `probe` |
@@ -71,21 +72,41 @@ plyfs inspect install.wim -s 1
 plyfs inspect --allow-remote https://example.com/image.qcow2
 ```
 
-### `plyfs mount <源路径> [<目录> | -m <目录>] [-d] [-b <名称>] [-o <k=v>]... [-j]`
-挂载只读虚拟文件夹视图。
+### `plyfs mount <源路径> [<目录或盘符> | -m <目录或盘符>] [-d] [-f <前端>] [-b <名称>] [-o <k=v>]... [-j]`
+挂载只读虚拟文件夹或盘符视图（支持本地归档/镜像与 `sftp://user@host[:port]/path` 远程目录）。
 
 - **前台免服务直挂（`-d` / `--direct`）**：直接在当前用户进程中运行，**无需管理员权限，也不依赖 PlyFS Windows 服务**；在终端按 `Ctrl+C` 即可优雅卸载。
 - **后台服务托管（默认，不加 `-d`）**：交由 PlyFS Windows 服务在后台常驻挂载，可通过 `plyfs ls` / `plyfs umount <id>` 管理；省略 `<目录>` 时自动分配临时挂载目录。
+- **前端选择（`-f` / `--frontend`）**：支持 `auto`（默认：Dokany 2 主引擎 > Windows 内置 ProjFS 免驱兜底 > WinFsp）、`dokan`、`projfs`、`winfsp`。
 - **复合容器选择器**：可在源路径后直接附加 `#part=<N>`（1-based 分区号）、`#wim=<序号>`（WIM 镜像索引）或 `#backend=<名称>`。
 
 ```powershell
-# 免服务前台直挂（用户态安装推荐）
+# 免服务前台直挂（支持空目录或直接指定盘符 X:）
 plyfs mount -d archive.zip C:\Temp\mnt-zip
+plyfs mount -d archive.zip X:
 plyfs mount -d disk.qcow2#part=1 C:\Temp\mnt-p1
+plyfs mount -d sftp://alice@server.example.com/srv/data X:
+
+# 强制指定免驱 ProjFS 挂载为盘符（无需 Dokany/WinFsp，自动绑定并在退出时清理）
+plyfs mount -d -f projfs sftp://alice@server.example.com/srv/data X:
 
 # 服务托管后台挂载（需 PlyFS Windows 服务）
 plyfs mount archive.zip
 plyfs mount archive.zip -m C:\Temp\mnt-zip
+```
+
+### `plyfs sshfs [user@]host:[dir] <盘符或空目录> [-p <端口>] [-i <私钥>] [-o <sshfs选项>]... [-f <前端>] [--dry-run]`
+类 Linux `sshfs` 便捷入口（同时也随包提供独立二进制 `plyfs-sshfs.exe`），基于纯 MIT `sftp-backend`（`libssh2`）实现：
+
+- 自动读取 `~/.ssh/config`（`Host`/`HostName`/`User`/`Port`/`IdentityFile`/`StrictHostKeyChecking`）与 `~/.ssh/known_hosts`（默认 `accept-new` 首次信任并持久化）。
+- 认证顺序：`ssh-agent`（OpenSSH Agent / Pageant）→ 指定或默认私钥（`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa`）→ 环境变量/选项密码。
+- 兼容常见 `-o` 选项：`port=`、`IdentityFile=`、`StrictHostKeyChecking=`、`UserKnownHostsFile=`、`cache_timeout=`、`dcache_timeout=`、`reconnect`、`password_stdin`、`ro` 等。
+
+```powershell
+# 无缝复用 Linux sshfs 习惯（挂载到盘符或空目录）
+plyfs sshfs alice@devbox:/srv/app X:
+plyfs-sshfs -p 2222 -i ~/.ssh/id_ed25519 prod-alias:/var/log C:\Temp\mnt-log
+plyfs sshfs alice@devbox:/srv/app X: -f projfs   # 免驱 ProjFS 自动盘符
 ```
 
 ### `plyfs doctor [--fix] [-j]`
@@ -124,21 +145,18 @@ plyfs umount <32位十六进制-mount-id>
 
 ---
 
-## 5. 驱动架构与盘符映射（ProjFS vs WinFsp / Dokany 2）
+## 5. 驱动架构与盘符映射（Dokany 2 / ProjFS 自动盘符 / WinFsp）
 
-1. **Windows 内置 ProjFS（首选，纯 MIT，免第三方驱动）**
-   - Windows 10 (1809+) 与 Windows 11 系统自带，无需安装任何第三方内核驱动。
-   - 默认挂载到任意空 NTFS 目录。
-   - 如需盘符（例如 `M:\`），直接配合 Windows 自带 `subst` 映射即可：
-     ```powershell
-     plyfs mount -d archive.zip C:\Temp\mnt-zip
-     subst M: C:\Temp\mnt-zip
-     # 用完解除盘符映射：
-     subst M: /D
-     ```
-2. **WinFsp / Dokany 2（可选备选驱动）**
-   - 定位是**在系统无法启用 Windows ProjFS 时的备选驱动**（例如精简版企业镜像或旧版系统），或当你明确需要原生盘符文件系统驱动时使用。
-   - 除驱动本身外，还需搭配可选的 Full GPL/LGPL 插件包（`winfsp-frontend.dll` / `dokany-frontend.dll`）。
+默认自动前端优先级为：**Dokany 2（主引擎）> Windows 内置 ProjFS（纯 MIT 免驱兜底）> WinFsp（备选）**；挂载盘符时顺序为 **Dokany 2 > WinFsp > ProjFS 自动盘符**。
+
+1. **Dokany 2（首选主引擎，零写入，LGPL-3.0）**
+   - 原生支持盘符（如 `X:`）与空目录挂载，局部读取严格零盘写入，适合大型压缩镜像与高频访问的 SFTP/SSHFS 目录。
+   - 需搭配 Full GPL/LGPL 插件包（`dokany-frontend.dll`）及系统安装 Dokany 2 驱动。
+2. **Windows 内置 ProjFS（纯 MIT 免驱兜底，自动盘符）**
+   - Windows 10 (1809+) 与 Windows 11 系统自带，无需安装任何第三方内核驱动或管理员权限即可挂载。
+   - **内置自动盘符绑定（`v0.2.1+`）**：直接传入 `X:`（例如 `plyfs mount -d -f projfs demo.zip X:` 或 `plyfs sshfs user@host:/dir X:`）时，PlyFS 会自动在 `%LOCALAPPDATA%\PlyFS\projfs-drives\` 下创建暂存目录、通过 `DefineDosDeviceW` 绑定为 `X:`，并在按 `Ctrl+C` 退出时自动解绑与清理，无需手动执行 `subst`。
+3. **WinFsp（可选备选驱动，GPL-3.0 + FLOSS）**
+   - 面向已安装 WinFsp 环境的备选原生盘符驱动（需 `winfsp-frontend.dll`），可通过 `-f winfsp` 显式指定。
 
 ---
 

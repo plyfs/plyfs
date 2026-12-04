@@ -6,11 +6,11 @@
  * 设计目标：
  *   1. Overlay Engine + Backend 与具体 Frontend 技术解耦
  *      （WinFsp GPL 边界隔离在 WinFspFrontend 一个文件内）
- *   2. 运行时按可用性选择最优 Frontend（ProjFS > WinFsp > 其他）
+ *   2. 运行时按可用性选择最优 Frontend（Dokan > ProjFS > WinFsp）
  *   3. 新增存储技术只需实现 VfsFrontend 接口
  *
  * 架构：
- *   应用 → Frontend 工厂 → VfsFrontend（WinFsp/ProjFS/...）
+ *   应用 → Frontend 工厂 → VfsFrontend（Dokan/ProjFS/WinFsp/...）
  *                              ↓
  *                        Overlay Engine（COW/whiteout/合并）
  *                              ↓
@@ -35,7 +35,7 @@
 // Windows：dllexport/dllimport；其它平台：默认可见性（空即可）。
 #ifndef VFSBRIDGE_API
 #  ifdef _WIN32
-#    ifdef VFSBRIDGE_BUILD
+#    if defined(VFSBRIDGE_BUILD) || defined(PLYFS_BUILD)
 #      define VFSBRIDGE_API __declspec(dllexport)
 #    else
 #      define VFSBRIDGE_API __declspec(dllimport)
@@ -166,8 +166,14 @@ inline constexpr uint32_t VFSBRIDGE_PLUGIN_ABI_VERSION = 3;
 using VfsbridgePluginAbiVersionFn = uint32_t (*)();
 
 /// 每个插件源文件调用一次，导出供宿主在 init 前校验的 ABI 版本。
+#ifdef _WIN32
+#  define VFSBRIDGE_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#  define VFSBRIDGE_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
 #define VFSBRIDGE_EXPORT_PLUGIN_ABI()                                      \
-    extern "C" __declspec(dllexport) uint32_t                              \
+    extern "C" VFSBRIDGE_PLUGIN_EXPORT uint32_t                            \
     vfsbridge_plugin_abi_version() {                                        \
         return VFSBRIDGE_PLUGIN_ABI_VERSION;                                \
     }
@@ -217,6 +223,7 @@ inline constexpr uint32_t BACKEND_CAP_WRITABLE        = 1u << 1;
 inline constexpr uint32_t BACKEND_CAP_BLOCK_CONTAINER = 1u << 2;
 inline constexpr uint32_t BACKEND_CAP_REMOTE_HTTP     = 1u << 3;
 inline constexpr uint32_t BACKEND_CAP_SHELL_VISIBLE   = 1u << 4;
+inline constexpr uint32_t BACKEND_CAP_REMOTE_SFTP     = 1u << 5;
 
 /// 四级探测层级（Transport → BlockContainer → VolumePartition → FileSystem）。
 enum class ProbeTier : uint8_t {
@@ -287,9 +294,7 @@ VFSBRIDGE_API const char *vfsbridge_backend_type_name(BackendType type);
 // 插件接口（插件 DLL 必须导出）
 // ------------------------------------------------------------------
 
-/// 插件初始化入口。宿主程序 LoadLibrary 插件 DLL 后调用。
-/// 插件在此函数内调用 vfsbridge_register()/vfsbridge_register_backend()
-/// 注册自己的前端/后端。
-extern "C" {
-VFSBRIDGE_API void vfsbridge_plugin_init();
-}
+/// 插件初始化入口签名。宿主程序通过 GetProcAddress/dlsym 查找 "vfsbridge_plugin_init" 后调用。
+/// 注意：此处仅声明函数指针类型，不声明带 dllimport 的原型，避免插件定义
+/// `extern "C" __declspec(dllexport) void vfsbridge_plugin_init()` 时产生重声明告警。
+using VfsbridgePluginInitFn = void (*)();
