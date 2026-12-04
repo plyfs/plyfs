@@ -161,7 +161,7 @@ set(_fastfs_arcfmt_only_runtime_dlls
     "libarchive-13.dll" "libb2-1.dll" "libexpat-1.dll"
     "libiconv-2.dll" "libbrotlidec.dll" "libbrotlicommon.dll")
 set(_fastfs_sftp_only_runtime_dlls
-    "libssh2-1.dll" "libcrypto-3-x64.dll")
+    "libssh2-1.dll" "libcrypto-3-x64.dll" "libcrypto-4-x64.dll")
 set(_fastfs_arcfmt_only_embedded_ids
     "rar5" "blake2" "ppmd7" "zstd_decompress" "bcj_filters" "lizard")
 
@@ -236,6 +236,9 @@ endforeach()
 # 许可清单已在 install-fastfs-licenses.cmake.in 与 verify_fastfs_install.ps1 对齐。
 if(EXISTS "${_fastfs_install_bindir}/libz-1.dll")
     list(APPEND _fastfs_allowed_bin_dlls "libz-1.dll")
+endif()
+if(_fastfs_build_sftp AND EXISTS "${_fastfs_install_bindir}/libcrypto-4-x64.dll")
+    list(APPEND _fastfs_allowed_bin_dlls "libcrypto-4-x64.dll")
 endif()
 if(NOT "@UNIONFS_DWARFS_SECTION_READER_DLL@" STREQUAL "")
     list(APPEND _fastfs_allowed_bin_dlls "dwarfs.dll")

@@ -200,7 +200,13 @@ foreach ($rt in @($licManifest.runtime_dlls)) {
     if ($WithoutArcfmt -and ($arcfmtOnlyRuntimeDlls -contains $rt.dll)) {
         continue
     }
-    $null = Add-FileEntry ("bin/$($rt.dll)") 'third_party_runtime' $false 'do_not_resign' $false
+    $rtDllName = $rt.dll
+    if ($rtDllName -eq 'libcrypto-3-x64.dll' -and
+        (-not (Test-Path -LiteralPath (Join-Path $binDir 'libcrypto-3-x64.dll') -PathType Leaf)) -and
+        (Test-Path -LiteralPath (Join-Path $binDir 'libcrypto-4-x64.dll') -PathType Leaf)) {
+        $rtDllName = 'libcrypto-4-x64.dll'
+    }
+    $null = Add-FileEntry ("bin/$rtDllName") 'third_party_runtime' $false 'do_not_resign' $false
 }
 # 新版 MSYS2 zlib 工具链同时产出 libz-1.dll（与 zlib1.dll 同属 mingw-w64-x86_64-zlib）
 if ((Test-Path -LiteralPath (Join-Path $binDir 'libz-1.dll') -PathType Leaf) -and

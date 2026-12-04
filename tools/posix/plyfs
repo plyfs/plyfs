@@ -12,7 +12,7 @@ else
 fi
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
 
-PLYFS_VERSION="0.2.0"
+PLYFS_VERSION="0.2.1"
 
 print_help() {
     cat <<'EOF'

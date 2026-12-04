@@ -83,9 +83,14 @@ if(UNIONFS_ENABLE_ARCFMT)
     )
 endif()
 if(UNIONFS_BUILD_SFTP)
-    list(APPEND RUNTIME_LOAD_DLLS
-        libssh2-1.dll libcrypto-3-x64.dll
-    )
+    list(APPEND RUNTIME_LOAD_DLLS libssh2-1.dll)
+    # MSYS2 OpenSSL 3.x ships libcrypto-3-x64.dll while OpenSSL 4.x ships libcrypto-4-x64.dll.
+    if(EXISTS "${MSYS2_MINGW64_BIN_DIR}/libcrypto-4-x64.dll")
+        set(UNIONFS_OPENSSL_CRYPTO_DLL "libcrypto-4-x64.dll")
+    else()
+        set(UNIONFS_OPENSSL_CRYPTO_DLL "libcrypto-3-x64.dll")
+    endif()
+    list(APPEND RUNTIME_LOAD_DLLS "${UNIONFS_OPENSSL_CRYPTO_DLL}")
 endif()
 
 # 配置阶段验证 MinGW 头文件、import library 与运行时 DLL 闭包。这样 DLL

@@ -242,6 +242,7 @@ if(_rel4_build_sftp)
     list(APPEND _rel4_known_bin_dlls
         "libssh2-1.dll"
         "libcrypto-3-x64.dll"
+        "libcrypto-4-x64.dll"
     )
 endif()
 if(_rel4_enable_arcfmt)
@@ -421,7 +422,7 @@ if(_rel4_build_sftp)
       License : BSD-3-Clause
       Texts   : licenses/runtime/libssh2/LICENSE
 
-  - bin/libcrypto-3-x64.dll (mingw-w64-x86_64-openssl)
+  - bin/@UNIONFS_OPENSSL_CRYPTO_DLL@ (mingw-w64-x86_64-openssl)
       License : Apache-2.0
       Texts   : licenses/runtime/openssl/LICENSE
       Note    : Transitive crypto runtime imported by libssh2-1.dll.

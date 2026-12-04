@@ -74,9 +74,14 @@ $expectedFiles = @(
     'libzstd.dll',
     'zlib1.dll',
     'liblz4.dll',
-    'libssh2-1.dll',
-    'libcrypto-3-x64.dll'
+    'libssh2-1.dll'
 )
+$opensslCryptoDll = if (Test-Path -LiteralPath (Join-Path $bin 'libcrypto-4-x64.dll') -PathType Leaf) {
+    'libcrypto-4-x64.dll'
+} else {
+    'libcrypto-3-x64.dll'
+}
+$expectedFiles += $opensslCryptoDll
 if (-not $WithoutArcfmt) {
     $expectedFiles += @(
         'libarchive-13.dll',
@@ -280,6 +285,9 @@ foreach ($emb in $licManifest.static_embedded) {
 
 if (Test-Path -LiteralPath (Join-Path $bin 'libz-1.dll') -PathType Leaf) {
     [void]$allowedBinDlls.Add('libz-1.dll')
+}
+if (Test-Path -LiteralPath (Join-Path $bin 'libcrypto-4-x64.dll') -PathType Leaf) {
+    [void]$allowedBinDlls.Add('libcrypto-4-x64.dll')
 }
 if ($ExpectDwarfsSectionReader) {
     [void]$allowedBinDlls.Add('dwarfs.dll')
