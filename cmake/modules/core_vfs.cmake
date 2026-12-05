@@ -159,6 +159,7 @@ endif()
 #   现改为产品侧静态库，由 CLI / 前端 / Worker 各自链接。
 # ================================================================
 add_library(fastfs-format-probe STATIC
+    src/runtime/mount_plan/container_probe_stage2.cpp
     src/runtime/mount_plan/format_probe.cpp
     src/runtime/mount_plan/container_inspect.cpp
     "${PLYFS_BACKENDS_DIR}/src/backends/sftp/sftp_uri.cpp"

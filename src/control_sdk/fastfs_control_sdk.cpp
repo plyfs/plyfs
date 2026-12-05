@@ -16,7 +16,9 @@
 #include "runtime/mount_plan/container_inspect.h"
 #include "runtime/mount_plan/format_probe.h"
 #include "runtime/security/mount_policy.h"
+#include "runtime/security/volume_mount_reparse.h"
 #include "runtime/worker/mount_worker_protocol.h"
+#include "runtime/worker/service_owned_frontend_policy.h"
 
 #include <windows.h>
 
@@ -625,7 +627,15 @@ fastfs_ctrl_status_t fastfs_ctrl_mount(fastfs_ctrl_client *client,
     if (client->effective_transport == FASTFS_CTRL_TRANSPORT_LOCAL_DIRECT) {
         FormatProbeOptions popts;
         popts.plugins_dir = client->effective_plugins_dir();
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
         popts.is_projfs = true;
+#else
+        const uint32_t cfg_fe =
+            fastfs::worker::resolve_configured_default_frontend_id(false);
+        popts.is_projfs = (cfg_fe == FASTFS_FRONTEND_PROJFS) ||
+                          (cfg_fe != FASTFS_FRONTEND_DOKAN &&
+                           !fastfs::security::probe_dokany_runtime().ready());
+#endif
         popts.allow_remote_http = ((request->flags & FASTFS_CTRL_MOUNT_FLAG_ALLOW_REMOTE) != 0u);
         popts.service_or_shell_context = client->service_or_shell_context;
         if (!wbackend.empty()) {

@@ -1,15 +1,14 @@
 #include "plugin_loader.h"
 
+#include "../manifest/plugin_manifest.h"
 #include "../../vfsbridge/vfsbridge.h"
 
 #include <bcrypt.h>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <vector>
 
 namespace fastfs::runtime {
@@ -20,13 +19,6 @@ struct PluginIdentity {
     DWORD volume_serial = 0;
     uint64_t file_index = 0;
     uint64_t file_size = 0;
-};
-
-struct PluginManifestEntry {
-    uint64_t file_size = 0;
-    std::array<uint8_t, 32> sha256{};
-    bool has_metadata = false;
-    std::string license;
 };
 
 std::wstring join_path(const std::wstring &parent,
@@ -94,147 +86,39 @@ bool same_identity(const PluginIdentity &left, const PluginIdentity &right)
            path_equal_ci(left.final_path, right.final_path);
 }
 
-bool read_file_bytes(const std::wstring &path, std::vector<uint8_t> *bytes)
+std::string sha256_to_hex(const std::array<uint8_t, 32> &digest)
 {
-    if (bytes == nullptr) return false;
-    bytes->clear();
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                               nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    bool ok = GetFileSizeEx(file, &size) != FALSE && size.QuadPart >= 0 &&
-              size.QuadPart <= 16 * 1024 * 1024;
-    if (ok) bytes->resize(static_cast<size_t>(size.QuadPart));
-    if (ok && !bytes->empty()) {
-        DWORD read = 0;
-        ok = ReadFile(file, bytes->data(), static_cast<DWORD>(bytes->size()),
-                      &read, nullptr) != FALSE &&
-             read == bytes->size();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(digest.size() * 2);
+    for (uint8_t byte : digest) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0Fu]);
     }
-    CloseHandle(file);
-    return ok;
+    return out;
 }
 
-int hex_digit(char value)
+bool has_explicit_manifest_license(
+    const fastfs::manifest::ManifestPluginEntry &entry) noexcept
 {
-    if (value >= '0' && value <= '9') return value - '0';
-    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
-    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
-    return -1;
+    return entry.has_metadata && !entry.license.empty() &&
+           entry.license != "unknown";
 }
 
-bool parse_sha256(const std::string &text,
-                  std::array<uint8_t, 32> *digest)
-{
-    if (digest == nullptr || text.size() != digest->size() * 2) return false;
-    for (size_t index = 0; index != digest->size(); ++index) {
-        const int high = hex_digit(text[index * 2]);
-        const int low = hex_digit(text[index * 2 + 1]);
-        if (high < 0 || low < 0) return false;
-        (*digest)[index] = static_cast<uint8_t>((high << 4) | low);
-    }
-    return true;
-}
-
-std::string to_lower_ascii(std::string value)
-{
-    for (char &ch : value) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return value;
-}
-
-bool extract_json_string_field(const std::string &json,
-                               const char *key,
-                               std::string *out)
-{
-    if (out == nullptr || key == nullptr) return false;
-    out->clear();
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = json.find(needle);
-    if (pos == std::string::npos) return false;
-    pos += needle.size();
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    if (pos >= json.size() || json[pos] != ':') return false;
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return false;
-    ++pos;
-    while (pos < json.size() && json[pos] != '"') {
-        if (json[pos] == '\\') return false;
-        out->push_back(json[pos++]);
-    }
-    return pos < json.size() && json[pos] == '"';
-}
-
-bool license_allowed_for_loader(const std::string &license) noexcept
-{
-    const std::string lower = to_lower_ascii(license);
-#if defined(UNIONFS_PACKAGE_MIT_ONLY)
-    return lower == "mit" || lower == "bsd" || lower == "bsd-2-clause" ||
-           lower == "bsd-3-clause" || lower == "0bsd" || lower == "zlib" ||
-           lower == "isc" || lower == "apache-2.0";
-#else
-    return !lower.empty();
-#endif
-}
-
-bool read_manifest(const std::wstring &plugins_dir,
-                   const std::wstring &name,
-                   PluginManifestEntry *entry)
+bool lookup_manifest_entry(const std::wstring &plugins_dir,
+                           const std::wstring &name,
+                           fastfs::manifest::ManifestPluginEntry *entry)
 {
     if (entry == nullptr) return false;
     *entry = {};
-    std::vector<uint8_t> bytes;
-    if (!read_file_bytes(join_path(plugins_dir, L"plugins.manifest"), &bytes)) {
+    fastfs::manifest::PluginManifest manifest;
+    if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, nullptr)) {
         return false;
     }
-    std::string text(bytes.begin(), bytes.end());
-    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-    const std::string header = "unionfs-plugin-manifest-v1\n";
-    if (text.rfind(header, 0) != 0) return false;
-    const std::string expected_name(name.begin(), name.end());
-    size_t cursor = header.size();
-    while (cursor < text.size()) {
-        size_t end = text.find('\n', cursor);
-        if (end == std::string::npos) end = text.size();
-        const std::string line = text.substr(cursor, end - cursor);
-        cursor = end == text.size() ? text.size() : end + 1;
-        const size_t first = line.find('\t');
-        const size_t second = first == std::string::npos
-            ? std::string::npos : line.find('\t', first + 1);
-        const size_t third = second == std::string::npos
-            ? std::string::npos : line.find('\t', second + 1);
-        if (first == std::string::npos || second == std::string::npos ||
-            _stricmp(line.substr(0, first).c_str(), expected_name.c_str()) != 0) {
-            continue;
-        }
-        try {
-            const unsigned long long parsed = std::stoull(
-                line.substr(first + 1, second - first - 1));
-            if (parsed > (std::numeric_limits<uint64_t>::max)()) return false;
-            entry->file_size = static_cast<uint64_t>(parsed);
-        } catch (...) {
-            return false;
-        }
-        const std::string sha_text = third == std::string::npos
-            ? line.substr(second + 1)
-            : line.substr(second + 1, third - second - 1);
-        if (!parse_sha256(sha_text, &entry->sha256)) return false;
-        if (third != std::string::npos && third + 1 < line.size()) {
-            const std::string meta = line.substr(third + 1);
-            if (!meta.empty() && meta.front() == '{' && meta.back() == '}') {
-                std::string lic;
-                if (extract_json_string_field(meta, "license", &lic) && !lic.empty()) {
-                    entry->has_metadata = true;
-                    entry->license = to_lower_ascii(std::move(lic));
-                }
-            }
-        }
-        return true;
-    }
-    return false;
+    const auto *found = fastfs::manifest::find_plugin(manifest, name);
+    if (found == nullptr) return false;
+    *entry = *found;
+    return true;
 }
 
 bool sha256_file(HANDLE file, std::array<uint8_t, 32> *digest)
@@ -405,42 +289,17 @@ bool PluginLoader::is_allowed_name(const std::wstring &name) noexcept
 
 bool PluginLoader::is_safe_plugin_filename(const std::wstring &name) noexcept
 {
-    if (name.empty() || name.size() > 64) return false;
-    std::string ascii;
-    ascii.reserve(name.size());
-    for (wchar_t ch : name) {
-        if (ch <= 0x20 || ch >= 0x7f) return false;
-        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '-' || c == '_' || c == '.')) {
-            return false;
-        }
-        ascii.push_back(c);
-    }
-    auto ends_with = [&](const char *suffix) -> bool {
-        const size_t n = std::strlen(suffix);
-        return ascii.size() > n &&
-               ascii.compare(ascii.size() - n, n, suffix) == 0;
-    };
-    const bool is_backend = ends_with("-backend.dll");
-    const bool is_frontend = ends_with("-frontend.dll");
-    if (!is_backend && !is_frontend) return false;
-    const size_t stem_len = ascii.size() - (is_backend ? 12 : 13);
-    if (stem_len == 0) return false;
-    for (size_t i = 0; i < stem_len; ++i) {
-        if (ascii[i] == '.') return false;
-    }
-    return true;
+    return fastfs::manifest::is_safe_plugin_filename(name);
 }
 
 bool PluginLoader::is_manifest_allowed_name(const std::wstring &name) const
 {
     if (is_allowed_name(name)) return true;
     if (!is_safe_plugin_filename(name) || is_known_name(name)) return false;
-    PluginManifestEntry manifest;
-    return read_manifest(plugins_dir_, name, &manifest) &&
-           manifest.has_metadata &&
-           license_allowed_for_loader(manifest.license);
+    fastfs::manifest::ManifestPluginEntry manifest;
+    return lookup_manifest_entry(plugins_dir_, name, &manifest) &&
+           has_explicit_manifest_license(manifest) &&
+           fastfs::manifest::is_license_allowed_for_package(manifest.license);
 }
 
 void PluginLoader::append_allowed_name(std::vector<std::wstring> *names,
@@ -459,18 +318,7 @@ void PluginLoader::append_allowed_name(std::vector<std::wstring> *names,
 
 std::wstring PluginLoader::executable_plugin_directory()
 {
-    std::vector<wchar_t> buffer(1024);
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(
-            nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-        if (length == 0) return std::wstring();
-        if (length < buffer.size() - 1) {
-            return join_path(parent_path(std::wstring(buffer.data(), length)),
-                             L"plugins");
-        }
-        if (buffer.size() >= 32768) return std::wstring();
-        buffer.resize(buffer.size() * 2);
-    }
+    return fastfs::manifest::executable_plugins_directory();
 }
 
 bool PluginLoader::load_fixed(const std::wstring &name,
@@ -515,17 +363,19 @@ bool PluginLoader::load_fixed(const std::wstring &name,
     if (!open_fixed_plugin(plugins_dir_, name, &keeper, &before)) {
         return fail("插件目录或文件身份校验失败");
     }
-    PluginManifestEntry manifest;
-    if (!read_manifest(plugins_dir_, name, &manifest)) {
+    fastfs::manifest::ManifestPluginEntry manifest;
+    if (!lookup_manifest_entry(plugins_dir_, name, &manifest)) {
         CloseHandle(keeper);
         return fail("插件 artifact manifest 不可读");
     }
     if (!fixed_allowed) {
-        if (!manifest.has_metadata || !license_allowed_for_loader(manifest.license)) {
+        if (!has_explicit_manifest_license(manifest) ||
+            !fastfs::manifest::is_license_allowed_for_package(manifest.license)) {
             CloseHandle(keeper);
             return fail("声明式插件缺少合法元数据或许可证不满足包型策略");
         }
-    } else if (manifest.has_metadata && !license_allowed_for_loader(manifest.license)) {
+    } else if (has_explicit_manifest_license(manifest) &&
+               !fastfs::manifest::is_license_allowed_for_package(manifest.license)) {
         CloseHandle(keeper);
         return fail("插件许可证被当前包型策略拒绝");
     }
@@ -534,7 +384,8 @@ bool PluginLoader::load_fixed(const std::wstring &name,
         return fail("插件 manifest 文件大小不匹配");
     }
     std::array<uint8_t, 32> actual_sha256{};
-    if (!sha256_file(keeper, &actual_sha256) || actual_sha256 != manifest.sha256) {
+    if (!sha256_file(keeper, &actual_sha256) ||
+        sha256_to_hex(actual_sha256) != manifest.sha256_hex) {
         CloseHandle(keeper);
         return fail("插件 artifact hash 校验失败");
     }

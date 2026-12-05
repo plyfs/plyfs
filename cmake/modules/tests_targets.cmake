@@ -2493,7 +2493,7 @@ if(UNIONFS_BUILD_DWARFS)
             ${CMAKE_CURRENT_SOURCE_DIR}/src
         )
         target_link_libraries(test_fastfs_projfs_acl_probe PRIVATE
-            vfsbridge fastfs-shared-content-store advapi32 bcrypt)
+            vfsbridge fastfs-plugin-manifest fastfs-shared-content-store advapi32 bcrypt)
         target_link_options(test_fastfs_projfs_acl_probe PRIVATE -municode)
     endif()
 endif()
@@ -3316,7 +3316,7 @@ target_include_directories(p38_scale_mounted_host PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(p38_scale_mounted_host PRIVATE
-    unionfs_shared vfsbridge ole32 shell32 bcrypt
+    unionfs_shared vfsbridge fastfs-plugin-manifest ole32 shell32 bcrypt
 )
 add_dependencies(p38_scale_mounted_host
     projfs-frontend unionfs-plugin-manifest
@@ -3335,7 +3335,7 @@ target_include_directories(p38_imhex_mounted_host PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(p38_imhex_mounted_host PRIVATE
-    unionfs_shared vfsbridge ole32 shell32 bcrypt
+    unionfs_shared vfsbridge fastfs-plugin-manifest ole32 shell32 bcrypt
 )
 add_dependencies(p38_imhex_mounted_host
     projfs-frontend unionfs-plugin-manifest p38_imhex_p37_workload_runner
@@ -3628,7 +3628,7 @@ target_compile_definitions(sl4-mutation-plugin-abi2 PRIVATE SL4_TEST_ABI2)
 add_executable(test_view_mutation
     tests/test_view_mutation.cpp
     src/runtime/plugin/plugin_loader.cpp)
-target_link_libraries(test_view_mutation PRIVATE vfsbridge bcrypt)
+target_link_libraries(test_view_mutation PRIVATE vfsbridge fastfs-plugin-manifest bcrypt)
 add_dependencies(test_view_mutation sl4-mutation-plugin-abi2 sl4-mutation-plugin-abi3)
 
 # SL-4.4：只在七插件配置齐全时提供真实加载探针，避免部分配置冒充full闭包。
@@ -3636,7 +3636,7 @@ if(UNIONFS_BUILD_WINFSP AND UNIONFS_BUILD_DOKAN AND UNIONFS_BUILD_DWARFS)
     add_executable(test_fastgit_sl4_plugin_adoption
         tests/test_fastgit_sl4_plugin_adoption.cpp
         src/runtime/plugin/plugin_loader.cpp)
-    target_link_libraries(test_fastgit_sl4_plugin_adoption PRIVATE vfsbridge bcrypt)
+    target_link_libraries(test_fastgit_sl4_plugin_adoption PRIVATE vfsbridge fastfs-plugin-manifest bcrypt)
     add_dependencies(test_fastgit_sl4_plugin_adoption unionfs-plugin-manifest)
 endif()
 

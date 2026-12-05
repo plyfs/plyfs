@@ -686,6 +686,34 @@ int main()
         svc_http.service_or_shell_context = true;
         CHECK("Session 0/Shell 上下文即使 allow_remote 仍禁止 http://",
               !fastfs_resolve_backend_ex(L"http://127.0.0.1:9999/test.iso", svc_http, &plan, &perr));
+
+        // ARCH-03: is_projfs 按前端动态策略区分（ProjFS 拒绝单层 rw，非 ProjFS 允许内置 writable ntfs 目录）
+        FormatProbeOptions rw_projfs;
+        rw_projfs.plugins_dir = prod_plugins;
+        rw_projfs.want_writable = true;
+        rw_projfs.is_projfs = true;
+        CHECK("ProjFS 前端拒绝单层 --rw 目录挂载",
+              !fastfs_resolve_backend_ex(work_root + L"\\samples", rw_projfs, &plan, &perr));
+
+        FormatProbeOptions rw_dokan;
+        rw_dokan.plugins_dir = prod_plugins;
+        rw_dokan.want_writable = true;
+        rw_dokan.is_projfs = false;
+        CHECK("非 ProjFS 前端允许内置 writable ntfs 目录 --rw",
+              fastfs_resolve_backend_ex(work_root + L"\\samples", rw_dokan, &plan, &perr) &&
+              plan.backend_name == "ntfs");
+
+        const std::wstring plyfs_exe = bin_dir + L"\\plyfs.exe";
+        if (GetFileAttributesW(plyfs_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CmdResult r_projfs, r_dokan;
+            const std::wstring dir_q = L"\"" + work_root + L"\\samples\"";
+            CHECK("plyfs probe --rw --frontend projfs 拒绝单层 rw",
+                  run_cmd(L"\"" + plyfs_exe + L"\" probe " + dir_q + L" --rw --frontend projfs --json", &r_projfs) &&
+                  r_projfs.exit_code != 0);
+            CHECK("plyfs probe --rw --frontend dokan 放行内置 ntfs 目录 rw",
+                  run_cmd(L"\"" + plyfs_exe + L"\" probe " + dir_q + L" --rw --frontend dokan --json", &r_dokan) &&
+                  r_dokan.exit_code == 0);
+        }
     }
 
     // 5. 验证 Explorer Shell 扩展清单读取（含 mockfs、vhdx、iso、udf、wim、asar，排除 txt 与 http）

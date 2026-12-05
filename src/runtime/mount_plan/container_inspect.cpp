@@ -5,16 +5,14 @@
  */
 
 #include "container_inspect.h"
+#include "container_probe_stage2.h"
 #include "format_probe.h"
 #include "../manifest/plugin_manifest.h"
 #include "backends/sftp/sftp_uri.h"
 #include "backends/common/android_container.h"
 #include "backends/common/block_image_port.h"
-#include "backends/common/dmg_container.h"
-#include "backends/common/encrypted_container.h"
 #include "backends/common/http_range_port.h"
 #include "backends/common/partition_container.h"
-#include "backends/common/virtual_disk_container.h"
 
 #include <windows.h>
 
@@ -33,34 +31,18 @@
 
 namespace {
 
+using fastfs::mount_plan::BorrowedPort;
+using fastfs::mount_plan::EncryptedContainerKind;
+using fastfs::mount_plan::detect_encrypted_container_kind;
+using fastfs::mount_plan::is_http_spec;
+using fastfs::mount_plan::unwrap_stage2_block_containers;
 using unionfs_backends::AndroidSuperBlockImagePort;
 using unionfs_backends::BlockImagePort;
-using unionfs_backends::DynamicVhdBlockImagePort;
 using unionfs_backends::FileBlockImagePort;
-using unionfs_backends::FixedVhdBlockImagePort;
 using unionfs_backends::HttpRangeBlockImagePort;
 using unionfs_backends::PartitionInfo;
 using unionfs_backends::PartitionSliceBlockImagePort;
-using unionfs_backends::Qcow2BlockImagePort;
-using unionfs_backends::SparseBlockImagePort;
 using unionfs_backends::SuperPartitionInfo;
-using unionfs_backends::VhdxBlockImagePort;
-
-class BorrowedPort final : public BlockImagePort {
-public:
-    explicit BorrowedPort(BlockImagePort *p) : p_(p) {}
-    bool is_open() const noexcept override { return p_ && p_->is_open(); }
-    bool is_readonly() const noexcept override { return true; }
-    uint64_t size() const noexcept override { return p_ ? p_->size() : 0; }
-    bool pread(void *buf, size_t sz, uint64_t off) override {
-        return p_ && p_->pread(buf, sz, off);
-    }
-    bool pwrite(const void *, size_t, uint64_t) override { return false; }
-    bool flush() override { return true; }
-
-private:
-    BlockImagePort *p_ = nullptr;
-};
 
 void set_error(std::string *error_out, const std::string &message)
 {
@@ -203,12 +185,6 @@ bool parse_strict_nonneg_int(const std::string &s, int *out)
     }
     *out = static_cast<int>(acc);
     return true;
-}
-
-bool is_http_spec(const std::wstring &path)
-{
-    return (path.size() >= 7 && _wcsnicmp(path.c_str(), L"http://", 7) == 0) ||
-           (path.size() >= 8 && _wcsnicmp(path.c_str(), L"https://", 8) == 0);
 }
 
 std::string build_mount_command(const std::string &effective_source,
@@ -633,57 +609,9 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
     }
     out->physical_bytes = port->size();
 
-    // Stage 2: BlockContainer 解包层（Sparse -> VHDX / QCOW2 / VHD）
-    if (SparseBlockImagePort::is_sparse_image(port.get())) {
-        auto sparse = std::make_unique<SparseBlockImagePort>(std::move(port));
-        if (!sparse->is_open()) {
-            set_error(error_out, "inspect: invalid Android sparse container");
-            return false;
-        }
-        port = std::move(sparse);
-        out->containers.push_back("sparse");
-    }
-
-    if (VhdxBlockImagePort::is_vhdx(port.get())) {
-        auto vhdx = std::make_unique<VhdxBlockImagePort>(std::move(port));
-        if (!vhdx->is_open()) {
-            set_error(error_out, "inspect: invalid VHDX container");
-            return false;
-        }
-        port = std::move(vhdx);
-        out->containers.push_back("vhdx");
-    } else if (Qcow2BlockImagePort::is_qcow2(port.get())) {
-        auto qcow2 = std::make_unique<Qcow2BlockImagePort>(std::move(port));
-        if (!qcow2->is_open()) {
-            set_error(error_out, "inspect: invalid QCOW2 container");
-            return false;
-        }
-        port = std::move(qcow2);
-        out->containers.push_back("qcow2");
-    } else if (DynamicVhdBlockImagePort::is_dynamic_vhd(port.get())) {
-        auto dvhd = std::make_unique<DynamicVhdBlockImagePort>(std::move(port));
-        if (!dvhd->is_open()) {
-            set_error(error_out, "inspect: invalid dynamic VHD container");
-            return false;
-        }
-        port = std::move(dvhd);
-        out->containers.push_back("vhd-dynamic");
-    } else if (FixedVhdBlockImagePort::is_fixed_vhd(port.get())) {
-        auto vhd = std::make_unique<FixedVhdBlockImagePort>(std::move(port));
-        if (!vhd->is_open()) {
-            set_error(error_out, "inspect: invalid fixed VHD container");
-            return false;
-        }
-        port = std::move(vhd);
-        out->containers.push_back("vhd-fixed");
-    } else if (unionfs_backends::DmgBlockImagePort::is_dmg(port.get())) {
-        auto dmg = std::make_unique<unionfs_backends::DmgBlockImagePort>(std::move(port));
-        if (!dmg->is_open()) {
-            set_error(error_out, "inspect: invalid UDIF DMG container");
-            return false;
-        }
-        port = std::move(dmg);
-        out->containers.push_back("dmg");
+    // Stage 2: BlockContainer 解包层（Sparse -> VHDX / QCOW2 / VHD / DMG）
+    if (!unwrap_stage2_block_containers(&port, &out->containers, "inspect", error_out)) {
+        return false;
     }
     out->virtual_bytes = port->size();
 
@@ -824,7 +752,8 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
     }
 
     // Stage 2b: Encrypted Volume Detection (LUKS2 / BitLocker, metadata header only, zero secret retention)
-    if (unionfs_backends::Luks2BlockImagePort::is_luks2(port.get())) {
+    const EncryptedContainerKind enc_kind = detect_encrypted_container_kind(port.get());
+    if (enc_kind == EncryptedContainerKind::Luks2) {
         out->containers.push_back("luks2");
         out->volume_layer = "encrypted";
         out->root_filesystem.detected = true;
@@ -833,7 +762,7 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
         out->root_filesystem.supported_options = {"passphrase (secret)"};
         return true;
     }
-    if (unionfs_backends::BitLockerBlockImagePort::is_bitlocker(port.get())) {
+    if (enc_kind == EncryptedContainerKind::BitLocker) {
         out->containers.push_back("bitlocker");
         out->volume_layer = "encrypted";
         out->root_filesystem.detected = true;

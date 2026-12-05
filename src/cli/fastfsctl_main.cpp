@@ -286,7 +286,18 @@ int run_direct_mount_inprocess(const std::wstring &source,
         else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
     }
 
-    probe_options.is_projfs = (requested_type == FrontendType::ProjFs);
+    if (requested_type == FrontendType::ProjFs) {
+        probe_options.is_projfs = true;
+    } else if (requested_type == FrontendType::Dokan ||
+               requested_type == FrontendType::WinFsp) {
+        probe_options.is_projfs = false;
+    } else {
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+        probe_options.is_projfs = true;
+#else
+        probe_options.is_projfs = !fastfs::security::probe_dokany_runtime().ready();
+#endif
+    }
     BackendPlan plan;
     std::string probe_error;
     if (!fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error)) {
@@ -451,11 +462,13 @@ int run_direct_mount_inprocess(const std::wstring &source,
     if (!frontend) {
         std::fprintf(stderr, "%s: mount --direct 创建前端失败: %s\n",
                      kCliName, bridge_err.c_str());
-        const auto pf = fastfs::security::probe_projfs_environment();
-        if (!pf.ready()) {
-            std::fprintf(stderr, "%s\n",
-                         fastfs::security::format_projfs_remediation_hint(
-                             pf, plyfs_cli::is_zh()).c_str());
+        if (requested_type == FrontendType::ProjFs) {
+            const auto pf = fastfs::security::probe_projfs_environment();
+            if (!pf.ready()) {
+                std::fprintf(stderr, "%s\n",
+                             fastfs::security::format_projfs_remediation_hint(
+                                 pf, plyfs_cli::is_zh()).c_str());
+            }
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
@@ -468,11 +481,13 @@ int run_direct_mount_inprocess(const std::wstring &source,
     if (frontend->mount() != 0) {
         std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
                      kCliName, frontend->last_error().c_str());
-        const auto pf = fastfs::security::probe_projfs_environment();
-        if (!pf.ready()) {
-            std::fprintf(stderr, "%s\n",
-                         fastfs::security::format_projfs_remediation_hint(
-                             pf, plyfs_cli::is_zh()).c_str());
+        if (requested_type == FrontendType::ProjFs) {
+            const auto pf = fastfs::security::probe_projfs_environment();
+            if (!pf.ready()) {
+                std::fprintf(stderr, "%s\n",
+                             fastfs::security::format_projfs_remediation_hint(
+                                 pf, plyfs_cli::is_zh()).c_str());
+            }
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
@@ -987,6 +1002,39 @@ int run_probe(int argc, wchar_t **argv)
             probe_options.allow_remote_http = true;
             continue;
         }
+#ifdef PLYFS_CLI_BRAND
+        if (std::wcscmp(argv[index], L"--frontend") == 0 ||
+            std::wcscmp(argv[index], L"-f") == 0) {
+            std::string fe_name;
+            if (index + 1 >= argc ||
+                !ascii_wide_to_lower_string(argv[++index], &fe_name)) {
+                std::fprintf(stderr, PLYFS_CLI_PREFIX "probe --frontend 参数无效\n");
+                print_usage(stderr);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            if (fe_name == "projfs") {
+                probe_options.is_projfs = true;
+            } else if (fe_name == "dokan" || fe_name == "winfsp") {
+                probe_options.is_projfs = false;
+            } else if (fe_name == "auto") {
+                const uint32_t cfg_fe =
+                    fastfs::worker::resolve_configured_default_frontend_id(true);
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+                probe_options.is_projfs = true;
+                (void)cfg_fe;
+#else
+                probe_options.is_projfs = (cfg_fe == FASTFS_FRONTEND_PROJFS) ||
+                    (cfg_fe == FASTFS_FRONTEND_AUTO &&
+                     !fastfs::security::probe_dokany_runtime().ready());
+#endif
+            } else {
+                std::fprintf(stderr,
+                             PLYFS_CLI_PREFIX "probe --frontend 仅支持 auto|projfs|dokan|winfsp\n");
+                return static_cast<int>(ExitCode::Usage);
+            }
+            continue;
+        }
+#endif
         if (std::wcscmp(argv[index], L"--backend") == 0 ||
             std::wcscmp(argv[index], L"-b") == 0) {
             if (index + 1 >= argc ||
@@ -1412,11 +1460,15 @@ int print_mount_error(bool json,
 
 const char *effective_managed_mount_frontend_name()
 {
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+    return "projfs";
+#else
     const uint32_t cfg_fe =
         fastfs::worker::resolve_configured_default_frontend_id(false);
     if (cfg_fe == FASTFS_FRONTEND_DOKAN) return "dokan";
     if (cfg_fe == FASTFS_FRONTEND_PROJFS) return "projfs";
     return fastfs::security::probe_dokany_runtime().ready() ? "dokan" : "projfs";
+#endif
 }
 
 void print_human_mount(const std::string &source,
@@ -1472,7 +1524,6 @@ int run_mount(int argc, wchar_t **argv)
     bool have_mount_point = false;
     std::vector<std::wstring> positional;
     FormatProbeOptions mount_probe_options;
-    mount_probe_options.is_projfs = true;
     bool has_explicit_probe_flags = false;
     for (int index = 0; index < argc; ++index) {
         if (plyfs_cli::is_help_flag(argv[index])) {
@@ -1699,6 +1750,8 @@ int run_mount(int argc, wchar_t **argv)
     }
 
     if (has_explicit_probe_flags) {
+        mount_probe_options.is_projfs =
+            (std::strcmp(effective_managed_mount_frontend_name(), "projfs") == 0);
         BackendPlan pre_plan;
         std::string pre_error;
         if (!fastfs_resolve_backend_ex(source, mount_probe_options, &pre_plan, &pre_error)) {

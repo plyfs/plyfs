@@ -277,6 +277,14 @@ void test_luks2() {
         CHECK("luks2 inspect format_id=luks2", ires.root_filesystem.format_id == "luks2");
         CHECK("luks2 inspect container=luks2",
               !ires.containers.empty() && ires.containers[0] == "luks2");
+        FormatProbeOptions popt;
+        popt.plugins_dir = iopt.plugins_dir;
+        BackendPlan pplan;
+        std::string perr;
+        CHECK("luks2 format_probe reports encrypted container",
+              !fastfs_resolve_backend_ex(fpath, popt, &pplan, &perr) &&
+              pplan.block_container == "luks2" &&
+              perr.find("LUKS2") != std::string::npos);
         cleanup_temp_file(fpath);
     }
 
@@ -494,6 +502,14 @@ void test_bitlocker() {
         CHECK("bitlocker inspect succeeds", fastfs_inspect_source(fpath, iopt, &ires, &ierr));
         CHECK("bitlocker inspect volume_layer=encrypted", ires.volume_layer == "encrypted");
         CHECK("bitlocker inspect format_id=bitlocker", ires.root_filesystem.format_id == "bitlocker");
+        FormatProbeOptions popt;
+        popt.plugins_dir = iopt.plugins_dir;
+        BackendPlan pplan;
+        std::string perr;
+        CHECK("bitlocker format_probe reports encrypted container",
+              !fastfs_resolve_backend_ex(fpath, popt, &pplan, &perr) &&
+              pplan.block_container == "bitlocker" &&
+              perr.find("BitLocker") != std::string::npos);
         cleanup_temp_file(fpath);
     }
 

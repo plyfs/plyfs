@@ -6,14 +6,13 @@
  */
 
 #include "format_probe.h"
+#include "container_probe_stage2.h"
 #include "../manifest/plugin_manifest.h"
 #include "backends/sftp/sftp_uri.h"
 #include "backends/common/android_container.h"
 #include "backends/common/block_image_port.h"
-#include "backends/common/dmg_container.h"
 #include "backends/common/http_range_port.h"
 #include "backends/common/partition_container.h"
-#include "backends/common/virtual_disk_container.h"
 
 #include <windows.h>
 
@@ -45,17 +44,12 @@ static_assert(fastfs::manifest::MANIFEST_CAP_REMOTE_SFTP == BACKEND_CAP_REMOTE_S
 
 using unionfs_backends::AndroidSuperBlockImagePort;
 using unionfs_backends::BlockImagePort;
-using unionfs_backends::DmgBlockImagePort;
-using unionfs_backends::DynamicVhdBlockImagePort;
 using unionfs_backends::FileBlockImagePort;
-using unionfs_backends::FixedVhdBlockImagePort;
 using unionfs_backends::HttpRangeBlockImagePort;
 using unionfs_backends::PartitionInfo;
 using unionfs_backends::PartitionSliceBlockImagePort;
-using unionfs_backends::Qcow2BlockImagePort;
 using unionfs_backends::SparseBlockImagePort;
 using unionfs_backends::SuperPartitionInfo;
-using unionfs_backends::VhdxBlockImagePort;
 
 void set_error(std::string *error_out, const std::string &message)
 {
@@ -106,11 +100,11 @@ std::wstring utf8_to_wide_str(const std::string &s)
     return out;
 }
 
-bool is_http_spec(const std::wstring &path)
-{
-    return (path.size() >= 7 && _wcsnicmp(path.c_str(), L"http://", 7) == 0) ||
-           (path.size() >= 8 && _wcsnicmp(path.c_str(), L"https://", 8) == 0);
-}
+using fastfs::mount_plan::BorrowedPort;
+using fastfs::mount_plan::EncryptedContainerKind;
+using fastfs::mount_plan::detect_encrypted_container_kind;
+using fastfs::mount_plan::is_http_spec;
+using fastfs::mount_plan::unwrap_stage2_block_containers;
 
 uint16_t rd16_le(const uint8_t *p) noexcept
 {
@@ -867,59 +861,11 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
     }
 
     // --------------------------------------------------------------
-    // Stage 2: Block Container Layer (Sparse -> VHDX / QCOW2 / VHD)
+    // Stage 2: Block Container Layer (Sparse -> VHDX / QCOW2 / VHD / DMG)
     // --------------------------------------------------------------
     std::vector<std::string> containers;
-    if (SparseBlockImagePort::is_sparse_image(port.get())) {
-        auto sparse = std::make_unique<SparseBlockImagePort>(std::move(port));
-        if (!sparse->is_open()) {
-            set_error(error_out, "format probe: invalid Android sparse container");
-            return false;
-        }
-        port = std::move(sparse);
-        containers.push_back("sparse");
-    }
-
-    if (VhdxBlockImagePort::is_vhdx(port.get())) {
-        auto vhdx = std::make_unique<VhdxBlockImagePort>(std::move(port));
-        if (!vhdx->is_open()) {
-            set_error(error_out, "format probe: invalid VHDX container");
-            return false;
-        }
-        port = std::move(vhdx);
-        containers.push_back("vhdx");
-    } else if (Qcow2BlockImagePort::is_qcow2(port.get())) {
-        auto qcow2 = std::make_unique<Qcow2BlockImagePort>(std::move(port));
-        if (!qcow2->is_open()) {
-            set_error(error_out, "format probe: invalid QCOW2 container");
-            return false;
-        }
-        port = std::move(qcow2);
-        containers.push_back("qcow2");
-    } else if (DynamicVhdBlockImagePort::is_dynamic_vhd(port.get())) {
-        auto dvhd = std::make_unique<DynamicVhdBlockImagePort>(std::move(port));
-        if (!dvhd->is_open()) {
-            set_error(error_out, "format probe: invalid dynamic VHD container");
-            return false;
-        }
-        port = std::move(dvhd);
-        containers.push_back("vhd-dynamic");
-    } else if (FixedVhdBlockImagePort::is_fixed_vhd(port.get())) {
-        auto vhd = std::make_unique<FixedVhdBlockImagePort>(std::move(port));
-        if (!vhd->is_open()) {
-            set_error(error_out, "format probe: invalid fixed VHD container");
-            return false;
-        }
-        port = std::move(vhd);
-        containers.push_back("vhd-fixed");
-    } else if (DmgBlockImagePort::is_dmg(port.get())) {
-        auto dmg = std::make_unique<DmgBlockImagePort>(std::move(port));
-        if (!dmg->is_open()) {
-            set_error(error_out, "format probe: invalid UDIF DMG container");
-            return false;
-        }
-        port = std::move(dmg);
-        containers.push_back("dmg");
+    if (!unwrap_stage2_block_containers(&port, &containers, "format probe", error_out)) {
+        return false;
     }
 
     if (!containers.empty()) {
@@ -1037,21 +983,6 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         } else if (has_mbr_gpt) {
             out->volume_layer = mbr_gpt_parts[0].is_gpt ? "gpt" : "mbr";
             for (const auto &part : mbr_gpt_parts) {
-                // 利用轻量借用适配器切片探测，不转移主 port 所有权
-                class BorrowedPort final : public BlockImagePort {
-                public:
-                    explicit BorrowedPort(BlockImagePort *p) : p_(p) {}
-                    bool is_open() const noexcept override { return p_ && p_->is_open(); }
-                    bool is_readonly() const noexcept override { return true; }
-                    uint64_t size() const noexcept override { return p_->size(); }
-                    bool pread(void *buf, size_t sz, uint64_t off) override {
-                        return p_->pread(buf, sz, off);
-                    }
-                    bool pwrite(const void *, size_t, uint64_t) override { return false; }
-                    bool flush() override { return true; }
-                private:
-                    BlockImagePort *p_;
-                };
                 auto sliced = std::make_unique<PartitionSliceBlockImagePort>(
                     std::make_unique<BorrowedPort>(port.get()),
                     part.byte_offset, part.byte_length);
@@ -1086,6 +1017,29 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
     }
 
     if (!magic_matched && fs_port) {
+        const EncryptedContainerKind enc_kind = detect_encrypted_container_kind(fs_port.get());
+        auto append_container = [&](const char *name) {
+            if (out->block_container.empty() || out->block_container == "none") {
+                out->block_container = name;
+            } else {
+                out->block_container.push_back('+');
+                out->block_container += name;
+            }
+        };
+        if (enc_kind == EncryptedContainerKind::Luks2) {
+            append_container("luks2");
+            out->volume_layer = "encrypted";
+            set_error(error_out,
+                      "format probe: detected encrypted LUKS2 container (passphrase required; use `plyfs inspect` for details)");
+            return false;
+        }
+        if (enc_kind == EncryptedContainerKind::BitLocker) {
+            append_container("bitlocker");
+            out->volume_layer = "encrypted";
+            set_error(error_out,
+                      "format probe: detected encrypted BitLocker volume (passphrase or recovery_key required; use `plyfs inspect` for details)");
+            return false;
+        }
         magic_matched = probe_strong_fs_magic(*fs_port, manifest, &magic_hit);
     }
     if (magic_matched) {
