@@ -1,0 +1,56 @@
+/**
+ * @file cowgit_engine.h
+ *
+ * Thin platform engine abstraction for CowGit:
+ *   - Linux:   FUSE3 (`plyfs-fuse-overlay`)
+ *   - Windows: Dokany 2 (primary) + WinFsp (secondary) via `OverlayFs`
+ *   - macOS:   Native APFS `clonefile(2)`
+ */
+
+#pragma once
+
+#include "cowgit_store.h"
+
+#include <string>
+#include <vector>
+
+namespace cowgit {
+
+struct MountOptions {
+    std::string frontend = "auto"; // auto | fuse3 | dokan | winfsp | apfs
+    bool base_is_managed_repo = false;
+    std::string base_repo_cow_dir; // if base is a managed repo with existing cow/
+    int timeout_ms = 10000;
+};
+
+struct MountStatus {
+    bool mounted = false;
+    long long pid = -1;
+    std::string frontend;
+    std::string detail;
+};
+
+/// Return default engine name for current OS ("fuse3", "dokan", "apfs").
+const char *default_platform_frontend() noexcept;
+
+/// Mount a StoreEntry (Sandbox, Worktree, or ManagedRepo) according to its mode.
+bool engine_mount(const StoreEntry &entry,
+                  const MountOptions &opts,
+                  std::string *err_out = nullptr);
+
+/// Gracefully unmount a StoreEntry and optionally write `_COWGIT_NOT_MOUNTED.txt`.
+bool engine_unmount(const StoreEntry &entry,
+                    bool write_sentinel,
+                    std::string *err_out = nullptr);
+
+/// Inspect whether a StoreEntry is currently mounted and healthy.
+MountStatus engine_status(const StoreEntry &entry);
+
+/// Preflight check before `convert --in-place` (checks CWD & open handles on Windows).
+bool engine_preflight_inplace_convert(const fs::path &repo_path,
+                                      std::string *err_out = nullptr);
+
+/// Internal detached mount worker entrypoint (used by Windows Dokany/WinFsp engine).
+int engine_run_worker(const std::vector<std::string> &args);
+
+} // namespace cowgit

@@ -242,6 +242,32 @@ if(PLYFS_FUSE_INSTALL_FASTGIT)
     list(APPEND PLYFS_FUSE_INSTALL_BINS plyfs-fastgit)
 endif()
 
+set(PLYFS_COWGIT_SOURCES
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_store.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_config.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_git.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_diff.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_mcp.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_shim.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_engine_linux.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_main.cpp"
+)
+foreach(_s IN LISTS PLYFS_COWGIT_SOURCES)
+    file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
+    if(NOT _rel MATCHES "^src/cowgit/")
+        message(FATAL_ERROR
+            "plyfs-fuse-only CowGit 不得包含越界源文件：${_s}")
+    endif()
+endforeach()
+
+add_executable(cowgit ${PLYFS_COWGIT_SOURCES})
+target_include_directories(cowgit PRIVATE
+    "${UNIONFS_ROOT}/src/cowgit"
+)
+target_compile_options(cowgit PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(cowgit PRIVATE Threads::Threads)
+list(APPEND PLYFS_FUSE_INSTALL_BINS cowgit)
+
 if(PLYFS_FUSE_BUILD_TESTS)
     add_executable(test_plyfs_fuse_overlay
         "${UNIONFS_ROOT}/tests/test_plyfs_fuse_overlay.cpp"
@@ -294,6 +320,9 @@ if(PLYFS_FUSE_INSTALL)
     install(TARGETS ${PLYFS_FUSE_INSTALL_BINS}
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
+    install(CODE "
+        file(CREATE_LINK cowgit \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/git-cow\" SYMBOLIC)
+    ")
     if(EXISTS "${UNIONFS_ROOT}/tools/posix/plyfs")
         install(PROGRAMS "${UNIONFS_ROOT}/tools/posix/plyfs"
             DESTINATION "${CMAKE_INSTALL_BINDIR}"

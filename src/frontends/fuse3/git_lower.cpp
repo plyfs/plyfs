@@ -430,14 +430,31 @@ bool GitLowerSource::open(const std::string &git_dir, std::string *err_out) {
         if (err_out) *err_out = "missing regular HEAD in git_dir";
         return false;
     }
+    std::string common_canon = canon;
+    {
+        std::vector<uint8_t> craw;
+        if (read_small_file(canon + "/commondir", 4096u, &craw) == 0) {
+            std::string rel = trim_ascii_whitespace(
+                std::string(reinterpret_cast<const char *>(craw.data()), craw.size()));
+            if (!rel.empty()) {
+                const std::string joined =
+                    (rel[0] == '/') ? rel : (canon + "/" + rel);
+                char cresolved[4096];
+                if (::realpath(joined.c_str(), cresolved)) {
+                    common_canon = cresolved;
+                }
+            }
+        }
+    }
     struct stat ost{};
-    if (::stat((canon + "/objects").c_str(), &ost) != 0 ||
+    if (::stat((common_canon + "/objects").c_str(), &ost) != 0 ||
         !S_ISDIR(ost.st_mode)) {
         if (err_out) *err_out = "missing objects directory in git_dir";
         return false;
     }
 
     git_dir_ = canon;
+    common_git_dir_ = common_canon;
     gitfile_content_ = "gitdir: " + canon + "\n";
     git_dir_mtime_sec_ = static_cast<int64_t>(hst.st_mtim.tv_sec);
     owner_uid_ = ::geteuid();
@@ -449,7 +466,7 @@ bool GitLowerSource::open(const std::string &git_dir, std::string *err_out) {
     l2_errors_.store(0, std::memory_order_relaxed);
     l0_blob_decompresses_.store(0, std::memory_order_relaxed);
 
-    const std::string primary_objs = canon + "/objects";
+    const std::string primary_objs = common_git_dir_ + "/objects";
     primary_repo_key_ = fgoc::fgoc_compute_repo_key(primary_objs);
     fgoc_.init_from_env();
 
@@ -468,6 +485,7 @@ bool GitLowerSource::open(const std::string &git_dir, std::string *err_out) {
         }
         open_ok_ = false;
         git_dir_.clear();
+        common_git_dir_.clear();
         gitfile_content_.clear();
         for (auto &p : packs_) {
             if (p.pack_fd >= 0) {
@@ -527,6 +545,7 @@ void GitLowerSource::close() noexcept {
     }
     open_ok_ = false;
     git_dir_.clear();
+    common_git_dir_.clear();
     gitfile_content_.clear();
 }
 
@@ -576,7 +595,10 @@ int GitLowerSource::resolve_ref_locked(const std::string &ref_rel,
         return -EIO;
     }
     std::vector<uint8_t> raw;
-    const int lrc = read_small_file(git_dir_ + "/" + ref_rel, 1024u, &raw);
+    int lrc = read_small_file(git_dir_ + "/" + ref_rel, 1024u, &raw);
+    if (lrc == -ENOENT && common_git_dir_ != git_dir_) {
+        lrc = read_small_file(common_git_dir_ + "/" + ref_rel, 1024u, &raw);
+    }
     if (lrc == 0) {
         const std::string txt = trim_ascii_whitespace(
             std::string(reinterpret_cast<const char *>(raw.data()), raw.size()));
@@ -587,7 +609,7 @@ int GitLowerSource::resolve_ref_locked(const std::string &ref_rel,
 
     // 回退查 packed-refs
     std::vector<uint8_t> packed;
-    const int prc = read_small_file(git_dir_ + "/packed-refs",
+    const int prc = read_small_file(common_git_dir_ + "/packed-refs",
                                     16u * 1024u * 1024u, &packed);
     if (prc == -ENOENT) {
         commit_hex_out->clear();
@@ -826,7 +848,7 @@ void GitLowerSource::load_alternates_locked() {
     }
     alternates_.clear();
 
-    const std::string root_objs = fgoc::fgoc_canonicalize_posix_path(git_dir_ + "/objects");
+    const std::string root_objs = fgoc::fgoc_canonicalize_posix_path(common_git_dir_ + "/objects");
     if (root_objs.empty()) return;
 
     std::unordered_set<std::string> visited;
@@ -1155,7 +1177,7 @@ int GitLowerSource::read_pack_object_at_locked(std::vector<PackFileEntry> &packs
 
                 std::vector<uint8_t> base;
                 GitObjType btype{};
-                int brc = read_loose_from_dir(git_dir_ + "/objects", base_hex, &btype, &base);
+                int brc = read_loose_from_dir(common_git_dir_ + "/objects", base_hex, &btype, &base);
                 if (brc == -ENOENT) {
                     for (const auto &alt : alternates_) {
                         brc = read_loose_from_dir(alt.objects_dir, base_hex, &btype, &base);
@@ -1346,7 +1368,7 @@ int GitLowerSource::read_object_locked(
 
     int rc = from_l2 ? 0 : -ENOENT;
     if (!from_l2) {
-        const std::string primary_objs = git_dir_ + "/objects";
+        const std::string primary_objs = common_git_dir_ + "/objects";
         rc = read_loose_from_dir(primary_objs, hex_sha, &gt, &raw);
         if (rc == -ENOENT) {
             if (!packs_scanned_) {
@@ -1430,7 +1452,7 @@ int GitLowerSource::stat_object_locked(const std::string &hex_sha,
         return 0;
     }
 
-    const std::string primary_objs = git_dir_ + "/objects";
+    const std::string primary_objs = common_git_dir_ + "/objects";
     int rc = stat_loose_from_dir(primary_objs, hex_sha, type_out, size_out);
     if (rc == -ENOENT) {
         if (!packs_scanned_) {
@@ -1828,7 +1850,7 @@ bool GitLowerSource::verify_head_tree(std::string *err_out) const {
     std::lock_guard<std::mutex> lk(state_mu_);
     cached_head_commit_.clear();
     cached_root_tree_.clear();
-    rescan_packs_for_dir_locked(git_dir_ + "/objects/pack", &packs_, &packs_scanned_);
+    rescan_packs_for_dir_locked(common_git_dir_ + "/objects/pack", &packs_, &packs_scanned_);
     for (auto &alt : alternates_) {
         rescan_packs_for_dir_locked(alt.objects_dir + "/pack", &alt.packs, &alt.packs_scanned);
     }

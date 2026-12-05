@@ -2710,6 +2710,8 @@ unionfs_add_version_resource(dwarfs-union VFT_APP "dwarfs-union.exe" "dwarfs-uni
 unionfs_add_version_resource(fastfsctl VFT_APP "fastfsctl.exe" "fastfsctl" "FastFS product CLI")
 unionfs_add_version_resource(plyfs VFT_APP "plyfs.exe" "plyfs" "PlyFS unified CLI")
 unionfs_add_version_resource(plyfs-sshfs VFT_APP "plyfs-sshfs.exe" "plyfs-sshfs" "PlyFS driverless SSHFS CLI")
+unionfs_add_version_resource(cowgit VFT_APP "cowgit.exe" "cowgit" "CowGit instant COW Git workspace CLI")
+unionfs_add_version_resource(git-cow VFT_APP "git-cow.exe" "git-cow" "CowGit Git subcommand plugin")
 unionfs_add_version_resource(fastfs-service VFT_APP "plyfs-service.exe" "plyfs-service" "PlyFS service host")
 unionfs_add_version_resource(fastfs-mount VFT_APP "plyfs-worker.exe" "plyfs-worker" "PlyFS mount worker")
 unionfs_add_version_resource(fastfs-manager VFT_APP "plyfs-manager.exe" "plyfs-manager" "PlyFS user manager")
@@ -2721,9 +2723,11 @@ add_dependencies(dwarfs-union fastfs-manager)
 add_dependencies(fastfsctl fastfs-manager fastfs-mount ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
 add_dependencies(plyfs fastfs-manager fastfs-mount ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
 add_dependencies(plyfs-sshfs plyfs)
+add_dependencies(cowgit ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
+add_dependencies(git-cow ${UNIONFS_PLUGIN_MANIFEST_TARGETS})
 if(_UNIONFS_EXTERNAL_PLYFS)
     install(TARGETS unionfs_shared fastfs-mount
-                    fastfs-manager plyfs plyfs-sshfs
+                    fastfs-manager plyfs plyfs-sshfs cowgit git-cow
                     fastfs-shell-command fastfs-shell-open fastfs-shell-register
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )
@@ -2732,7 +2736,7 @@ if(_UNIONFS_EXTERNAL_PLYFS)
     )
 else()
     install(TARGETS vfsbridge unionfs_shared fastfs-mount
-                    fastfs-manager plyfs plyfs-sshfs
+                    fastfs-manager plyfs plyfs-sshfs cowgit git-cow
                     fastfs-shell-command fastfs-shell-open fastfs-shell-register
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     )

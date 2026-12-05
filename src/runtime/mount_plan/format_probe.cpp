@@ -589,7 +589,12 @@ bool fastfs_is_git_repo_dir(const std::wstring &path)
             return false;
         }
         const DWORD a = GetFileAttributesW((dir + L"\\objects").c_str());
-        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return true;
+        }
+        // Linked git worktree gitdir (`<base>/.git/worktrees/<wt>`): HEAD + commondir
+        const DWORD c = GetFileAttributesW((dir + L"\\commondir").c_str());
+        return c != INVALID_FILE_ATTRIBUTES && (c & FILE_ATTRIBUTE_DIRECTORY) == 0;
     };
     if (has_head_and_objects(path)) return true;
     if (GetFileAttributesW((path + L"\\.git").c_str()) != INVALID_FILE_ATTRIBUTES) {

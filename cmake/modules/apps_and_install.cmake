@@ -226,6 +226,55 @@ set_target_properties(plyfs-sshfs PROPERTIES
     OUTPUT_NAME "plyfs-sshfs"
 )
 
+add_library(cowgit_core STATIC
+    src/cowgit/cowgit_store.cpp
+    src/cowgit/cowgit_config.cpp
+    src/cowgit/cowgit_git.cpp
+    src/cowgit/cowgit_diff.cpp
+    src/cowgit/cowgit_mcp.cpp
+    src/cowgit/cowgit_shim.cpp
+    src/cowgit/cowgit_engine_win.cpp
+    src/runtime/plugin/plugin_loader.cpp
+)
+target_include_directories(cowgit_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cowgit
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+)
+target_compile_definitions(cowgit_core PUBLIC
+    COWGIT_VERSION_STRING="${PROJECT_VERSION}"
+    PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+)
+if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
+    target_compile_definitions(cowgit_core PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)
+endif()
+target_link_libraries(cowgit_core PUBLIC
+    vfsbridge
+    unionfs_shared
+    fastfs-format-probe
+    rstrtmgr
+    advapi32
+    shell32
+    shlwapi
+    ole32
+)
+
+add_executable(cowgit
+    src/cowgit/cowgit_main.cpp
+)
+target_link_libraries(cowgit PRIVATE cowgit_core)
+set_target_properties(cowgit PROPERTIES
+    OUTPUT_NAME "cowgit"
+)
+
+add_executable(git-cow
+    src/cowgit/cowgit_main.cpp
+)
+target_link_libraries(git-cow PRIVATE cowgit_core)
+set_target_properties(git-cow PROPERTIES
+    OUTPUT_NAME "git-cow"
+)
+
 # 固定插件 allowlist 的本地 artifact manifest。它不是签名材料，发布时仍
 # 必须结合 T53 的 signer/hash/version 交付链；本地 loader 至少不会接受
 # 同名替换或没有构建记录的 DLL。名称显式列出，不能被 plugins/ 中的任意

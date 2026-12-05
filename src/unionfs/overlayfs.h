@@ -162,6 +162,12 @@ public:
         return index < 0 ? nullptr : lowers_[(size_t)index].get();
     }
 
+    /// 注册只读受保护路径（如 L".git"）：拒绝写打开、创建、删除、重命名（返回 EROFS）。
+    void add_protected_path(const std::wstring &rel_path);
+
+    /// 检查路径是否命中只读受保护规则（Windows 大小写不敏感）。
+    bool is_protected_path(const std::wstring &rel_path) const;
+
     // ------------------------------------------------------------------
     // Block-level COW 支持（公开给测试和 adapter 使用）
     // ------------------------------------------------------------------
@@ -224,6 +230,7 @@ private:
 
     std::unique_ptr<Backend> upper_;
     std::vector<std::unique_ptr<Backend>> lowers_;
+    std::vector<std::wstring> protected_paths_lower_;
     std::array<std::mutex, 64> cow_locks_;
     std::mutex sparse_mutex_;
     std::atomic<uint64_t> tmp_seq_{0};

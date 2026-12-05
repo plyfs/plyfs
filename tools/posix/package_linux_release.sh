@@ -177,11 +177,11 @@ cmake --install "$WORK/bld-backends"
 
 FUSE_REQ_ARCFMT="ON"
 FUSE_INSTALL_FASTGIT="ON"
-LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay plyfs-fastgit"
+LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit plyfs-fastgit"
 if [ "$MIT_ONLY" -eq 1 ]; then
     FUSE_REQ_ARCFMT="OFF"
     FUSE_INSTALL_FASTGIT="OFF"
-    LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay"
+    LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit"
 fi
 
 cmake -G "$GENERATOR" \
@@ -379,6 +379,10 @@ for b in plyfs $LINUX_BINS; do
 done
 env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" --version | grep -q "^plyfs ${PKG_BASE_VER}$"
 echo "  relocated --version OK: plyfs ${PKG_BASE_VER}"
+env -u LD_LIBRARY_PATH "$UNPACKED/bin/cowgit" --version | grep -q "^cowgit "
+env -u LD_LIBRARY_PATH "$UNPACKED/bin/git-cow" --version | grep -q "^cowgit "
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | env -u LD_LIBRARY_PATH "$UNPACKED/bin/cowgit" mcp | grep -q 'sandbox_create'
+echo "  relocated cowgit / git-cow / mcp OK"
 env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" doctor --json >/dev/null
 echo "  relocated doctor OK"
 if [ -f "$REPO/assets/demo-qcow2-iso.qcow2" ]; then

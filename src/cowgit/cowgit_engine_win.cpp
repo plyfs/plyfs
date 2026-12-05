@@ -1,0 +1,764 @@
+/**
+ * @file cowgit_engine_win.cpp
+ *
+ * Windows CowGit engine backed by Dokany 2 (primary) and WinFsp (secondary)
+ * via PlyFS `vfsbridge` + `unionfs_shared` (`OverlayFs` + `overlay_filters`).
+ *
+ * Pure MIT. Loads `dokany-frontend.dll`, `winfsp-frontend.dll`, and
+ * `git-backend.dll` dynamically at runtime via `PluginLoader`.
+ * Intentionally never falls back to ProjFS for writable CowGit mounts.
+ */
+
+#include "cowgit_engine.h"
+
+#include "runtime/plugin/plugin_loader.h"
+#include "vfsbridge/vfsbridge.h"
+
+#include <windows.h>
+#include <restartmanager.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace cowgit {
+
+namespace {
+
+std::wstring utf8_to_wide(const std::string &s) {
+    if (s.empty()) return {};
+    int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (need <= 0) return {};
+    std::wstring out(static_cast<size_t>(need), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &out[0], need);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring &w) {
+    if (w.empty()) return {};
+    int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                   nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        &out[0], need, nullptr, nullptr);
+    return out;
+}
+
+std::wstring to_win_path(const std::string &p) {
+    std::wstring w = utf8_to_wide(p);
+    for (wchar_t &c : w) {
+        if (c == L'/') c = L'\\';
+    }
+    while (w.size() > 3 && w.back() == L'\\') w.pop_back();
+    return w;
+}
+
+std::wstring quote_win_arg(const std::wstring &arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out = L"\"";
+    for (size_t i = 0; i < arg.size(); ++i) {
+        size_t bs = 0;
+        while (i < arg.size() && arg[i] == L'\\') {
+            ++bs;
+            ++i;
+        }
+        if (i == arg.size()) {
+            out.append(bs * 2, L'\\');
+            break;
+        }
+        if (arg[i] == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(bs, L'\\');
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring self_exe_path() {
+    std::wstring buf(1024, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool file_exists_w(const std::wstring &p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool is_dokany_runtime_available() {
+    const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+    if (plugin_dir.empty() || !file_exists_w(plugin_dir + L"\\dokany-frontend.dll")) {
+        return false;
+    }
+    HMODULE h = LoadLibraryExW(L"dokan2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) {
+        h = LoadLibraryW(L"dokan2.dll");
+    }
+    if (h) {
+        FreeLibrary(h);
+        return true;
+    }
+    return false;
+}
+
+bool is_winfsp_runtime_available() {
+    const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+    if (plugin_dir.empty() || !file_exists_w(plugin_dir + L"\\winfsp-frontend.dll")) {
+        return false;
+    }
+    HMODULE h = LoadLibraryW(L"winfsp-x64.dll");
+    if (h) {
+        FreeLibrary(h);
+        return true;
+    }
+    // WinFsp is typically installed under Program Files (x86)\WinFsp\bin
+    wchar_t pf86[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86, MAX_PATH) > 0) {
+        if (file_exists_w(std::wstring(pf86) + L"\\WinFsp\\bin\\winfsp-x64.dll")) {
+            return true;
+        }
+    }
+    wchar_t pf[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH) > 0) {
+        if (file_exists_w(std::wstring(pf) + L"\\WinFsp\\bin\\winfsp-x64.dll")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_pid_alive(long long pid) {
+    if (pid <= 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return false;
+    DWORD code = 0;
+    bool alive = (GetExitCodeProcess(h, &code) != FALSE && code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+}
+
+long long read_pid_file(const fs::path &p) {
+    std::string s;
+    if (!read_text_file(p, &s)) return -1;
+    try {
+        return std::stoll(s);
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool is_reparse_point_w(const std::wstring &p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+void cleanup_dangling_mountpoint(const fs::path &mp) {
+    const std::wstring wp = to_win_path(mp.string());
+    if (!is_reparse_point_w(wp)) return;
+    // Probe if target is alive; if unreachable, remove the stale junction/reparse point.
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((wp + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        FindClose(h);
+        return; // still live
+    }
+    RemoveDirectoryW(wp.c_str());
+}
+
+std::atomic<HANDLE> g_worker_stop_event{nullptr};
+
+BOOL WINAPI worker_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        HANDLE ev = g_worker_stop_event.load();
+        if (ev) SetEvent(ev);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool load_worker_plugins(const std::string &frontend,
+                         bool need_git_backend,
+                         std::unique_ptr<fastfs::runtime::PluginLoader> *loader_out,
+                         std::string *err_out) {
+    const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+    if (plugin_dir.empty()) {
+        if (err_out) *err_out = "unable to locate PlyFS plugins directory";
+        return false;
+    }
+    auto loader = std::make_unique<fastfs::runtime::PluginLoader>(plugin_dir);
+    std::vector<std::wstring> names;
+    if (frontend == "dokan") {
+        fastfs::runtime::PluginLoader::append_allowed_name(&names, L"dokany-frontend.dll");
+    } else if (frontend == "winfsp") {
+        fastfs::runtime::PluginLoader::append_allowed_name(&names, L"winfsp-frontend.dll");
+    } else {
+        if (err_out) *err_out = "unsupported Windows cowgit frontend: " + frontend;
+        return false;
+    }
+    if (need_git_backend) {
+        fastfs::runtime::PluginLoader::append_allowed_name(&names, L"git-backend.dll");
+    }
+    for (const auto &n : names) {
+        fastfs::runtime::PluginLoadResult res;
+        std::string perr;
+        if (!loader->load_fixed(n, true, &res, &perr)) {
+            if (err_out) *err_out = "failed loading plugin " + wide_to_utf8(n) + ": " + perr;
+            return false;
+        }
+    }
+    if (loader_out) *loader_out = std::move(loader);
+    return true;
+}
+
+std::string resolve_windows_frontend(const std::string &requested, std::string *err_out) {
+    std::string req = requested;
+    if (req.empty() || req == "auto") {
+        if (is_dokany_runtime_available()) return "dokan";
+        if (is_winfsp_runtime_available()) return "winfsp";
+        if (err_out) {
+            *err_out =
+                "CowGit writable workspaces on Windows require Dokany 2 (recommended) or WinFsp.\n"
+                "  Install Dokany 2: winget install Dokan-Dev.Dokan2\n"
+                "  Or re-run PlyFS Setup with Dokany 2 / WinFsp enabled.\n"
+                "  (Note: Windows ProjFS is not used for writable CowGit mounts to avoid read-time hydration.)";
+        }
+        return {};
+    }
+    if (req == "dokan" || req == "dokany") {
+        if (!is_dokany_runtime_available()) {
+            if (err_out) *err_out = "Dokany 2 runtime (dokan2.dll) or dokany-frontend.dll is not installed";
+            return {};
+        }
+        return "dokan";
+    }
+    if (req == "winfsp") {
+        if (!is_winfsp_runtime_available()) {
+            if (err_out) *err_out = "WinFsp runtime (winfsp-x64.dll) or winfsp-frontend.dll is not installed";
+            return {};
+        }
+        return "winfsp";
+    }
+    if (req == "projfs") {
+        if (err_out) {
+            *err_out = "ProjFS is intentionally not supported for writable CowGit mounts "
+                       "(use --frontend dokan or --frontend winfsp)";
+        }
+        return {};
+    }
+    if (err_out) *err_out = "unknown Windows frontend: " + req;
+    return {};
+}
+
+std::string make_stop_event_name(const StoreEntry &entry) {
+    return "Local\\CowGitStop_" + sanitize_slug(entry.id, "entry");
+}
+
+} // namespace
+
+const char *default_platform_frontend() noexcept {
+    return "dokan";
+}
+
+int engine_run_worker(const std::vector<std::string> &args) {
+    FrontendConfig cfg;
+    std::string frontend_name = "dokan";
+    std::string ready_file;
+    std::string stop_event_name;
+    bool need_git = false;
+
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        auto next = [&]() -> std::string {
+            return (i + 1 < args.size()) ? args[++i] : std::string{};
+        };
+        if (a == "--upper") {
+            cfg.upper_path = to_win_path(next());
+        } else if (a == "--lower") {
+            cfg.lower_paths.push_back(to_win_path(next()));
+        } else if (a == "--lower-backend") {
+            cfg.lower_backend_name = next();
+        } else if (a == "--mount") {
+            cfg.mount_point = to_win_path(next());
+        } else if (a == "--frontend") {
+            frontend_name = next();
+        } else if (a == "--exclude-top") {
+            cfg.exclude_top_names.push_back(utf8_to_wide(next()));
+        } else if (a == "--extra-lower") {
+            cfg.extra_lower_path = to_win_path(next());
+        } else if (a == "--extra-include") {
+            cfg.extra_include_prefixes.push_back(to_win_path(next()));
+        } else if (a == "--gitfile-target") {
+            cfg.virtual_gitfile_target = to_win_path(next());
+        } else if (a == "--ready-file") {
+            ready_file = next();
+        } else if (a == "--stop-event") {
+            stop_event_name = next();
+        } else if (a == "--need-git") {
+            need_git = true;
+        }
+    }
+
+    auto signal_ready_file = [&](const std::string &status_text) {
+        if (!ready_file.empty()) {
+            write_text_file_atomic(fs::path(ready_file), status_text);
+        }
+    };
+
+    if (!cfg.lower_paths.empty()) {
+        cfg.lower_path = cfg.lower_paths.front();
+    }
+    if (cfg.upper_path.empty() || cfg.mount_point.empty() || cfg.lower_paths.empty()) {
+        signal_ready_file("err:missing required worker arguments\n");
+        return 2;
+    }
+
+    std::string err;
+    std::unique_ptr<fastfs::runtime::PluginLoader> plugin_loader;
+    if (!load_worker_plugins(frontend_name, need_git, &plugin_loader, &err)) {
+        signal_ready_file("err:" + err + "\n");
+        return 1;
+    }
+
+    const FrontendType ft = (frontend_name == "winfsp") ? FrontendType::WinFsp : FrontendType::Dokan;
+    if (!vfsbridge_available(ft)) {
+        signal_ready_file("err:frontend not registered after plugin load: " + frontend_name + "\n");
+        return 1;
+    }
+
+    std::string fe_err;
+    auto fe = create_vfsbridge(ft, cfg, &fe_err);
+    if (!fe) {
+        signal_ready_file("err:create_vfsbridge failed" +
+                          (fe_err.empty() ? std::string{} : (": " + fe_err)) + "\n");
+        return 1;
+    }
+
+    if (fe->mount() != 0) {
+        signal_ready_file("err:frontend mount() failed: " + fe->last_error() + "\n");
+        return 1;
+    }
+
+    HANDLE stop_ev = nullptr;
+    if (!stop_event_name.empty()) {
+        stop_ev = CreateEventW(nullptr, TRUE, FALSE, utf8_to_wide(stop_event_name).c_str());
+    } else {
+        stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    g_worker_stop_event.store(stop_ev);
+    SetConsoleCtrlHandler(worker_ctrl_handler, TRUE);
+
+    std::atomic<int> run_rc{0};
+    std::atomic<bool> run_done{false};
+    std::thread runner([&]() {
+        run_rc.store(fe->run());
+        run_done.store(true);
+        if (stop_ev) SetEvent(stop_ev);
+    });
+
+    const int wrc = fe->wait_ready(20000);
+    if (wrc != 0 || run_done.load()) {
+        const std::string detail = fe->last_error().empty()
+                                       ? ("wait_ready rc=" + std::to_string(wrc))
+                                       : fe->last_error();
+        signal_ready_file("err:" + detail + "\n");
+        fe->stop();
+        if (runner.joinable()) runner.join();
+        fe->unmount();
+        g_worker_stop_event.store(nullptr);
+        if (stop_ev) CloseHandle(stop_ev);
+        return 1;
+    }
+
+    signal_ready_file("ok\n");
+
+    if (stop_ev) {
+        WaitForSingleObject(stop_ev, INFINITE);
+    }
+
+    fe->stop();
+    if (runner.joinable()) runner.join();
+    fe->unmount();
+    fe.reset();
+
+    g_worker_stop_event.store(nullptr);
+    if (stop_ev) CloseHandle(stop_ev);
+    plugin_loader.reset();
+    return run_rc.load();
+}
+
+bool engine_mount(const StoreEntry &entry,
+                  const MountOptions &opts,
+                  std::string *err_out) {
+    const MountStatus st = engine_status(entry);
+    if (st.mounted) return true;
+
+    const std::string frontend = resolve_windows_frontend(
+        opts.frontend.empty() ? entry.frontend : opts.frontend, err_out);
+    if (frontend.empty()) return false;
+
+    const fs::path mp(entry.mount_point_abs);
+    cleanup_dangling_mountpoint(mp);
+
+    // Dokany 2 requires an existing empty directory; WinFsp requires a non-existent path.
+    const bool remove_dir = (frontend == "winfsp");
+    if (!prepare_mountpoint_for_mount(mp, remove_dir, err_out)) {
+        return false;
+    }
+
+    std::error_code ec;
+    fs::create_directories(entry.cow_dir_abs, ec);
+    fs::create_directories(entry.meta_dir_abs, ec);
+
+    const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
+    const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
+    const fs::path event_path = fs::path(entry.meta_dir_abs) / "mount.event";
+    const fs::path fe_path = fs::path(entry.meta_dir_abs) / "mount.frontend";
+    fs::remove(ready_path, ec);
+
+    const std::string stop_event_name = make_stop_event_name(entry);
+    const std::wstring exe = self_exe_path();
+    if (exe.empty()) {
+        if (err_out) *err_out = "failed resolving cowgit executable path";
+        return false;
+    }
+
+    std::vector<std::string> wargs;
+    wargs.push_back("_mount-worker");
+    wargs.push_back("--frontend");
+    wargs.push_back(frontend);
+    wargs.push_back("--upper");
+    wargs.push_back(entry.cow_dir_abs);
+    wargs.push_back("--mount");
+    wargs.push_back(entry.mount_point_abs);
+    wargs.push_back("--ready-file");
+    wargs.push_back(to_generic_string(ready_path));
+    wargs.push_back("--stop-event");
+    wargs.push_back(stop_event_name);
+
+    if (entry.kind == EntryKind::Sandbox) {
+        if (opts.base_is_managed_repo) {
+            // Base is a managed repo: mount base/.git (+ base cow/ if include_dirty)
+            wargs.push_back("--need-git");
+            wargs.push_back("--lower");
+            wargs.push_back(to_generic_string(fs::path(entry.base_repo) / ".git"));
+            if (entry.include_dirty && !opts.base_repo_cow_dir.empty()) {
+                wargs.push_back("--lower");
+                wargs.push_back(opts.base_repo_cow_dir);
+            }
+            wargs.push_back("--exclude-top");
+            wargs.push_back(".git");
+        } else if (entry.include_dirty) {
+            // Native Git repo with dirty edits + ignored deps: force NTFS backend + exclude .git
+            wargs.push_back("--lower");
+            wargs.push_back(entry.base_repo);
+            wargs.push_back("--lower-backend");
+            wargs.push_back("ntfs");
+            wargs.push_back("--exclude-top");
+            wargs.push_back(".git");
+        } else {
+            // Clean committed tree only
+            wargs.push_back("--need-git");
+            wargs.push_back("--lower");
+            wargs.push_back(to_generic_string(fs::path(entry.base_repo) / ".git"));
+        }
+        wargs.push_back("--gitfile-target");
+        wargs.push_back(entry.git_dir_abs);
+    } else if (entry.kind == EntryKind::Worktree) {
+        wargs.push_back("--need-git");
+        wargs.push_back("--lower");
+        wargs.push_back(entry.git_dir_abs);
+        if (!entry.share_ignored.empty()) {
+            wargs.push_back("--extra-lower");
+            wargs.push_back(entry.base_repo);
+            for (const auto &inc : entry.share_ignored) {
+                wargs.push_back("--extra-include");
+                wargs.push_back(inc);
+            }
+        }
+        wargs.push_back("--gitfile-target");
+        wargs.push_back(entry.git_dir_abs);
+    } else {
+        // Managed Repo
+        wargs.push_back("--need-git");
+        wargs.push_back("--lower");
+        wargs.push_back(entry.git_dir_abs);
+        wargs.push_back("--gitfile-target");
+        wargs.push_back(entry.git_dir_abs);
+    }
+
+    std::wstring cmdline = quote_win_arg(exe);
+    for (const auto &a : wargs) {
+        cmdline.push_back(L' ');
+        cmdline += quote_win_arg(utf8_to_wide(a));
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back(L'\0');
+
+    const DWORD flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessW(exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                        flags, nullptr, nullptr, &si, &pi)) {
+        if (err_out) *err_out = "CreateProcessW failed spawning cowgit mount worker (err=" +
+                                std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    const long long worker_pid = static_cast<long long>(pi.dwProcessId);
+    write_text_file_atomic(pid_path, std::to_string(worker_pid) + "\n");
+    write_text_file_atomic(event_path, stop_event_name + "\n");
+    write_text_file_atomic(fe_path, frontend + "\n");
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(opts.timeout_ms > 0 ? opts.timeout_ms : 10000);
+    std::string ready_content;
+    bool ready_ok = false;
+    bool worker_exited = false;
+    DWORD worker_exit_code = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (read_text_file(ready_path, &ready_content) && !ready_content.empty()) {
+            if (ready_content.rfind("ok", 0) == 0) {
+                ready_ok = true;
+            }
+            break;
+        }
+        DWORD wait_rc = WaitForSingleObject(pi.hProcess, 50);
+        if (wait_rc == WAIT_OBJECT_0) {
+            worker_exited = true;
+            GetExitCodeProcess(pi.hProcess, &worker_exit_code);
+            // Re-read ready file in case worker wrote error right before exit
+            read_text_file(ready_path, &ready_content);
+            if (!ready_content.empty() && ready_content.rfind("ok", 0) == 0) {
+                ready_ok = true;
+            }
+            break;
+        }
+    }
+
+    CloseHandle(pi.hThread);
+    if (!ready_ok) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE) {
+            HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, utf8_to_wide(stop_event_name).c_str());
+            if (ev) {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+            WaitForSingleObject(pi.hProcess, 2000);
+        }
+        CloseHandle(pi.hProcess);
+        fs::remove(pid_path, ec);
+        if (err_out) {
+            if (ready_content.rfind("err:", 0) == 0) {
+                std::string msg = ready_content.substr(4);
+                while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) msg.pop_back();
+                *err_out = msg;
+            } else if (worker_exited) {
+                *err_out = "Windows cowgit mount worker (" + frontend +
+                           ") exited prematurely (code=" + std::to_string(worker_exit_code) + ")";
+            } else {
+                *err_out = "timed out waiting for Windows cowgit mount worker (" + frontend + ")";
+            }
+        }
+        return false;
+    }
+
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool engine_unmount(const StoreEntry &entry,
+                    bool write_sentinel,
+                    std::string *err_out) {
+    const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
+    const fs::path event_path = fs::path(entry.meta_dir_abs) / "mount.event";
+    const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
+    const long long pid = read_pid_file(pid_path);
+
+    std::string ev_name;
+    if (read_text_file(event_path, &ev_name)) {
+        while (!ev_name.empty() && (ev_name.back() == '\n' || ev_name.back() == '\r')) ev_name.pop_back();
+    }
+    if (ev_name.empty()) ev_name = make_stop_event_name(entry);
+
+    if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, utf8_to_wide(ev_name).c_str())) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+
+    if (pid > 0) {
+        HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                FALSE, static_cast<DWORD>(pid));
+        if (hp) {
+            DWORD w = WaitForSingleObject(hp, 5000);
+            if (w == WAIT_TIMEOUT) {
+                TerminateProcess(hp, 1);
+                WaitForSingleObject(hp, 2000);
+            }
+            CloseHandle(hp);
+        }
+    }
+
+    std::error_code ec;
+    fs::remove(pid_path, ec);
+    fs::remove(ready_path, ec);
+
+    const fs::path mp(entry.mount_point_abs);
+    cleanup_dangling_mountpoint(mp);
+
+    // Wait briefly for OS mountpoint tear-down to settle before writing sentinel
+    for (int i = 0; i < 20; ++i) {
+        if (!is_reparse_point_w(to_win_path(entry.mount_point_abs))) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    if (write_sentinel) {
+        if (!write_unmounted_sentinel(entry, err_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+MountStatus engine_status(const StoreEntry &entry) {
+    MountStatus st;
+    const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
+    const fs::path fe_path = fs::path(entry.meta_dir_abs) / "mount.frontend";
+    st.pid = read_pid_file(pid_path);
+    if (read_text_file(fe_path, &st.frontend)) {
+        while (!st.frontend.empty() && (st.frontend.back() == '\n' || st.frontend.back() == '\r')) {
+            st.frontend.pop_back();
+        }
+    }
+    if (st.frontend.empty()) st.frontend = entry.frontend.empty() ? default_platform_frontend() : entry.frontend;
+
+    const bool alive = is_pid_alive(st.pid);
+    const bool mp_reparse = is_reparse_point_w(to_win_path(entry.mount_point_abs));
+    st.mounted = alive && mp_reparse;
+    if (st.mounted) {
+        st.detail = "mounted (" + st.frontend + ")";
+    } else if (alive) {
+        st.detail = "starting/degraded (" + st.frontend + ")";
+    } else {
+        st.detail = "unmounted";
+    }
+    return st;
+}
+
+bool engine_preflight_inplace_convert(const fs::path &repo_path,
+                                      std::string *err_out) {
+    const fs::path abs_repo = normalize_abs_path(repo_path);
+    const fs::path cwd = normalize_abs_path(fs::current_path());
+
+    // 1. Fail-fast CWD check (case-insensitive on Windows)
+    auto to_lower = [](std::string s) {
+        for (char &c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    const std::string repo_s = to_lower(to_generic_string(abs_repo));
+    const std::string cwd_s = to_lower(to_generic_string(cwd));
+    if (cwd_s == repo_s ||
+        (cwd_s.size() > repo_s.size() &&
+         cwd_s.compare(0, repo_s.size(), repo_s) == 0 &&
+         cwd_s[repo_s.size()] == '/')) {
+        if (err_out) {
+            *err_out = "cannot run `convert --in-place` while your shell is inside the target repository.\n"
+                       "Please `cd ..` first and re-run: cowgit convert --in-place \"" +
+                       abs_repo.string() + "\"";
+        }
+        return false;
+    }
+
+    // 2. Restart Manager check for processes holding locks on `.git/HEAD`, `.git/index`, `.git/config`
+    DWORD session = 0;
+    WCHAR session_key[CCH_RM_SESSION_KEY + 1]{};
+    if (RmStartSession(&session, 0, session_key) == ERROR_SUCCESS) {
+        std::vector<std::wstring> probe_files;
+        for (const char *rel : {".git/HEAD", ".git/index", ".git/config"}) {
+            const fs::path fp = abs_repo / rel;
+            std::error_code ec;
+            if (fs::is_regular_file(fp, ec)) {
+                probe_files.push_back(to_win_path(fp.string()));
+            }
+        }
+        std::vector<LPCWSTR> ptrs;
+        for (const auto &f : probe_files) ptrs.push_back(f.c_str());
+
+        if (!ptrs.empty() &&
+            RmRegisterResources(session, static_cast<UINT>(ptrs.size()), ptrs.data(),
+                                0, nullptr, 0, nullptr) == ERROR_SUCCESS) {
+            UINT needed = 0;
+            UINT count = 0;
+            DWORD reboot_reasons = RmRebootReasonNone;
+            DWORD rrc = RmGetList(session, &needed, &count, nullptr, &reboot_reasons);
+            if (rrc == ERROR_MORE_DATA && needed > 0) {
+                std::vector<RM_PROCESS_INFO> infos(needed);
+                count = needed;
+                if (RmGetList(session, &needed, &count, infos.data(), &reboot_reasons) == ERROR_SUCCESS &&
+                    count > 0) {
+                    std::ostringstream os;
+                    os << "repository has open file handles that would block in-place conversion:\n";
+                    for (UINT i = 0; i < count; ++i) {
+                        os << "  - " << wide_to_utf8(infos[i].strAppName)
+                           << " (PID " << infos[i].Process.dwProcessId << ")\n";
+                    }
+                    os << "Close those processes (e.g. VS Code / Explorer / terminal) and retry,\n"
+                       << "or use zero-touch `cowgit sandbox` / `cowgit import` instead.";
+                    RmEndSession(session);
+                    if (err_out) *err_out = os.str();
+                    return false;
+                }
+            }
+        }
+        RmEndSession(session);
+    }
+
+    // 3. Exclusive handle probe on `.git` directory to confirm renameability
+    const std::wstring git_w = to_win_path((abs_repo / ".git").string());
+    HANDLE h = CreateFileW(git_w.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                           0 /* exclusive */, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION) {
+            if (err_out) {
+                *err_out = "cannot acquire exclusive lock on " + (abs_repo / ".git").string() +
+                           " (another process/editor/terminal is holding a handle).\n"
+                           "Close editors/terminals inside the repo and retry, or use `cowgit sandbox` / `cowgit import`.";
+            }
+            return false;
+        }
+    } else {
+        CloseHandle(h);
+    }
+
+    return true;
+}
+
+} // namespace cowgit

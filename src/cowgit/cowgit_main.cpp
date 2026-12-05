@@ -1,0 +1,1407 @@
+/**
+ * @file cowgit_main.cpp
+ *
+ * Unified cross-platform `cowgit` (and `git-cow` plugin) CLI entrypoint (Pure MIT).
+ */
+
+#include "cowgit_config.h"
+#include "cowgit_diff.h"
+#include "cowgit_engine.h"
+#include "cowgit_git.h"
+#include "cowgit_json.h"
+#include "cowgit_mcp.h"
+#include "cowgit_shim.h"
+#include "cowgit_store.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifndef COWGIT_VERSION_STRING
+#ifdef PLYFS_VERSION_STRING
+#define COWGIT_VERSION_STRING PLYFS_VERSION_STRING
+#else
+#define COWGIT_VERSION_STRING "0.3.0-dev"
+#endif
+#endif
+
+namespace {
+
+using namespace cowgit;
+
+void print_usage() {
+    std::printf(
+        "cowgit %s — Instant Copy-on-Write Git Workspaces & AI Agent Sandboxes (powered by PlyFS)\n\n"
+        "Usage: cowgit [--store-dir <dir>] [--json] <command> [args...]\n\n"
+        "Instant Sandbox Flow:\n"
+        "  run [--name <n>] [--keep] [--no-dirty] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
+        "                                    Run command/agent in an instant COW sandbox of current repo\n\n"
+        "Sandbox Lifecycle:\n"
+        "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>]\n"
+        "  sandbox list [base]\n"
+        "  sandbox snapshot <id> [--label <text>]\n"
+        "  sandbox reset <id> [--snapshot <snap_id>]\n"
+        "  sandbox diff <id> [--stat]\n"
+        "  sandbox apply <id> [--dry-run]\n"
+        "  sandbox promote <id> --branch <name>\n"
+        "  sandbox destroy <id> [--force]\n\n"
+        "COW Worktrees (respects standard git worktree semantics + COW ignored deps):\n"
+        "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]\n"
+        "  worktree list [base]\n"
+        "  worktree remove <id|path> [--force]\n"
+        "  worktree mount <id|path>\n"
+        "  worktree unmount <id|path>\n\n"
+        "Managed Repositories & Workspace:\n"
+        "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
+        "  clone <url> [dir] [--full]        Clone into a .cowgit managed repo\n"
+        "  import <src-repo> [dest]          Import existing repo copy into .cowgit managed storage\n"
+        "  convert --in-place <repo> [--yes] Convert existing repo in-place (opt-in, transactional)\n"
+        "  mount <id|path>                   Mount a managed repo/worktree/sandbox\n"
+        "  unmount <id|path>                 Unmount and write zero-panic sentinel\n"
+        "  status <id|path>                  Inspect status & COW change count\n"
+        "  restore <id|path>                 Convert managed repo back to standard standalone Git\n"
+        "  list [dir]                        List all entries in nearest .cowgit/ store\n"
+        "  prune [dir] [--dry-run]           Clean orphaned store entries\n\n"
+        "AI Agent & Git Integration:\n"
+        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (7 sandbox tools)\n"
+        "  shim <enable|disable|status>      Manage opt-in reversible PATH Git shim\n\n"
+        "Options:\n"
+        "  --store-dir <dir>                 Override .cowgit/ store root\n"
+        "  --json                            Machine-readable JSON output\n"
+        "  -v, --version                     Show version\n"
+        "  -h, --help                        Show help\n",
+        COWGIT_VERSION_STRING);
+}
+
+void print_error(bool as_json, const std::string &msg) {
+    if (as_json) {
+        std::printf("{\"ok\": false, \"error\": %s}\n", json::quote(msg).c_str());
+    } else {
+        std::fprintf(stderr, "cowgit: %s\n", msg.c_str());
+    }
+}
+
+std::string derive_repo_name_from_url(const std::string &url) {
+    std::string u = url;
+    while (!u.empty() && (u.back() == '/' || u.back() == '\\')) u.pop_back();
+    const std::size_t slash = u.find_last_of("/\\:");
+    std::string leaf = (slash == std::string::npos) ? u : u.substr(slash + 1);
+    if (leaf.size() > 4 && leaf.compare(leaf.size() - 4, 4, ".git") == 0) {
+        leaf.resize(leaf.size() - 4);
+    }
+    return sanitize_slug(leaf, "repo");
+}
+
+bool create_sandbox_impl(const fs::path &base_path,
+                         const std::string &explicit_store_dir,
+                         const std::string &name_opt,
+                         bool include_dirty,
+                         const std::string &frontend,
+                         StoreEntry *entry_out,
+                         std::string *err_out) {
+    BaseRepoInfo base;
+    if (!detect_base_repo(base_path, explicit_store_dir, &base, err_out)) {
+        return false;
+    }
+    if (!ensure_cowgit_root(base.cowgit_root, false, err_out)) {
+        return false;
+    }
+
+    const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
+    const std::string sb_slug = sanitize_slug(name_opt.empty() ? "sb" : name_opt, "sb");
+    const std::string short_id = generate_short_id(base.repo_root.string() + sb_slug);
+    const std::string entry_id = repo_slug + "__" + sb_slug + "-" + short_id;
+
+    const fs::path sb_dir = base.cowgit_root / "sandboxes" / entry_id;
+    const fs::path view_dir = sb_dir / "view";
+    const fs::path git_dir = sb_dir / ".git";
+    const fs::path cow_dir = sb_dir / "cow";
+    const fs::path snaps_dir = sb_dir / "snapshots";
+    const fs::path meta_dir = sb_dir / "meta";
+
+    std::error_code ec;
+    fs::create_directories(cow_dir, ec);
+    fs::create_directories(snaps_dir, ec);
+    fs::create_directories(meta_dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating sandbox dirs: " + ec.message();
+        return false;
+    }
+
+    if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty, err_out)) {
+        fs::remove_all(sb_dir, ec);
+        return false;
+    }
+
+    StoreEntry e;
+    e.kind = EntryKind::Sandbox;
+    e.id = entry_id;
+    e.name = name_opt.empty() ? sb_slug : name_opt;
+    e.base_repo = to_generic_string(base.repo_root);
+    e.store_dir_abs = to_generic_string(sb_dir);
+    e.store_dir_rel = to_generic_string(fs::relative(sb_dir, base.cowgit_root, ec));
+    e.mount_point_abs = to_generic_string(view_dir);
+    e.mount_point_rel = to_generic_string(fs::relative(view_dir, base.cowgit_root, ec));
+    e.git_dir_abs = to_generic_string(git_dir);
+    e.cow_dir_abs = to_generic_string(cow_dir);
+    e.snapshots_dir_abs = to_generic_string(snaps_dir);
+    e.meta_dir_abs = to_generic_string(meta_dir);
+    e.branch = base.head_branch;
+    e.base_commit = base.head_commit;
+    e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+    e.include_dirty = include_dirty;
+
+    // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
+    if (!include_dirty || base.kind == BaseRepoKind::ManagedCowgit) {
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        e.share_ignored = normalize_share_ignored(rcfg.share_ignored, base.repo_root);
+    }
+
+    if (!write_entry_state(e, err_out)) {
+        fs::remove_all(sb_dir, ec);
+        return false;
+    }
+
+    MountOptions mopts;
+    mopts.frontend = frontend;
+    mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
+    if (mopts.base_is_managed_repo) {
+        mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
+    }
+
+    if (!engine_mount(e, mopts, err_out)) {
+        fs::remove_all(sb_dir, ec);
+        return false;
+    }
+
+    if (!upsert_registry_entry(base.cowgit_root, e, err_out)) {
+        engine_unmount(e, false);
+        fs::remove_all(sb_dir, ec);
+        return false;
+    }
+
+    if (entry_out) *entry_out = std::move(e);
+    return true;
+}
+
+bool destroy_entry_impl(const fs::path &cowgit_root,
+                        const StoreEntry &entry,
+                        bool force,
+                        std::string *err_out) {
+    (void)force;
+    if (!engine_unmount(entry, false, err_out)) {
+        return false;
+    }
+    if (entry.kind == EntryKind::Worktree) {
+        remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
+        std::error_code ec;
+        const fs::path mp(entry.mount_point_abs);
+        // Remove empty external mountpoint if it only had sentinel or is empty
+        if (fs::is_directory(mp, ec)) {
+            if (prepare_mountpoint_for_mount(mp, true)) {
+                // cleanly removed
+            }
+        }
+    }
+    std::error_code ec;
+    remove_all_force(entry.store_dir_abs, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed removing store dir: " + ec.message();
+        return false;
+    }
+    return remove_registry_entry(cowgit_root, entry.id, err_out);
+}
+
+bool resolve_entry_anywhere(const std::string &id_or_path,
+                            const std::string &explicit_store_dir,
+                            fs::path *cowgit_root_out,
+                            StoreEntry *entry_out,
+                            std::string *err_out) {
+    std::error_code ec;
+    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    // Try store root from target path first, then from CWD
+    std::vector<fs::path> candidates;
+    candidates.push_back(resolve_cowgit_root(id_or_path, explicit_store_dir));
+    candidates.push_back(resolve_cowgit_root(cwd, explicit_store_dir));
+    candidates.push_back(cwd / kCowgitDirName);
+
+    for (const auto &root : candidates) {
+        if (fs::is_directory(root, ec)) {
+            if (find_registry_entry(root, id_or_path, entry_out)) {
+                if (cowgit_root_out) *cowgit_root_out = root;
+                return true;
+            }
+        }
+    }
+    if (err_out) *err_out = "cowgit entry not found: " + id_or_path;
+    return false;
+}
+
+int cmd_workspace(const std::vector<std::string> &args,
+                  const std::string &explicit_store_dir,
+                  bool as_json) {
+    if (args.empty() || args[0] != "init") {
+        print_error(as_json, "usage: cowgit workspace init [dir]");
+        return 2;
+    }
+    const fs::path target_dir =
+        (args.size() >= 2) ? normalize_abs_path(args[1]) : normalize_abs_path(fs::current_path());
+    const fs::path cg_root =
+        explicit_store_dir.empty() ? (target_dir / kCowgitDirName) : normalize_abs_path(explicit_store_dir);
+
+    std::string err;
+    if (!ensure_cowgit_root(cg_root, true, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+    if (as_json) {
+        std::printf("{\"ok\": true, \"workspace_dir\": %s, \"cowgit_root\": %s}\n",
+                    json::quote(to_generic_string(target_dir)).c_str(),
+                    json::quote(to_generic_string(cg_root)).c_str());
+    } else {
+        std::printf("Initialized CowGit managed workspace at %s\n"
+                    "Store root: %s\n"
+                    "All `cowgit clone`, `import`, `worktree`, and `sandbox` commands under this folder\n"
+                    "will automatically share this .cowgit/ store and object cache.\n",
+                    to_generic_string(target_dir).c_str(),
+                    to_generic_string(cg_root).c_str());
+    }
+    return 0;
+}
+
+int cmd_sandbox(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json) {
+    if (args.empty()) {
+        print_error(as_json, "usage: cowgit sandbox <create|list|snapshot|reset|diff|apply|promote|destroy> ...");
+        return 2;
+    }
+    const std::string &sub = args[0];
+    std::string err;
+
+    if (sub == "create") {
+        std::string base_path = ".";
+        std::string name;
+        std::string frontend = "auto";
+        bool include_dirty = true;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--name" && i + 1 < args.size()) {
+                name = args[++i];
+            } else if (args[i] == "--frontend" && i + 1 < args.size()) {
+                frontend = args[++i];
+            } else if (args[i] == "--no-dirty") {
+                include_dirty = false;
+            } else if (!args[i].empty() && args[i][0] != '-') {
+                base_path = args[i];
+            } else {
+                print_error(as_json, "unknown option: " + args[i]);
+                return 2;
+            }
+        }
+        StoreEntry e;
+        if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty, frontend, &e, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"name\": %s, \"view_path\": %s, "
+                        "\"base_repo\": %s, \"git_dir\": %s, \"cow_dir\": %s, \"frontend\": %s}\n",
+                        json::quote(e.id).c_str(),
+                        json::quote(e.name).c_str(),
+                        json::quote(e.mount_point_abs).c_str(),
+                        json::quote(e.base_repo).c_str(),
+                        json::quote(e.git_dir_abs).c_str(),
+                        json::quote(e.cow_dir_abs).c_str(),
+                        json::quote(e.frontend).c_str());
+        } else {
+            std::printf("Created sandbox %s\n  view : %s\n  base : %s\n  cow  : %s\n",
+                        e.id.c_str(), e.mount_point_abs.c_str(),
+                        e.base_repo.c_str(), e.cow_dir_abs.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "list") {
+        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
+        const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
+        std::vector<StoreEntry> all;
+        load_registry(cg_root, &all);
+        std::vector<StoreEntry> sbs;
+        for (auto &e : all) {
+            if (e.kind == EntryKind::Sandbox) sbs.push_back(std::move(e));
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandboxes\": [");
+            for (std::size_t i = 0; i < sbs.size(); ++i) {
+                const MountStatus st = engine_status(sbs[i]);
+                std::vector<CowChange> changes;
+                scan_cow_changes(sbs[i].base_repo, sbs[i].cow_dir_abs, &changes);
+                if (i > 0) std::printf(", ");
+                std::printf("{\"id\": %s, \"name\": %s, \"view_path\": %s, \"mounted\": %s, \"changes\": %zu}",
+                            json::quote(sbs[i].id).c_str(),
+                            json::quote(sbs[i].name).c_str(),
+                            json::quote(sbs[i].mount_point_abs).c_str(),
+                            st.mounted ? "true" : "false",
+                            changes.size());
+            }
+            std::printf("]}\n");
+        } else {
+            if (sbs.empty()) {
+                std::printf("No sandboxes found in %s\n", to_generic_string(cg_root).c_str());
+            }
+            for (const auto &e : sbs) {
+                const MountStatus st = engine_status(e);
+                std::vector<CowChange> changes;
+                scan_cow_changes(e.base_repo, e.cow_dir_abs, &changes);
+                std::printf("%-36s  %-9s  changes=%-4zu  %s\n",
+                            e.id.c_str(), st.mounted ? "mounted" : "unmounted",
+                            changes.size(), e.mount_point_abs.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (args.size() < 2) {
+        print_error(as_json, "missing sandbox id for: cowgit sandbox " + sub);
+        return 2;
+    }
+
+    fs::path cg_root;
+    StoreEntry entry;
+    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    if (sub == "snapshot") {
+        std::string label;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--label" && i + 1 < args.size()) label = args[++i];
+        }
+        SnapshotInfo snap;
+        if (!create_cow_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs,
+                                 entry.git_dir_abs, label, &snap, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"snapshot_id\": %s, \"label\": %s, \"head_commit\": %s}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(snap.id).c_str(),
+                        json::quote(snap.label).c_str(),
+                        json::quote(snap.head_commit).c_str());
+        } else {
+            std::printf("Snapshot %s created for sandbox %s\n", snap.id.c_str(), entry.id.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "reset") {
+        std::string snap_id;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--snapshot" && i + 1 < args.size()) snap_id = args[++i];
+        }
+        const bool was_mounted = engine_status(entry).mounted;
+        if (was_mounted) {
+            if (!engine_unmount(entry, false, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+        }
+        if (!reset_cow_to_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs,
+                                   entry.git_dir_abs, snap_id, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (was_mounted) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            if (!engine_mount(entry, mopts, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"snapshot_id\": %s}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(snap_id.empty() ? "initial" : snap_id).c_str());
+        } else {
+            std::printf("Reset sandbox %s to %s\n",
+                        entry.id.c_str(), snap_id.empty() ? "initial state" : snap_id.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "diff") {
+        bool stat_only = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--stat") stat_only = true;
+        }
+        std::vector<CowChange> changes;
+        std::string diff_text;
+        if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, stat_only,
+                             &changes, &diff_text, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"changes\": [", json::quote(entry.id).c_str());
+            for (std::size_t i = 0; i < changes.size(); ++i) {
+                if (i > 0) std::printf(", ");
+                std::printf("{\"path\": %s, \"kind\": %s, \"size\": %llu}",
+                            json::quote(changes[i].rel_path).c_str(),
+                            json::quote(change_kind_name(changes[i].kind)).c_str(),
+                            static_cast<unsigned long long>(changes[i].size));
+            }
+            std::printf("], \"diff\": %s}\n", json::quote(diff_text).c_str());
+        } else {
+            if (changes.empty()) {
+                std::printf("(no changes in sandbox %s)\n", entry.id.c_str());
+            } else {
+                std::fwrite(diff_text.data(), 1, diff_text.size(), stdout);
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "apply") {
+        bool dry_run = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--dry-run") dry_run = true;
+        }
+        std::vector<CowChange> applied;
+        if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
+                               dry_run, &applied, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"target\": %s, \"dry_run\": %s, \"applied_count\": %zu}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(entry.base_repo).c_str(),
+                        dry_run ? "true" : "false",
+                        applied.size());
+        } else {
+            std::printf("%s %zu change(s) from %s -> %s\n",
+                        dry_run ? "Would apply" : "Applied",
+                        applied.size(), entry.id.c_str(), entry.base_repo.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "promote") {
+        std::string branch;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--branch" || args[i] == "-b") && i + 1 < args.size()) {
+                branch = args[++i];
+            }
+        }
+        if (branch.empty()) {
+            print_error(as_json, "usage: cowgit sandbox promote <id> --branch <name>");
+            return 2;
+        }
+        if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"base_repo\": %s, \"branch\": %s}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(entry.base_repo).c_str(),
+                        json::quote(branch).c_str());
+        } else {
+            std::printf("Promoted sandbox %s commits to branch '%s' in %s\n",
+                        entry.id.c_str(), branch.c_str(), entry.base_repo.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "destroy") {
+        bool force = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--force" || args[i] == "-f") force = true;
+        }
+        if (!destroy_entry_impl(cg_root, entry, force, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"destroyed\": %s}\n", json::quote(entry.id).c_str());
+        } else {
+            std::printf("Destroyed sandbox %s\n", entry.id.c_str());
+        }
+        return 0;
+    }
+
+    print_error(as_json, "unknown sandbox subcommand: " + sub);
+    return 2;
+}
+
+int cmd_run(const std::vector<std::string> &args,
+            const std::string &explicit_store_dir,
+            bool as_json) {
+    std::string name;
+    bool keep = false;
+    bool include_dirty = true;
+    std::string on_exit = "ask"; // ask | apply | discard | keep
+    std::vector<std::string> cmd_argv;
+
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--") {
+            for (std::size_t j = i + 1; j < args.size(); ++j) cmd_argv.push_back(args[j]);
+            break;
+        }
+        if (args[i] == "--name" && i + 1 < args.size()) {
+            name = args[++i];
+        } else if (args[i] == "--keep") {
+            keep = true;
+            on_exit = "keep";
+        } else if (args[i] == "--no-dirty") {
+            include_dirty = false;
+        } else if (args[i] == "--on-exit" && i + 1 < args.size()) {
+            on_exit = args[++i];
+        } else {
+            for (std::size_t j = i; j < args.size(); ++j) cmd_argv.push_back(args[j]);
+            break;
+        }
+    }
+    if (cmd_argv.empty()) {
+        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
+        return 2;
+    }
+
+    StoreEntry sb;
+    std::string err;
+    if (!create_sandbox_impl(".", explicit_store_dir, name.empty() ? "run" : name,
+                             include_dirty, "auto", &sb, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    const fs::path cg_root = resolve_cowgit_root(sb.base_repo, explicit_store_dir);
+    if (!as_json) {
+        std::fprintf(stderr, "[cowgit] Running in isolated COW sandbox: %s (base untouched: %s)\n",
+                     sb.mount_point_abs.c_str(), sb.base_repo.c_str());
+    }
+
+    const int child_rc = run_interactive_process(cmd_argv, sb.mount_point_abs);
+
+    std::vector<CowChange> changes;
+    scan_cow_changes(sb.base_repo, sb.cow_dir_abs, &changes);
+
+    if (on_exit == "ask" && !as_json) {
+        if (changes.empty()) {
+            on_exit = "discard";
+            std::fprintf(stderr, "[cowgit] Sandbox finished (exit=%d, 0 file changes). Cleaning up.\n", child_rc);
+        } else {
+            while (true) {
+                std::fprintf(stderr,
+                             "\n[cowgit] Sandbox finished (exit=%d, %zu file(s) changed, original repo untouched).\n"
+                             "  [d] View diff  [a] Apply to %s  [k] Keep sandbox  [x] Discard\n> ",
+                             child_rc, changes.size(), sb.base_repo.c_str());
+                std::fflush(stderr);
+                std::string line;
+                if (!std::getline(std::cin, line)) {
+                    on_exit = "keep";
+                    break;
+                }
+                if (line == "d" || line == "D") {
+                    std::string diff_txt;
+                    format_cow_diff(sb.base_repo, sb.cow_dir_abs, false, nullptr, &diff_txt);
+                    std::fwrite(diff_txt.data(), 1, diff_txt.size(), stdout);
+                    continue;
+                }
+                if (line == "a" || line == "A") { on_exit = "apply"; break; }
+                if (line == "x" || line == "X") { on_exit = "discard"; break; }
+                if (line == "k" || line == "K") { on_exit = "keep"; break; }
+            }
+        }
+    }
+
+    if (on_exit == "apply") {
+        std::vector<CowChange> applied;
+        if (!apply_cow_changes(sb.base_repo, sb.cow_dir_abs, sb.base_repo, false, &applied, &err)) {
+            print_error(as_json, "apply failed (sandbox kept at " + sb.id + "): " + err);
+            return 1;
+        }
+        if (!keep) destroy_entry_impl(cg_root, sb, true, nullptr);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"exit_code\": %d, \"action\": \"apply\", \"applied_count\": %zu}\n",
+                        child_rc, applied.size());
+        } else {
+            std::fprintf(stderr, "[cowgit] Applied %zu change(s) to %s and cleaned up sandbox.\n",
+                         applied.size(), sb.base_repo.c_str());
+        }
+    } else if (on_exit == "discard") {
+        destroy_entry_impl(cg_root, sb, true, nullptr);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"exit_code\": %d, \"action\": \"discard\", \"changes\": %zu}\n",
+                        child_rc, changes.size());
+        } else if (!changes.empty()) {
+            std::fprintf(stderr, "[cowgit] Discarded %zu sandbox change(s); original repo untouched.\n",
+                         changes.size());
+        }
+    } else {
+        if (as_json) {
+            std::printf("{\"ok\": true, \"exit_code\": %d, \"action\": \"keep\", \"sandbox_id\": %s, \"view_path\": %s, \"changes\": %zu}\n",
+                        child_rc, json::quote(sb.id).c_str(), json::quote(sb.mount_point_abs).c_str(), changes.size());
+        } else {
+            std::fprintf(stderr, "[cowgit] Kept sandbox %s at %s (%zu change(s)).\n",
+                         sb.id.c_str(), sb.mount_point_abs.c_str(), changes.size());
+        }
+    }
+
+    return child_rc;
+}
+
+int cmd_worktree(const std::vector<std::string> &args,
+                 const std::string &explicit_store_dir,
+                 bool as_json) {
+    if (args.empty()) {
+        print_error(as_json, "usage: cowgit worktree <add|list|remove|mount|unmount> ...");
+        return 2;
+    }
+    const std::string &sub = args[0];
+    std::string err;
+
+    if (sub == "add") {
+        std::string explicit_path;
+        std::string branch;
+        bool create_branch = false;
+        std::string start_ref = "HEAD";
+        std::string base_opt = ".";
+        std::string frontend = "auto";
+        std::vector<std::string> cli_share;
+
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "-b" && i + 1 < args.size()) {
+                branch = args[++i];
+                create_branch = true;
+            } else if (args[i] == "--base" && i + 1 < args.size()) {
+                base_opt = args[++i];
+            } else if (args[i] == "--frontend" && i + 1 < args.size()) {
+                frontend = args[++i];
+            } else if (args[i] == "--share-ignored" && i + 1 < args.size()) {
+                cli_share.push_back(args[++i]);
+            } else if (!args[i].empty() && args[i][0] != '-') {
+                if (explicit_path.empty()) explicit_path = args[i];
+                else start_ref = args[i];
+            } else {
+                print_error(as_json, "unknown option: " + args[i]);
+                return 2;
+            }
+        }
+
+        BaseRepoInfo base;
+        if (!detect_base_repo(base_opt, explicit_store_dir, &base, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (!ensure_cowgit_root(base.cowgit_root, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+
+        const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
+        const std::string wt_label = !branch.empty()
+                                         ? sanitize_slug(branch, "wt")
+                                         : (!explicit_path.empty()
+                                                ? sanitize_slug(fs::path(explicit_path).filename().string(), "wt")
+                                                : "wt");
+        const std::string short_id = generate_short_id(base.repo_root.string() + wt_label);
+        const std::string entry_id = repo_slug + "__" + wt_label + "-" + short_id;
+
+        const fs::path wt_store = base.cowgit_root / "worktrees" / entry_id;
+        const fs::path mount_point = explicit_path.empty()
+                                         ? (wt_store / "view")
+                                         : normalize_abs_path(explicit_path);
+        const fs::path cow_dir = wt_store / "cow";
+        const fs::path snaps_dir = wt_store / "snapshots";
+        const fs::path meta_dir = wt_store / "meta";
+
+        std::error_code ec;
+        fs::create_directories(cow_dir, ec);
+        fs::create_directories(snaps_dir, ec);
+        fs::create_directories(meta_dir, ec);
+
+        // Merge repo config (.cowgit.toml / .cursor/worktrees.json) + workspace config + CLI flags
+        std::vector<std::string> raw_ignored = cli_share;
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        raw_ignored.insert(raw_ignored.end(), rcfg.share_ignored.begin(), rcfg.share_ignored.end());
+        WorkspaceConfig wcfg;
+        if (load_workspace_config(base.cowgit_root, &wcfg)) {
+            raw_ignored.insert(raw_ignored.end(),
+                               wcfg.default_share_ignored.begin(),
+                               wcfg.default_share_ignored.end());
+        }
+        const std::vector<std::string> share_ignored =
+            normalize_share_ignored(raw_ignored, base.repo_root);
+
+        fs::path wt_git_dir;
+        if (!create_worktree_metadata(base, entry_id, branch, create_branch,
+                                      start_ref, mount_point, &wt_git_dir, &err)) {
+            fs::remove_all(wt_store, ec);
+            print_error(as_json, err);
+            return 1;
+        }
+
+        StoreEntry e;
+        e.kind = EntryKind::Worktree;
+        e.id = entry_id;
+        e.name = wt_label;
+        e.base_repo = to_generic_string(base.repo_root);
+        e.store_dir_abs = to_generic_string(wt_store);
+        e.store_dir_rel = to_generic_string(fs::relative(wt_store, base.cowgit_root, ec));
+        e.mount_point_abs = to_generic_string(mount_point);
+        e.mount_point_rel = to_generic_string(fs::relative(mount_point, base.cowgit_root, ec));
+        e.git_dir_abs = to_generic_string(wt_git_dir);
+        e.cow_dir_abs = to_generic_string(cow_dir);
+        e.snapshots_dir_abs = to_generic_string(snaps_dir);
+        e.meta_dir_abs = to_generic_string(meta_dir);
+        e.branch = branch;
+        e.base_commit = base.head_commit;
+        e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+        e.include_dirty = false;
+        e.share_ignored = share_ignored;
+
+        if (!write_entry_state(e, &err)) {
+            remove_worktree_metadata(base.repo_root, wt_git_dir);
+            fs::remove_all(wt_store, ec);
+            print_error(as_json, err);
+            return 1;
+        }
+
+        MountOptions mopts;
+        mopts.frontend = frontend;
+        if (!engine_mount(e, mopts, &err)) {
+            remove_worktree_metadata(base.repo_root, wt_git_dir);
+            fs::remove_all(wt_store, ec);
+            print_error(as_json, err);
+            return 1;
+        }
+
+        upsert_registry_entry(base.cowgit_root, e);
+
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"share_ignored\": %s}\n",
+                        json::quote(e.id).c_str(),
+                        json::quote(e.mount_point_abs).c_str(),
+                        json::quote(e.branch).c_str(),
+                        json::string_array(e.share_ignored).c_str());
+        } else {
+            std::printf("Created COW worktree %s\n  path   : %s\n  branch : %s\n",
+                        e.id.c_str(), e.mount_point_abs.c_str(),
+                        e.branch.empty() ? "(detached)" : e.branch.c_str());
+            if (!e.share_ignored.empty()) {
+                std::printf("  shared : %s\n", json::string_array(e.share_ignored).c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "list") {
+        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
+        const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
+        std::vector<StoreEntry> all;
+        load_registry(cg_root, &all);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"worktrees\": [");
+            bool first = true;
+            for (const auto &e : all) {
+                if (e.kind != EntryKind::Worktree) continue;
+                const MountStatus st = engine_status(e);
+                if (!first) std::printf(", ");
+                first = false;
+                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s}",
+                            json::quote(e.id).c_str(),
+                            json::quote(e.mount_point_abs).c_str(),
+                            json::quote(e.branch).c_str(),
+                            st.mounted ? "true" : "false");
+            }
+            std::printf("]}\n");
+        } else {
+            for (const auto &e : all) {
+                if (e.kind != EntryKind::Worktree) continue;
+                const MountStatus st = engine_status(e);
+                std::printf("%-36s  %-9s  %-16s  %s\n",
+                            e.id.c_str(), st.mounted ? "mounted" : "unmounted",
+                            e.branch.empty() ? "(detached)" : e.branch.c_str(),
+                            e.mount_point_abs.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (args.size() < 2) {
+        print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
+        return 2;
+    }
+
+    fs::path cg_root;
+    StoreEntry entry;
+    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    if (sub == "remove") {
+        if (!destroy_entry_impl(cg_root, entry, true, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"removed\": %s}\n", json::quote(entry.id).c_str());
+        } else {
+            std::printf("Removed worktree %s\n", entry.id.c_str());
+        }
+        return 0;
+    }
+    if (sub == "mount") {
+        MountOptions mopts;
+        mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+        if (!engine_mount(entry, mopts, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) std::printf("{\"ok\": true, \"mounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
+        else std::printf("Mounted worktree %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+        return 0;
+    }
+    if (sub == "unmount") {
+        if (!engine_unmount(entry, true, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) std::printf("{\"ok\": true, \"unmounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
+        else std::printf("Unmounted worktree %s\n", entry.id.c_str());
+        return 0;
+    }
+
+    print_error(as_json, "unknown worktree subcommand: " + sub);
+    return 2;
+}
+
+int cmd_clone_or_import(bool is_import,
+                        const std::vector<std::string> &args,
+                        const std::string &explicit_store_dir,
+                        bool as_json) {
+    std::string src;
+    std::string dest;
+    bool full_clone = is_import;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--full") full_clone = true;
+        else if (!args[i].empty() && args[i][0] != '-') {
+            if (src.empty()) src = args[i];
+            else if (dest.empty()) dest = args[i];
+        }
+    }
+    if (src.empty()) {
+        print_error(as_json, is_import ? "usage: cowgit import <src-repo> [dest]"
+                                       : "usage: cowgit clone <url> [dir] [--full]");
+        return 2;
+    }
+
+    const std::string repo_name = dest.empty()
+                                      ? derive_repo_name_from_url(src)
+                                      : sanitize_slug(fs::path(dest).filename().string(), "repo");
+    const fs::path mount_point = dest.empty()
+                                     ? normalize_abs_path(fs::current_path() / repo_name)
+                                     : normalize_abs_path(dest);
+    const fs::path cg_root = resolve_cowgit_root(mount_point, explicit_store_dir);
+
+    std::string err;
+    if (!ensure_cowgit_root(cg_root, false, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    const std::string entry_id = repo_name + "-" + generate_short_id(mount_point.string());
+    const fs::path repo_store = cg_root / "repos" / entry_id;
+    const fs::path git_dir = repo_store / ".git";
+    const fs::path cow_dir = repo_store / "cow";
+    const fs::path snaps_dir = repo_store / "snapshots";
+    const fs::path meta_dir = repo_store / "meta";
+
+    std::error_code ec;
+    fs::create_directories(cow_dir, ec);
+    fs::create_directories(snaps_dir, ec);
+    fs::create_directories(meta_dir, ec);
+
+    const std::string clone_src = is_import ? normalize_abs_path(src).string() : src;
+    if (!git_partial_clone_gitdir(clone_src, git_dir, full_clone, &err)) {
+        fs::remove_all(repo_store, ec);
+        print_error(as_json, err);
+        return 1;
+    }
+
+    StoreEntry e;
+    e.kind = EntryKind::Repo;
+    e.id = entry_id;
+    e.name = repo_name;
+    e.base_repo = to_generic_string(mount_point);
+    e.store_dir_abs = to_generic_string(repo_store);
+    e.store_dir_rel = to_generic_string(fs::relative(repo_store, cg_root, ec));
+    e.mount_point_abs = to_generic_string(mount_point);
+    e.mount_point_rel = to_generic_string(fs::relative(mount_point, cg_root, ec));
+    e.git_dir_abs = to_generic_string(git_dir);
+    e.cow_dir_abs = to_generic_string(cow_dir);
+    e.snapshots_dir_abs = to_generic_string(snaps_dir);
+    e.meta_dir_abs = to_generic_string(meta_dir);
+    e.frontend = default_platform_frontend();
+
+    if (!write_entry_state(e, &err)) {
+        fs::remove_all(repo_store, ec);
+        print_error(as_json, err);
+        return 1;
+    }
+
+    MountOptions mopts;
+    if (!engine_mount(e, mopts, &err)) {
+        fs::remove_all(repo_store, ec);
+        print_error(as_json, err);
+        return 1;
+    }
+
+    upsert_registry_entry(cg_root, e);
+
+    if (as_json) {
+        std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"store_dir\": %s, \"restore_cmd\": %s}\n",
+                    json::quote(e.id).c_str(),
+                    json::quote(e.mount_point_abs).c_str(),
+                    json::quote(e.store_dir_abs).c_str(),
+                    json::quote("cowgit restore \"" + e.mount_point_abs + "\"").c_str());
+    } else {
+        std::printf("CowGit repository ready at %s\n"
+                    "  store   : %s\n"
+                    "  restore : Convert back to standard Git anytime with:\n"
+                    "            cowgit restore \"%s\"\n",
+                    e.mount_point_abs.c_str(),
+                    e.store_dir_abs.c_str(),
+                    e.mount_point_abs.c_str());
+    }
+    return 0;
+}
+
+int cmd_restore(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json) {
+    if (args.empty()) {
+        print_error(as_json, "usage: cowgit restore <id|path>");
+        return 2;
+    }
+    fs::path cg_root;
+    StoreEntry entry;
+    std::string err;
+    if (!resolve_entry_anywhere(args[0], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+    if (entry.kind != EntryKind::Repo) {
+        print_error(as_json, "restore only applies to managed repos (use 'sandbox apply' or 'worktree remove')");
+        return 2;
+    }
+
+    if (!engine_unmount(entry, false, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    const fs::path mp(entry.mount_point_abs);
+    if (!prepare_mountpoint_for_mount(mp, false, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    std::error_code ec;
+    // Move real .git back into mountpoint
+    fs::rename(entry.git_dir_abs, mp / ".git", ec);
+    if (ec) {
+        print_error(as_json, "failed moving .git back: " + ec.message());
+        return 1;
+    }
+
+    // Materialize tracked working tree via native git checkout
+    auto co = run_process({"git", "checkout", "-f", "HEAD"}, mp);
+    if (co.exit_code != 0) {
+        print_error(as_json, "git checkout HEAD failed during restore: " + co.stderr_str);
+        return 1;
+    }
+
+    // Re-apply COW edits & deletions on top
+    std::vector<CowChange> applied;
+    if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
+        print_error(as_json, "failed reapplying cow edits: " + err);
+        return 1;
+    }
+
+    remove_all_force(entry.store_dir_abs, ec);
+    remove_registry_entry(cg_root, entry.id);
+
+    if (as_json) {
+        std::printf("{\"ok\": true, \"restored\": %s, \"reapplied_changes\": %zu}\n",
+                    json::quote(entry.mount_point_abs).c_str(), applied.size());
+    } else {
+        std::printf("Restored standard standalone Git repository at %s (%zu COW edit(s) preserved).\n",
+                    entry.mount_point_abs.c_str(), applied.size());
+    }
+    return 0;
+}
+
+int cmd_list(const std::vector<std::string> &args,
+             const std::string &explicit_store_dir,
+             bool as_json) {
+    const fs::path p = (!args.empty() && args[0][0] != '-') ? fs::path(args[0]) : fs::current_path();
+    const fs::path cg_root = resolve_cowgit_root(p, explicit_store_dir, nullptr, true);
+    std::vector<StoreEntry> entries;
+    load_registry(cg_root, &entries);
+    if (as_json) {
+        std::printf("{\"ok\": true, \"cowgit_root\": %s, \"entries\": [",
+                    json::quote(to_generic_string(cg_root)).c_str());
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const MountStatus st = engine_status(entries[i]);
+            if (i > 0) std::printf(", ");
+            std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"path\": %s}",
+                        json::quote(entry_kind_name(entries[i].kind)).c_str(),
+                        json::quote(entries[i].id).c_str(),
+                        st.mounted ? "true" : "false",
+                        json::quote(entries[i].mount_point_abs).c_str());
+        }
+        std::printf("]}\n");
+    } else {
+        std::printf("Store: %s (%zu entry/entries)\n",
+                    to_generic_string(cg_root).c_str(), entries.size());
+        for (const auto &e : entries) {
+            const MountStatus st = engine_status(e);
+            std::printf("  [%-8s]  %-36s  %-9s  %s\n",
+                        entry_kind_name(e.kind), e.id.c_str(),
+                        st.mounted ? "mounted" : "unmounted",
+                        e.mount_point_abs.c_str());
+        }
+    }
+    return 0;
+}
+
+int cmd_prune(const std::vector<std::string> &args,
+              const std::string &explicit_store_dir,
+              bool as_json) {
+    bool dry_run = false;
+    std::string target_arg;
+    for (const auto &a : args) {
+        if (a == "--dry-run" || a == "-n") dry_run = true;
+        else if (!a.empty() && a[0] != '-') target_arg = a;
+    }
+    const fs::path p = target_arg.empty() ? fs::current_path() : fs::path(target_arg);
+    const fs::path cg_root = resolve_cowgit_root(p, explicit_store_dir, nullptr, true);
+
+    std::vector<StoreEntry> entries;
+    load_registry(cg_root, &entries);
+
+    std::vector<std::string> pruned_ids;
+    std::vector<std::string> pruned_dirs;
+    std::vector<StoreEntry> kept;
+    std::error_code ec;
+
+    for (const auto &e : entries) {
+        const bool store_exists = fs::exists(e.store_dir_abs, ec);
+        const MountStatus st = engine_status(e);
+        bool remove_entry = !store_exists;
+        if (!remove_entry && e.kind == EntryKind::Sandbox && !st.mounted &&
+            !e.base_repo.empty() && !fs::exists(e.base_repo, ec)) {
+            remove_entry = true;
+        }
+        if (remove_entry) {
+            pruned_ids.push_back(e.id);
+            if (!dry_run && store_exists && !st.mounted) {
+                remove_all_force(e.store_dir_abs, ec);
+            }
+        } else {
+            kept.push_back(e);
+        }
+    }
+
+    if (!dry_run && !pruned_ids.empty()) {
+        save_registry(cg_root, kept);
+    }
+
+    // Check for orphaned directories inside .cowgit/sandboxes and .cowgit/worktrees
+    auto has_id = [&](const std::string &id) {
+        for (const auto &k : kept) {
+            if (k.id == id) return true;
+        }
+        return false;
+    };
+    for (const char *sub_dir : {"sandboxes", "worktrees"}) {
+        const fs::path bucket = cg_root / sub_dir;
+        if (!fs::is_directory(bucket, ec)) continue;
+        for (const auto &it : fs::directory_iterator(bucket, ec)) {
+            if (!it.is_directory(ec)) continue;
+            const std::string name = it.path().filename().string();
+            if (!has_id(name)) {
+                StoreEntry probe;
+                probe.mount_point_abs = to_generic_string(it.path() / "view");
+                if (!engine_status(probe).mounted) {
+                    pruned_dirs.push_back(to_generic_string(it.path()));
+                    if (!dry_run) remove_all_force(it.path(), ec);
+                }
+            }
+        }
+    }
+
+    if (as_json) {
+        std::printf("{\"ok\": true, \"dry_run\": %s, \"pruned_entries\": %zu, \"pruned_dirs\": %zu}\n",
+                    dry_run ? "true" : "false", pruned_ids.size(), pruned_dirs.size());
+    } else {
+        std::printf("%sPruned %zu stale registry entry/entries and %zu orphaned directory/directories in %s.\n",
+                    dry_run ? "[dry-run] " : "",
+                    pruned_ids.size(), pruned_dirs.size(),
+                    to_generic_string(cg_root).c_str());
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc > 0 && invoked_as_git_shim(argv[0])) {
+        return run_git_shim_dispatch(argc, argv);
+    }
+
+    std::string explicit_store_dir;
+    bool as_json = false;
+    std::vector<std::string> pos;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (pos.empty() && a == "--store-dir" && i + 1 < argc) {
+            explicit_store_dir = argv[++i];
+        } else if (a == "--json") {
+            as_json = true;
+        } else if (pos.empty() && (a == "-v" || a == "--version")) {
+            std::printf("cowgit %s\n", COWGIT_VERSION_STRING);
+            return 0;
+        } else if (pos.empty() && (a == "-h" || a == "--help")) {
+            print_usage();
+            return 0;
+        } else {
+            pos.push_back(a);
+        }
+    }
+
+    if (pos.empty()) {
+        print_usage();
+        return 0;
+    }
+
+    const std::string cmd = pos[0];
+    std::vector<std::string> sub(pos.begin() + 1, pos.end());
+
+    if (cmd == "_mount-worker") return engine_run_worker(sub);
+    if (cmd == "mcp") return run_mcp_server(explicit_store_dir);
+    if (cmd == "shim") return cmd_shim(sub, as_json);
+    if (cmd == "workspace") return cmd_workspace(sub, explicit_store_dir, as_json);
+    if (cmd == "sandbox") return cmd_sandbox(sub, explicit_store_dir, as_json);
+    if (cmd == "run") return cmd_run(sub, explicit_store_dir, as_json);
+    if (cmd == "worktree") return cmd_worktree(sub, explicit_store_dir, as_json);
+    if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
+    if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
+    if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
+    if (cmd == "list") return cmd_list(sub, explicit_store_dir, as_json);
+    if (cmd == "prune") return cmd_prune(sub, explicit_store_dir, as_json);
+
+    if (cmd == "mount" || cmd == "unmount" || cmd == "status") {
+        if (sub.empty()) {
+            print_error(as_json, "usage: cowgit " + cmd + " <id|path>");
+            return 2;
+        }
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string err;
+        if (!resolve_entry_anywhere(sub[0], explicit_store_dir, &cg_root, &entry, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (cmd == "mount") {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            if (!engine_mount(entry, mopts, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            if (as_json) std::printf("{\"ok\": true, \"mounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
+            else std::printf("Mounted %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            return 0;
+        }
+        if (cmd == "unmount") {
+            if (!engine_unmount(entry, true, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            if (as_json) std::printf("{\"ok\": true, \"unmounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
+            else std::printf("Unmounted %s (sentinel written at %s)\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            return 0;
+        }
+        const MountStatus st = engine_status(entry);
+        std::vector<CowChange> changes;
+        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"kind\": %s, \"mounted\": %s, \"pid\": %lld, \"changes\": %zu, \"path\": %s}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(entry_kind_name(entry.kind)).c_str(),
+                        st.mounted ? "true" : "false",
+                        st.pid, changes.size(),
+                        json::quote(entry.mount_point_abs).c_str());
+        } else {
+            std::printf("ID      : %s (%s)\nStatus  : %s (pid=%lld)\nPath    : %s\nChanges : %zu\n",
+                        entry.id.c_str(), entry_kind_name(entry.kind),
+                        st.detail.c_str(), st.pid, entry.mount_point_abs.c_str(), changes.size());
+        }
+        return 0;
+    }
+
+    if (cmd == "convert") {
+        bool in_place = false;
+        bool yes = false;
+        std::string target;
+        for (const auto &a : sub) {
+            if (a == "--in-place") in_place = true;
+            else if (a == "--yes" || a == "-y") yes = true;
+            else if (!a.empty() && a[0] != '-') target = a;
+        }
+        if (!in_place || target.empty()) {
+            print_error(as_json, "usage: cowgit convert --in-place <repo> [--yes]\n"
+                                 "(For zero-touch usage, prefer `cowgit run`, `cowgit sandbox`, `cowgit worktree`, or `cowgit import`)");
+            return 2;
+        }
+        std::string err;
+        if (!engine_preflight_inplace_convert(target, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        BaseRepoInfo base;
+        if (!detect_base_repo(target, explicit_store_dir, &base, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (base.kind != BaseRepoKind::NativeGit) {
+            print_error(as_json, "repository is already managed by CowGit: " + base.repo_root.string());
+            return 1;
+        }
+        if (!yes) {
+            std::fprintf(stderr,
+                         "WARNING: In-place conversion moves .git into .cowgit/repos/ and mounts %s as a COW view.\n"
+                         "You can always revert with: cowgit restore \"%s\"\n"
+                         "Proceed? [y/N]: ",
+                         base.repo_root.string().c_str(),
+                         base.repo_root.string().c_str());
+            std::fflush(stderr);
+            std::string ans;
+            if (!std::getline(std::cin, ans) || (ans != "y" && ans != "Y")) {
+                std::fprintf(stderr, "Aborted.\n");
+                return 1;
+            }
+        }
+        // Fail-closed: require clean tracked tree or copy untracked/modified into cow/
+        if (!ensure_cowgit_root(base.cowgit_root, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        const std::string repo_name = sanitize_slug(base.repo_root.filename().string(), "repo");
+        const std::string entry_id = repo_name + "-" + generate_short_id(base.repo_root.string());
+        const fs::path repo_store = base.cowgit_root / "repos" / entry_id;
+        const fs::path git_dir = repo_store / ".git";
+        const fs::path cow_dir = repo_store / "cow";
+        const fs::path snaps_dir = repo_store / "snapshots";
+        const fs::path meta_dir = repo_store / "meta";
+        std::error_code ec;
+        fs::create_directories(cow_dir, ec);
+        fs::create_directories(snaps_dir, ec);
+        fs::create_directories(meta_dir, ec);
+
+        // Preserve dirty, untracked, and gitignored files/dirs (e.g. .env, node_modules) in cow/
+        auto st_r = run_process({"git", "status", "--porcelain", "--ignored=matching", "-z"}, base.repo_root);
+        if (st_r.exit_code == 0 && !st_r.stdout_str.empty()) {
+            const std::string &s = st_r.stdout_str;
+            std::size_t p = 0;
+            while (p + 3 < s.size()) {
+                const std::size_t nul = s.find('\0', p);
+                if (nul == std::string::npos) break;
+                const std::string rec = s.substr(p, nul - p);
+                p = nul + 1;
+                if (rec.size() > 3) {
+                    const std::string xy = rec.substr(0, 2);
+                    std::string rel = rec.substr(3);
+                    while (!rel.empty() && (rel.back() == '/' || rel.back() == '\\')) rel.pop_back();
+                    if (rel.empty() || rel == ".git") continue;
+                    const fs::path src_f = base.repo_root / rel;
+                    const fs::path dst_f = cow_dir / rel;
+                    if (xy == "!!" || xy == "??") {
+                        // O(1) same-volume move preserves untracked/ignored files and large dirs (node_modules)
+                        fs::create_directories(dst_f.parent_path(), ec);
+                        fs::rename(src_f, dst_f, ec);
+                    } else if (fs::is_regular_file(src_f, ec)) {
+                        fs::create_directories(dst_f.parent_path(), ec);
+                        fs::copy_file(src_f, dst_f, fs::copy_options::overwrite_existing, ec);
+                    }
+                }
+            }
+        }
+
+        // Move .git atomically into store
+        fs::rename(base.repo_root / ".git", git_dir, ec);
+        if (ec) {
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed moving .git (is another process holding it?): " + ec.message());
+            return 1;
+        }
+        // Remove working tree files now that .git and dirty edits are secured in store
+        for (const auto &it : fs::directory_iterator(base.repo_root, ec)) {
+            fs::remove_all(it.path(), ec);
+        }
+
+        StoreEntry e;
+        e.kind = EntryKind::Repo;
+        e.id = entry_id;
+        e.name = repo_name;
+        e.base_repo = to_generic_string(base.repo_root);
+        e.store_dir_abs = to_generic_string(repo_store);
+        e.store_dir_rel = to_generic_string(fs::relative(repo_store, base.cowgit_root, ec));
+        e.mount_point_abs = to_generic_string(base.repo_root);
+        e.mount_point_rel = to_generic_string(fs::relative(base.repo_root, base.cowgit_root, ec));
+        e.git_dir_abs = to_generic_string(git_dir);
+        e.cow_dir_abs = to_generic_string(cow_dir);
+        e.snapshots_dir_abs = to_generic_string(snaps_dir);
+        e.meta_dir_abs = to_generic_string(meta_dir);
+        e.frontend = default_platform_frontend();
+
+        write_entry_state(e);
+        MountOptions mopts;
+        if (!engine_mount(e, mopts, &err)) {
+            // Transactional rollback: restore .git & checkout HEAD
+            fs::rename(git_dir, base.repo_root / ".git", ec);
+            run_process({"git", "checkout", "-f", "HEAD"}, base.repo_root);
+            apply_cow_changes(base.repo_root, cow_dir, base.repo_root, false, nullptr);
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "mount failed (rolled back cleanly): " + err);
+            return 1;
+        }
+        upsert_registry_entry(base.cowgit_root, e);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"restore_cmd\": %s}\n",
+                        json::quote(e.id).c_str(),
+                        json::quote(e.mount_point_abs).c_str(),
+                        json::quote("cowgit restore \"" + e.mount_point_abs + "\"").c_str());
+        } else {
+            std::printf("Converted %s in-place (store: %s).\n"
+                        "Restore to standard Git anytime with:\n  cowgit restore \"%s\"\n",
+                        e.mount_point_abs.c_str(), e.store_dir_abs.c_str(), e.mount_point_abs.c_str());
+        }
+        return 0;
+    }
+
+    print_error(as_json, "unknown command: " + cmd);
+    return 2;
+}

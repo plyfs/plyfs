@@ -57,6 +57,8 @@ $bin = Join-Path $prefixItem.FullName 'bin'
 $expectedFiles = @(
     'plyfs.exe',
     'plyfs-sshfs.exe',
+    'cowgit.exe',
+    'git-cow.exe',
     'plyfs-service.exe',
     'plyfs-manager.exe',
     'plyfs-worker.exe',
@@ -96,6 +98,8 @@ if ($ExpectDwarfsSectionReader) { $expectedFiles += 'dwarfs.dll' }
 $versionedFiles = @(
     'plyfs.exe',
     'plyfs-sshfs.exe',
+    'cowgit.exe',
+    'git-cow.exe',
     'plyfs-service.exe',
     'plyfs-manager.exe',
     'plyfs-worker.exe',

@@ -80,6 +80,8 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 [CustomMessages]
 english.TaskAddPath=Add plyfs CLI (bin\) to PATH
 chinesesimplified.TaskAddPath=将 plyfs 命令行工具 (bin\) 添加到 PATH 环境变量
+english.TaskCowgitShim=Optional: Enable reversible CowGit PATH git shim (auto-accelerates git worktree; revert anytime via `cowgit shim disable`)
+chinesesimplified.TaskCowgitShim=可选：启用可逆 CowGit PATH 透明代理（自动加速 git worktree；随时可用 cowgit shim disable 一键还原）
 english.TaskEnableProjFs=Enable built-in Windows ProjFS (zero-driver fallback, pure MIT, supports Process Plan)
 chinesesimplified.TaskEnableProjFs=启用 Windows 内置 ProjFS（免驱动兜底，纯 MIT，支持受控进程计划）
 english.TaskInstallService=Install and start PlyFS Windows Service (enables Explorer context menu & background mounts)
@@ -197,6 +199,7 @@ chinesesimplified.WineUnsupportedError=检测到当前运行在 Wine 兼容层�
 
 [Tasks]
 Name: "addpath"; Description: "{cm:TaskAddPath}"
+Name: "cowgitshim"; Description: "{cm:TaskCowgitShim}"; Flags: unchecked
 Name: "enableprojfs"; Description: "{cm:TaskEnableProjFs}"; Check: ShouldOfferEnableProjFs
 Name: "installservice"; Description: "{cm:TaskInstallService}"; Check: IsAdminInstallMode
 Name: "registershell"; Description: "{cm:TaskRegisterShell}"; Check: IsAdminInstallMode
@@ -1023,7 +1026,7 @@ begin
   // Copy only the minimal privileged service closure (service + worker + runtime DLLs + plugins);
   // user-side CLI, Manager, Control SDK, and Explorer shell binaries stay exclusively in {app}\bin.
   Ok := Exec(SysDir + '\robocopy.exe',
-    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-sshfs.exe cowgit.exe git-cow.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Robocopy returns 0..7 for success, >=8 for errors.
   Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
@@ -1412,6 +1415,9 @@ begin
   if WizardIsTaskSelected('addpath') then
     AddOrRemoveEnvPath(BinDir, True);
 
+  if WizardIsTaskSelected('cowgitshim') and FileExists(BinDir + '\cowgit.exe') then
+    Exec(BinDir + '\cowgit.exe', 'shim enable', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+
   if ShouldOfferEnableProjFs() and WizardIsTaskSelected('enableprojfs') then begin
     RunCheckedStep(
       CustomMessage('StepEnableProjFs'),
@@ -1574,6 +1580,8 @@ begin
       Exec(PlyfsExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
       Sleep(400);
     end;
+    if FileExists(BinDir + '\cowgit.exe') then
+      Exec(BinDir + '\cowgit.exe', 'shim disable', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PlyFSManager');
     ShellExe := BinDir + '\plyfs-shell-register.exe';
     if FileExists(ShellExe) then

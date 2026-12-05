@@ -159,11 +159,17 @@ jobs:
           cmake --build bld-backends --parallel
           DYLD_LIBRARY_PATH="$STAGE/lib" ctest --test-dir bld-backends --output-on-failure
           cmake --install bld-backends
+          cmake -G "$GEN" -S plyfs/cmake/cowgit-only -B bld-cowgit -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_INSTALL_PREFIX="$STAGE"
+          cmake --build bld-cowgit --parallel
+          cmake --install bld-cowgit
           install -m 0755 plyfs/tools/posix/plyfs "$STAGE/bin/plyfs"
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
-          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect"; do
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit"; do
             info=$(lipo -info "$f")
             echo "$info"
             echo "$info" | grep -q 'arm64'
@@ -173,6 +179,9 @@ jobs:
           echo "=== macOS Relocated CLI Smoke ==="
           BASE_VER="${VER%%-*}"
           "$STAGE/bin/plyfs" --version | grep -q "^plyfs ${BASE_VER}$"
+          "$STAGE/bin/cowgit" --version | grep -q "^cowgit "
+          "$STAGE/bin/git-cow" --version | grep -q "^cowgit "
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$STAGE/bin/cowgit" mcp | grep -q 'sandbox_create'
           "$STAGE/bin/plyfs" doctor --json
           "$STAGE/bin/plyfs" inspect plyfs/assets/demo-qcow2-iso.qcow2 --json | grep -q '"detected_fs": "iso"'
           "$STAGE/bin/plyfs" cat plyfs/assets/demo-qcow2-iso.qcow2 /HELLO.TXT | grep -q "Hello from plyfs"
@@ -203,7 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
-          cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
+          cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
@@ -366,7 +375,7 @@ jobs:
           test -f "$READER_DLL"
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
           cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
-          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
+          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
@@ -404,12 +413,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.tar.xz
+            release-assets/*.deb
+            release-assets/*.rpm
+            release-assets/*.apk
+            release-assets/*.zip
+            release-assets/*.7z
+            release-assets/*.exe
       - id: mode
         run: |
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then

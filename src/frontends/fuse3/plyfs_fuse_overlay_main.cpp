@@ -25,6 +25,7 @@
 #include "lower_source.h"
 #include "overlay_store.h"
 #include "readonly_lower.h"
+#include "stacked_lower.h"
 
 #include <atomic>
 #include <cerrno>
@@ -49,6 +50,8 @@ void print_usage(const char *prog) {
         "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
         "--upper <dir> --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] "
+        "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
+        "[--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
         "[--allow-other] [--single-thread] [--debug]\n",
@@ -284,6 +287,10 @@ int main(int argc, char **argv) {
     std::string cache_dir;
     std::string ready_file;
     std::string control_sock;
+    std::vector<std::string> exclude_top;
+    std::vector<std::string> extra_lowers;
+    std::vector<std::string> extra_includes;
+    std::string gitfile_target;
     plyfs_fuse::SymlinkPolicy symlink_policy =
         plyfs_fuse::SymlinkPolicy::RejectEscape;
     bool allow_remote = false;
@@ -309,6 +316,14 @@ int main(int argc, char **argv) {
             ready_file = argv[++i];
         } else if (std::strcmp(arg, "--control-sock") == 0 && i + 1 < argc) {
             control_sock = argv[++i];
+        } else if (std::strcmp(arg, "--exclude-top") == 0 && i + 1 < argc) {
+            exclude_top.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--extra-lower") == 0 && i + 1 < argc) {
+            extra_lowers.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--extra-include") == 0 && i + 1 < argc) {
+            extra_includes.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
+            gitfile_target = argv[++i];
         } else if (std::strcmp(arg, "--symlink-policy") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             if (std::strcmp(v, "reject-escape") == 0) {
@@ -400,6 +415,7 @@ int main(int argc, char **argv) {
         lower_is_dir = S_ISDIR(lower_st.st_mode);
     }
 
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
     auto has_archive_ext = [](const std::string &p) -> bool {
         auto ends_ci = [&](const char *sfx) -> bool {
             const size_t n = std::strlen(sfx);
@@ -413,6 +429,7 @@ int main(int argc, char **argv) {
         return ends_ci(".zip") || ends_ci(".tar") || ends_ci(".tar.gz") ||
                ends_ci(".tgz") || ends_ci(".tar.zst") || ends_ci(".tzst");
     };
+#endif
 
     std::shared_ptr<plyfs_fuse::LowerSource> lower;
     std::string lower_err;
@@ -428,7 +445,7 @@ int main(int argc, char **argv) {
         (plyfs_fuse::PosixImageLowerSource::is_supported_format_hint(lower_type) ||
          (lower_type == "auto" && (is_http_src || has_specifier || !has_archive_ext(lower_path))));
 #else
-    const bool use_image = false;
+    [[maybe_unused]] const bool use_image = false;
 #endif
     if (use_git) {
         auto git_low = std::make_shared<plyfs_fuse::GitLowerSource>();
@@ -512,6 +529,42 @@ int main(int argc, char **argv) {
         plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
         return 2;
 #endif
+    }
+
+    if (!exclude_top.empty()) {
+        lower = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
+            std::move(lower), exclude_top);
+    }
+    if (!extra_lowers.empty()) {
+        std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+        layers.push_back(std::move(lower));
+        for (const auto &edir : extra_lowers) {
+            auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+            if (!dir_low->open_root(edir, &lower_err)) {
+                std::fprintf(stderr, "open extra lower failed (%s): %s\n",
+                             edir.c_str(), lower_err.c_str());
+                plyfs_instance_close(inst);
+                plyfs_instance_release(inst);
+                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                return 1;
+            }
+            dir_low->set_symlink_policy(symlink_policy);
+            std::shared_ptr<plyfs_fuse::LowerSource> extra_src =
+                std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+            if (!extra_includes.empty()) {
+                extra_src = std::make_shared<plyfs_fuse::IncludePrefixLowerSource>(
+                    std::move(extra_src), extra_includes);
+            } else if (!exclude_top.empty()) {
+                extra_src = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
+                    std::move(extra_src), exclude_top);
+            }
+            layers.push_back(std::move(extra_src));
+        }
+        lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
+    }
+    if (!gitfile_target.empty()) {
+        lower = std::make_shared<plyfs_fuse::VirtualGitfileLowerSource>(
+            std::move(lower), gitfile_target);
     }
 
     plyfs_fuse::OverlayStore store;

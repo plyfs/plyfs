@@ -289,7 +289,7 @@ rm -rf "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 cp -a "$SRC_ROOT"/. "$INSTALL_DIR"/
 
-for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
+for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl cowgit git-cow; do
     if [ -x "$INSTALL_DIR/bin/$name" ]; then
         ln -sf "$INSTALL_DIR/bin/$name" "$BIN_DIR/$name"
     fi
@@ -307,9 +307,12 @@ esac
 echo "Quick start:"
 if [ "$OS" = "Darwin" ]; then
     echo "  plyfs inspect <image>"
-    echo "  plyfs ls <image> /"
+    echo "  cowgit run -- <your-command>        # instant APFS COW sandbox"
+    echo "  cowgit shim enable                  # optional reversible PATH git shim"
 else
     echo "  plyfs doctor"
     echo "  plyfs inspect <image>"
     echo "  plyfs mount <image-or-dir> /tmp/plyfs-mnt"
+    echo "  cowgit run -- <your-command>        # instant FUSE3 COW sandbox"
+    echo "  cowgit shim enable                  # optional reversible PATH git shim"
 fi

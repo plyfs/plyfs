@@ -5,6 +5,8 @@ set(_fastfs_install_bindir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_BINDIR@")
 set(_fastfs_install_expected_files
     plyfs.exe
     plyfs-sshfs.exe
+    cowgit.exe
+    git-cow.exe
     plyfs-service.exe
     plyfs-manager.exe
     plyfs-worker.exe

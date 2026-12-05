@@ -37,6 +37,13 @@ contents:
     dst: "/usr/bin/plyfs-ctl"
     file_info:
       mode: 0755
+  - src: "@STAGE_DIR@/bin/cowgit"
+    dst: "/usr/bin/cowgit"
+    file_info:
+      mode: 0755
+  - src: "cowgit"
+    dst: "/usr/bin/git-cow"
+    type: symlink
 @LIB_BLOCK@
   - src: "@SERVICE_FILE@"
     dst: "/usr/lib/systemd/user/plyfs-daemon.service"

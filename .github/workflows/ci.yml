@@ -17,6 +17,12 @@ jobs:
           cmake -G "$GEN" -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/plyfs-stg
           cmake --build build-ex --parallel
           ctest --test-dir build-ex --output-on-failure
+          cmake -G "$GEN" -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/plyfs-stg
+          cmake --build build-cowgit --parallel
+          cmake --install build-cowgit
+          /tmp/plyfs-stg/bin/cowgit --version
+          /tmp/plyfs-stg/bin/git-cow --version
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | /tmp/plyfs-stg/bin/cowgit mcp | grep -q 'sandbox_create'
   windows:
     runs-on: windows-latest
     steps:

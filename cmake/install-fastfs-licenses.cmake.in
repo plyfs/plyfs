@@ -454,8 +454,8 @@ formal legal review prior to public or commercial distribution.
 1. Project First-Party Code
 ------------------------------------------------------------------------
   Files  : LICENSE (root)
-  Scope  : bin/plyfs.exe, bin/plyfs-sshfs.exe, bin/plyfs-service.exe,
-           bin/plyfs-manager.exe, bin/plyfs-worker.exe, bin/plyfs-shell-command.dll,
+  Scope  : bin/plyfs.exe, bin/plyfs-sshfs.exe, bin/cowgit.exe, bin/git-cow.exe,
+           bin/plyfs-service.exe, bin/plyfs-manager.exe, bin/plyfs-worker.exe,
            bin/plyfs-shell-open.exe, bin/plyfs-shell-register.exe,
            bin/plyfs-control-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
            bin/plugins/projfs-frontend.dll, bin/plugins/archive-backend.dll,

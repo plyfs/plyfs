@@ -207,6 +207,7 @@ private:
 
     bool open_ok_ = false;
     std::string git_dir_;
+    std::string common_git_dir_;
     std::string gitfile_content_;
     int64_t git_dir_mtime_sec_ = 0;
     uid_t owner_uid_ = 0;

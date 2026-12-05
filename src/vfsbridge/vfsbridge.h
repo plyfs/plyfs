@@ -85,6 +85,16 @@ struct FrontendConfig {
     // FA14.01：单层可写直通模式（无 lower，upper 由指定后端承载）。
     // ProjFS 明确拒绝此模式（ProjFS 写入依赖宿主物理载体目录）。
     bool single_layer_writable = false;
+    // CowGit / Overlay 过滤扩展（均为可选，空值保持 100% 向后兼容）：
+    // 强制指定 lower 后端名（如 "ntfs" 可按原始目录树挂载原生 Git 工作区，避免误判为 gitfs）
+    std::string lower_backend_name;
+    // 屏蔽主 lower 顶层条目名（如 L".git"，Windows 下大小写不敏感匹配）
+    std::vector<std::wstring> exclude_top_names;
+    // 选择性附加只读 lower 目录及允许透出的相对前缀（如 L"node_modules", L".env"）
+    std::wstring extra_lower_path;
+    std::vector<std::wstring> extra_include_prefixes;
+    // 虚拟只读顶层 `/.git` gitfile 指向（非空时生成 "gitdir: <target>\n"，并阻止写/删/重命名）
+    std::wstring virtual_gitfile_target;
 };
 
 // ------------------------------------------------------------------

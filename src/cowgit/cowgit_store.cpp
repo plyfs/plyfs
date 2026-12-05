@@ -1,0 +1,584 @@
+/**
+ * @file cowgit_store.cpp
+ */
+
+#include "cowgit_store.h"
+#include "cowgit_json.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
+
+namespace cowgit {
+
+namespace {
+
+bool is_same_volume(const fs::path &a, const fs::path &b) {
+#ifdef _WIN32
+    const std::string ra = a.root_name().string();
+    const std::string rb = b.root_name().string();
+    if (ra.size() != rb.size()) return false;
+    for (std::size_t i = 0; i < ra.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(ra[i])) !=
+            std::tolower(static_cast<unsigned char>(rb[i]))) {
+            return false;
+        }
+    }
+    return true;
+#else
+    struct stat sa{}, sb{};
+    fs::path pa = a;
+    while (!pa.empty() && ::stat(pa.c_str(), &sa) != 0) {
+        fs::path par = pa.parent_path();
+        if (par == pa) return false;
+        pa = par;
+    }
+    fs::path pb = b;
+    while (!pb.empty() && ::stat(pb.c_str(), &sb) != 0) {
+        fs::path par = pb.parent_path();
+        if (par == pb) return false;
+        pb = par;
+    }
+    return sa.st_dev == sb.st_dev;
+#endif
+}
+
+fs::path get_home_dir() {
+#ifdef _WIN32
+    const char *p = std::getenv("USERPROFILE");
+#else
+    const char *p = std::getenv("HOME");
+#endif
+    if (!p || !*p) return {};
+    return normalize_abs_path(fs::path(p));
+}
+
+std::string iso_utc_now() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &t);
+#else
+    gmtime_r(&t, &tm_utc);
+#endif
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                  tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    return buf;
+}
+
+std::string serialize_entry_json(const StoreEntry &e) {
+    std::ostringstream os;
+    os << "{\n"
+       << "  \"kind\": " << json::quote(entry_kind_name(e.kind)) << ",\n"
+       << "  \"id\": " << json::quote(e.id) << ",\n"
+       << "  \"name\": " << json::quote(e.name) << ",\n"
+       << "  \"base_repo\": " << json::quote(e.base_repo) << ",\n"
+       << "  \"store_dir_rel\": " << json::quote(e.store_dir_rel) << ",\n"
+       << "  \"store_dir_abs\": " << json::quote(e.store_dir_abs) << ",\n"
+       << "  \"mount_point_rel\": " << json::quote(e.mount_point_rel) << ",\n"
+       << "  \"mount_point_abs\": " << json::quote(e.mount_point_abs) << ",\n"
+       << "  \"git_dir_abs\": " << json::quote(e.git_dir_abs) << ",\n"
+       << "  \"cow_dir_abs\": " << json::quote(e.cow_dir_abs) << ",\n"
+       << "  \"snapshots_dir_abs\": " << json::quote(e.snapshots_dir_abs) << ",\n"
+       << "  \"meta_dir_abs\": " << json::quote(e.meta_dir_abs) << ",\n"
+       << "  \"branch\": " << json::quote(e.branch) << ",\n"
+       << "  \"base_commit\": " << json::quote(e.base_commit) << ",\n"
+       << "  \"frontend\": " << json::quote(e.frontend) << ",\n"
+       << "  \"include_dirty\": " << (e.include_dirty ? "true" : "false") << ",\n"
+       << "  \"share_ignored\": " << json::string_array(e.share_ignored) << ",\n"
+       << "  \"created_at\": " << json::quote(e.created_at.empty() ? iso_utc_now() : e.created_at) << "\n"
+       << "}";
+    return os.str();
+}
+
+bool deserialize_entry_json(const std::string &obj, StoreEntry *out) {
+    if (!out) return false;
+    StoreEntry e;
+    std::string k;
+    if (!json::get_string(obj, "kind", &k) || !parse_entry_kind(k, &e.kind)) {
+        return false;
+    }
+    if (!json::get_string(obj, "id", &e.id) || e.id.empty()) return false;
+    json::get_string(obj, "name", &e.name);
+    json::get_string(obj, "base_repo", &e.base_repo);
+    json::get_string(obj, "store_dir_rel", &e.store_dir_rel);
+    json::get_string(obj, "store_dir_abs", &e.store_dir_abs);
+    json::get_string(obj, "mount_point_rel", &e.mount_point_rel);
+    json::get_string(obj, "mount_point_abs", &e.mount_point_abs);
+    json::get_string(obj, "git_dir_abs", &e.git_dir_abs);
+    json::get_string(obj, "cow_dir_abs", &e.cow_dir_abs);
+    json::get_string(obj, "snapshots_dir_abs", &e.snapshots_dir_abs);
+    json::get_string(obj, "meta_dir_abs", &e.meta_dir_abs);
+    json::get_string(obj, "branch", &e.branch);
+    json::get_string(obj, "base_commit", &e.base_commit);
+    json::get_string(obj, "frontend", &e.frontend);
+    json::get_bool(obj, "include_dirty", &e.include_dirty);
+    json::get_string_array(obj, "share_ignored", &e.share_ignored);
+    json::get_string(obj, "created_at", &e.created_at);
+    *out = std::move(e);
+    return true;
+}
+
+} // namespace
+
+const char *entry_kind_name(EntryKind k) noexcept {
+    switch (k) {
+        case EntryKind::Repo: return "repo";
+        case EntryKind::Worktree: return "worktree";
+        case EntryKind::Sandbox: return "sandbox";
+    }
+    return "sandbox";
+}
+
+bool parse_entry_kind(const std::string &s, EntryKind *out) noexcept {
+    if (!out) return false;
+    if (s == "repo") { *out = EntryKind::Repo; return true; }
+    if (s == "worktree") { *out = EntryKind::Worktree; return true; }
+    if (s == "sandbox") { *out = EntryKind::Sandbox; return true; }
+    return false;
+}
+
+std::string to_generic_string(const fs::path &p) {
+    std::string s = p.generic_string();
+    while (s.size() > 1 && s.back() == '/') {
+        if (s.size() == 3 && s[1] == ':') break; // keep "D:/"
+        s.pop_back();
+    }
+    return s;
+}
+
+fs::path normalize_abs_path(const fs::path &p) {
+    std::error_code ec;
+    fs::path abs = fs::absolute(p, ec);
+    if (ec) abs = p;
+    fs::path wk = fs::weakly_canonical(abs, ec);
+    if (!ec && !wk.empty()) return wk;
+    return abs.lexically_normal();
+}
+
+std::string generate_short_id(const std::string &seed) {
+    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    for (unsigned char c : seed) mix(c);
+    mix(static_cast<uint64_t>(now_ns));
+#ifdef _WIN32
+    mix(static_cast<uint64_t>(GetCurrentProcessId()));
+#else
+    mix(static_cast<uint64_t>(::getpid()));
+#endif
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08x", static_cast<unsigned>(h & 0xffffffffu));
+    return buf;
+}
+
+std::string sanitize_slug(const std::string &raw, const std::string &fallback) {
+    std::string out;
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '/' || c == '\\' || c == ' ') {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        }
+    }
+    while (!out.empty() && (out.front() == '.' || out.front() == '-')) out.erase(out.begin());
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    if (out.empty()) return fallback;
+    if (out.size() > 40) out.resize(40);
+    return out;
+}
+
+fs::path resolve_cowgit_root(const fs::path &target_path,
+                             const std::string &explicit_store_dir,
+                             bool *found_existing_out,
+                             bool check_self_first) {
+    if (found_existing_out) *found_existing_out = false;
+    if (!explicit_store_dir.empty()) {
+        fs::path p = normalize_abs_path(explicit_store_dir);
+        if (found_existing_out) *found_existing_out = fs::is_directory(p);
+        return p;
+    }
+    if (const char *env = std::getenv("COWGIT_STORE_DIR"); env && *env) {
+        fs::path p = normalize_abs_path(env);
+        if (found_existing_out) *found_existing_out = fs::is_directory(p);
+        return p;
+    }
+
+    const fs::path abs_target = normalize_abs_path(target_path);
+    if (check_self_first) {
+        std::error_code ec;
+        const fs::path self_cand = abs_target / kCowgitDirName;
+        if (fs::is_directory(self_cand, ec)) {
+            if (found_existing_out) *found_existing_out = true;
+            return self_cand;
+        }
+    }
+    fs::path start_parent = abs_target.parent_path();
+    if (start_parent.empty()) start_parent = abs_target;
+
+    const fs::path home = get_home_dir();
+    fs::path cur = start_parent;
+    while (!cur.empty()) {
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break; // stop before filesystem root ("/" or "D:\")
+        if (!is_same_volume(start_parent, cur)) break;
+
+        const fs::path candidate = cur / kCowgitDirName;
+        std::error_code ec;
+        if (fs::is_directory(candidate, ec)) {
+            if (found_existing_out) *found_existing_out = true;
+            return candidate;
+        }
+        if (!home.empty() && cur == home) break; // do not climb above $HOME
+        cur = parent;
+    }
+
+    return start_parent / kCowgitDirName;
+}
+
+bool write_text_file_atomic(const fs::path &path,
+                            const std::string &content,
+                            std::string *err_out) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        fs::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (err_out) *err_out = "create_directories failed: " + ec.message();
+            return false;
+        }
+    }
+    const fs::path tmp = path.string() + ".tmp." + generate_short_id(path.string());
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (err_out) *err_out = "failed opening temp file: " + tmp.string();
+            return false;
+        }
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.flush();
+        if (!ofs) {
+            if (err_out) *err_out = "failed writing temp file: " + tmp.string();
+            return false;
+        }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        // Fallback overwrite on platforms where rename does not replace existing file
+        std::error_code ec2;
+        fs::remove(path, ec2);
+        ec.clear();
+        fs::rename(tmp, path, ec);
+        if (ec) {
+            fs::remove(tmp, ec2);
+            if (err_out) *err_out = "atomic rename failed: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool read_text_file(const fs::path &path, std::string *out) {
+    if (!out) return false;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    *out = ss.str();
+    return true;
+}
+
+bool ensure_cowgit_root(const fs::path &cowgit_root,
+                        bool mark_as_workspace,
+                        std::string *err_out) {
+    std::error_code ec;
+    for (const char *sub : {"", "cache", "repos", "worktrees", "sandboxes"}) {
+        fs::path d = (*sub) ? (cowgit_root / sub) : cowgit_root;
+        fs::create_directories(d, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed creating " + d.string() + ": " + ec.message();
+            return false;
+        }
+    }
+
+    const fs::path readme = cowgit_root / "README.txt";
+    if (!fs::exists(readme, ec)) {
+        const std::string body =
+            "CowGit Store Directory (powered by PlyFS)\n"
+            "=========================================\n\n"
+            "Your code, .git metadata, and Copy-on-Write edits are safely stored here:\n"
+            "  - repos/      : Managed repositories (`cowgit clone` / `import` / `convert`)\n"
+            "  - worktrees/  : Copy-on-Write Git worktrees (`cowgit worktree add`)\n"
+            "  - sandboxes/  : Isolated AI Agent / experiment sandboxes (`cowgit run` / `sandbox`)\n"
+            "  - cache/      : Shared read-only Git object cache\n\n"
+            "Useful recovery commands:\n"
+            "  cowgit list                 # List all workspaces and their status\n"
+            "  cowgit mount <path>         # Remount a workspace\n"
+            "  cowgit restore <path>       # Convert a managed repo back to standard Git\n";
+        if (!write_text_file_atomic(readme, body, err_out)) return false;
+    }
+
+    const fs::path cfg_path = cowgit_root / "config.json";
+    if (!fs::exists(cfg_path, ec)) {
+        WorkspaceConfig cfg;
+        cfg.is_workspace = mark_as_workspace;
+        if (!save_workspace_config(cowgit_root, cfg, err_out)) return false;
+    } else if (mark_as_workspace) {
+        WorkspaceConfig cfg;
+        load_workspace_config(cowgit_root, &cfg);
+        if (!cfg.is_workspace) {
+            cfg.is_workspace = true;
+            if (!save_workspace_config(cowgit_root, cfg, err_out)) return false;
+        }
+    }
+
+    const fs::path reg_path = cowgit_root / "registry.json";
+    if (!fs::exists(reg_path, ec)) {
+        if (!write_text_file_atomic(reg_path, "{\n  \"version\": 1,\n  \"entries\": []\n}\n", err_out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool load_workspace_config(const fs::path &cowgit_root, WorkspaceConfig *out) {
+    if (!out) return false;
+    std::string txt;
+    if (!read_text_file(cowgit_root / "config.json", &txt)) return false;
+    json::get_bool(txt, "is_workspace", &out->is_workspace);
+    json::get_string(txt, "default_frontend", &out->default_frontend);
+    json::get_string_array(txt, "default_share_ignored", &out->default_share_ignored);
+    return true;
+}
+
+bool save_workspace_config(const fs::path &cowgit_root,
+                           const WorkspaceConfig &cfg,
+                           std::string *err_out) {
+    std::ostringstream os;
+    os << "{\n"
+       << "  \"version\": 1,\n"
+       << "  \"is_workspace\": " << (cfg.is_workspace ? "true" : "false") << ",\n"
+       << "  \"default_frontend\": " << json::quote(cfg.default_frontend) << ",\n"
+       << "  \"default_share_ignored\": " << json::string_array(cfg.default_share_ignored) << "\n"
+       << "}\n";
+    return write_text_file_atomic(cowgit_root / "config.json", os.str(), err_out);
+}
+
+bool write_entry_state(const StoreEntry &entry, std::string *err_out) {
+    return write_text_file_atomic(fs::path(entry.meta_dir_abs) / "state.json",
+                                  serialize_entry_json(entry) + "\n",
+                                  err_out);
+}
+
+bool read_entry_state(const fs::path &state_json, StoreEntry *out) {
+    std::string txt;
+    if (!read_text_file(state_json, &txt)) return false;
+    return deserialize_entry_json(txt, out);
+}
+
+bool load_registry(const fs::path &cowgit_root, std::vector<StoreEntry> *out) {
+    if (!out) return false;
+    out->clear();
+    std::string txt;
+    if (!read_text_file(cowgit_root / "registry.json", &txt)) return true;
+    const auto objs = json::split_object_array(txt, "entries");
+    for (const auto &obj : objs) {
+        StoreEntry e;
+        if (deserialize_entry_json(obj, &e)) {
+            out->push_back(std::move(e));
+        }
+    }
+    return true;
+}
+
+bool save_registry(const fs::path &cowgit_root,
+                   const std::vector<StoreEntry> &entries,
+                   std::string *err_out) {
+    std::ostringstream os;
+    os << "{\n  \"version\": 1,\n  \"entries\": [\n";
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) os << ",\n";
+        os << serialize_entry_json(entries[i]);
+    }
+    os << "\n  ]\n}\n";
+    return write_text_file_atomic(cowgit_root / "registry.json", os.str(), err_out);
+}
+
+bool upsert_registry_entry(const fs::path &cowgit_root,
+                           const StoreEntry &entry,
+                           std::string *err_out) {
+    std::vector<StoreEntry> entries;
+    load_registry(cowgit_root, &entries);
+    bool updated = false;
+    for (auto &e : entries) {
+        if (e.id == entry.id) {
+            e = entry;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) entries.push_back(entry);
+    return save_registry(cowgit_root, entries, err_out);
+}
+
+bool remove_registry_entry(const fs::path &cowgit_root,
+                           const std::string &id,
+                           std::string *err_out) {
+    std::vector<StoreEntry> entries;
+    load_registry(cowgit_root, &entries);
+    entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                 [&](const StoreEntry &e) { return e.id == id; }),
+                  entries.end());
+    return save_registry(cowgit_root, entries, err_out);
+}
+
+bool find_registry_entry(const fs::path &cowgit_root,
+                         const std::string &id_or_path,
+                         StoreEntry *out) {
+    if (!out) return false;
+    std::vector<StoreEntry> entries;
+    load_registry(cowgit_root, &entries);
+    const std::string norm_q = to_generic_string(normalize_abs_path(id_or_path));
+    for (const auto &e : entries) {
+        if (e.id == id_or_path || e.name == id_or_path) {
+            *out = e;
+            return true;
+        }
+        if (!e.mount_point_abs.empty() &&
+            to_generic_string(normalize_abs_path(e.mount_point_abs)) == norm_q) {
+            *out = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out) {
+    if (entry.mount_point_abs.empty()) return true;
+    const fs::path mp(entry.mount_point_abs);
+    std::error_code ec;
+    fs::create_directories(mp, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating mountpoint for sentinel: " + ec.message();
+        return false;
+    }
+    std::ostringstream os;
+    os << "================================================================\n"
+       << "  CowGit Virtual Workspace (Not Currently Mounted)\n"
+       << "================================================================\n\n"
+       << "DON'T PANIC - Your code and uncommitted edits are 100% SAFE!\n\n"
+       << "  Kind           : " << entry_kind_name(entry.kind) << "\n"
+       << "  ID             : " << entry.id << "\n"
+       << "  Git metadata   : " << entry.git_dir_abs << "\n"
+       << "  Your edits/COW : " << entry.cow_dir_abs << "\n\n"
+       << "To remount the live workspace:\n"
+       << "  cowgit mount \"" << entry.mount_point_abs << "\"\n";
+    if (entry.kind == EntryKind::Repo) {
+        os << "\nTo convert back to a standard standalone Git repository:\n"
+           << "  cowgit restore \"" << entry.mount_point_abs << "\"\n";
+    }
+    os << "================================================================\n";
+    return write_text_file_atomic(mp / kSentinelFileName, os.str(), err_out);
+}
+
+bool prepare_mountpoint_for_mount(const fs::path &mount_point,
+                                  bool remove_dir_for_mount,
+                                  std::string *err_out) {
+    std::error_code ec;
+    if (!fs::exists(mount_point, ec)) {
+        if (!remove_dir_for_mount) {
+            fs::create_directories(mount_point, ec);
+            if (ec) {
+                if (err_out) *err_out = "failed creating mountpoint: " + ec.message();
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!fs::is_directory(mount_point, ec)) {
+        if (err_out) *err_out = "mountpoint exists and is not a directory: " + mount_point.string();
+        return false;
+    }
+    bool saw_sentinel = false;
+    for (const auto &it : fs::directory_iterator(mount_point, ec)) {
+        if (ec) {
+            if (err_out) *err_out = "failed scanning mountpoint: " + ec.message();
+            return false;
+        }
+        const std::string fname = it.path().filename().string();
+        if (fname == kSentinelFileName) {
+            saw_sentinel = true;
+        } else {
+            if (err_out) {
+                *err_out = "refusing to mount onto non-empty directory containing '" +
+                           fname + "': " + mount_point.string();
+            }
+            return false;
+        }
+    }
+    if (saw_sentinel) {
+        fs::remove(mount_point / kSentinelFileName, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed removing unmounted sentinel: " + ec.message();
+            return false;
+        }
+    }
+    if (remove_dir_for_mount) {
+        fs::remove(mount_point, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed removing empty mountpoint for driver: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+std::uintmax_t remove_all_force(const fs::path &path, std::error_code &ec) {
+    ec.clear();
+#ifdef _WIN32
+    auto clear_readonly = [](const fs::path &p) {
+        const std::wstring wp = p.wstring();
+        const DWORD attrs = GetFileAttributesW(wp.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY)) {
+            SetFileAttributesW(wp.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+    };
+    std::error_code walk_ec;
+    if (fs::exists(path, walk_ec)) {
+        clear_readonly(path);
+        for (const auto &it : fs::recursive_directory_iterator(
+                 path, fs::directory_options::skip_permission_denied, walk_ec)) {
+            clear_readonly(it.path());
+        }
+    }
+    std::uintmax_t n = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        ec.clear();
+        n = fs::remove_all(path, ec);
+        if (!ec) return n;
+        Sleep(100);
+    }
+    return n;
+#else
+    return fs::remove_all(path, ec);
+#endif
+}
+
+} // namespace cowgit

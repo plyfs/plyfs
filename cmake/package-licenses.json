@@ -9,6 +9,8 @@
   "own_bin_files": [
     "plyfs.exe",
     "plyfs-sshfs.exe",
+    "cowgit.exe",
+    "git-cow.exe",
     "plyfs-service.exe",
     "plyfs-manager.exe",
     "plyfs-worker.exe",

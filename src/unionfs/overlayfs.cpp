@@ -45,6 +45,45 @@ OverlayFs::OverlayFs(std::unique_ptr<Backend> upper,
         lowers_.push_back(std::move(lower));
 }
 
+namespace {
+
+std::wstring normalize_rel_lower(const std::wstring &raw) {
+    std::wstring s = raw;
+    for (wchar_t &c : s) {
+        if (c == L'/') c = L'\\';
+        else if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    while (!s.empty() && s.front() == L'\\') s.erase(s.begin());
+    while (!s.empty() && s.back() == L'\\') s.pop_back();
+    return s;
+}
+
+} // namespace
+
+void OverlayFs::add_protected_path(const std::wstring &rel_path) {
+    std::wstring norm = normalize_rel_lower(rel_path);
+    if (norm.empty()) return;
+    if (std::find(protected_paths_lower_.begin(), protected_paths_lower_.end(), norm) ==
+        protected_paths_lower_.end()) {
+        protected_paths_lower_.push_back(std::move(norm));
+    }
+}
+
+bool OverlayFs::is_protected_path(const std::wstring &rel_path) const {
+    if (protected_paths_lower_.empty()) return false;
+    const std::wstring norm = normalize_rel_lower(rel_path);
+    if (norm.empty()) return false;
+    for (const auto &p : protected_paths_lower_) {
+        if (norm == p) return true;
+        if (norm.size() > p.size() &&
+            norm.compare(0, p.size(), p) == 0 &&
+            norm[p.size()] == L'\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ================================================================ */
 /*  lookup                                                           */
 /* ================================================================ */
@@ -168,6 +207,8 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
                        FileHandle *out, Layer *out_layer, int *out_lower_index)
 {
     if (out_lower_index) *out_lower_index = -1;   // 默认：不属于任何 lower
+    if (for_write && is_protected_path(path))
+        return EROFS;
     LookupResult r = lookup(path);
 
     if (r.layer == Layer::Whiteouted)
@@ -235,6 +276,8 @@ int OverlayFs::open_ex(const std::wstring &path, bool for_write,
 int OverlayFs::create(const std::wstring &path, uint32_t attributes,
                       FileHandle *out)
 {
+    if (is_protected_path(path))
+        return EROFS;
     // 如果 lower 中有同名文件但没有 whiteout，需要先创建 whiteout？不需要。
     // create 语义是新建，应该成功（覆盖 lower 视图中的同名文件）。
     // 但如果有 whiteout，我们清除它。
@@ -436,6 +479,8 @@ int OverlayFs::close(FileHandle fh, Layer layer) {
 /* ================================================================ */
 
 int OverlayFs::mkdir(const std::wstring &path) {
+    if (is_protected_path(path))
+        return EROFS;
     LookupResult r = lookup(path);
     if (r.layer == Layer::Upper || r.layer == Layer::Lower)
         return EEXIST;
@@ -458,6 +503,8 @@ int OverlayFs::mkdir(const std::wstring &path) {
 /* ================================================================ */
 
 int OverlayFs::delete_path(const std::wstring &path) {
+    if (is_protected_path(path))
+        return EROFS;
     LookupResult r = lookup(path);
 
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
@@ -627,6 +674,8 @@ int OverlayFs::copy_up_dir_tree(const std::wstring &dir) {
 }
 
 int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
+    if (is_protected_path(from) || is_protected_path(to))
+        return EROFS;
     LookupResult r = lookup(from);
 
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
