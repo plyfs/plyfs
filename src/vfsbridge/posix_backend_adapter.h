@@ -3,11 +3,27 @@
 #include "backend.h"
 #include "vfsbridge.h"
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace plyfs {
+
+inline constexpr int64_t kPosixUtimeOmit = (std::numeric_limits<int64_t>::min)();
+inline constexpr int64_t kPosixUtimeNow  = (std::numeric_limits<int64_t>::min)() + 1;
+
+struct PosixStatVfs {
+    uint64_t bsize = 4096;
+    uint64_t frsize = 4096;
+    uint64_t blocks = 0;
+    uint64_t bfree = 0;
+    uint64_t bavail = 0;
+    uint64_t files = 0;
+    uint64_t ffree = 0;
+    uint64_t favail = 0;
+    uint64_t namemax = 255;
+};
 
 struct PosixStat {
     uint64_t size = 0;
@@ -62,6 +78,46 @@ public:
     virtual int truncate(const char *path, uint64_t size) {
         (void)path;
         (void)size;
+        return ENOTSUP;
+    }
+    virtual int ftruncate(void *fh, uint64_t size) {
+        (void)fh;
+        (void)size;
+        return ENOTSUP;
+    }
+    virtual int flush(void *fh) {
+        (void)fh;
+        return 0;
+    }
+    virtual int fsync(void *fh, bool datasync) {
+        (void)fh;
+        (void)datasync;
+        return 0;
+    }
+    virtual int chmod(const char *path, uint32_t mode) {
+        (void)path;
+        (void)mode;
+        return ENOTSUP;
+    }
+    virtual int chown(const char *path, uint32_t uid, uint32_t gid) {
+        (void)path;
+        (void)uid;
+        (void)gid;
+        return ENOTSUP;
+    }
+    virtual int utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
+        (void)path;
+        (void)atime_ns;
+        (void)mtime_ns;
+        return ENOTSUP;
+    }
+    virtual int statfs(PosixStatVfs *out) {
+        (void)out;
+        return ENOTSUP;
+    }
+    virtual int access(const char *path, int mask) {
+        (void)path;
+        (void)mask;
         return ENOTSUP;
     }
     virtual int link(const char *target, const char *linkpath) {
@@ -126,6 +182,8 @@ public:
     int rollback(const std::wstring &path, const std::wstring &snap_path) override;
     void configure_cache(const BackendCacheHints &hints) override;
     void trim_idle_caches(uint64_t idle_sec) override;
+    int truncate(const std::wstring &path, uint64_t size) override;
+    int flush(FileHandle fh) override;
 
 private:
     std::unique_ptr<PosixFsOps> ops_;

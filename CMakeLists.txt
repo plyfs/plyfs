@@ -154,6 +154,10 @@ if(PLYFS_BUILD_TESTS)
 
     add_executable(test_fuse_ops_adapter
         "${UNIONFS_ROOT}/tests/test_fuse_ops_adapter.cpp"
+        "${UNIONFS_ROOT}/examples/fuse-tarfs-port/tarfs_fuse.c"
+    )
+    target_include_directories(test_fuse_ops_adapter PRIVATE
+        "${UNIONFS_ROOT}/examples/fuse-tarfs-port"
     )
     target_link_libraries(test_fuse_ops_adapter PRIVATE plyfs::plyfs)
     add_test(NAME test_fuse_ops_adapter COMMAND test_fuse_ops_adapter)

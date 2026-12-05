@@ -177,17 +177,42 @@ void test_redaction_and_sshfs_args() {
           !normalize_sshfs_target_to_sftp_uri("C:\\foo\\bar", &out_uri, &err));
 
     plyfs_cli::SshfsParsedArgs parsed;
-    CHECK("parse_sshfs_args OpenSSH flags and -o aliases",
+    CHECK("parse_sshfs_args OpenSSH flags and -o aliases (default ro)",
           plyfs_cli::parse_sshfs_args(
               {"-p", "2222", "-i", "C:\\keys\\id_ed25519", "-F", "none",
                "-f", "projfs",
                "-o", "StrictHostKeyChecking=yes,ServerAliveInterval=25,reconnect,ro,pool_size=6",
                "alice@127.0.0.1:/srv", "D:\\uft\\mnt"},
               &parsed, &err) &&
+          !parsed.writable &&
           parsed.normalized_sftp_uri == "sftp://alice@127.0.0.1:2222/srv" &&
           parsed.mount_point == "D:\\uft\\mnt" &&
           parsed.frontend == "projfs" &&
           parsed.backend_opts.size() == 5);
+
+    plyfs_cli::SshfsParsedArgs rw_parsed;
+    CHECK("parse_sshfs_args --rw enables writable and routes auto-rw(dokan>winfsp)",
+          plyfs_cli::parse_sshfs_args(
+              {"--rw", "alice@127.0.0.1:/srv", "X:"}, &rw_parsed, &err) &&
+          rw_parsed.writable &&
+          plyfs_cli::effective_sshfs_frontend_label(rw_parsed) == "auto-rw(dokan>winfsp)");
+
+    plyfs_cli::SshfsParsedArgs opt_rw_parsed;
+    CHECK("parse_sshfs_args -o rw enables writable and -o ro disables it",
+          plyfs_cli::parse_sshfs_args(
+              {"-o", "rw,reconnect", "alice@127.0.0.1:/srv", "D:\\uft\\mnt"}, &opt_rw_parsed, &err) &&
+          opt_rw_parsed.writable &&
+          plyfs_cli::parse_sshfs_args(
+              {"--rw", "-o", "ro", "alice@127.0.0.1:/srv", "D:\\uft\\mnt"}, &opt_rw_parsed, &err) &&
+          !opt_rw_parsed.writable);
+
+    SftpUriSpec ro_default_spec;
+    SftpUriSpec rw_opt_spec;
+    CHECK("SftpUriSpec defaults read_only=true and #opt=rw=1 sets read_only=false",
+          parse_sftp_uri("sftp://alice@127.0.0.1:2222/srv", &ro_default_spec, &err, false) &&
+          ro_default_spec.read_only &&
+          parse_sftp_uri("sftp://alice@127.0.0.1:2222/srv#opt=rw=1", &rw_opt_spec, &err, false) &&
+          !rw_opt_spec.read_only);
 
     CHECK("drive letter mount point detection",
           plyfs_cli::is_windows_drive_mount_point("X:") &&
@@ -220,10 +245,21 @@ void test_probe_inspect_and_plugin_load() {
     CHECK("format_probe rejects sftp:// in Service/Shell context",
           !fastfs_resolve_backend_ex(L"sftp://alice@127.0.0.1:2222/srv", svc_opts, &plan, &err));
 
-    FormatProbeOptions rw_opts = opts;
-    rw_opts.want_writable = true;
-    CHECK("format_probe rejects writable sftp://",
-          !fastfs_resolve_backend_ex(L"sftp://alice@127.0.0.1:2222/srv", rw_opts, &plan, &err));
+    FormatProbeOptions rw_projfs_opts = opts;
+    rw_projfs_opts.want_writable = true;
+    rw_projfs_opts.is_projfs = true;
+    CHECK("format_probe rejects writable sftp:// on ProjFS frontend",
+          !fastfs_resolve_backend_ex(L"sftp://alice@127.0.0.1:2222/srv", rw_projfs_opts, &plan, &err));
+
+    FormatProbeOptions rw_dokan_opts = opts;
+    rw_dokan_opts.want_writable = true;
+    rw_dokan_opts.is_projfs = false;
+    BackendPlan rw_plan;
+    CHECK("format_probe allows writable sftp:// on Dokan/WinFsp and appends #opt=rw=1",
+          fastfs_resolve_backend_ex(L"sftp://alice@127.0.0.1:2222/srv", rw_dokan_opts, &rw_plan, &err) &&
+          rw_plan.backend_name == "sftp" &&
+          (rw_plan.capabilities & BACKEND_CAP_WRITABLE) != 0 &&
+          rw_plan.effective_source_path.find(L"#opt=rw=1") != std::wstring::npos);
 
     FormatProbeOptions bad_opt = opts;
     bad_opt.options.emplace_back("pool_size", "99");
@@ -253,11 +289,12 @@ void test_probe_inspect_and_plugin_load() {
     CHECK("PluginLoader loads sftp-backend.dll with manifest SHA-256 & ABI v3",
           loader.load_fixed(L"sftp-backend.dll", false, &load_res, &load_err));
     BackendDescriptor desc;
-    CHECK("sftp descriptor registered in vfsbridge",
+    CHECK("sftp descriptor registered in vfsbridge with RO+RW+REMOTE_SFTP caps",
           vfsbridge_find_backend_desc("sftp", &desc) &&
           desc.name == "sftp" &&
           desc.creator != nullptr &&
-          (desc.capabilities & BACKEND_CAP_REMOTE_SFTP) != 0);
+          (desc.capabilities & BACKEND_CAP_REMOTE_SFTP) != 0 &&
+          (desc.capabilities & BACKEND_CAP_WRITABLE) != 0);
 #endif
 }
 
@@ -427,6 +464,7 @@ void test_loopback_e2e(const std::string &uri,
         auto bk = vfsbridge_create_backend_by_name("sftp", full_spec);
         CHECK("e2e vfsbridge_create_backend_by_name('sftp') opens", bk != nullptr);
         if (bk) {
+            CHECK("e2e default sftp Backend is read-only", bk->is_readonly());
             FileStat fst{};
             CHECK("e2e Backend::stat(L\"hello.txt\")", bk->stat(L"hello.txt", &fst) == 0 && !fst.is_directory);
             FileHandle bfh = nullptr;
@@ -440,6 +478,121 @@ void test_loopback_e2e(const std::string &uri,
                       std::string(txt, br).find("PlyFS SFTP") != std::string::npos);
                 bk->close(bfh);
             }
+        }
+    }
+
+    // 6. SFTP-02 Writable (--rw / #opt=rw=1) full write lifecycle + cache invalidation E2E
+    {
+        SftpUriSpec rw_spec;
+        CHECK("e2e parse writable #opt=rw=1",
+              parse_sftp_uri(uri + "#opt=rw=1#opt=key=" + key_path +
+                             "#opt=known_hosts=" + known_hosts_path +
+                             "#opt=strict_host_key=yes#opt=ssh_config=none#opt=agent=false#opt=block_kb=16",
+                             &rw_spec, &err, true) &&
+              !rw_spec.read_only);
+        SftpFs rwfs(rw_spec);
+        CHECK("e2e writable SftpFs connects and is_readonly()==false",
+              rwfs.is_open() && !rwfs.is_readonly());
+        if (rwfs.is_open()) {
+            // Prime root readdir cache before mutation to verify cache invalidation
+            std::vector<plyfs::PosixDirEntry> before_root;
+            CHECK("e2e rw prime root readdir cache", rwfs.readdir("", &before_root) == 0);
+
+            // Cleanup any stale dir from an aborted prior run
+            (void)rwfs.unlink("rw_e2e_dir/alpha.txt");
+            (void)rwfs.unlink("rw_e2e_dir/beta.txt");
+            (void)rwfs.rmdir("rw_e2e_dir");
+
+            CHECK("e2e rw mkdir", rwfs.mkdir("rw_e2e_dir", 0755) == 0);
+            plyfs::PosixStat dst{};
+            CHECK("e2e rw stat newly created dir immediately visible",
+                  rwfs.stat("rw_e2e_dir", &dst) == 0 && dst.is_dir);
+
+            void *wfh = nullptr;
+            CHECK("e2e rw create alpha.txt",
+                  rwfs.create("rw_e2e_dir/alpha.txt", 0644, &wfh) == 0 && wfh != nullptr);
+            if (wfh) {
+                const char *msg = "Hello SFTP-02 RW!\n";
+                size_t nw = 0;
+                CHECK("e2e rw write initial payload",
+                      rwfs.write(wfh, msg, std::strlen(msg), 0, &nw) == 0 && nw == std::strlen(msg));
+                CHECK("e2e rw flush & fsync succeed",
+                      rwfs.flush(wfh) == 0 && rwfs.fsync(wfh, true) == 0);
+
+                // Read back immediately on same handle (verifies live size refresh & block invalidation)
+                char rbuf[64]{};
+                size_t nr = 0;
+                CHECK("e2e rw read back written payload immediately",
+                      rwfs.read(wfh, rbuf, sizeof(rbuf) - 1, 0, &nr) == 0 &&
+                      nr == std::strlen(msg) && std::string(rbuf, nr) == msg);
+
+                // ftruncate to 5 bytes ("Hello")
+                CHECK("e2e rw ftruncate to 5 bytes", rwfs.ftruncate(wfh, 5) == 0);
+                CHECK("e2e rw write append at offset 5",
+                      rwfs.write(wfh, " World", 6, 5, &nw) == 0 && nw == 6);
+                rwfs.close(wfh);
+            }
+
+            plyfs::PosixStat ast{};
+            CHECK("e2e rw stat alpha.txt sees size 11",
+                  rwfs.stat("rw_e2e_dir/alpha.txt", &ast) == 0 && ast.size == 11);
+
+            // chmod + utimens
+            CHECK("e2e rw chmod succeeds", rwfs.chmod("rw_e2e_dir/alpha.txt", 0600) == 0);
+            CHECK("e2e rw utimens succeeds",
+                  rwfs.utimens("rw_e2e_dir/alpha.txt", 1710000000000000000LL, 1710000100000000000LL) == 0);
+
+            // Create beta.txt and rename alpha.txt -> beta.txt (tests overwrite fallback on SFTP v3!)
+            void *bfh2 = nullptr;
+            CHECK("e2e rw create target beta.txt",
+                  rwfs.create("rw_e2e_dir/beta.txt", 0644, &bfh2) == 0 && bfh2 != nullptr);
+            if (bfh2) {
+                size_t nw = 0;
+                (void)rwfs.write(bfh2, "OLD", 3, 0, &nw);
+                rwfs.close(bfh2);
+            }
+            CHECK("e2e rw rename alpha.txt -> beta.txt (overwrite existing)",
+                  rwfs.rename("rw_e2e_dir/alpha.txt", "rw_e2e_dir/beta.txt") == 0);
+            CHECK("e2e rw old alpha.txt is ENOENT",
+                  rwfs.stat("rw_e2e_dir/alpha.txt", &ast) == ENOENT);
+            CHECK("e2e rw overwritten beta.txt has size 11",
+                  rwfs.stat("rw_e2e_dir/beta.txt", &ast) == 0 && ast.size == 11);
+
+            // Verify Backend::truncate & Backend::flush via vfsbridge plugin path
+            const std::wstring plugins_dir = fastfs::manifest::executable_plugins_directory();
+            fastfs::runtime::PluginLoader rw_loader(plugins_dir);
+            fastfs::runtime::PluginLoadResult rw_lr{};
+            std::string rw_lerr;
+            CHECK("e2e writable PluginLoader load sftp-backend.dll",
+                  rw_loader.load_fixed(L"sftp-backend.dll", false, &rw_lr, &rw_lerr));
+            const std::wstring rw_plugin_spec = utf8_to_w(
+                uri + "#opt=rw=1#opt=key=" + key_path +
+                "#opt=known_hosts=" + known_hosts_path +
+                "#opt=strict_host_key=yes#opt=ssh_config=none#opt=agent=false");
+            auto rwbk = vfsbridge_create_backend_by_name("sftp", rw_plugin_spec);
+            CHECK("e2e writable sftp plugin Backend opens with is_readonly()==false",
+                  rwbk != nullptr && !rwbk->is_readonly());
+            if (rwbk) {
+                CHECK("e2e writable Backend::truncate(beta.txt, 5)",
+                      rwbk->truncate(L"rw_e2e_dir\\beta.txt", 5) == 0);
+                FileStat bfst{};
+                CHECK("e2e writable Backend::stat sees size 5",
+                      rwbk->stat(L"rw_e2e_dir\\beta.txt", &bfst) == 0 && bfst.file_size == 5);
+                FileHandle h = nullptr;
+                char vbuf[16]{};
+                size_t vr = 0;
+                CHECK("e2e writable Backend::open + read 'Hello' + flush",
+                      rwbk->open(L"rw_e2e_dir\\beta.txt", &h, true) == 0 && h != nullptr &&
+                      rwbk->read(h, vbuf, 16, 0, &vr) == 0 && vr == 5 &&
+                      std::memcmp(vbuf, "Hello", 5) == 0 &&
+                      rwbk->flush(h) == 0 &&
+                      rwbk->close(h) == 0);
+            }
+
+            // Clean up remote test artifacts
+            CHECK("e2e rw unlink beta.txt", rwfs.unlink("rw_e2e_dir/beta.txt") == 0);
+            CHECK("e2e rw rmdir rw_e2e_dir", rwfs.rmdir("rw_e2e_dir") == 0);
+            CHECK("e2e rw dir removed (ENOENT)", rwfs.stat("rw_e2e_dir", &ast) == ENOENT);
         }
     }
 

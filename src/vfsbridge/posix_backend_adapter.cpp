@@ -310,4 +310,17 @@ void PosixBackendAdapter::trim_idle_caches(uint64_t idle_sec) {
     if (ops_) ops_->trim_idle_caches(idle_sec);
 }
 
+int PosixBackendAdapter::truncate(const std::wstring &path, uint64_t size) {
+    if (!ops_) return EIO;
+    std::string p;
+    if (!sanitize_wide_vfs_path(path, &p)) return EINVAL;
+    return ops_->truncate(p.c_str(), size);
+}
+
+int PosixBackendAdapter::flush(FileHandle fh) {
+    if (!ops_) return EIO;
+    if (!fh) return 0;
+    return ops_->flush(fh);
+}
+
 } // namespace plyfs

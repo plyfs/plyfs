@@ -77,6 +77,24 @@ bool to_fuse_abs_path(const char *rel_path, std::string *out) {
     return true;
 }
 
+class ScopedOptionalLock {
+public:
+    ScopedOptionalLock(std::recursive_mutex &mu, bool enabled)
+        : mu_(mu), locked_(enabled) {
+        if (locked_) mu_.lock();
+    }
+    ~ScopedOptionalLock() {
+        if (locked_) mu_.unlock();
+    }
+
+    ScopedOptionalLock(const ScopedOptionalLock &) = delete;
+    ScopedOptionalLock &operator=(const ScopedOptionalLock &) = delete;
+
+private:
+    std::recursive_mutex &mu_;
+    bool locked_ = false;
+};
+
 int64_t timespec_to_ns(const plyfs_fuse_timespec &ts, int64_t fallback_sec) noexcept {
     if (ts.tv_sec != 0 || ts.tv_nsec != 0) {
         return ts.tv_sec * 1000000000LL + ts.tv_nsec;
@@ -189,6 +207,7 @@ int FuseOpsAdapter::call_getattr(const std::string &fuse_path,
                                  plyfs_fuse_file_info *fi) const {
     if (!st_out) return EINVAL;
     *st_out = plyfs_fuse_stat{};
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     if (ops_.getattr) {
         return fuse_rc_to_posix_errno(ops_.getattr(fuse_path.c_str(), st_out, fi));
@@ -222,6 +241,7 @@ int FuseOpsAdapter::open(const char *path, bool writeable, void **fh_out) {
     handle->fi.flags = writeable ? PLYFS_O_RDWR : PLYFS_O_RDONLY;
 
     if (ops_.open) {
+        ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
         ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
         const int rc = fuse_rc_to_posix_errno(ops_.open(fp.c_str(), &handle->fi));
         if (rc != 0) return rc;
@@ -249,6 +269,7 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
     handle->fuse_path = fp;
     handle->fi.flags = PLYFS_O_RDWR | PLYFS_O_CREAT | PLYFS_O_TRUNC;
 
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     const int rc = fuse_rc_to_posix_errno(
         ops_.create(fp.c_str(), S_IFREG | (mode & 07777u), &handle->fi));
@@ -269,6 +290,7 @@ int FuseOpsAdapter::read(void *fh, void *buf, size_t size, uint64_t offset, size
     // Clamp single FUSE read call to INT_MAX since FUSE `read` returns `int`
     const size_t clamped = std::min<size_t>(size, static_cast<size_t>(std::numeric_limits<int>::max()));
 
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     const int rc = ops_.read(handle->fuse_path.c_str(),
                              static_cast<char *>(buf),
@@ -291,6 +313,7 @@ int FuseOpsAdapter::write(void *fh, const void *buf, size_t size, uint64_t offse
     auto *handle = static_cast<OpenFuseHandle *>(fh);
     const size_t clamped = std::min<size_t>(size, static_cast<size_t>(std::numeric_limits<int>::max()));
 
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     const int rc = ops_.write(handle->fuse_path.c_str(),
                               static_cast<const char *>(buf),
@@ -306,6 +329,7 @@ int FuseOpsAdapter::close(void *fh) {
     if (!fh) return 0;
     std::unique_ptr<OpenFuseHandle> handle(static_cast<OpenFuseHandle *>(fh));
     if (ops_.release) {
+        ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
         ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
         return fuse_rc_to_posix_errno(ops_.release(handle->fuse_path.c_str(), &handle->fi));
     }
@@ -324,8 +348,18 @@ int FuseOpsAdapter::readdir(const char *path, std::vector<PosixDirEntry> *out) {
     collector.entries = out;
 
     int rc = 0;
+    bool dir_opened = false;
     {
+        ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
         ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+        if (ops_.opendir) {
+            rc = fuse_rc_to_posix_errno(ops_.opendir(fp.c_str(), &fi));
+            if (rc != 0) {
+                out->clear();
+                return rc;
+            }
+            dir_opened = true;
+        }
         if (ops_.readdir) {
             rc = fuse_rc_to_posix_errno(
                 ops_.readdir(fp.c_str(), &collector, &fuse_filler_common, 0, &fi,
@@ -333,6 +367,9 @@ int FuseOpsAdapter::readdir(const char *path, std::vector<PosixDirEntry> *out) {
         } else {
             rc = fuse_rc_to_posix_errno(
                 ops_.readdir_v2(fp.c_str(), &collector, &fuse_filler_v2, 0, &fi));
+        }
+        if (dir_opened && ops_.releasedir) {
+            ops_.releasedir(fp.c_str(), &fi);
         }
     }
     if (rc != 0) {
@@ -365,6 +402,7 @@ int FuseOpsAdapter::mkdir(const char *path, uint32_t mode) {
     if (!ops_.mkdir) return ENOTSUP;
     std::string fp;
     if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.mkdir(fp.c_str(), mode));
 }
@@ -374,6 +412,7 @@ int FuseOpsAdapter::unlink(const char *path) {
     if (!ops_.unlink) return ENOTSUP;
     std::string fp;
     if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.unlink(fp.c_str()));
 }
@@ -383,6 +422,7 @@ int FuseOpsAdapter::rmdir(const char *path) {
     if (!ops_.rmdir) return ENOTSUP;
     std::string fp;
     if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.rmdir(fp.c_str()));
 }
@@ -393,6 +433,7 @@ int FuseOpsAdapter::rename(const char *from, const char *to) {
     std::string fp_from;
     std::string fp_to;
     if (!to_fuse_abs_path(from, &fp_from) || !to_fuse_abs_path(to, &fp_to)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.rename(fp_from.c_str(), fp_to.c_str(), 0u));
 }
@@ -403,8 +444,120 @@ int FuseOpsAdapter::truncate(const char *path, uint64_t size) {
     if (size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return EINVAL;
     std::string fp;
     if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.truncate(fp.c_str(), static_cast<int64_t>(size), nullptr));
+}
+
+int FuseOpsAdapter::ftruncate(void *fh, uint64_t size) {
+    if (options_.read_only) return EROFS;
+    if (!fh) return EINVAL;
+    if (!ops_.truncate) return ENOTSUP;
+    if (size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return EINVAL;
+    auto *handle = static_cast<OpenFuseHandle *>(fh);
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(
+        ops_.truncate(handle->fuse_path.c_str(), static_cast<int64_t>(size), &handle->fi));
+}
+
+int FuseOpsAdapter::flush(void *fh) {
+    if (!fh) return 0;
+    if (!ops_.flush) return 0;
+    auto *handle = static_cast<OpenFuseHandle *>(fh);
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(ops_.flush(handle->fuse_path.c_str(), &handle->fi));
+}
+
+int FuseOpsAdapter::fsync(void *fh, bool datasync) {
+    if (!fh) return 0;
+    if (!ops_.fsync) return 0;
+    auto *handle = static_cast<OpenFuseHandle *>(fh);
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(
+        ops_.fsync(handle->fuse_path.c_str(), datasync ? 1 : 0, &handle->fi));
+}
+
+int FuseOpsAdapter::chmod(const char *path, uint32_t mode) {
+    if (options_.read_only) return EROFS;
+    if (!ops_.chmod) return ENOTSUP;
+    std::string fp;
+    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(ops_.chmod(fp.c_str(), mode, nullptr));
+}
+
+int FuseOpsAdapter::chown(const char *path, uint32_t uid, uint32_t gid) {
+    if (options_.read_only) return EROFS;
+    if (!ops_.chown) return ENOTSUP;
+    std::string fp;
+    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(ops_.chown(fp.c_str(), uid, gid, nullptr));
+}
+
+int FuseOpsAdapter::utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
+    if (options_.read_only) return EROFS;
+    if (!ops_.utimens) return ENOTSUP;
+    std::string fp;
+    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    auto to_ts = [](int64_t ns) -> plyfs_fuse_timespec {
+        plyfs_fuse_timespec ts{};
+        if (ns == kPosixUtimeOmit) {
+            ts.tv_nsec = PLYFS_UTIME_OMIT;
+        } else if (ns == kPosixUtimeNow) {
+            ts.tv_nsec = PLYFS_UTIME_NOW;
+        } else {
+            ts.tv_sec = ns / 1000000000LL;
+            ts.tv_nsec = ns % 1000000000LL;
+            if (ts.tv_nsec < 0) {
+                ts.tv_sec -= 1;
+                ts.tv_nsec += 1000000000LL;
+            }
+        }
+        return ts;
+    };
+    plyfs_fuse_timespec tv[2]{to_ts(atime_ns), to_ts(mtime_ns)};
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(ops_.utimens(fp.c_str(), tv, nullptr));
+}
+
+int FuseOpsAdapter::statfs(PosixStatVfs *out) {
+    if (!out) return EINVAL;
+    if (!ops_.statfs) return ENOTSUP;
+    plyfs_fuse_statvfs st{};
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    const int rc = fuse_rc_to_posix_errno(ops_.statfs("/", &st));
+    if (rc != 0) return rc;
+    out->bsize = st.f_bsize ? st.f_bsize : 4096ULL;
+    out->frsize = st.f_frsize ? st.f_frsize : out->bsize;
+    out->blocks = st.f_blocks;
+    out->bfree = st.f_bfree;
+    out->bavail = st.f_bavail;
+    out->files = st.f_files;
+    out->ffree = st.f_ffree;
+    out->favail = st.f_favail;
+    out->namemax = st.f_namemax ? st.f_namemax : 255ULL;
+    return 0;
+}
+
+int FuseOpsAdapter::access(const char *path, int mask) {
+    if (options_.read_only && (mask & PLYFS_W_OK) != 0) return EROFS;
+    std::string fp;
+    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    if (!ops_.access) {
+        plyfs_fuse_stat fst{};
+        return call_getattr(fp, &fst, nullptr);
+    }
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+    ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+    return fuse_rc_to_posix_errno(ops_.access(fp.c_str(), mask));
 }
 
 int FuseOpsAdapter::link(const char *target, const char *linkpath) {
@@ -413,6 +566,7 @@ int FuseOpsAdapter::link(const char *target, const char *linkpath) {
     std::string fp_target;
     std::string fp_link;
     if (!to_fuse_abs_path(target, &fp_target) || !to_fuse_abs_path(linkpath, &fp_link)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.link(fp_target.c_str(), fp_link.c_str()));
 }
@@ -423,6 +577,7 @@ int FuseOpsAdapter::symlink(const char *target, const char *linkpath) {
     if (!target) return EINVAL;
     std::string fp_link;
     if (!to_fuse_abs_path(linkpath, &fp_link)) return EINVAL;
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.symlink(target, fp_link.c_str()));
 }
@@ -434,6 +589,7 @@ int FuseOpsAdapter::readlink(const char *path, std::string *target_out) {
     std::string fp;
     if (!to_fuse_abs_path(path, &fp)) return EINVAL;
     std::vector<char> buf(4096, '\0');
+    ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     const int rc = fuse_rc_to_posix_errno(ops_.readlink(fp.c_str(), buf.data(), buf.size()));
     if (rc != 0) return rc;

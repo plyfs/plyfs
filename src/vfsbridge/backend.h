@@ -215,4 +215,21 @@ public:
     virtual std::string format_cache_stats() const {
         return {};
     }
+
+    // ------------------------------------------------------------------
+    // v0.2.2：可写单层后端扩展（置尾以兼容既有 v3 vtable 槽位）
+    // ------------------------------------------------------------------
+
+    /// 截断或扩展文件至指定字节大小（单层可写非 NTFS 后端如 SFTP/exFAT/ext2 支持）。
+    virtual int truncate(const std::wstring &path, uint64_t size) {
+        (void)path;
+        (void)size;
+        return ENOTSUP;
+    }
+
+    /// 刷新已打开文件句柄的缓冲数据至底层后端（默认空操作返回 0）。
+    virtual int flush(FileHandle fh) {
+        (void)fh;
+        return 0;
+    }
 };

@@ -127,6 +127,9 @@ int wmain(int argc, wchar_t **argv) {
     child_args.push_back(plyfs_exe);
     child_args.push_back(L"mount");
     child_args.push_back(L"--direct");
+    if (parsed.writable) {
+        child_args.push_back(L"--rw");
+    }
     if (!parsed.frontend.empty()) {
         child_args.push_back(L"--frontend");
         child_args.push_back(utf8_to_wide(parsed.frontend));

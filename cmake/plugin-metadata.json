@@ -432,12 +432,18 @@
       "backends": [
         {
           "name": "sftp",
-          "caps": ["ro", "sftp"],
+          "caps": ["ro", "rw", "sftp"],
           "tier": "transport",
           "priority": 220,
           "shell_visible": false,
           "extensions": [],
           "options": [
+            {
+              "name": "rw",
+              "type": "boolean",
+              "default": "false",
+              "description": "Enable writable SFTP mount (requires Dokany or WinFsp, default false/read-only)"
+            },
             {
               "name": "key",
               "type": "string",

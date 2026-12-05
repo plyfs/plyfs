@@ -706,8 +706,19 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
                       "format probe: remote sftp:// sources are forbidden in Service or Explorer shell context");
             return false;
         }
-        if (options.want_writable) {
-            set_error(error_out, "format probe: remote sftp:// sources are currently read-only");
+        bool want_sftp_rw = options.want_writable;
+        for (const auto &kv : merged_opts) {
+            if (kv.first == "rw") {
+                if (kv.second == "1" || kv.second == "true" || kv.second == "yes" || kv.second == "on") {
+                    want_sftp_rw = true;
+                } else if (kv.second == "0" || kv.second == "false" || kv.second == "no" || kv.second == "off") {
+                    want_sftp_rw = false;
+                }
+            }
+        }
+        if (want_sftp_rw && options.is_projfs) {
+            set_error(error_out,
+                      "format probe: ProjFS frontend rejects writable sftp:// mount (use --frontend dokan or winfsp)");
             return false;
         }
         if (!backend_override.empty() && backend_override != "sftp") {
@@ -729,7 +740,10 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         if (manifest_loaded) {
             fastfs::manifest::ManifestBackendEntry sftp_entry;
             if (fastfs::manifest::find_backend(manifest, "sftp", &sftp_entry, false)) {
-                if (!fastfs::manifest::validate_backend_options(sftp_entry, merged_opts, error_out)) {
+                if (!fastfs::manifest::validate_backend_options(sftp_entry, merged_opts, error_out) ||
+                    !fastfs::manifest::validate_mount_access_policy(
+                        sftp_entry, want_sftp_rw, options.is_projfs, false,
+                        options.allow_remote_http, options.service_or_shell_context, error_out)) {
                     return false;
                 }
             }
@@ -738,7 +752,17 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         out->format_id = "sftp";
         out->explicit_backend_override = !backend_override.empty();
         populate_from_manifest(manifest, manifest_loaded, "sftp", L"sftp-backend.dll", out);
-        out->capabilities |= BACKEND_CAP_REMOTE_SFTP;
+        out->capabilities |= BACKEND_CAP_REMOTE_SFTP | BACKEND_CAP_WRITABLE;
+        bool has_rw_opt = false;
+        for (const auto &kv : merged_opts) {
+            if (kv.first == "rw") {
+                has_rw_opt = true;
+                break;
+            }
+        }
+        if (want_sftp_rw && !has_rw_opt) {
+            merged_opts.emplace_back("rw", "1");
+        }
         std::wstring eff = parsed.base_path;
         for (const auto &kv : merged_opts) {
             eff += L"#opt=" + utf8_to_wide_str(kv.first) + L"=" + utf8_to_wide_str(kv.second);

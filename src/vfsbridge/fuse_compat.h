@@ -12,9 +12,15 @@
  * without colliding with system `<fuse3/fuse.h>` in host builds.
  */
 
+#ifdef __cplusplus
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#else
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+#endif
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -55,12 +61,28 @@
 
 // Portable FUSE open flags (matching POSIX values where available)
 #ifndef PLYFS_O_RDONLY
-#define PLYFS_O_RDONLY 0
-#define PLYFS_O_WRONLY 1
-#define PLYFS_O_RDWR   2
+#define PLYFS_O_RDONLY  0
+#define PLYFS_O_WRONLY  1
+#define PLYFS_O_RDWR    2
 #define PLYFS_O_ACCMODE 3
-#define PLYFS_O_CREAT  0100
-#define PLYFS_O_TRUNC  01000
+#define PLYFS_O_CREAT   0100
+#define PLYFS_O_EXCL    0200
+#define PLYFS_O_TRUNC   01000
+#define PLYFS_O_APPEND  02000
+#endif
+
+// Portable POSIX utimens sentinel tv_nsec values
+#ifndef PLYFS_UTIME_NOW
+#define PLYFS_UTIME_NOW  ((1L << 30) - 1L)
+#define PLYFS_UTIME_OMIT ((1L << 30) - 2L)
+#endif
+
+// Portable POSIX access() mode flags
+#ifndef PLYFS_F_OK
+#define PLYFS_F_OK 0
+#define PLYFS_X_OK 1
+#define PLYFS_W_OK 2
+#define PLYFS_R_OK 4
 #endif
 
 // FUSE3 readdir / filler flags
@@ -102,6 +124,20 @@ struct plyfs_fuse_stat {
     int64_t st_atime_sec;
     int64_t st_mtime_sec;
     int64_t st_ctime_sec;
+};
+
+struct plyfs_fuse_statvfs {
+    uint64_t f_bsize;
+    uint64_t f_frsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    uint64_t f_favail;
+    uint64_t f_fsid;
+    uint64_t f_flag;
+    uint64_t f_namemax;
 };
 
 struct plyfs_fuse_file_info {
@@ -228,6 +264,18 @@ struct plyfs_fuse_operations {
     int (*rename)(const char *from, const char *to, unsigned int flags);
     int (*link)(const char *from, const char *to);
     int (*symlink)(const char *from, const char *to);
+
+    // Extended FUSE3 operations (FUSE-02: real-world & writable FUSE filesystems)
+    int (*flush)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*fsync)(const char *path, int datasync, struct plyfs_fuse_file_info *fi);
+    int (*opendir)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*releasedir)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*chmod)(const char *path, uint32_t mode, struct plyfs_fuse_file_info *fi);
+    int (*chown)(const char *path, uint32_t uid, uint32_t gid, struct plyfs_fuse_file_info *fi);
+    int (*utimens)(const char *path, const struct plyfs_fuse_timespec tv[2],
+                   struct plyfs_fuse_file_info *fi);
+    int (*statfs)(const char *path, struct plyfs_fuse_statvfs *stbuf);
+    int (*access)(const char *path, int mask);
 };
 
 #ifdef __cplusplus
@@ -235,7 +283,17 @@ struct plyfs_fuse_operations {
 #endif
 
 // Thread-local current FUSE call context (implemented in fuse_ops_adapter.cpp)
-#include "vfsbridge.h"
+#ifndef VFSBRIDGE_API
+#  ifdef _WIN32
+#    if defined(VFSBRIDGE_BUILD) || defined(PLYFS_BUILD)
+#      define VFSBRIDGE_API __declspec(dllexport)
+#    else
+#      define VFSBRIDGE_API __declspec(dllimport)
+#    endif
+#  else
+#    define VFSBRIDGE_API
+#  endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -249,6 +307,8 @@ VFSBRIDGE_API struct plyfs_fuse_context *plyfs_fuse_get_context(void);
 
 #ifdef PLYFS_FUSE_USE_SHORT_NAMES
 typedef struct plyfs_fuse_stat       fuse_stat;
+typedef struct plyfs_fuse_statvfs    fuse_statvfs;
+typedef struct plyfs_fuse_timespec   fuse_timespec;
 typedef struct plyfs_fuse_file_info  fuse_file_info;
 typedef struct plyfs_fuse_conn_info  fuse_conn_info;
 typedef struct plyfs_fuse_config     fuse_config;

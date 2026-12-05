@@ -490,6 +490,69 @@ int CachedPosixFsOps::truncate(const char *path, uint64_t size) {
     return inner_->truncate(key.c_str(), size);
 }
 
+int CachedPosixFsOps::ftruncate(void *fh, uint64_t size) {
+    if (!inner_) return EIO;
+    if (inner_->is_readonly()) return EROFS;
+    if (!caching_enabled()) return inner_->ftruncate(fh, size);
+    return EROFS;
+}
+
+int CachedPosixFsOps::flush(void *fh) {
+    if (!inner_) return EIO;
+    if (!caching_enabled()) return inner_->flush(fh);
+    if (!fh) return 0;
+    auto *oh = static_cast<OpenHandle *>(fh);
+    if (!oh->pooled || !oh->pooled->inner_fh) return 0;
+    std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
+    return inner_->flush(oh->pooled->inner_fh);
+}
+
+int CachedPosixFsOps::fsync(void *fh, bool datasync) {
+    if (!inner_) return EIO;
+    if (!caching_enabled()) return inner_->fsync(fh, datasync);
+    if (!fh) return 0;
+    auto *oh = static_cast<OpenHandle *>(fh);
+    if (!oh->pooled || !oh->pooled->inner_fh) return 0;
+    std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
+    return inner_->fsync(oh->pooled->inner_fh, datasync);
+}
+
+int CachedPosixFsOps::chmod(const char *path, uint32_t mode) {
+    if (!inner_) return EIO;
+    if (inner_->is_readonly()) return EROFS;
+    std::string key;
+    if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
+    return inner_->chmod(key.c_str(), mode);
+}
+
+int CachedPosixFsOps::chown(const char *path, uint32_t uid, uint32_t gid) {
+    if (!inner_) return EIO;
+    if (inner_->is_readonly()) return EROFS;
+    std::string key;
+    if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
+    return inner_->chown(key.c_str(), uid, gid);
+}
+
+int CachedPosixFsOps::utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
+    if (!inner_) return EIO;
+    if (inner_->is_readonly()) return EROFS;
+    std::string key;
+    if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
+    return inner_->utimens(key.c_str(), atime_ns, mtime_ns);
+}
+
+int CachedPosixFsOps::statfs(PosixStatVfs *out) {
+    if (!inner_) return EIO;
+    return inner_->statfs(out);
+}
+
+int CachedPosixFsOps::access(const char *path, int mask) {
+    if (!inner_) return EIO;
+    std::string key;
+    if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
+    return inner_->access(key.c_str(), mask);
+}
+
 int CachedPosixFsOps::link(const char *target, const char *linkpath) {
     if (!inner_) return EIO;
     if (inner_->is_readonly()) return EROFS;

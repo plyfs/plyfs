@@ -20,6 +20,7 @@ struct SshfsParsedArgs {
     bool show_help = false;
     bool show_version = false;
     bool dry_run = false;
+    bool writable = false;               // Default read-only; opt-in via --rw / -o rw
     std::string normalized_sftp_uri;     // sftp://... (without #opt=)
     std::string mount_point;             // Directory or drive letter (e.g. X:)
     std::string frontend;                // "" (auto) | "projfs" | "dokan" | "winfsp"
@@ -60,6 +61,7 @@ inline std::string sshfs_to_lower(std::string s) {
 inline bool parse_sshfs_option_list(const std::string &opt_arg,
                                     std::vector<std::pair<std::string, std::string>> *opts,
                                     std::string *port_override,
+                                    bool *writable_out,
                                     std::string *error_out) {
     size_t pos = 0;
     while (pos < opt_arg.size()) {
@@ -72,8 +74,16 @@ inline bool parse_sshfs_option_list(const std::string &opt_arg,
         const size_t eq = item.find('=');
         if (eq == std::string::npos) {
             const std::string flag = sshfs_to_lower(item);
+            if (flag == "rw" || flag == "readwrite") {
+                if (writable_out) *writable_out = true;
+                continue;
+            }
+            if (flag == "ro" || flag == "readonly") {
+                if (writable_out) *writable_out = false;
+                continue;
+            }
             // Common sshfs / FUSE compatibility flags accepted gracefully
-            if (flag == "reconnect" || flag == "ro" || flag == "readonly" ||
+            if (flag == "reconnect" ||
                 flag == "allow_other" || flag == "default_permissions" ||
                 flag == "auto_cache" || flag == "defer_permissions") {
                 continue;
@@ -110,6 +120,16 @@ inline bool parse_sshfs_option_list(const std::string &opt_arg,
             opts->emplace_back("timeout_sec", val);
         } else if (raw_k == "ssh_config") {
             opts->emplace_back("ssh_config", val);
+        } else if (raw_k == "rw") {
+            const std::string lv = sshfs_to_lower(val);
+            if (lv == "1" || lv == "true" || lv == "yes" || lv == "on") {
+                if (writable_out) *writable_out = true;
+            } else if (lv == "0" || lv == "false" || lv == "no" || lv == "off") {
+                if (writable_out) *writable_out = false;
+            } else {
+                if (error_out) *error_out = "sshfs: invalid boolean for -o rw='" + val + "'";
+                return false;
+            }
         } else if (raw_k == "passphrase" || raw_k == "password" ||
                    raw_k == "agent" || raw_k == "follow_symlinks" ||
                    raw_k == "pool_size" || raw_k == "meta_ttl_sec" ||
@@ -246,13 +266,21 @@ inline bool parse_sshfs_args(const std::vector<std::string> &args,
                 if (error_out) *error_out = "sshfs: missing value for '" + a + "'";
                 return false;
             }
-            if (!parse_sshfs_option_list(args[++i], &out->backend_opts, &port_override, error_out)) {
+            if (!parse_sshfs_option_list(args[++i], &out->backend_opts, &port_override, &out->writable, error_out)) {
                 return false;
             }
             continue;
         }
-        if (a == "-C" || a == "-r" || a == "--ro" || a == "--readonly") {
-            // Harmless sshfs compat switches (compression / read-only default)
+        if (a == "--rw" || a == "--readwrite") {
+            out->writable = true;
+            continue;
+        }
+        if (a == "-r" || a == "--ro" || a == "--readonly") {
+            out->writable = false;
+            continue;
+        }
+        if (a == "-C") {
+            // Harmless sshfs compat switch (compression)
             continue;
         }
         if (!a.empty() && a[0] == '-') {
@@ -292,6 +320,9 @@ inline std::string effective_sshfs_frontend_label(const SshfsParsedArgs &parsed)
     if (!parsed.frontend.empty()) {
         return parsed.frontend;
     }
+    if (parsed.writable) {
+        return std::string("auto-rw(dokan>winfsp)");
+    }
     return is_windows_drive_mount_point(parsed.mount_point)
         ? std::string("auto-drive(dokan>winfsp>projfs)")
         : std::string("auto(dokan>projfs>winfsp)");
@@ -304,9 +335,10 @@ inline bool is_sensitive_sshfs_opt_key(const std::string &key) {
 
 inline void print_sshfs_dry_run(FILE *fp, const SshfsParsedArgs &parsed) {
     const std::string fe = effective_sshfs_frontend_label(parsed);
-    std::fprintf(fp, "uri: %s\nmount: %s\nfrontend: %s\n",
+    std::fprintf(fp, "uri: %s\nmount: %s\nmode: %s\nfrontend: %s\n",
                  sftp_backend::redact_sftp_spec(parsed.normalized_sftp_uri).c_str(),
                  parsed.mount_point.c_str(),
+                 parsed.writable ? "rw" : "readonly",
                  fe.c_str());
     for (const auto &kv : parsed.backend_opts) {
         std::fprintf(fp, "opt: %s=%s\n",
@@ -323,23 +355,27 @@ inline void print_sshfs_usage(FILE *fp, const char *prog_name) {
         "  %s [options] [user@]host[:/remote/path] <mount_dir_or_drive>\n"
         "  %s [options] sftp://[user@]host[:port][/remote/path] <mount_dir_or_drive>\n\n"
         "Options:\n"
+        "  --rw                           Enable writable SFTP mount (requires Dokany or WinFsp; default read-only)\n"
+        "  -r, --ro                       Force read-only SFTP mount (default)\n"
         "  -p, --port <port>              SSH port (overrides ~/.ssh/config)\n"
         "  -i, --identity <key_file>      SSH private key path\n"
         "  -F <ssh_config>                OpenSSH config file ('none' to disable)\n"
         "  -f, --frontend <name>          auto | dokan | projfs | winfsp\n"
         "                                 (default auto: Dokany > ProjFS driverless fallback > WinFsp;\n"
-        "                                  drive letter: Dokany > WinFsp > ProjFS auto-drive)\n"
-        "  -o, --opt <k=v[,k2=v2...]>     OpenSSH/PlyFS options (StrictHostKeyChecking, UserKnownHostsFile,\n"
+        "                                  drive letter: Dokany > WinFsp > ProjFS auto-drive;\n"
+        "                                  writable --rw: Dokany > WinFsp)\n"
+        "  -o, --opt <k=v[,k2=v2...]>     OpenSSH/PlyFS options (rw, ro, StrictHostKeyChecking, UserKnownHostsFile,\n"
         "                                 IdentityFile, pool_size, meta_ttl_sec, block_kb, cache_mb, ...)\n"
         "  --plugins-dir <dir>            Custom plugins directory\n"
-        "  --dry-run                      Print resolved URI and frontend without mounting\n"
+        "  --dry-run                      Print resolved URI, mode, and frontend without mounting\n"
         "  -V, --version                  Print version\n"
         "  -h, --help                     Show this help\n\n"
         "Examples:\n"
         "  %s devbox:/srv/app D:\\mnt\\dev\n"
+        "  %s --rw devbox:/srv/app X:\n"
         "  %s ubuntu@10.0.0.5:/var/log D:\\mnt\\logs -i %%USERPROFILE%%\\.ssh\\id_ed25519\n"
         "  %s sftp://alice@host:2222/data X:\n",
-        prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog);
 }
 
 } // namespace plyfs_cli

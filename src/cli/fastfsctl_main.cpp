@@ -278,7 +278,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
 
     FrontendType requested_type = explicit_frontend;
-    if (requested_type == FrontendType::Auto && !is_drive_mp) {
+    if (requested_type == FrontendType::Auto && !is_drive_mp && readonly_mode) {
         const uint32_t cfg_fe =
             fastfs::worker::resolve_configured_default_frontend_id(true);
         if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
@@ -286,10 +286,19 @@ int run_direct_mount_inprocess(const std::wstring &source,
         else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
     }
 
+    if (!readonly_mode && requested_type == FrontendType::ProjFs) {
+        std::fprintf(stderr,
+                     "%s: --rw 可写挂载不支持 ProjFS 前端，请使用 --frontend dokan 或 --frontend winfsp\n",
+                     kCliName);
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    probe_options.want_writable = !readonly_mode;
     if (requested_type == FrontendType::ProjFs) {
         probe_options.is_projfs = true;
     } else if (requested_type == FrontendType::Dokan ||
-               requested_type == FrontendType::WinFsp) {
+               requested_type == FrontendType::WinFsp ||
+               !readonly_mode) {
         probe_options.is_projfs = false;
     } else {
 #if defined(UNIONFS_PACKAGE_MIT_ONLY)
@@ -350,6 +359,29 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
     } else if (requested_type == FrontendType::WinFsp) {
         if (!load_frontend_plugin(L"winfsp-frontend.dll", false)) {
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+    } else if (!readonly_mode) {
+        // 可写挂载（--rw）：仅允许 Dokan > WinFsp（禁止回退到 ProjFS）
+        bool frontend_ready = false;
+#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
+        if (fastfs::security::probe_dokany_runtime().ready() &&
+            load_frontend_plugin(L"dokany-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::Dokan)) {
+            requested_type = FrontendType::Dokan;
+            frontend_ready = true;
+        }
+        if (!frontend_ready &&
+            load_frontend_plugin(L"winfsp-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
+            frontend_ready = true;
+        }
+#endif
+        if (!frontend_ready) {
+            std::fprintf(stderr,
+                         "%s: --rw 可写挂载需要 Dokany 2 或 WinFsp 驱动（ProjFS 不支持单层可写）\n",
+                         kCliName);
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (is_drive_mp) {
@@ -445,18 +477,30 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
 
     FrontendConfig cfg;
-    // 只读模式留空 upper_path（Dokan 走零盘写入 NullReadOnlyUpperBackend，
-    // ProjFS 亦要求只读模式 upper_path 为空）；仅非只读直挂才以挂载点承载实体写入。
-    if (!readonly_mode) {
-        cfg.upper_path = mount_point;
-    }
     cfg.mount_point = mount_point;
-    cfg.lower_path = effective_spec;
-    if (readonly_mode) {
+    const bool single_layer_rw =
+        !readonly_mode &&
+        (plan.capabilities & BACKEND_CAP_WRITABLE) != 0 &&
+        !plan.backend_name.empty() &&
+        plan.backend_name != "ntfs";
+    if (single_layer_rw) {
+        // 单层可写后端（如 sftp / ext2 / exfat / fat）：直接挂到 upper_backend
+        cfg.single_layer_writable = true;
+        cfg.upper_backend_name = plan.backend_name;
+        cfg.upper_path = effective_spec;
+        cfg.lower_path.clear();
+    } else if (!readonly_mode) {
+        // 本地目录直挂可写叠层
+        cfg.upper_path = mount_point;
+        cfg.lower_path = effective_spec;
+    } else {
+        // 只读模式留空 upper_path（Dokan 走零盘写入 NullReadOnlyUpperBackend，
+        // ProjFS 亦要求只读模式 upper_path 为空）
+        cfg.lower_path = effective_spec;
         cfg.mount_flags |= FASTFS_MOUNT_FLAG_READ_ONLY;
     }
 
-    ScopedCliSourceReadLock direct_source_lock(effective_spec);
+    ScopedCliSourceReadLock direct_source_lock(readonly_mode ? effective_spec : std::wstring());
     std::string bridge_err;
     auto frontend = create_vfsbridge(requested_type, cfg, &bridge_err);
     if (!frontend) {
@@ -1509,6 +1553,9 @@ int run_mount(int argc, wchar_t **argv)
     bool wait_ready = true;
     bool have_mode = true;
     bool explicit_readonly_mode = false;
+#ifdef PLYFS_CLI_BRAND
+    bool want_rw = false;
+#endif
     bool direct = false;
     bool persistent = false;
     bool open_in_explorer = false;
@@ -1559,9 +1606,15 @@ int run_mount(int argc, wchar_t **argv)
             }
 #endif
         } else if (std::wcscmp(argv[index], L"--rw") == 0) {
+#ifdef PLYFS_CLI_BRAND
+            want_rw = true;
+            have_mode = true;
+            explicit_readonly_mode = false;
+#else
             std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
             print_usage(stderr);
             return static_cast<int>(ExitCode::Usage);
+#endif
         } else if ((std::wcscmp(argv[index], L"--backend") == 0 ||
                     std::wcscmp(argv[index], L"-b") == 0) &&
                    index + 1 < argc) {
@@ -1588,13 +1641,26 @@ int run_mount(int argc, wchar_t **argv)
         } else if (std::wcscmp(argv[index], L"--mode") == 0 &&
                    index + 1 < argc) {
             const std::wstring mode = argv[++index];
-            if (mode != L"readonly") {
-                std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly\n", kCliName);
+            if (mode == L"readonly") {
+                have_mode = true;
+                explicit_readonly_mode = true;
+#ifdef PLYFS_CLI_BRAND
+                want_rw = false;
+#endif
+            }
+#ifdef PLYFS_CLI_BRAND
+            else if (mode == L"rw" || mode == L"readwrite") {
+                have_mode = true;
+                explicit_readonly_mode = false;
+                want_rw = true;
+            }
+#endif
+            else {
+                std::fprintf(stderr, "%s: mount 当前只支持 --mode readonly%s\n",
+                             kCliName, kIsPlyfs ? " 或 --direct 下的 --mode rw" : "");
                 print_usage(stderr);
                 return static_cast<int>(ExitCode::Usage);
             }
-            have_mode = true;
-            explicit_readonly_mode = true;
         } else if ((std::wcscmp(argv[index], L"--mount-point") == 0 ||
                     std::wcscmp(argv[index], L"-m") == 0) &&
                    index + 1 < argc) {
@@ -1681,12 +1747,20 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
         (void)explicit_readonly_mode;
         return run_direct_mount_inprocess(
-            source, mount_point, mount_probe_options, true, explicit_frontend);
+            source, mount_point, mount_probe_options, !want_rw, explicit_frontend);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);
 #endif
     }
+#ifdef PLYFS_CLI_BRAND
+    if (want_rw) {
+        std::fprintf(stderr,
+                     "%s: --rw 可写挂载当前仅支持 --direct 前台直挂或 sftp:// 远程挂载（服务托管挂载保持只读）\n",
+                     kCliName);
+        return static_cast<int>(ExitCode::Usage);
+    }
+#endif
     if (source.empty() || !have_mode || !wait_ready ||
         (have_mount_point && mount_point.empty())) {
         std::fprintf(stderr,
@@ -3237,7 +3311,7 @@ int run_sshfs(int argc, wchar_t **argv)
         u8_to_w(parsed.normalized_sftp_uri),
         u8_to_w(parsed.mount_point),
         popts,
-        true,
+        !parsed.writable,
         fe);
 }
 #endif

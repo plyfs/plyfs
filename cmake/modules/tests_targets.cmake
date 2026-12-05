@@ -833,12 +833,14 @@ endif()
 add_dependencies(test_sftp_backend unionfs-plugin-manifest)
 unionfs_copy_runtime_dlls(test_sftp_backend)
 
-# v0.2.1：Linux fuse_operations -> PosixFsOps 兼容垫片单元测试
+# v0.2.1 / v0.2.2：Linux fuse_operations -> PosixFsOps 兼容垫片与纯 C FUSE3 移植测试
 add_executable(test_fuse_ops_adapter
     tests/test_fuse_ops_adapter.cpp
+    examples/fuse-tarfs-port/tarfs_fuse.c
 )
 target_include_directories(test_fuse_ops_adapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/fuse-tarfs-port
 )
 target_link_libraries(test_fuse_ops_adapter PRIVATE
     vfsbridge

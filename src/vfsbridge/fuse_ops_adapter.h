@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace plyfs {
@@ -18,6 +19,7 @@ namespace plyfs {
 struct FuseAdapterOptions {
     std::string root_utf8 = "/";
     bool read_only = true;
+    bool serialize_calls = false;  // Serialize FUSE callbacks with a mutex for single-threaded C FUSE FSes
     void *user_data = nullptr;     // Initial private_data passed before init()
     uint32_t uid = 0;
     uint32_t gid = 0;
@@ -57,6 +59,14 @@ public:
     int rmdir(const char *path) override;
     int rename(const char *from, const char *to) override;
     int truncate(const char *path, uint64_t size) override;
+    int ftruncate(void *fh, uint64_t size) override;
+    int flush(void *fh) override;
+    int fsync(void *fh, bool datasync) override;
+    int chmod(const char *path, uint32_t mode) override;
+    int chown(const char *path, uint32_t uid, uint32_t gid) override;
+    int utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) override;
+    int statfs(PosixStatVfs *out) override;
+    int access(const char *path, int mask) override;
     int link(const char *target, const char *linkpath) override;
     int symlink(const char *target, const char *linkpath) override;
     int readlink(const char *path, std::string *target_out) override;
@@ -80,6 +90,7 @@ private:
     plyfs_fuse_config cfg_{};
     void *private_data_ = nullptr;
     uint32_t pid_ = 0;
+    mutable std::recursive_mutex call_mu_;
 };
 
 /// One-line helper to wrap a `plyfs_fuse_operations` table as a full PlyFS `Backend`.

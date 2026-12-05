@@ -63,6 +63,14 @@ public:
     int rmdir(const char *path) override;
     int rename(const char *from, const char *to) override;
     int truncate(const char *path, uint64_t size) override;
+    int ftruncate(void *fh, uint64_t size) override;
+    int flush(void *fh) override;
+    int fsync(void *fh, bool datasync) override;
+    int chmod(const char *path, uint32_t mode) override;
+    int chown(const char *path, uint32_t uid, uint32_t gid) override;
+    int utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) override;
+    int statfs(PosixStatVfs *out) override;
+    int access(const char *path, int mask) override;
     int link(const char *target, const char *linkpath) override;
     int symlink(const char *target, const char *linkpath) override;
     int readlink(const char *path, std::string *target_out) override;
