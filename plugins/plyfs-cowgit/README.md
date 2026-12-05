@@ -58,10 +58,37 @@ Or register the MCP server directly:
 codex mcp add cowgit -- cowgit mcp
 ```
 
-### Claude Code
+### Claude Code & Grok Build
 
-Add `./plugins/plyfs-cowgit` as a plugin directory (reads `.claude-plugin/plugin.json`, `mcp_config.json`, and `skills/cowgit/SKILL.md`), or register the MCP server directly:
+Inside Claude Code (or Grok Build `/plugins` TUI):
+
+```text
+/plugin marketplace add plyfs/plyfs
+/plugin install plyfs-cowgit@plyfs
+```
+
+Or register the MCP server directly:
 
 ```bash
 claude mcp add cowgit -- cowgit mcp
 ```
+
+### Universal (Cursor, Gemini CLI, Windsurf, Copilot, OpenCode, DeepSeek Harness `dsh`, etc.)
+
+Any agent supporting **MCP** + **Agent Skills (`SKILL.md`)** can connect in two steps:
+
+1. **Install the skill**:
+   ```bash
+   npx skills add plyfs/plyfs --skill cowgit
+   ```
+2. **Add the stdio MCP server** in your agent's MCP config:
+   ```json
+   {
+     "mcpServers": {
+       "cowgit": {
+         "command": "cowgit",
+         "args": ["mcp"]
+       }
+     }
+   }
+   ```

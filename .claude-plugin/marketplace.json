@@ -1,0 +1,20 @@
+{
+  "name": "plyfs",
+  "description": "Official PlyFS & CowGit AI coding agent plugin marketplace (Copy-on-Write Git sandboxes & worktrees via MCP).",
+  "owner": {
+    "name": "PlyFS Contributors",
+    "url": "https://github.com/plyfs"
+  },
+  "plugins": [
+    {
+      "name": "plyfs-cowgit",
+      "description": "Instant Copy-on-Write Git sandboxes and worktrees for AI coding agents via PlyFS & CowGit MCP (Windows Dokany/WinFsp, Linux FUSE3, macOS APFS).",
+      "version": "0.3.1",
+      "source": "./plugins/plyfs-cowgit",
+      "author": {
+        "name": "PlyFS Contributors",
+        "url": "https://github.com/plyfs"
+      }
+    }
+  ]
+}
