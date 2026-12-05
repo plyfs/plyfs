@@ -119,8 +119,11 @@ if(MINGW)
     # ProjFS 目录 lower 依赖 unionfs-win.dll 内置 NtfsBackend 注册器。
     # 该 DLL 没有被直接调用的符号，MinGW 的 --as-needed 会静默丢弃导入；
     # 强制保留依赖，确保 vfsbridge backend registry 在插件加载时初始化。
-    target_link_options(projfs-frontend PRIVATE
-        -Wl,--no-as-needed -Wl,-u,unionfs_mount)
+    # Note: ld.lld (MinGW/COFF) rejects ELF-only --no-as-needed; -u,unionfs_mount suffices.
+    if(NOT CMAKE_SHARED_LINKER_FLAGS MATCHES "fuse-ld=lld")
+        target_link_options(projfs-frontend PRIVATE -Wl,--no-as-needed)
+    endif()
+    target_link_options(projfs-frontend PRIVATE -Wl,-u,unionfs_mount)
 endif()
 
 set_target_properties(projfs-frontend PROPERTIES
