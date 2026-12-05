@@ -2,6 +2,31 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.3.0] - 2026-12-06 (CowGit: Cross-Platform Copy-on-Write Git Sandboxes, Worktrees & MCP Server)
+
+### Added
+- **CowGit Unified CLI & `git cow` Plugin (`cowgit` / `git-cow`, Pure MIT)**:
+  - **Dual-Format Support**: Works zero-touch on existing native Git repositories (storing metadata in `.cowgit/` with zero `.gitignore` pollution) as well as unified `.cowgit/` managed workspaces (`workspace init`, `clone`, `import`, opt-in transactional `convert --in-place` with CWD guard, `mount`/`unmount` with zero-panic `_COWGIT_NOT_MOUNTED.txt` sentinel, `restore`, `list`, `prune`).
+  - **Instant COW Sandboxes (`cowgit sandbox` & `cowgit run`)**: Zero-pack-copy sandboxes via `.git/objects/info/alternates` that inherit uncommitted edits and gitignored dependencies (`node_modules`, `.venv`, `target`, `.env`), supporting `snapshot`/`reset` checkpoints, `diff`/`apply` back to base, `promote --branch`, and `run --on-exit ask|apply|discard|keep`.
+  - **Standard-Semantics COW Worktrees (`cowgit worktree`)**: Preserves native `git worktree` clean `HEAD` semantics while selectively sharing gitignored dependencies via `.cowgit.toml` (`[worktree] share_ignored = [...]`) or `--share-ignored`.
+  - **Cross-Platform Engines**:
+    - **Linux**: FUSE3 `plyfs-fuse-overlay` (`--exclude-top`, `--extra-lower`/`--extra-include`, `--cow-lower`, `--symlink-policy raw` for `.venv`/external symlinks).
+    - **Windows**: Dokany 2 (primary) and WinFsp (secondary, explicit ProjFS rejection for writable mounts) with `CREATE_BREAKAWAY_FROM_JOB` fallback and `create_filtered_overlay` support.
+    - **macOS (`13.0+` Universal `arm64` + `x86_64`)**: Native zero-kext APFS `clonefile(2)` engine with automatic `copyfile(3)` fallback.
+  - **AI Agent MCP Server (`cowgit mcp`)**: Built-in stdio JSON-RPC 2.0 MCP server exposing 7 sandbox lifecycle tools (`sandbox_create`, `sandbox_snapshot`, `sandbox_reset`, `sandbox_diff`, `sandbox_apply`, `sandbox_promote`, `sandbox_destroy`).
+  - **Opt-In Reversible Git PATH Shim (`cowgit shim enable|disable|status`)**: Intercepts only `git clone` / `git worktree add` when explicitly enabled, cleanly passing through all other Git commands and safely uninstalling in Inno Setup `usUninstall`.
+- **Cross-Platform E2E & Release Integration**:
+  - Added [`tests/test_cowgit_posix_e2e.sh`](tests/test_cowgit_posix_e2e.sh) (7 full scenarios including 8 MiB mid-file binary patch, snapshot/reset, `.cowgit.toml` worktree, 3 concurrent sandboxes, nested managed repos, real Python `.venv` symlink execution, and 7-tool MCP JSON-RPC 2.0) wired into CI on `macos-latest` (`Darwin arm64`) and verified on Linux FUSE3.
+  - Added `cowgit` & `git-cow` symlinks to `install.sh`, Scoop manifest, Linux `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz`, and Windows Inno Setup / ZIP packages.
+  - Added comprehensive design specification at [`docs/cowgit/DESIGN.md`](docs/cowgit/DESIGN.md).
+
+### Fixed
+- **Windows >4 MiB Sparse COW (`.cowmap`) Integrity**:
+  - Hydrated partially overwritten boundary 64 KiB blocks from `lower` in `OverlayFs::write()` before marking `.cowmap` dirty.
+  - Routed sparse COW reads/writes through `OverlayFs` in both `dokany-frontend.dll` and `winfsp-frontend.dll` (`plyfs-plugins-gpl`).
+  - Materialized `.cowmap` sparse files atomically by merging dirty upper blocks with base blocks during `cowgit sandbox apply`.
+- **Linked Worktree `commondir` Resolution**: Added Git linked-worktree `commondir` support in `GitObjectStore` (`plyfs-backends`).
+
 ## [0.2.5] - 2026-12-05 (Cross-Platform Compatibility Wave 1: Linux `glibc <= 2.28`, Distro-Agnostic Static Bundles & macOS 13+ Universal CLI)
 
 ### Added

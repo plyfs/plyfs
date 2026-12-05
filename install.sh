@@ -3,12 +3,12 @@
 # Usage:
 #   curl -fsSL https://plyfs.github.io/install.sh | sh
 # Options / environment:
-#   PLYFS_VERSION=0.2.5   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
-#   sh install.sh [--version 0.2.5] [--uninstall] [--help]
+#   PLYFS_VERSION=0.3.0   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
+#   sh install.sh [--version 0.3.0] [--uninstall] [--help]
 
 set -eu
 
-VERSION="${PLYFS_VERSION:-0.2.5}"
+VERSION="${PLYFS_VERSION:-0.3.0}"
 REPO_OWNER="${PLYFS_REPO_OWNER:-plyfs}"
 REPO_NAME="${PLYFS_REPO_NAME:-plyfs}"
 INSTALL_DIR="${PLYFS_INSTALL_DIR:-${HOME}/.local/share/plyfs}"
@@ -25,7 +25,7 @@ Usage:
   sh install.sh [--version <ver>] [--uninstall] [--help]
 
 Environment variables:
-  PLYFS_VERSION       Release version to install (default: 0.2.5)
+  PLYFS_VERSION       Release version to install (default: 0.3.0)
   PLYFS_FLAVOR        Linux bundle flavor: auto (default), static, or glibc
   PLYFS_INSTALL_DIR   Target root directory (default: $HOME/.local/share/plyfs)
   PLYFS_BIN_DIR       Symlink bin directory (default: $HOME/.local/bin)
@@ -75,7 +75,7 @@ case "$INSTALL_DIR" in
 esac
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
+    for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl cowgit git-cow; do
         link_path="$BIN_DIR/$name"
         if [ -L "$link_path" ]; then
             target=$(readlink "$link_path" 2>/dev/null || true)
@@ -289,7 +289,7 @@ rm -rf "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 cp -a "$SRC_ROOT"/. "$INSTALL_DIR"/
 
-for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
+for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl cowgit git-cow; do
     if [ -x "$INSTALL_DIR/bin/$name" ]; then
         ln -sf "$INSTALL_DIR/bin/$name" "$BIN_DIR/$name"
     fi
@@ -308,8 +308,12 @@ echo "Quick start:"
 if [ "$OS" = "Darwin" ]; then
     echo "  plyfs inspect <image>"
     echo "  plyfs ls <image> /"
+    echo "  cowgit run -- <your-command>        # instant APFS COW sandbox"
+    echo "  cowgit shim enable                  # optional reversible PATH git shim"
 else
     echo "  plyfs doctor"
     echo "  plyfs inspect <image>"
     echo "  plyfs mount <image-or-dir> /tmp/plyfs-mnt"
+    echo "  cowgit run -- <your-command>        # instant FUSE3 COW sandbox"
+    echo "  cowgit shim enable                  # optional reversible PATH git shim"
 fi
