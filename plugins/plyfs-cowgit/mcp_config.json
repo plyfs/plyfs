@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cowgit": {
+      "command": "cowgit",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

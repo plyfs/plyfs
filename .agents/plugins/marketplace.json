@@ -1,0 +1,20 @@
+{
+  "name": "plyfs",
+  "interface": {
+    "displayName": "PlyFS"
+  },
+  "plugins": [
+    {
+      "name": "plyfs-cowgit",
+      "source": {
+        "source": "local",
+        "path": "./plugins/plyfs-cowgit"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

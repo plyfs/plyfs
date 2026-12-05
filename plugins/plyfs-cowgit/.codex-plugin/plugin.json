@@ -1,0 +1,44 @@
+{
+  "name": "plyfs-cowgit",
+  "version": "0.3.1",
+  "description": "Instant Copy-on-Write Git sandboxes and worktrees for AI coding agents via PlyFS & CowGit MCP (Windows Dokany/WinFsp, Linux FUSE3, macOS APFS).",
+  "author": {
+    "name": "PlyFS Contributors",
+    "url": "https://github.com/plyfs"
+  },
+  "homepage": "https://github.com/plyfs/plyfs",
+  "repository": "https://github.com/plyfs/plyfs",
+  "license": "MIT",
+  "keywords": [
+    "cowgit",
+    "plyfs",
+    "sandbox",
+    "worktree",
+    "copy-on-write",
+    "git",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./mcp_config.json",
+  "interface": {
+    "displayName": "PlyFS CowGit",
+    "shortDescription": "Instant Copy-on-Write Git sandboxes & worktrees via MCP",
+    "longDescription": "Equips coding agents with instant, zero-copy Git sandboxes (inheriting uncommitted edits and gitignored dependencies like node_modules/.venv) and clean-HEAD Copy-on-Write worktrees backed by PlyFS (Dokany 2 / WinFsp on Windows, FUSE3 on Linux, native APFS clonefile on macOS).",
+    "developerName": "PlyFS Contributors",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Create a CowGit sandbox to safely experiment with a multi-file refactor",
+      "Spin up a CowGit worktree sharing node_modules for a parallel feature branch"
+    ],
+    "websiteURL": "https://github.com/plyfs/plyfs",
+    "brandColor": "#0EA5E9",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": []
+  }
+}

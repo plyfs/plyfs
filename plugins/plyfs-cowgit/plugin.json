@@ -1,0 +1,29 @@
+{
+  "name": "plyfs-cowgit",
+  "displayName": "PlyFS CowGit",
+  "version": "0.3.1",
+  "description": "Instant Copy-on-Write Git sandboxes and worktrees for AI coding agents via PlyFS & CowGit MCP (Windows Dokany/WinFsp, Linux FUSE3, macOS APFS).",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "PlyFS Contributors",
+    "url": "https://github.com/plyfs"
+  },
+  "homepage": "https://github.com/plyfs/plyfs",
+  "repository": "https://github.com/plyfs/plyfs",
+  "license": "MIT",
+  "category": "Developer Tools",
+  "keywords": [
+    "cowgit",
+    "plyfs",
+    "sandbox",
+    "worktree",
+    "copy-on-write",
+    "git",
+    "mcp"
+  ],
+  "suggestedPrompts": [
+    "Create a CowGit sandbox to safely experiment with a multi-file refactor",
+    "Spin up a CowGit worktree sharing node_modules for a parallel feature branch",
+    "List active CowGit sandboxes and diff or apply verified changes back to base"
+  ]
+}
