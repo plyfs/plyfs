@@ -123,8 +123,11 @@ plyfs cleanup-shadow C:\Temp\mnt-zip -n   # 仅预览
 plyfs cleanup-shadow C:\Temp\mnt-zip      # 执行清理
 ```
 
-### `plyfs probe <源路径> [-b <名称>] [-o <k=v>]... [--rw] [--allow-remote] [-j]`
+### `plyfs probe <源路径> [-b <名称>] [-o <k=v>]... [-f|--frontend <auto|dokan|projfs|winfsp>] [--rw] [--allow-remote] [-j]`
 执行四级分层格式探测并输出命中的后端插件信息，不启动服务或挂载。
+
+### `plyfs sshfs [选项] [user@]host[:/path] <目录|X:>`（`v0.2.1+`，`v0.2.2+` 支持 `--rw`）
+以 OpenSSH / `sshfs` 兼容语法挂载远程 SFTP（支持 `-p`、`-i`、`-F`、`-o`、`-f`、`--dry-run`）。**默认只读**；传入 `--rw` 或 `-o rw` 可在 Dokany 2 / WinFsp 前端下开启可写挂载（ProjFS 保持只读）。
 
 ### `plyfs list`（`ls`）/ `status` / `unmount`（`umount`）/ `cancel`
 管理由 PlyFS Windows 服务托管的后台挂载：

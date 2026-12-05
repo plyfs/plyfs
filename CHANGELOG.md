@@ -2,6 +2,22 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.2] - 2026-12-05 (`M2.6` SFTP `--rw` Writable Mount, Pure-C99 FUSE3 Port & Core Architecture Deduplication)
+
+### Added
+- **Opt-In Writable SFTP/SSHFS (`--rw` / `-o rw`)**: Extended `sftp-backend` (`SftpFs` + `SftpUriSpec::read_only`, default strictly read-only) and CLI (`plyfs sshfs --rw`, `plyfs-sshfs --rw`, `plyfs mount -d --rw sftp://...`) with full write lifecycle (`create`, `write`, `flush`, `fsync`, `truncate`, `ftruncate`, `mkdir`, `unlink`, `rmdir`, SFTP v3 `rename` overwrite fallback, `chmod`, `utimens`), cross-session idle handle eviction, per-path metadata/dir/block cache invalidation, and non-idempotent mutation retry guards. Strictly requires Dokany 2 or WinFsp (ProjFS & Service-managed mounts remain read-only).
+- **Dokany 2 & WinFsp Non-NTFS Writable `upper_` Support**: Added `Backend::truncate()` and `Backend::flush()` to the vfsbridge `Backend` interface and guarded Win32 `HANDLE` / local-path casts in `dokany-frontend` and `winfsp-frontend` so non-NTFS single-layer writable backends (`sftp`, `ext2`, `exfat`, `fat`) work natively end-to-end.
+- **Hardened FUSE2/FUSE3 Compatibility Shim (`FUSE-02`) & Pure-C99 `tarfs` Port**:
+  - Made `vfsbridge/fuse_compat.h` 100% pure-C99/C11 + C++17 dual-compatible (zero C++ or Win32 headers required for C FUSE filesystems).
+  - Extended `PosixFsOps`, `CachedPosixFsOps`, and `FuseOpsAdapter` with `ftruncate`, `flush`, `fsync`, `opendir`/`releasedir` handle bracketing, `chmod`, `chown`, `utimens` (`UTIME_NOW`/`UTIME_OMIT`), `statfs`, `access`, and opt-in `serialize_calls` thread-safety lock.
+  - Added `examples/fuse-tarfs-port/` (`tarfs_fuse.c`): a real pure-C99 POSIX ustar TAR FUSE3 filesystem with zero Win32 code, verified cross-platform on Windows, Linux (`x86_64`/`arm64`), and macOS (`arm64`).
+
+### Refactored (`ARCH-01`..`ARCH-04`)
+- **`ARCH-01` Manifest & Plugin Loader Deduplication**: Consolidated duplicate `plugins.manifest` parsing and filename safety checks in `plugin_loader.cpp` onto `fastfs::manifest::*` while keeping `fastfs-plugin-manifest` zero-extra-dependency for the Shell static closure.
+- **`ARCH-02` Shared Stage 2 Container & Crypto Probing**: Extracted `container_probe_stage2.{h,cpp}` in `fastfs-format-probe` so `format_probe` and `container_inspect` share `Sparse -> VHDX/QCOW2/VHD/DMG` unwrapping and LUKS2/BitLocker detection.
+- **`ARCH-03` Frontend-Aware Probing**: Removed hardcoded `is_projfs = true` assumptions in `plyfs probe` / Control SDK and added `--frontend` to `plyfs probe` while preserving `fastfsctl` REL-1 compatibility.
+- **`ARCH-04` Shared Read-Only Null Upper Backend**: Deduplicated `NullReadOnlyUpperBackend` across `dokany-frontend` and `winfsp-frontend` in `plyfs-plugins-gpl`.
+
 ## [0.2.1] - 2026-12-05 (`M2.5` SFTP/SSHFS, `FuseOpsAdapter` Shim & Core Normalization)
 
 ### Added

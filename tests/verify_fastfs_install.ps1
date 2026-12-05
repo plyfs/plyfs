@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Prefix,
     [string]$ProbeSource,
-    [string]$ExpectedVersion = '0.2.1.0',
+    [string]$ExpectedVersion = '0.2.2.0',
     [switch]$ExpectWinFsp,
     [switch]$ExpectDokan,
     [switch]$ExpectDwarfs,

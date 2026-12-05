@@ -124,8 +124,11 @@ plyfs cleanup-shadow C:\Temp\mnt-zip -n   # Preview only
 plyfs cleanup-shadow C:\Temp\mnt-zip      # Clean up
 ```
 
-### `plyfs probe <source> [-b <name>] [-o <k=v>]... [--rw] [--allow-remote] [-j]`
+### `plyfs probe <source> [-b <name>] [-o <k=v>]... [-f|--frontend <auto|dokan|projfs|winfsp>] [--rw] [--allow-remote] [-j]`
 Runs 4-stage format detection and reports the chosen backend plugin without starting a mount or service.
+
+### `plyfs sshfs [options] [user@]host[:/path] <dir|X:>` (`v0.2.1+`, `--rw` in `v0.2.2+`)
+Mounts a remote SFTP directory via OpenSSH-compatible flags (`-p`, `-i`, `-F`, `-o`, `-f`, `--dry-run`). Mounts are **read-only by default**; pass `--rw` or `-o rw` to enable writable SFTP mounts on Dokany 2 or WinFsp (ProjFS rejects `--rw`).
 
 ### `plyfs list` (`ls`) / `status` / `unmount` (`umount`) / `cancel`
 Manage active background mounts owned by the PlyFS Windows Service:
