@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string] $Version = '0.2.2',
+    [string] $Version = '0.2.3',
     [string] $InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_INSTALL_DIR)) { $env:PLYFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'PlyFS' }),
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs',

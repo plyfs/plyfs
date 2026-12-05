@@ -1,11 +1,11 @@
 {
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Portable VFS abstraction, 25+ read-only/writable filesystem, container & SFTP backends & Windows ProjFS / Dokany / Linux FUSE3 CLI (pure MIT).",
   "homepage": "https://github.com/plyfs/plyfs",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/plyfs/plyfs/releases/download/v0.2.2/plyfs-windows-x64-mit-0.2.2.zip",
+      "url": "https://github.com/plyfs/plyfs/releases/download/v0.2.3/plyfs-windows-x64-mit-0.2.3.zip",
       "hash": "b20404a7dec91f729a19d88025a58888a3885d26e7134da96a33e4667db5e0d6"
     }
   },
@@ -13,7 +13,7 @@
     "bin/plyfs.exe",
     "bin/plyfs-sshfs.exe"
   ],
-  "notes": "Run 'plyfs doctor' to verify Client-ProjFS readiness. Full GPL build (plyfs-windows-x64-full-gpl-0.2.2.zip) and optional copyleft plugins (plyfs-plugins-gpl-windows-x64-0.2.2.zip) are published separately.",
+  "notes": "Run 'plyfs doctor' to verify Client-ProjFS readiness. Full GPL build (plyfs-windows-x64-full-gpl-0.2.3.zip) and optional copyleft plugins (plyfs-plugins-gpl-windows-x64-0.2.3.zip) are published separately.",
   "checkver": "github",
   "autoupdate": {
     "architecture": {

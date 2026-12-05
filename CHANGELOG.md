@@ -2,6 +2,13 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.3] - 2026-12-05 (Dokany BSOD & Service Startup Hotfix)
+
+### Fixed
+- **Dokany 2 Concurrent Unmount BSOD (`dokan-dev/dokany#1335`)**: Added `DokanUnmountGuard` lifecycle state machine and process-wide serialized `DokanRemoveMountPoint` dispatch in `plyfs-plugins-gpl` (`dokany-frontend.dll`) plus 10,000-iteration multi-threaded concurrency regression coverage (`test_dokany_unmount_guard`), ensuring `FSCTL_EVENT_RELEASE` is sent at most once per mount and never races between `stop()` and `cb_mounted()`.
+- **Worker Frontend Ready Timeout Decoupling**: Decoupled `MountWorkerHost::activate_mount()` frontend `wait_ready()` timeout from the short `connect_timeout_ms` (`3000ms` -> minimum `15000ms`), and aligned user-owned worker launch `--timeout-ms` in `ManagerHost` from `3000` to `15000` to prevent premature teardown during cold volume mount.
+- **Immediate Boot Availability for `PlyFS` Windows Service**: Switched `PlyFS` service installation from `AUTO_START (DELAYED)` to standard `AUTO_START` (`fDelayedAutostart = FALSE`), eliminating the ~2-minute post-reboot window where Explorer context-menu mounts reported the service as not running.
+
 ## [0.2.2] - 2026-12-05 (`M2.6` SFTP `--rw` Writable Mount, Pure-C99 FUSE3 Port & Core Architecture Deduplication)
 
 ### Added
