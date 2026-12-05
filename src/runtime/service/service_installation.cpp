@@ -353,7 +353,7 @@ bool configure_service(SC_HANDLE service,
     }
 
     SERVICE_DELAYED_AUTO_START_INFO delayed{};
-    delayed.fDelayedAutostart = TRUE;
+    delayed.fDelayedAutostart = configuration.delayed_auto_start ? TRUE : FALSE;
     if (ChangeServiceConfig2W(service,
                               SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
                               &delayed) == FALSE) {

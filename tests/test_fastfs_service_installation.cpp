@@ -99,8 +99,9 @@ int main(int argc, char **argv)
           configuration.service_name == FASTFS_SERVICE_NAME &&
           configuration.account_name ==
               ServiceSecurityPolicy::service_account_name);
-    CHECK("安装配置保持自动启动和独立 Service SID",
+    CHECK("安装配置保持自动启动、不延迟启动和独立 Service SID",
           configuration.start_type == SERVICE_AUTO_START &&
+          !configuration.delayed_auto_start &&
           configuration.service_sid_unrestricted);
     CHECK("安装配置带有限故障重启策略",
           configuration.failure_reset_period_seconds != 0 &&

@@ -1617,7 +1617,7 @@ bool launch_mount_worker(const std::wstring &worker_path,
         L"\"" + worker_path + L"\" --plan \"" + plan_path +
         L"\" --control-pipe \"" + control_pipe_name +
         L"\" --service-pipe \"" + service_pipe_name +
-        L"\" --timeout-ms 3000";
+        L"\" --timeout-ms 15000";
     std::vector<wchar_t> command_line(command.begin(), command.end());
     command_line.push_back(L'\0');
     STARTUPINFOW startup{};

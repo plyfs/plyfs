@@ -22,6 +22,7 @@ struct ServiceInstallConfiguration final {
     std::wstring account_name;
     DWORD service_type = SERVICE_WIN32_OWN_PROCESS;
     DWORD start_type = SERVICE_AUTO_START;
+    bool delayed_auto_start = false;
     DWORD error_control = SERVICE_ERROR_NORMAL;
     bool service_sid_unrestricted = true;
     DWORD failure_reset_period_seconds = 24 * 60 * 60;

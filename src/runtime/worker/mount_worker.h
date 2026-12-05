@@ -36,6 +36,8 @@ struct MountWorkerConfig final {
     /* 非空时固定使用调用方提供的机器级/隔离 runtime root。 */
     std::wstring runtime_root;
     uint32_t connect_timeout_ms = 3000;
+    /* 前端挂载就绪等待超时（0 表示至少 15000ms，与短管道连接超时解耦）。 */
+    uint32_t frontend_ready_timeout_ms = 0;
     /* 由 Service supervisor 显式标记；启用受限的镜像/loader 准入策略。 */
     bool service_owned = false;
     /* 仅当启动方已经证明当前 token 是 Service SID provider 时设置；

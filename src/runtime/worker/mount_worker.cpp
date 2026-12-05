@@ -1790,8 +1790,11 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         return false;
     }
 
-    const uint32_t ready_timeout = std::max<uint32_t>(
-        1000, std::min<uint32_t>(30000, config_.connect_timeout_ms));
+    const uint32_t ready_timeout = config_.frontend_ready_timeout_ms != 0
+        ? std::max<uint32_t>(
+              1000, std::min<uint32_t>(30000, config_.frontend_ready_timeout_ms))
+        : std::max<uint32_t>(
+              15000, std::min<uint32_t>(30000, config_.connect_timeout_ms));
     const int ready_result = frontend_->wait_ready(ready_timeout);
     if (ready_result != 0) {
         if (status != nullptr) {

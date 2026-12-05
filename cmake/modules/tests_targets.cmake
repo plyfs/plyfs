@@ -3747,3 +3747,13 @@ target_link_libraries(test_pl01_memory_governance PRIVATE
 )
 endif()
 
+# DokanUnmountGuard 并发卸载竞态回归测试（回归 dokan-dev/dokany#1335）
+if(PLYFS_HAS_PLUGINS_GPL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dokany_unmount_guard.cpp")
+add_executable(test_dokany_unmount_guard
+    tests/test_dokany_unmount_guard.cpp
+)
+target_include_directories(test_dokany_unmount_guard PRIVATE
+    ${PLYFS_PLUGINS_GPL_DIR}/src
+)
+endif()
+
