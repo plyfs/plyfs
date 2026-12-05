@@ -2,6 +2,20 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.3.1] - 2026-12-06 (CowGit MCP Server Expansion: 11 Sandbox & Worktree Tools + Cross-CWD Resolution)
+
+### Added
+- **Expanded CowGit MCP Server (`cowgit mcp`, 7 -> 11 Tools)**:
+  - `sandbox_list`: Lists active and unmounted COW sandboxes (with `id`, `name`, `base_repo`, `mountpoint`, `active`, `pid`, `frontend`, `created_at`) so AI agents can reliably recover sandbox handles after context compaction or session resume.
+  - `worktree_add`: Creates clean-`HEAD` COW Git worktrees via MCP with optional `branch`, `create_branch`, `start_ref`, `path`, `frontend`, and `share_ignored` (merged with `.cowgit.toml` and workspace config).
+  - `worktree_list`: Lists all registered COW worktrees and their mount state.
+  - `worktree_remove`: Unmounts, prunes Git worktree metadata, cleans external mount directories (including macOS APFS clones), and removes store/registry entries.
+- **Cross-CWD `base_repo` Resolution Across All MCP Tools**: Added optional `base_repo` parameter to `sandbox_list`, `sandbox_snapshot`, `sandbox_reset`, `sandbox_diff`, `sandbox_apply`, `sandbox_promote`, `sandbox_destroy`, `worktree_add`, `worktree_list`, and `worktree_remove` so IDEs and CLI harnesses launching `cowgit mcp` from `$HOME` or `/` resolve target repositories cleanly without requiring a repo-local CWD.
+
+### Fixed
+- **macOS APFS External Worktree Cleanup**: Updated `destroy_entry_impl()` on macOS (`__APPLE__`) to remove external APFS worktree directories cleanly via `remove_all_force()`.
+- **Cross-Platform 11-Tool MCP E2E Coverage**: Updated [`tests/test_cowgit_posix_e2e.sh`](tests/test_cowgit_posix_e2e.sh) Section 6 to launch `cowgit mcp` from `/tmp` and exercise all 11 tools end-to-end (including `.cowgit.toml` / `share_ignored`, worktree commits, and `git fsck --full`).
+
 ## [0.3.0] - 2026-12-06 (CowGit: Cross-Platform Copy-on-Write Git Sandboxes, Worktrees & MCP Server)
 
 ### Added

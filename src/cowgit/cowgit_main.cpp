@@ -25,7 +25,7 @@
 #ifdef PLYFS_VERSION_STRING
 #define COWGIT_VERSION_STRING PLYFS_VERSION_STRING
 #else
-#define COWGIT_VERSION_STRING "0.3.0-dev"
+#define COWGIT_VERSION_STRING "0.3.1-dev"
 #endif
 #endif
 
@@ -67,7 +67,7 @@ void print_usage() {
         "  list [dir]                        List all entries in nearest .cowgit/ store\n"
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n\n"
         "AI Agent & Git Integration:\n"
-        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (7 sandbox tools)\n"
+        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)\n"
         "  shim <enable|disable|status>      Manage opt-in reversible PATH Git shim\n\n"
         "Options:\n"
         "  --store-dir <dir>                 Override .cowgit/ store root\n"
@@ -200,11 +200,15 @@ bool destroy_entry_impl(const fs::path &cowgit_root,
         remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
         std::error_code ec;
         const fs::path mp(entry.mount_point_abs);
-        // Remove empty external mountpoint if it only had sentinel or is empty
+        // Remove external mountpoint cleanly
         if (fs::is_directory(mp, ec)) {
+#ifdef __APPLE__
+            remove_all_force(mp, ec);
+#else
             if (prepare_mountpoint_for_mount(mp, true)) {
                 // cleanly removed
             }
+#endif
         }
     }
     std::error_code ec;

@@ -110,7 +110,7 @@ All commands support `--json` output and standard exit codes (`0` = OK, `1` = ru
 - **Optional Reversible Git Shim**:
   - `cowgit shim enable / disable / status` (100% pass-through `exec` to real `git` for all normal repos; never overwrites system `git`).
 - **AI Agent MCP Server**:
-  - `cowgit mcp` (stdio JSON-RPC 2.0 server exposing 7 atomic tools: `cowgit_sandbox_create`, `cowgit_sandbox_list`, `cowgit_sandbox_snapshot`, `cowgit_sandbox_reset`, `cowgit_sandbox_diff`, `cowgit_sandbox_apply`, `cowgit_sandbox_destroy`).
+  - `cowgit mcp` (stdio JSON-RPC 2.0 server exposing 11 atomic sandbox & worktree tools with cross-CWD `base_repo` resolution: `sandbox_create`, `sandbox_list`, `sandbox_snapshot`, `sandbox_reset`, `sandbox_diff`, `sandbox_apply`, `sandbox_promote`, `sandbox_destroy`, `worktree_add`, `worktree_list`, `worktree_remove`).
   - `cowgit mcp install [--claude|--cursor|--codex]`.
 
 ---

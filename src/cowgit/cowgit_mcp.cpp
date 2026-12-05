@@ -8,6 +8,7 @@
 
 #include "cowgit_mcp.h"
 
+#include "cowgit_config.h"
 #include "cowgit_diff.h"
 #include "cowgit_engine.h"
 #include "cowgit_git.h"
@@ -24,7 +25,7 @@
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
-#define COWGIT_VERSION_STRING "0.3.0"
+#define COWGIT_VERSION_STRING "0.3.1"
 #endif
 
 namespace cowgit {
@@ -145,66 +146,122 @@ std::string build_tools_list_json() {
         "\"include_dirty\":{\"type\":\"boolean\",\"description\":\"Include uncommitted edits and gitignored dependencies (default true).\"},"
         "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
         "}}},"
+        "{\"name\":\"sandbox_list\","
+        "\"description\":\"List active and unmounted CowGit sandboxes in the repository store (useful after context compaction or session resume).\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository (defaults to current working directory).\"}"
+        "}}},"
         "{\"name\":\"sandbox_snapshot\","
         "\"description\":\"Take a lightweight checkpoint snapshot of the sandbox COW layer before risky operations.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"label\":{\"type\":\"string\",\"description\":\"Optional human-readable snapshot label.\"}"
         "}}},"
         "{\"name\":\"sandbox_reset\","
-        "\"description\":\"Roll back the sandbox to a previous snapshot or clean initial state.\","
+        "\"description\":\"Roll back the sandbox to a previous snapshot or clean initial state. Ensure no shell CWD is inside the sandbox view before calling.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"snapshot_id\":{\"type\":\"string\",\"description\":\"Optional snapshot ID or label (omit to reset to initial state).\"}"
         "}}},"
         "{\"name\":\"sandbox_diff\","
         "\"description\":\"List files added, modified, or deleted in the sandbox COW layer.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"stat_only\":{\"type\":\"boolean\",\"description\":\"Return summary counts only.\"}"
         "}}},"
         "{\"name\":\"sandbox_apply\","
         "\"description\":\"Apply verified sandbox file changes back to the base repository working tree.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Preview changes without modifying base repo.\"}"
         "}}},"
         "{\"name\":\"sandbox_promote\","
         "\"description\":\"Fetch commits created inside the sandbox into a named branch in the base repository.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\",\"branch\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"branch\":{\"type\":\"string\",\"description\":\"Target branch name in the base repository.\"}"
         "}}},"
         "{\"name\":\"sandbox_destroy\","
         "\"description\":\"Unmount and completely remove a sandbox and its temporary store.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
-        "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"}"
+        "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"}"
+        "}}},"
+        "{\"name\":\"worktree_add\","
+        "\"description\":\"Create an instant Copy-on-Write Git worktree with clean HEAD semantics plus selective COW sharing of gitignored dependencies (e.g. node_modules, .venv) from .cowgit.toml or share_ignored.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository (defaults to current working directory).\"},"
+        "\"branch\":{\"type\":\"string\",\"description\":\"Branch name to create (or checkout when create_branch=false).\"},"
+        "\"create_branch\":{\"type\":\"boolean\",\"description\":\"Create a new branch named 'branch' (default true when branch is set).\"},"
+        "\"start_ref\":{\"type\":\"string\",\"description\":\"Start commit/ref for the worktree (default HEAD).\"},"
+        "\"path\":{\"type\":\"string\",\"description\":\"Optional mount path (defaults to .cowgit/worktrees/<id>/view).\"},"
+        "\"share_ignored\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional extra gitignored paths to share via COW (merged with .cowgit.toml).\"},"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
+        "}}},"
+        "{\"name\":\"worktree_list\","
+        "\"description\":\"List CowGit COW worktrees and their mount status.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository (defaults to current working directory).\"}"
+        "}}},"
+        "{\"name\":\"worktree_remove\","
+        "\"description\":\"Unmount and remove a CowGit COW worktree and prune its Git worktree metadata.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"worktree_id\"],\"properties\":{"
+        "\"worktree_id\":{\"type\":\"string\",\"description\":\"Worktree ID or mounted path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"}"
         "}}}"
         "]}";
 }
 
-bool resolve_sandbox_entry(const std::string &id_or_path,
-                           const std::string &explicit_store_dir,
-                           fs::path *cg_root_out,
-                           StoreEntry *entry_out,
-                           std::string *err_out) {
-    fs::path probe = fs::current_path();
+fs::path resolve_store_root_for_list(const std::string &base_repo,
+                                     const std::string &explicit_store_dir) {
     std::error_code ec;
+    const fs::path probe = base_repo.empty() ? fs::current_path(ec) : fs::path(base_repo);
+    BaseRepoInfo base;
+    if (detect_base_repo(probe, explicit_store_dir, &base, nullptr)) {
+        return base.cowgit_root;
+    }
+    return resolve_cowgit_root(probe, explicit_store_dir, nullptr, true);
+}
+
+bool resolve_mcp_entry(const std::string &id_or_path,
+                       const std::string &base_repo,
+                       const std::string &explicit_store_dir,
+                       fs::path *cg_root_out,
+                       StoreEntry *entry_out,
+                       std::string *err_out) {
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    if (!base_repo.empty()) {
+        BaseRepoInfo base;
+        if (detect_base_repo(base_repo, explicit_store_dir, &base, nullptr)) {
+            candidates.push_back(base.cowgit_root);
+        }
+        candidates.push_back(resolve_cowgit_root(base_repo, explicit_store_dir, nullptr, true));
+        candidates.push_back(resolve_cowgit_root(base_repo, explicit_store_dir, nullptr, false));
+    }
     if (fs::exists(id_or_path, ec)) {
-        probe = normalize_abs_path(id_or_path);
+        const fs::path p = normalize_abs_path(id_or_path);
+        candidates.push_back(resolve_cowgit_root(p, explicit_store_dir, nullptr, true));
+        candidates.push_back(resolve_cowgit_root(p, explicit_store_dir, nullptr, false));
     }
-    const fs::path cg_root = resolve_cowgit_root(probe, explicit_store_dir, nullptr, true);
-    if (find_registry_entry(cg_root, id_or_path, entry_out)) {
-        if (cg_root_out) *cg_root_out = cg_root;
-        return true;
+    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    candidates.push_back(resolve_cowgit_root(cwd, explicit_store_dir, nullptr, true));
+    candidates.push_back(resolve_cowgit_root(cwd, explicit_store_dir, nullptr, false));
+    candidates.push_back(cwd / kCowgitDirName);
+
+    for (const auto &cg : candidates) {
+        if (cg.empty()) continue;
+        if (find_registry_entry(cg, id_or_path, entry_out)) {
+            if (cg_root_out) *cg_root_out = cg;
+            return true;
+        }
     }
-    // Also probe upward from parent if current_path itself is inside a repo
-    const fs::path cg_parent = resolve_cowgit_root(probe, explicit_store_dir, nullptr, false);
-    if (cg_parent != cg_root && find_registry_entry(cg_parent, id_or_path, entry_out)) {
-        if (cg_root_out) *cg_root_out = cg_parent;
-        return true;
-    }
-    if (err_out) *err_out = "sandbox not found: " + id_or_path;
+    if (err_out) *err_out = "cowgit entry not found: " + id_or_path;
     return false;
 }
 
@@ -293,8 +350,212 @@ std::string handle_tool_call(const std::string &tool_name,
         return make_tool_result(res, false);
     }
 
+    if (tool_name == "sandbox_list") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+        std::vector<StoreEntry> all;
+        load_registry(cg_root, &all);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"sandboxes\":[";
+        bool first = true;
+        for (const auto &e : all) {
+            if (e.kind != EntryKind::Sandbox) continue;
+            const MountStatus st = engine_status(e);
+            if (!first) os << ",";
+            first = false;
+            os << "{\"id\":" << json::quote(e.id)
+               << ",\"name\":" << json::quote(e.name)
+               << ",\"path\":" << json::quote(e.mount_point_abs)
+               << ",\"base_repo\":" << json::quote(e.base_repo)
+               << ",\"branch\":" << json::quote(e.branch)
+               << ",\"frontend\":" << json::quote(e.frontend)
+               << ",\"mounted\":" << (st.mounted ? "true" : "false") << "}";
+        }
+        os << "]}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "worktree_add") {
+        std::string base_repo;
+        std::string branch;
+        std::string start_ref = "HEAD";
+        std::string explicit_path;
+        std::string frontend = "auto";
+        std::vector<std::string> req_share;
+        json::get_string(args_json, "base_repo", &base_repo);
+        json::get_string(args_json, "branch", &branch);
+        json::get_string(args_json, "start_ref", &start_ref);
+        json::get_string(args_json, "path", &explicit_path);
+        json::get_string(args_json, "frontend", &frontend);
+        json::get_string_array(args_json, "share_ignored", &req_share);
+        bool create_branch = !branch.empty();
+        json::get_bool(args_json, "create_branch", &create_branch);
+        if (start_ref.empty()) start_ref = "HEAD";
+        if (frontend.empty()) frontend = "auto";
+
+        const fs::path base_p = base_repo.empty() ? fs::current_path() : fs::path(base_repo);
+        BaseRepoInfo base;
+        std::string err;
+        if (!detect_base_repo(base_p, explicit_store_dir, &base, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+        if (!ensure_cowgit_root(base.cowgit_root, false, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+
+        const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
+        const std::string wt_label = !branch.empty()
+                                         ? sanitize_slug(branch, "wt")
+                                         : (!explicit_path.empty()
+                                                ? sanitize_slug(fs::path(explicit_path).filename().string(), "wt")
+                                                : "wt");
+        const std::string short_id = generate_short_id(base.repo_root.string() + wt_label);
+        const std::string entry_id = repo_slug + "__" + wt_label + "-" + short_id;
+
+        const fs::path wt_store = base.cowgit_root / "worktrees" / entry_id;
+        const fs::path mount_point = explicit_path.empty()
+                                         ? (wt_store / "view")
+                                         : normalize_abs_path(explicit_path);
+        const fs::path cow_dir = wt_store / "cow";
+        const fs::path snaps_dir = wt_store / "snapshots";
+        const fs::path meta_dir = wt_store / "meta";
+
+        std::error_code ec;
+        fs::create_directories(cow_dir, ec);
+        fs::create_directories(snaps_dir, ec);
+        fs::create_directories(meta_dir, ec);
+
+        std::vector<std::string> raw_ignored = req_share;
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        raw_ignored.insert(raw_ignored.end(), rcfg.share_ignored.begin(), rcfg.share_ignored.end());
+        WorkspaceConfig wcfg;
+        if (load_workspace_config(base.cowgit_root, &wcfg)) {
+            raw_ignored.insert(raw_ignored.end(),
+                               wcfg.default_share_ignored.begin(),
+                               wcfg.default_share_ignored.end());
+        }
+        const std::vector<std::string> share_ignored =
+            normalize_share_ignored(raw_ignored, base.repo_root);
+
+        fs::path wt_git_dir;
+        if (!create_worktree_metadata(base, entry_id, branch, create_branch,
+                                      start_ref, mount_point, &wt_git_dir, &err)) {
+            fs::remove_all(wt_store, ec);
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+
+        StoreEntry e;
+        e.kind = EntryKind::Worktree;
+        e.id = entry_id;
+        e.name = wt_label;
+        e.base_repo = to_generic_string(base.repo_root);
+        e.store_dir_abs = to_generic_string(wt_store);
+        e.store_dir_rel = to_generic_string(fs::relative(wt_store, base.cowgit_root, ec));
+        e.mount_point_abs = to_generic_string(mount_point);
+        e.mount_point_rel = to_generic_string(fs::relative(mount_point, base.cowgit_root, ec));
+        e.git_dir_abs = to_generic_string(wt_git_dir);
+        e.cow_dir_abs = to_generic_string(cow_dir);
+        e.snapshots_dir_abs = to_generic_string(snaps_dir);
+        e.meta_dir_abs = to_generic_string(meta_dir);
+        e.branch = branch;
+        e.base_commit = base.head_commit;
+        e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+        e.include_dirty = false;
+        e.share_ignored = share_ignored;
+
+        if (!write_entry_state(e, &err)) {
+            remove_worktree_metadata(base.repo_root, wt_git_dir);
+            fs::remove_all(wt_store, ec);
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+
+        MountOptions mopts;
+        mopts.frontend = frontend;
+        if (!engine_mount(e, mopts, &err)) {
+            remove_worktree_metadata(base.repo_root, wt_git_dir);
+            fs::remove_all(wt_store, ec);
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+
+        upsert_registry_entry(base.cowgit_root, e);
+        const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
+                                ",\"path\":" + json::quote(e.mount_point_abs) +
+                                ",\"base_repo\":" + json::quote(e.base_repo) +
+                                ",\"branch\":" + json::quote(e.branch) +
+                                ",\"frontend\":" + json::quote(e.frontend) +
+                                ",\"share_ignored\":" + json::string_array(e.share_ignored) + "}";
+        return make_tool_result(res, false);
+    }
+
+    if (tool_name == "worktree_list") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+        std::vector<StoreEntry> all;
+        load_registry(cg_root, &all);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"worktrees\":[";
+        bool first = true;
+        for (const auto &e : all) {
+            if (e.kind != EntryKind::Worktree) continue;
+            const MountStatus st = engine_status(e);
+            if (!first) os << ",";
+            first = false;
+            os << "{\"id\":" << json::quote(e.id)
+               << ",\"name\":" << json::quote(e.name)
+               << ",\"path\":" << json::quote(e.mount_point_abs)
+               << ",\"base_repo\":" << json::quote(e.base_repo)
+               << ",\"branch\":" << json::quote(e.branch)
+               << ",\"frontend\":" << json::quote(e.frontend)
+               << ",\"mounted\":" << (st.mounted ? "true" : "false")
+               << ",\"share_ignored\":" << json::string_array(e.share_ignored) << "}";
+        }
+        os << "]}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "worktree_remove") {
+        std::string worktree_id;
+        std::string base_repo;
+        json::get_string(args_json, "worktree_id", &worktree_id);
+        json::get_string(args_json, "base_repo", &base_repo);
+        if (worktree_id.empty()) {
+            return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: worktree_id\"}", true);
+        }
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string err;
+        if (!resolve_mcp_entry(worktree_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+        if (entry.kind != EntryKind::Worktree) {
+            return make_tool_result("{\"ok\":false,\"error\":\"entry is not a worktree: " + entry.id + "\"}", true);
+        }
+        if (!engine_unmount(entry, false, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+        remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
+        std::error_code ec;
+        const fs::path mp(entry.mount_point_abs);
+        if (fs::is_directory(mp, ec)) {
+#ifdef __APPLE__
+            remove_all_force(mp, ec);
+#else
+            prepare_mountpoint_for_mount(mp, true);
+#endif
+        }
+        remove_all_force(entry.store_dir_abs, ec);
+        remove_registry_entry(cg_root, entry.id);
+        return make_tool_result("{\"ok\":true,\"removed\":" + json::quote(entry.id) + "}", false);
+    }
+
     std::string sandbox_id;
+    std::string base_repo;
     json::get_string(args_json, "sandbox_id", &sandbox_id);
+    json::get_string(args_json, "base_repo", &base_repo);
     if (sandbox_id.empty()) {
         return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: sandbox_id\"}", true);
     }
@@ -302,7 +563,7 @@ std::string handle_tool_call(const std::string &tool_name,
     fs::path cg_root;
     StoreEntry entry;
     std::string err;
-    if (!resolve_sandbox_entry(sandbox_id, explicit_store_dir, &cg_root, &entry, &err)) {
+    if (!resolve_mcp_entry(sandbox_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
         return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
     }
 

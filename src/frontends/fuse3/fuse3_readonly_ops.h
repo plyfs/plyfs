@@ -20,7 +20,7 @@
 namespace plyfs_fuse {
 
 inline constexpr const char *kPlyfsFuseReadonlyImplName = "plyfs-fuse-ro";
-inline constexpr const char *kPlyfsFuseReadonlyImplVersion = "0.3.0";
+inline constexpr const char *kPlyfsFuseReadonlyImplVersion = "0.3.1";
 
 struct FuseReadonlyContext {
     ReadonlyLower *lower = nullptr;

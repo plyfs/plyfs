@@ -250,12 +250,13 @@ if python3 -m venv "$BASE/.venv" >/dev/null 2>&1; then
     rm -rf "$BASE/.venv"
 fi
 
-echo "--- 6) cowgit mcp 7-tool stdio JSON-RPC 2.0 E2E ---"
+echo "--- 6) cowgit mcp 11-tool stdio JSON-RPC 2.0 E2E (cross-CWD + worktree) ---"
 python3 - "$COWGIT" "$BASE" <<'PY'
 import json, os, subprocess, sys
 
 cowgit, base = sys.argv[1], sys.argv[2]
-p = subprocess.Popen([cowgit, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+# Launch MCP from /tmp to verify base_repo resolution works even when IDE CWD != repo
+p = subprocess.Popen([cowgit, "mcp"], cwd="/tmp", stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 def call(req_id, method, params=None):
     msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -272,8 +273,12 @@ assert r["result"]["serverInfo"]["name"] == "cowgit"
 
 r = call(2, "tools/list", {})
 names = {t["name"] for t in r["result"]["tools"]}
-expected = {"sandbox_create", "sandbox_snapshot", "sandbox_reset", "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy"}
-assert names == expected, f"missing tools: {expected - names}"
+expected = {
+    "sandbox_create", "sandbox_list", "sandbox_snapshot", "sandbox_reset",
+    "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
+    "worktree_add", "worktree_list", "worktree_remove",
+}
+assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 
 def tool(req_id, name, args):
     r = call(req_id, "tools/call", {"name": name, "arguments": args})
@@ -283,30 +288,59 @@ def tool(req_id, name, args):
 sb = tool(3, "sandbox_create", {"base_repo": base, "name": "mcp-apfs"})
 sb_id, sb_path = sb["id"], sb["path"]
 
+sbl = tool(4, "sandbox_list", {"base_repo": base})
+assert any(x["id"] == sb_id and x["mounted"] for x in sbl["sandboxes"]), f"sandbox_list missing {sb_id}: {sbl}"
+
 with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
     f.write("v1\n")
-snap = tool(4, "sandbox_snapshot", {"sandbox_id": sb_id, "label": "s1"})
+snap = tool(5, "sandbox_snapshot", {"sandbox_id": sb_id, "base_repo": base, "label": "s1"})
 with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
     f.write("broken\n")
-tool(5, "sandbox_reset", {"sandbox_id": sb_id, "snapshot_id": snap["snapshot_id"]})
+tool(6, "sandbox_reset", {"sandbox_id": sb_id, "base_repo": base, "snapshot_id": snap["snapshot_id"]})
 with open(os.path.join(sb_path, "mcp_file.txt")) as f:
     assert f.read().strip() == "v1"
 
-d = tool(6, "sandbox_diff", {"sandbox_id": sb_id})
+d = tool(7, "sandbox_diff", {"sandbox_id": sb_id, "base_repo": base})
 assert d["added"] >= 1
-ap = tool(7, "sandbox_apply", {"sandbox_id": sb_id})
+ap = tool(8, "sandbox_apply", {"sandbox_id": sb_id, "base_repo": base})
 assert ap["applied_count"] >= 1
 assert os.path.isfile(os.path.join(base, "mcp_file.txt"))
 
 subprocess.run(["git", "-C", sb_path, "add", "mcp_file.txt"], check=True)
 subprocess.run(["git", "-C", sb_path, "commit", "-m", "mcp commit"], check=True, stdout=subprocess.DEVNULL)
-tool(8, "sandbox_promote", {"sandbox_id": sb_id, "branch": "mcp-promoted"})
-tool(9, "sandbox_destroy", {"sandbox_id": sb_id})
+tool(9, "sandbox_promote", {"sandbox_id": sb_id, "base_repo": base, "branch": "mcp-promoted"})
+tool(10, "sandbox_destroy", {"sandbox_id": sb_id, "base_repo": base})
+
+sbl2 = tool(11, "sandbox_list", {"base_repo": base})
+assert not any(x["id"] == sb_id for x in sbl2["sandboxes"]), f"destroyed sandbox still listed: {sbl2}"
+
+# Worktree MCP lifecycle: add -> list -> verify clean status & shared ignored -> commit -> remove
+wt = tool(12, "worktree_add", {"base_repo": base, "branch": "mcp-wt-branch", "share_ignored": ["node_modules", ".env"]})
+wt_id, wt_path = wt["id"], wt["path"]
+assert wt["branch"] == "mcp-wt-branch"
+assert os.path.isdir(os.path.join(wt_path, "node_modules"))
+assert os.path.isfile(os.path.join(wt_path, ".env"))
+st = subprocess.check_output(["git", "-C", wt_path, "status", "--porcelain"], text=True).strip()
+assert st == "", f"worktree git status should be clean, got: {st!r}"
+
+wtl = tool(13, "worktree_list", {"base_repo": base})
+assert any(x["id"] == wt_id and x["mounted"] and x["branch"] == "mcp-wt-branch" for x in wtl["worktrees"]), f"worktree_list missing {wt_id}: {wtl}"
+
+with open(os.path.join(wt_path, "mcp_wt.txt"), "w") as f:
+    f.write("from mcp worktree\n")
+subprocess.run(["git", "-C", wt_path, "add", "mcp_wt.txt"], check=True)
+subprocess.run(["git", "-C", wt_path, "commit", "-m", "mcp worktree commit"], check=True, stdout=subprocess.DEVNULL)
+
+tool(14, "worktree_remove", {"worktree_id": wt_id, "base_repo": base})
+wtl2 = tool(15, "worktree_list", {"base_repo": base})
+assert not any(x["id"] == wt_id for x in wtl2["worktrees"]), f"removed worktree still listed: {wtl2}"
 
 p.stdin.close()
 assert p.wait() == 0
 PY
 
 git -C "$BASE" rev-parse --verify mcp-promoted >/dev/null
+git -C "$BASE" rev-parse --verify mcp-wt-branch >/dev/null
+git -C "$BASE" show mcp-wt-branch:mcp_wt.txt | grep -q 'from mcp worktree'
 git -C "$BASE" fsck --full >/dev/null
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="
