@@ -2984,14 +2984,34 @@ struct PlyfsServiceProbe {
     bool registered = false;
     bool running = false;
     DWORD state = 0;
+    std::wstring binary_path;
 };
+
+std::wstring extract_service_exe_path(const wchar_t *raw)
+{
+    if (!raw) return L"";
+    while (*raw == L' ' || *raw == L'\t') ++raw;
+    if (*raw == L'\0') return L"";
+    if (*raw == L'"') {
+        ++raw;
+        const wchar_t *end = std::wcschr(raw, L'"');
+        return end ? std::wstring(raw, static_cast<size_t>(end - raw))
+                   : std::wstring(raw);
+    }
+    const wchar_t *end = raw;
+    while (*end != L'\0' && *end != L' ' && *end != L'\t') ++end;
+    return std::wstring(raw, static_cast<size_t>(end - raw));
+}
 
 PlyfsServiceProbe probe_plyfs_windows_service()
 {
     PlyfsServiceProbe out;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return out;
-    SC_HANDLE svc = OpenServiceW(scm, L"PlyFS", SERVICE_QUERY_STATUS);
+    SC_HANDLE svc = OpenServiceW(scm, L"PlyFS", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    if (!svc) {
+        svc = OpenServiceW(scm, L"PlyFS", SERVICE_QUERY_STATUS);
+    }
     if (svc) {
         out.registered = true;
         SERVICE_STATUS_PROCESS st{};
@@ -3002,9 +3022,131 @@ PlyfsServiceProbe probe_plyfs_windows_service()
             out.state = st.dwCurrentState;
             out.running = (st.dwCurrentState == SERVICE_RUNNING);
         }
+        DWORD cfg_bytes = 0;
+        QueryServiceConfigW(svc, nullptr, 0, &cfg_bytes);
+        if (cfg_bytes > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            std::vector<uint8_t> buf(cfg_bytes, 0);
+            auto *cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buf.data());
+            if (QueryServiceConfigW(svc, cfg, cfg_bytes, &cfg_bytes) != FALSE &&
+                cfg->lpBinaryPathName != nullptr) {
+                out.binary_path = extract_service_exe_path(cfg->lpBinaryPathName);
+            }
+        }
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
+    return out;
+}
+
+bool doctor_sha256_file_hex(const std::wstring &path,
+                            uint64_t *size_out,
+                            std::string *hex_out)
+{
+    if (!size_out || !hex_out) return false;
+    *size_out = 0;
+    hex_out->clear();
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fsz{};
+    if (GetFileSizeEx(file, &fsz) == FALSE || fsz.QuadPart < 0) {
+        CloseHandle(file);
+        return false;
+    }
+    *size_out = static_cast<uint64_t>(fsz.QuadPart);
+
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    uint8_t digest[32]{};
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
+        DWORD obj_len = 0;
+        DWORD cb = 0;
+        if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH,
+                              reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len),
+                              &cb, 0) >= 0 && obj_len > 0) {
+            std::vector<uint8_t> hash_obj(obj_len, 0);
+            if (BCryptCreateHash(alg, &hash, hash_obj.data(), obj_len,
+                                 nullptr, 0, 0) >= 0) {
+                std::vector<uint8_t> chunk(65536, 0);
+                ok = true;
+                for (;;) {
+                    DWORD read = 0;
+                    if (ReadFile(file, chunk.data(),
+                                 static_cast<DWORD>(chunk.size()),
+                                 &read, nullptr) == FALSE) {
+                        ok = false;
+                        break;
+                    }
+                    if (read == 0) break;
+                    if (BCryptHashData(hash, chunk.data(), read, 0) < 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    ok = BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
+                }
+            }
+        }
+    }
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(file);
+    if (!ok) return false;
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    hex_out->reserve(64);
+    for (uint8_t b : digest) {
+        hex_out->push_back(kHex[b >> 4]);
+        hex_out->push_back(kHex[b & 0x0Fu]);
+    }
+    return true;
+}
+
+struct PluginManifestIntegrityProbe {
+    bool checked = false;
+    bool healthy = true;
+    size_t mismatches = 0;
+    std::vector<std::string> mismatch_names;
+};
+
+PluginManifestIntegrityProbe probe_plugins_manifest_integrity(const std::wstring &plugins_dir)
+{
+    PluginManifestIntegrityProbe out;
+    if (plugins_dir.empty()) return out;
+    const std::wstring manifest_path = plugins_dir + L"\\plugins.manifest";
+    if (GetFileAttributesW(manifest_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return out;
+    }
+    out.checked = true;
+    fastfs::manifest::PluginManifest manifest;
+    std::string err;
+    if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, &err)) {
+        out.healthy = false;
+        out.mismatches = 1;
+        out.mismatch_names.push_back("plugins.manifest");
+        return out;
+    }
+    for (const auto &entry : manifest.plugins) {
+        if (entry.plugin_dll.empty() || entry.sha256_hex.size() != 64) continue;
+        const std::wstring dll_path = plugins_dir + L"\\" + entry.plugin_dll;
+        uint64_t actual_size = 0;
+        std::string actual_hex;
+        const bool match =
+            doctor_sha256_file_hex(dll_path, &actual_size, &actual_hex) &&
+            actual_size == entry.file_size &&
+            _stricmp(actual_hex.c_str(), entry.sha256_hex.c_str()) == 0;
+        if (!match) {
+            out.healthy = false;
+            ++out.mismatches;
+            if (out.mismatch_names.size() < 8) {
+                out.mismatch_names.push_back(
+                    !entry.plugin_dll_utf8.empty() ? entry.plugin_dll_utf8 : "plugin");
+            }
+        }
+    }
     return out;
 }
 
@@ -3111,6 +3253,38 @@ int run_doctor(int argc, wchar_t **argv)
     const char *effective_frontend =
         dokany_ready ? "dokan" : (rep.ready() ? "projfs" : (winfsp_present ? "winfsp" : "none"));
     const PlyfsServiceProbe plyfs_svc = probe_plyfs_windows_service();
+    std::wstring service_plugins_dir;
+    if (plyfs_svc.registered && !plyfs_svc.binary_path.empty()) {
+        const size_t sep = plyfs_svc.binary_path.find_last_of(L"\\/");
+        if (sep != std::wstring::npos) {
+            service_plugins_dir = plyfs_svc.binary_path.substr(0, sep) + L"\\plugins";
+        }
+    }
+    PluginManifestIntegrityProbe plugins_integrity =
+        probe_plugins_manifest_integrity(service_plugins_dir);
+    const std::wstring local_plugins_dir =
+        fastfs::manifest::executable_plugins_directory();
+    if (!local_plugins_dir.empty() &&
+        (service_plugins_dir.empty() ||
+         _wcsicmp(local_plugins_dir.c_str(), service_plugins_dir.c_str()) != 0)) {
+        const PluginManifestIntegrityProbe local_integrity =
+            probe_plugins_manifest_integrity(local_plugins_dir);
+        if (local_integrity.checked && !local_integrity.healthy) {
+            plugins_integrity.checked = true;
+            plugins_integrity.healthy = false;
+            plugins_integrity.mismatches += local_integrity.mismatches;
+            for (const auto &n : local_integrity.mismatch_names) {
+                if (plugins_integrity.mismatch_names.size() < 8) {
+                    plugins_integrity.mismatch_names.push_back(n);
+                }
+            }
+        }
+    }
+    std::string mismatch_summary;
+    for (size_t i = 0; i < plugins_integrity.mismatch_names.size(); ++i) {
+        if (i > 0) mismatch_summary += ", ";
+        mismatch_summary += plugins_integrity.mismatch_names[i];
+    }
     const std::string hint = dokany_ready
         ? (zh ? "Dokany 2 运行时已就绪（首选零盘写入挂载引擎，支持按需部分读与空目录挂载）。"
               : "Dokany 2 runtime is ready (primary zero-write engine with partial reads and empty-directory mounts).")
@@ -3124,6 +3298,7 @@ int run_doctor(int argc, wchar_t **argv)
             "\"service_registered\":%s,\"service_running\":%s,"
             "\"service_state_unknown\":%s,\"service_state\":%lu,"
             "\"plyfs_service_registered\":%s,\"plyfs_service_running\":%s,"
+            "\"service_plugins_healthy\":%s,\"service_plugins_mismatches\":%zu,"
             "\"winfsp_present\":%s,\"dokany_present\":%s,"
             "\"remediation\":\"%s\"}\n",
             any_frontend_ready ? "true" : "false",
@@ -3139,6 +3314,8 @@ int run_doctor(int argc, wchar_t **argv)
             static_cast<unsigned long>(rep.service_current_state),
             plyfs_svc.registered ? "true" : "false",
             plyfs_svc.running ? "true" : "false",
+            plugins_integrity.healthy ? "true" : "false",
+            plugins_integrity.mismatches,
             winfsp_present ? "true" : "false",
             dokany_present ? "true" : "false",
             json_escape(hint).c_str());
@@ -3148,6 +3325,7 @@ int run_doctor(int argc, wchar_t **argv)
                     "dll_present: %s\ndriver_present: %s\n"
                     "service_registered: %s\nservice_running: %s\n"
                     "plyfs_service_registered: %s\nplyfs_service_running: %s\n"
+                    "service_plugins_healthy: %s\n"
                     "winfsp_present: %s\ndokany_present: %s\n%s\n",
                     dokany_ready ? "true" : "false",
                     static_cast<unsigned long>(dokan_probe.driver_version),
@@ -3159,9 +3337,17 @@ int run_doctor(int argc, wchar_t **argv)
                     rep.service_running ? "true" : "false",
                     plyfs_svc.registered ? "true" : "false",
                     plyfs_svc.running ? "true" : "false",
+                    plugins_integrity.healthy ? "true" : "false",
                     winfsp_present ? "true" : "false",
                     dokany_present ? "true" : "false",
                     hint.c_str());
+        if (!plugins_integrity.healthy) {
+            std::printf(zh
+                ? "警告: 检测到 PlyFS 插件清单 (plugins.manifest) 与磁盘 DLL 不一致（%zu 项: %s），服务侧挂载将被安全策略拒绝；请重新运行最新版安装程序修复。\n"
+                : "Warning: PlyFS plugins.manifest does not match DLLs on disk (%zu mismatch(es): %s); service-owned mounts will be rejected. Re-run the latest installer to re-sync.\n",
+                plugins_integrity.mismatches,
+                mismatch_summary.c_str());
+        }
         if (!plyfs_svc.running) {
             std::printf("%s\n", zh
                 ? (plyfs_svc.registered

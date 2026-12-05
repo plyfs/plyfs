@@ -210,13 +210,16 @@ Name: "installdokany"; Description: "{cm:TaskInstallDokany}"; Check: NeedDokanyD
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Excludes: "prereq\Dokan_x64.msi"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace uninsrestartdelete
 Source: "download-gpl-plugins.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "install-driver-prereq.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "restart-explorer.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 #if MyBundledDokanyMsi == "1"
 ; Official unmodified WHQL-signed Dokan_x64.msi (LGPL-3.0); extracted on demand only when selected and not yet installed.
 Source: "{#MyDokanyMsiPath}"; DestName: "Dokan_x64.msi"; Flags: dontcopy
 #endif
 
 [Run]
-Filename: "cmd.exe"; Parameters: "/c ""taskkill /F /IM explorer.exe >nul 2>&1 & ping -n 3 127.0.0.1 >nul & tasklist /FI ""IMAGENAME eq explorer.exe"" 2>nul | find /I ""explorer.exe"" >nul || start """" explorer.exe"""; Description: "{cm:RunRestartExplorer}"; Check: ShouldOfferRestartExplorer; Flags: postinstall unchecked nowait skipifsilent runasoriginaluser runhidden
+; Detach Explorer restart from Inno Setup's RedirectionGuard process tree via Task Scheduler
+; so the restarted explorer.exe runs as the original interactive user with RedirectionTrust=0.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scripts\restart-explorer.ps1"" -RestartExplorer"; Description: "{cm:RunRestartExplorer}"; Check: ShouldOfferRestartExplorer; Flags: postinstall unchecked nowait skipifsilent runhidden
 Filename: "cmd.exe"; Parameters: "/c ""chcp 65001 >nul && ""{app}\bin\plyfs.exe"" doctor && echo. && pause"""; Description: "{cm:RunDoctor}"; Flags: postinstall unchecked nowait skipifsilent
 
 [UninstallDelete]
@@ -981,13 +984,19 @@ var
   Ok: Boolean;
 begin
   Result := False;
+  // Reproducible builds pin all packaged file timestamps to 1970-01-01 (pre-DOS epoch),
+  // and Windows robocopy skips existing same-size files with pre-1980 timestamps even
+  // when /IS /IT is passed. Wipe DstDir cleanly before mirroring so every file (including
+  // plugins.manifest and PE-aligned binaries) is always copied fresh.
+  if DirExists(DstDir) then
+    DelTree(DstDir, True, True, True);
   if not ForceDirectories(DstDir) then
     Exit;
   SysDir := ExpandConstant('{sys}');
   // Copy only the minimal privileged service closure (service + worker + runtime DLLs + plugins);
   // user-side CLI, Manager, Control SDK, and Explorer shell binaries stay exclusively in {app}\bin.
   Ok := Exec(SysDir + '\robocopy.exe',
-    '"' + SrcDir + '" "' + DstDir + '" /MIR /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Robocopy returns 0..7 for success, >=8 for errors.
   Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
@@ -1437,11 +1446,20 @@ begin
 
   // If the user has pinned persistent mounts, restart plyfs-manager in the user session
   // so they auto-restore immediately after an upgrade without needing a re-login.
+  // Under admin install, detach from Inno Setup's RedirectionGuard process tree via
+  // restart-explorer.ps1 -LaunchExe so plyfs-manager and user-session workers run with
+  // RedirectionTrust=0 (avoiding ERROR_UNTRUSTED_MOUNT_POINT on user-owned mount points).
   if HasUserPersistentMounts() and FileExists(BinDir + '\plyfs-manager.exe') then begin
-    try
-      ExecAsOriginalUser(BinDir + '\plyfs-manager.exe', '', '', SW_HIDE, ewNoWait, DummyCode);
-    except
-      Exec(BinDir + '\plyfs-manager.exe', '', '', SW_HIDE, ewNoWait, DummyCode);
+    if IsAdminInstallMode and FileExists(AppDir + '\scripts\restart-explorer.ps1') then begin
+      Exec(PsExe,
+        '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + AppDir + '\scripts\restart-explorer.ps1" -LaunchExe "' + BinDir + '\plyfs-manager.exe"',
+        '', SW_HIDE, ewNoWait, DummyCode);
+    end else begin
+      try
+        ExecAsOriginalUser(BinDir + '\plyfs-manager.exe', '', '', SW_HIDE, ewNoWait, DummyCode);
+      except
+        Exec(BinDir + '\plyfs-manager.exe', '', '', SW_HIDE, ewNoWait, DummyCode);
+      end;
     end;
   end;
 

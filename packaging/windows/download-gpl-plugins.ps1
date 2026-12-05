@@ -498,7 +498,11 @@ try {
         $stagedSvcDir = Join-Path $commonFiles 'PlyFS\service'
         if (Test-Path -LiteralPath (Join-Path $stagedSvcDir 'plyfs-service.exe') -PathType Leaf) {
             Write-Host "Syncing updated minimal service closure to $stagedSvcDir ..."
-            & robocopy (Join-Path $InstallDir 'bin') $stagedSvcDir /MIR /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            # Reproducible builds pin timestamps to 1970-01-01 (pre-DOS epoch), which causes
+            # robocopy to skip existing same-size files even with /IS /IT. Clear destination
+            # contents first (preserving directory ACL) so every file is copied fresh.
+            Get-ChildItem -LiteralPath $stagedSvcDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction Stop
+            & robocopy (Join-Path $InstallDir 'bin') $stagedSvcDir /MIR /IS /IT /XF plyfs.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
             if ($LASTEXITCODE -gt 7) {
                 throw "robocopy to $stagedSvcDir failed (exit=$LASTEXITCODE)"
             }
