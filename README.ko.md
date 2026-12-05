@@ -10,8 +10,8 @@
 > - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.2.3-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.3_amd64.deb` / `sudo dnf install ./plyfs-0.2.3-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.3-x86_64.apk`
+> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.2.4-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.4_amd64.deb` / `sudo dnf install ./plyfs-0.2.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.4-x86_64.apk`
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
 

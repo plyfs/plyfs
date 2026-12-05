@@ -2,6 +2,13 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.4] - 2026-12-05 (Windows Service Upgrade Sync & RedirectionGuard Hotfix)
+
+### Fixed
+- **Windows Service Reproducible-Build Upgrade Sync**: Wiped the staged `C:\Program Files\Common Files\PlyFS\service` directory before mirroring in `plyfs-setup.iss` and `download-gpl-plugins.ps1` (and added `/IS /IT` to `robocopy`). Reproducible builds pin all packaged timestamps to `1970-01-01` (pre-DOS epoch), causing Windows `robocopy` to silently skip updated files whose byte size remained unchanged (such as `plugins.manifest` and PE-aligned DLLs/EXEs), leaving a mismatched service runtime where `PluginLoader` rejected `dokany-frontend.dll` on service-owned mounts.
+- **Installer `RedirectionGuard` Inheritance (`ERROR_UNTRUSTED_MOUNT_POINT`)**: Added `packaging/windows/restart-explorer.ps1` to detach both Explorer restarts and post-install `plyfs-manager.exe` launches from Inno Setup 6.4+'s `RedirectionGuard` (`EnforceRedirectionTrust=1`) process tree via a short-lived interactive Task Scheduler task (`TASK_LOGON_INTERACTIVE_TOKEN`, `TASK_RUNLEVEL_LUA`, `ExecutionTimeLimit=PT0S`), preventing `ERROR_UNTRUSTED_MOUNT_POINT` (448) when browsing user-owned Dokan/ProjFS mount points.
+- **`plyfs doctor` Plugin Manifest Integrity Check**: Extended `plyfs doctor` (text & `--json`) to query the registered `PlyFS` service binary path and verify `plugins.manifest` file sizes and SHA-256 digests against DLLs on disk, surfacing `service_plugins_healthy` / `service_plugins_mismatches` immediately if a service staging mismatch ever occurs.
+
 ## [0.2.3] - 2026-12-05 (Dokany BSOD & Service Startup Hotfix)
 
 ### Fixed
