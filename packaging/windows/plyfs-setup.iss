@@ -1,8 +1,8 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.2.4"
+  #define MyAppVersion "0.2.5"
 #endif
 #ifndef MyPeVersion
-  #define MyPeVersion "0.2.4.0"
+  #define MyPeVersion "0.2.5.0"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "stage-mit"
@@ -192,6 +192,8 @@ english.MountTagTemp=temporary
 chinesesimplified.MountTagTemp=临时
 english.MountTagPersistent=persistent
 chinesesimplified.MountTagPersistent=固定
+english.WineUnsupportedError=Wine compatibility layer detected.%n%nPlyFS for Windows relies on Windows kernel filesystem drivers (ProjFS / Dokany 2 / WinFsp) and cannot mount under Wine or Proton.%n%nPlease install the native Linux FUSE3 or macOS Universal build directly on your host OS:%n  curl -fsSL https://plyfs.github.io/install.sh | sh%n%n(On Linux/Steam Deck, mount your image on the host with native PlyFS and point Wine/Proton at the mounted directory.)
+chinesesimplified.WineUnsupportedError=检测到当前运行在 Wine 兼容层环境下。%n%nPlyFS Windows 版依赖 Windows 内核级文件系统驱动（ProjFS / Dokany 2 / WinFsp），无法在 Wine 或 Proton 中完成挂载。%n%n请直接在宿主机安装原生 Linux FUSE3 或 macOS Universal 版本：%n  curl -fsSL https://plyfs.github.io/install.sh | sh%n%n（如需在 Linux / Steam Deck 的 Proton 中运行镜像内游戏，请用宿主机原生 PlyFS 挂载后将挂载目录提供给 Wine/Proton。）
 
 [Tasks]
 Name: "addpath"; Description: "{cm:TaskAddPath}"
@@ -291,6 +293,31 @@ function MultiByteToWideChar(CodePage: Cardinal; dwFlags: Cardinal;
   lpMultiByteStr: AnsiString; cbMultiByte: Integer;
   lpWideCharStr: string; cchWideChar: Integer): Integer;
   external 'MultiByteToWideChar@kernel32.dll stdcall';
+
+function GetModuleHandleW(lpModuleName: string): Cardinal;
+  external 'GetModuleHandleW@kernel32.dll stdcall';
+
+function GetProcAddress(hModule: Cardinal; lpProcName: AnsiString): Cardinal;
+  external 'GetProcAddress@kernel32.dll stdcall';
+
+function IsRunningUnderWine(): Boolean;
+var
+  NtDll: Cardinal;
+begin
+  Result := False;
+  NtDll := GetModuleHandleW('ntdll.dll');
+  if NtDll <> 0 then
+    Result := (GetProcAddress(NtDll, 'wine_get_version') <> 0);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if IsRunningUnderWine() then begin
+    SuppressibleMsgBox(CustomMessage('WineUnsupportedError'), mbCriticalError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
 
 function IsProjFsReady(): Boolean;
 var

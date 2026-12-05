@@ -81,11 +81,15 @@ if ldd --version 2>&1 | grep -qi musl; then
 else
     PKG_LIBC="glibc"
 fi
+PKG_FLAVOR="$PKG_LIBC"
+if [ "$STATIC_BUILD" -eq 1 ]; then
+    PKG_FLAVOR="static"
+fi
 if [ "$MIT_ONLY" -eq 1 ]; then
-    PKG_NAME="plyfs-linux-mit-${PKG_VER}-${PKG_ARCH}-${PKG_LIBC}"
+    PKG_NAME="plyfs-linux-mit-${PKG_VER}-${PKG_ARCH}-${PKG_FLAVOR}"
     PKG_MODE_JSON="linux-mit-fuse3-public"
 else
-    PKG_NAME="plyfs-linux-${PKG_VER}-${PKG_ARCH}-${PKG_LIBC}"
+    PKG_NAME="plyfs-linux-${PKG_VER}-${PKG_ARCH}-${PKG_FLAVOR}"
     PKG_MODE_JSON="linux-mit-fuse3"
 fi
 STAGE="$WORK/$PKG_NAME"

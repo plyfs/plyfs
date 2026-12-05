@@ -107,14 +107,14 @@ jobs:
               cp -a /work/backends/tools/plyfs_inspect_main.cpp /tmp/merged/tools/plyfs_inspect_main.cpp
               cp -a /work/backends/poc/libsquash /tmp/merged/poc/
               sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --static --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
-              tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-musl.tar.gz" -C /tmp/stage-musl
+              tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-static.tar.gz" -C /tmp/stage-musl
               curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
-              sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-musl/plyfs-linux-mit-${VER}-${ARCH}-musl" /work/dist "$VER" musl /tmp/nfpm
+              sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-musl/plyfs-linux-mit-${VER}-${ARCH}-static" /work/dist "$VER" musl /tmp/nfpm
               chmod -R a+rwX /work/dist
             '
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux-musl-${{ matrix.arch }}
+          name: release-linux-static-${{ matrix.arch }}
           path: |
             dist/*.tar.gz*
             dist/*.apk*

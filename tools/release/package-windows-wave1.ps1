@@ -5,7 +5,7 @@ param(
     [string] $FullBuildDir = '',
     [string] $OutDir = '',
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.2.4',
+    [string] $Version = '0.2.5',
     [string] $FullInstallPrefix = '',
     [string] $WinFspRoot = 'C:\Program Files (x86)\WinFsp',
     [switch] $WithArcfmt,

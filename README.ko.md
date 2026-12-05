@@ -7,12 +7,13 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10초 빠른 설치** ([**Releases**](https://github.com/plyfs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
-> - Windows 10 1809+ / 11 (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (`glibc >= 2.28` / 정적 `musl`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11 (풀 데스크톱 — UAC 전역 설치 + Dokany 2 & GPL 플러그인): `irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (순수 MIT CLI, UAC 불필요): `irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 범용 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.2.5-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
-> - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원), Linux `glibc >= 2.28` 및 완전 정적 `musl` (`x86_64`/`arm64`, 비루트 FUSE3 마운트는 `/dev/fuse` + `fusermount3` 필요), macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 v0.3.x 예정)
+> - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원), Linux `glibc >= 2.28` 및 무의존성 `static` (`x86_64`/`arm64`, 구형 glibc에서는 `install.sh`가 자동으로 `static` 선택; 비루트 FUSE3 마운트는 `/dev/fuse` + `fusermount3` 필요), macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 v0.3.x 예정)
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
 

@@ -26,6 +26,7 @@ Usage:
 
 Environment variables:
   PLYFS_VERSION       Release version to install (default: 0.2.5)
+  PLYFS_FLAVOR        Linux bundle flavor: auto (default), static, or glibc
   PLYFS_INSTALL_DIR   Target root directory (default: $HOME/.local/share/plyfs)
   PLYFS_BIN_DIR       Symlink bin directory (default: $HOME/.local/bin)
   PLYFS_LOCAL_TARBALL Install from a local .tar.gz tarball (for offline testing)
@@ -108,14 +109,74 @@ if [ "$OS" = "Linux" ]; then
             exit 1
             ;;
     esac
-    LIBC="glibc"
-    if ldd --version 2>&1 | grep -qi musl; then
-        LIBC="musl"
-    elif ldd /bin/sh 2>&1 | grep -qi musl; then
-        LIBC="musl"
+    REQ_FLAVOR="${PLYFS_FLAVOR:-${PLYFS_LIBC:-auto}}"
+    FLAVOR="glibc"
+    FALLBACK_REASON=""
+    ver_lt() {
+        awk -v a="$1" -v b="$2" 'BEGIN {
+            na = split(a, va, "."); nb = split(b, vb, ".");
+            n = (na > nb ? na : nb);
+            for (i = 1; i <= n; i++) {
+                xa = (i <= na ? va[i] + 0 : 0);
+                xb = (i <= nb ? vb[i] + 0 : 0);
+                if (xa < xb) exit 0;
+                if (xa > xb) exit 1;
+            }
+            exit 1;
+        }'
+    }
+    has_libfuse3_so() {
+        if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libfuse3\.so\.3'; then
+            return 0
+        fi
+        for d in /lib /lib64 /usr/lib /usr/lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu; do
+            if [ -e "$d/libfuse3.so.3" ]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+    case "$REQ_FLAVOR" in
+        static|musl)
+            FLAVOR="static"
+            ;;
+        glibc)
+            FLAVOR="glibc"
+            ;;
+        auto|"")
+            if ldd --version 2>&1 | grep -qi musl || ldd /bin/sh 2>&1 | grep -qi musl; then
+                FLAVOR="static"
+                FALLBACK_REASON="musl libc detected"
+            else
+                GLIBC_VER=""
+                if command -v getconf >/dev/null 2>&1; then
+                    GLIBC_VER=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)
+                fi
+                if [ -z "$GLIBC_VER" ]; then
+                    GLIBC_VER=$(ldd --version 2>&1 | head -n 1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?$' || true)
+                fi
+                if [ -z "$GLIBC_VER" ]; then
+                    FLAVOR="static"
+                    FALLBACK_REASON="non-glibc environment"
+                elif ver_lt "$GLIBC_VER" "2.28"; then
+                    FLAVOR="static"
+                    FALLBACK_REASON="glibc $GLIBC_VER < 2.28"
+                elif ! has_libfuse3_so; then
+                    FLAVOR="static"
+                    FALLBACK_REASON="libfuse3.so.3 not installed"
+                fi
+            fi
+            ;;
+        *)
+            echo "plyfs-install: unsupported PLYFS_FLAVOR='$REQ_FLAVOR' (expected auto, static, or glibc)" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$FLAVOR" = "static" ] && [ -n "$FALLBACK_REASON" ]; then
+        echo "Note: selecting distro-agnostic static build ($FALLBACK_REASON)."
     fi
-    PKG_NAME="plyfs-linux-mit-${VERSION}-${ARCH}-${LIBC}.tar.gz"
-    PKG_DESC="${LIBC} ${ARCH}"
+    PKG_NAME="plyfs-linux-mit-${VERSION}-${ARCH}-${FLAVOR}.tar.gz"
+    PKG_DESC="${FLAVOR} ${ARCH}"
 elif [ "$OS" = "Darwin" ]; then
     case "$RAW_ARCH" in
         arm64|aarch64|x86_64) ;;
@@ -127,6 +188,17 @@ elif [ "$OS" = "Darwin" ]; then
     PKG_NAME="plyfs-macos-mit-${VERSION}-universal.tar.gz"
     PKG_DESC="macOS universal (arm64+x86_64)"
 else
+    case "$OS" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "plyfs-install: detected Windows shell ($OS)." >&2
+            echo "Use the native Windows PowerShell installer instead:" >&2
+            echo "  Full desktop (recommended — UAC global setup, Dokany 2 + GPL plugins, Explorer menu):" >&2
+            echo "    powershell.exe -NoProfile -Command \"irm https://plyfs.github.io/install-full.ps1 | iex\"" >&2
+            echo "  Pure-MIT user-space CLI (no UAC):" >&2
+            echo "    powershell.exe -NoProfile -Command \"irm https://plyfs.github.io/install.ps1 | iex\"" >&2
+            exit 1
+            ;;
+    esac
     echo "plyfs-install: prebuilt POSIX packages currently target Linux and macOS; on $OS see Releases or build from source:" >&2
     echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
     exit 1

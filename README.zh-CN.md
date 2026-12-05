@@ -7,8 +7,9 @@
 [官网](https://plyfs.github.io) | [命令行指南](docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
-> - Windows 10 1809+ / 11（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux（`glibc >= 2.28` / 全静态 `musl`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11（完整桌面版，推荐：UAC 全局安装 + 预选 Dokany 2 驱动与 DwarFS/NTFS/Ext4 插件 + 右键菜单）：`irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11（纯 MIT 免 UAC 命令行版）：`irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux（`glibc >= 2.28` / 全静态 `static`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.2.5-x64.exe`
 > - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
@@ -31,7 +32,7 @@
 > - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（向导安装包、资源管理器右键菜单、Dokany 零写入首选引擎 + ProjFS/WinFsp，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
 > - **Linux（`x86_64` / `arm64`）**：
 >   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
->   - **全静态 `musl`**（`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 中直接运行；提供 `.tar.gz`/`.apk`）。
+>   - **全发行版通用全静态版 `static`**（`*-static.tar.gz`，基于 `musl` 静态链接，`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 中运行；`install.sh` 在老 `glibc < 2.28` 或缺少 `libfuse3.so.3` 时自动回退；提供 `.tar.gz`/`.apk`）。
 >   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
 > - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 v0.3.x。）*
 
@@ -124,8 +125,8 @@ cmake --install build --prefix /usr/local
 
 完整运行时安装（[**Releases**](https://github.com/plyfs/plyfs/releases) 同页提供 MIT 与 Full-GPL 版）：
 - **Windows 10 1809+ / 11（纯 MIT）**：安装向导 `plyfs-setup-0.2.5-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）或便携包 `plyfs-windows-x64-mit-0.2.5.zip`；
-- **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`plyfs-windows-x64-full-gpl-0.2.5.zip`（内置静态 MSVC `dwarfs.dll`，或独立扩展 `plyfs-plugins-gpl-windows-x64-0.2.5.zip`，可在 `.exe` 安装向导按需勾选在线下载）；
-- **Linux（`glibc >= 2.28` / 全静态 `musl`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc`/`musl`）、`.deb` / `.rpm` / `.apk` 或可重定位 `.tar.gz`；
+- **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`irm https://plyfs.github.io/install-full.ps1 | iex`（自动下载校验 `plyfs-setup-0.2.5-x64.exe` 并预选 Dokany 2 + GPL 插件），或便携包 `plyfs-windows-x64-full-gpl-0.2.5.zip`（内置静态 MSVC `dwarfs.dll`）；
+- **Linux（`glibc >= 2.28` / 全静态 `static`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc` 或回退 `static`）、`.deb` / `.rpm` / `.apk` 或可重定位 `plyfs-linux-mit-0.2.5-{x86_64,aarch64}-{glibc,static}.tar.gz`；
 - **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.2.5-universal.tar.gz`。
 
 ## 两行命令体验复合镜像（仅 14 KB 示例包）

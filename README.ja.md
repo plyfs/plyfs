@@ -7,12 +7,13 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
-> - Windows 10 1809+ / 11 (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (`glibc >= 2.28` / 静的 `musl`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + Dokany 2 & GPL プラグイン): `irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (純 MIT CLI・UAC 不要): `irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 汎用 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.2.5-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
-> - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応)、Linux `glibc >= 2.28` & 完全静的 `musl` (`x86_64`/`arm64`, 非 root FUSE3 マウントには `/dev/fuse` + `fusermount3` が必要)、macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは v0.3.x 予定)
+> - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応)、Linux `glibc >= 2.28` & ゼロ依存 `static` (`x86_64`/`arm64`, 旧 glibc 環境では `install.sh` が自動で `static` にフォールバック; 非 root FUSE3 マウントには `/dev/fuse` + `fusermount3` が必要)、macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは v0.3.x 予定)
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)
 

@@ -1,9 +1,9 @@
 [CmdletBinding()]
 param(
-    [string] $Version = '0.2.4',
+    [string] $Version = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_VERSION)) { $env:PLYFS_VERSION } else { '0.2.5' }),
     [string] $InstallDir = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_INSTALL_DIR)) { $env:PLYFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'PlyFS' }),
-    [string] $RepoOwner = 'plyfs',
-    [string] $RepoName = 'plyfs',
+    [string] $RepoOwner = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_OWNER)) { $env:PLYFS_REPO_OWNER } else { 'plyfs' }),
+    [string] $RepoName = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_REPO_NAME)) { $env:PLYFS_REPO_NAME } else { 'plyfs' }),
     [string] $LocalZip = '',
     [string] $LocalGplZip = '',
     [string] $Sha256 = '',
@@ -12,6 +12,8 @@ param(
     [switch] $NoPathUpdate,
     [switch] $Uninstall
 )
+
+if ($env:PLYFS_EDITION -eq 'full') { $WithGplPlugins = $true }
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -122,33 +124,46 @@ $tempWork = Join-Path ([IO.Path]::GetTempPath()) ("plyfs-install-" + [Guid]::New
 New-Item -ItemType Directory -Force -Path $tempWork | Out-Null
 
 try {
-    $mitZip = Join-Path $tempWork "plyfs-windows-x64-mit-$Version.zip"
-    $mitShaFile = "$mitZip.sha256"
+    $directFullMode = ($WithGplPlugins -and [string]::IsNullOrWhiteSpace($LocalZip))
+    $primaryZipName = if ($directFullMode) { "plyfs-windows-x64-full-gpl-$Version.zip" } else { "plyfs-windows-x64-mit-$Version.zip" }
+    $primaryZip = Join-Path $tempWork $primaryZipName
+    $primaryShaFile = "$primaryZip.sha256"
 
-    if (-not [string]::IsNullOrWhiteSpace($LocalZip)) {
+    if ($directFullMode -and -not [string]::IsNullOrWhiteSpace($LocalGplZip)) {
+        if (-not (Test-Path -LiteralPath $LocalGplZip -PathType Leaf)) {
+            throw "LocalGplZip not found: $LocalGplZip"
+        }
+        Copy-Item -LiteralPath $LocalGplZip -Destination $primaryZip -Force
+        if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
+            Assert-Sha256 $primaryZip $Sha256
+        } elseif (Test-Path -LiteralPath "$LocalGplZip.sha256" -PathType Leaf) {
+            Assert-Sha256 $primaryZip (Get-ExpectedSha256FromSidecar "$LocalGplZip.sha256")
+        }
+    } elseif (-not $directFullMode -and -not [string]::IsNullOrWhiteSpace($LocalZip)) {
         if (-not (Test-Path -LiteralPath $LocalZip -PathType Leaf)) {
             throw "LocalZip not found: $LocalZip"
         }
-        Copy-Item -LiteralPath $LocalZip -Destination $mitZip -Force
+        Copy-Item -LiteralPath $LocalZip -Destination $primaryZip -Force
         if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
-            Assert-Sha256 $mitZip $Sha256
+            Assert-Sha256 $primaryZip $Sha256
         } elseif (Test-Path -LiteralPath "$LocalZip.sha256" -PathType Leaf) {
             $expected = Get-ExpectedSha256FromSidecar "$LocalZip.sha256"
-            Assert-Sha256 $mitZip $expected
+            Assert-Sha256 $primaryZip $expected
         }
     } else {
         $baseUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version"
-        $zipUrl = "$baseUrl/plyfs-windows-x64-mit-$Version.zip"
+        $zipUrl = "$baseUrl/$primaryZipName"
         $shaUrl = "$zipUrl.sha256"
-        Write-Host "Downloading PlyFS v$Version (Windows x64 MIT) from $zipUrl ..."
-        Invoke-WebRequest -Uri $zipUrl -OutFile $mitZip -UseBasicParsing
-        Invoke-WebRequest -Uri $shaUrl -OutFile $mitShaFile -UseBasicParsing
-        $expected = Get-ExpectedSha256FromSidecar $mitShaFile
-        Assert-Sha256 $mitZip $expected
+        $editionLabel = if ($directFullMode) { 'Windows x64 Full-GPL (GPLv3/LGPLv3)' } else { 'Windows x64 MIT' }
+        Write-Host "Downloading PlyFS v$Version ($editionLabel) from $zipUrl ..."
+        Invoke-WebRequest -Uri $zipUrl -OutFile $primaryZip -UseBasicParsing
+        Invoke-WebRequest -Uri $shaUrl -OutFile $primaryShaFile -UseBasicParsing
+        $expected = Get-ExpectedSha256FromSidecar $primaryShaFile
+        Assert-Sha256 $primaryZip $expected
     }
 
-    $extractDir = Join-Path $tempWork 'extract-mit'
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($mitZip, $extractDir)
+    $extractDir = Join-Path $tempWork 'extract-primary'
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($primaryZip, $extractDir)
 
     $payloadRoot = $extractDir
     if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $payloadRoot 'bin') 'plyfs.exe') -PathType Leaf)) {
@@ -163,7 +178,7 @@ try {
     New-Item -ItemType Directory -Force -Path $targetRoot | Out-Null
     Copy-Item -Path (Join-Path $payloadRoot '*') -Destination $targetRoot -Recurse -Force
 
-    if ($WithGplPlugins) {
+    if ($WithGplPlugins -and -not $directFullMode) {
         Write-Host ""
         Write-Host "[Notice] Upgrading to optional Full GPL/LGPL bundle (GPLv2+/GPLv3/LGPLv3) from https://github.com/$RepoOwner/$RepoName"
         $gplZip = Join-Path $tempWork "plyfs-windows-x64-full-gpl-$Version.zip"
@@ -243,6 +258,11 @@ try {
     Write-Host "  plyfs doctor"
     Write-Host "  plyfs inspect <image-or-directory>"
     Write-Host "  plyfs mount <image-or-directory> <mount-dir> --direct"
+    if (-not $WithGplPlugins) {
+        Write-Host ""
+        Write-Host "Tip: For full desktop setup (UAC global install, Explorer menu, Dokany 2 driver & DwarFS/NTFS/Ext4 GPL plugins):"
+        Write-Host "  irm https://plyfs.github.io/install-full.ps1 | iex"
+    }
 } finally {
     if (Test-Path -LiteralPath $tempWork) {
         Remove-Item -LiteralPath $tempWork -Recurse -Force -ErrorAction SilentlyContinue

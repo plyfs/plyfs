@@ -7,8 +7,9 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **Install in 10 seconds** (or download MIT / Full-GPLv3 builds from [**Releases**](https://github.com/plyfs/plyfs/releases)):
-> - Windows 10 1809+ / 11 (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (`glibc >= 2.28` & static `musl`) / macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, Dokany 2 + DwarFS/NTFS/Ext4 GPL plugins + Explorer menu): `irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (Pure-MIT user-space CLI, no UAC): `irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / distro-agnostic `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (Installer): download `plyfs-setup-0.2.5-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
@@ -31,7 +32,7 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 > - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer, Explorer context menu, Dokany zero-write primary engine + ProjFS/WinFsp, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*
 > - **Linux (`x86_64` / `arm64`)**:
 >   - **`glibc >= 2.28`** (built on AlmaLinux 8; covers RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, Arch; `.tar.gz`/`.deb`/`.rpm`).
->   - **Fully static `musl`** (0 `.so` runtime dependencies, verified on bare `busybox`; `.tar.gz`/`.apk`).
+>   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox`; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
 >   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay) plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
 > - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`) + C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for v0.3.x.)*
 
@@ -127,8 +128,8 @@ cmake --install build --prefix /usr/local
 
 Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://github.com/plyfs/plyfs/releases)):
 - **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.2.5-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.2.5.zip`
-- **Windows 10 1809+ / 11 (Full GPLv3)**: `plyfs-windows-x64-full-gpl-0.2.5.zip` (with static MSVC `dwarfs.dll`, or optional `plyfs-plugins-gpl-windows-x64-0.2.5.zip`, opt-in selectable in `plyfs-setup-0.2.5-x64.exe`)
-- **Linux (`glibc >= 2.28` / static `musl`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc`/`musl`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.2.5-{x86_64,aarch64}-{glibc,musl}.tar.gz`
+- **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.2.5-x64.exe` with Dokany 2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.2.5.zip` (with static MSVC `dwarfs.dll`)
+- **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.2.5-{x86_64,aarch64}-{glibc,static}.tar.gz`
 - **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.2.5-universal.tar.gz`
 
 ## 2-Line Compound Image Playground (14 KB Demo)

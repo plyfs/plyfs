@@ -2,6 +2,27 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [0.2.5] - 2026-12-05 (Cross-Platform Compatibility Wave 1: Linux `glibc <= 2.28`, Distro-Agnostic Static Bundles & macOS 13+ Universal CLI)
+
+### Added
+- **Linux `glibc <= 2.28` Compatibility (`COMPAT-01`)**: Moved `linux-mit-glibc` (`x86_64` & `aarch64`) release builds from `ubuntu-24.04` (`GLIBC_2.38`) to `almalinux:8` + `gcc-toolset-12` with automated `readelf -V` symbol gates (`GLIBC_* <= 2.28` and `GLIBCXX_* <= 3.4.25`; verified actual max `GLIBC_2.14`/`2.17` & `GLIBCXX_3.4.22`), covering RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, and Arch.
+- **True Zero-Dependency Distro-Agnostic Linux Static Bundles (`COMPAT-02`)**: Upgraded static Linux builds (`plyfs-linux-mit-0.2.5-{x86_64,aarch64}-static.tar.gz` & `.apk`) to link `musl`, `libstdc++`, `libplyfs.a`, `libz.a`, `libzstd.a`, and `libfuse3.a` statically (`0` `.so` runtime dependencies enforced by `PT_INTERP` CI gate; verified end-to-end inside bare `busybox:latest`). Replaced POSIX `dlopen("libz.so.1")` / `dlopen("libzstd.so.1")` paths in QCOW2/DMG/F2FS with direct linked calls.
+- **macOS `13.0+` Universal Binary + Zero-FUSE CLI (`COMPAT-03`)**: Upgraded macOS releases to Universal Fat Binaries (`arm64` + `x86_64`, `minos 13.0` enforced by `lipo` & `vtool` CI gates) bundling `bin/plyfs`, `bin/plyfs-inspect`, `libplyfs.dylib`, and C/C++ SDK headers, with native macOS support in `install.sh`.
+- **Cross-Platform Zero-FUSE CLI & POSIX UX Polish (`COMPAT-05`)**:
+  - Added pure-MIT `plyfs-inspect` (`plyfs inspect [--json]`, `plyfs ls`, `plyfs cat`) for Linux & macOS without requiring FUSE or elevated privileges.
+  - Added `plyfs doctor [--json]` and `plyfs unmount` (`umount`) to `tools/posix/plyfs`.
+  - Wired `btrfs` and `xfs` into `plyfs-backends` POSIX image factory (`12` filesystems + `6` chained containers across Linux/macOS).
+  - Auto-selects the first recognizable partition when `#part=`/`#slot=` is omitted, and auto-creates nonexistent mountpoints via `mkdir -p` in `plyfs mount`.
+- **Installer Ergonomics & Environment Guards**:
+  - `install.sh` now supports both Linux & macOS, automatically falls back to the distro-agnostic `-static.tar.gz` bundle on `musl`, `glibc < 2.28`, or hosts without `libfuse3.so.3`, and guides Windows Git Bash/MSYS2/Cygwin users to the native PowerShell installers.
+  - Added `install-full.ps1` (downloads & SHA-256 verifies `plyfs-setup-<ver>-x64.exe` and launches it with `/MERGETASKS="gplplugins,installdokany"` for one-line UAC global install) and eliminated double-download overhead in `install.ps1` (`$env:PLYFS_EDITION='full'`).
+  - Added `wine_get_version` detection in `plyfs-setup.iss` to cleanly guide Wine/Proton users to the native Linux FUSE3 / macOS build instead of installing non-functional Windows kernel drivers inside a Wine prefix.
+
+### Fixed & Changed
+- Fixed symlinked musl invocation failure caused by dynamic `$ORIGIN/../lib` resolution (now eliminated by static linking).
+- Removed an internal legacy name leaked in Linux `plyfs-fuse-overlay` unsupported-archive error output and `THIRD_PARTY_NOTICES.linux.txt`.
+- Updated 4-language `README*.md` with explicit OS support matrices, accurate per-format platform columns, and removal of the closed WinGet PR reference.
+
 ## [0.2.4] - 2026-12-05 (Windows Service Upgrade Sync & RedirectionGuard Hotfix)
 
 ### Fixed
