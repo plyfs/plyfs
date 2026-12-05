@@ -89,6 +89,7 @@ render_and_build() {
     export PLYFS_SVC="$SERVICE_FILE"
     export PLYFS_DEPENDS="$depends_block"
     export PLYFS_SCRIPTS="$scripts_block"
+    export PLYFS_LIB_BLOCK="$lib_block"
 
     awk '
     {
@@ -100,6 +101,10 @@ render_and_build() {
             printf "%s\n", ENVIRON["PLYFS_DEPENDS"]
         } else if ($0 == "@SCRIPTS_BLOCK@") {
             printf "%s\n", ENVIRON["PLYFS_SCRIPTS"]
+        } else if ($0 == "@LIB_BLOCK@") {
+            if (length(ENVIRON["PLYFS_LIB_BLOCK"]) > 0) {
+                printf "%s\n", ENVIRON["PLYFS_LIB_BLOCK"]
+            }
         } else {
             print
         }
@@ -117,6 +122,25 @@ render_and_build() {
 
 DEB_RPM_VER=$(printf '%s' "$RAW_VER" | sed 's/-/~/g')
 
+HAS_SHARED_LIB=0
+for _f in "$STAGE_DIR"/lib/libplyfs.so*; do
+    if [ -e "$_f" ]; then
+        HAS_SHARED_LIB=1
+        break
+    fi
+done
+lib_block=""
+if [ "$HAS_SHARED_LIB" -eq 1 ]; then
+    lib_block=$(printf '  - src: "%s/lib/libplyfs.so*"\n    dst: "/usr/lib/"' "$STAGE_DIR")
+fi
+
+NEEDS_ZSTD_SO=0
+if [ "$HAS_SHARED_LIB" -eq 1 ] && command -v readelf >/dev/null 2>&1; then
+    if readelf -d "$STAGE_DIR/bin/plyfs-fuse-overlay" 2>/dev/null | grep -q "libzstd\.so"; then
+        NEEDS_ZSTD_SO=1
+    fi
+fi
+
 if [ "$LIBC" = "glibc" ]; then
     DEB_ARCH="amd64"
     RPM_ARCH="x86_64"
@@ -127,6 +151,10 @@ if [ "$LIBC" = "glibc" ]; then
     SCRIPTS_GLIBC=$(printf "scripts:\n  postinstall: \"%s\"\n  postremove: \"%s\"" "$WORK/postinst.sh" "$WORK/postrm.sh")
     DEB_DEPS=$(printf "depends:\n  - \"libc6\"\n  - \"libstdc++6\"\n  - \"libgcc-s1\"\n  - \"fuse3\"\n  - \"libfuse3-3 | libfuse3-4\"\n  - \"zlib1g\"")
     RPM_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"fuse3-libs\"\n  - \"libstdc++\"\n  - \"zlib\"")
+    if [ "$NEEDS_ZSTD_SO" -eq 1 ]; then
+        DEB_DEPS=$(printf "%s\n  - \"libzstd1\"" "$DEB_DEPS")
+        RPM_DEPS=$(printf "%s\n  - \"libzstd\"" "$RPM_DEPS")
+    fi
 
     render_and_build "deb" "$DEB_ARCH" "$DEB_RPM_VER" "plyfs_${RAW_VER}_${DEB_ARCH}.deb" "$DEB_DEPS" "$SCRIPTS_GLIBC"
     render_and_build "rpm" "$RPM_ARCH" "$DEB_RPM_VER" "plyfs-${RAW_VER}-1.${RPM_ARCH}.rpm" "$RPM_DEPS" "$SCRIPTS_GLIBC"
@@ -137,7 +165,11 @@ elif [ "$LIBC" = "musl" ]; then
         APK_OUT_ARCH="aarch64"
     fi
     APK_VER=$(printf '%s' "$RAW_VER" | sed -E 's/-rc\.?([0-9]+)/_rc\1/g; s/-beta\.?([0-9]+)/_beta\1/g; s/-alpha\.?([0-9]+)/_alpha\1/g; s/-/./g')
-    APK_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"libstdc++\"\n  - \"libgcc\"\n  - \"zlib\"")
+    if [ "$HAS_SHARED_LIB" -eq 1 ]; then
+        APK_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"libstdc++\"\n  - \"libgcc\"\n  - \"zlib\"")
+    else
+        APK_DEPS=$(printf "depends:\n  - \"fuse3\"")
+    fi
 
     render_and_build "apk" "$APK_ARCH" "$APK_VER" "plyfs-${RAW_VER}-${APK_OUT_ARCH}.apk" "$APK_DEPS" ""
 else

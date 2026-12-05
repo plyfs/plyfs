@@ -7,11 +7,12 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
-> - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11 (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 静的 `musl`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.2.4-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.4_amd64.deb` / `sudo dnf install ./plyfs-0.2.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.4-x86_64.apk`
+> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.2.5-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
+> - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応)、Linux `glibc >= 2.28` & 完全静的 `musl` (`x86_64`/`arm64`, 非 root FUSE3 マウントには `/dev/fuse` + `fusermount3` が必要)、macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは v0.3.x 予定)
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)
 
@@ -39,7 +40,7 @@ flowchart LR
 
 | エディション | ライセンス | 配布チャネル | 主な特徴 |
 |---|---|---|---|
-| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-*`), Scoop, WinGet (*審査中*), `.deb`/`.rpm`/`.apk` | 純 MIT SDK + CLI (`plyfs`) + Windows ProjFS / Linux FUSE3 + 25 以上の MIT エンジン (`plyfs-backends`)。ZIP の Info-ZIP `0x7075` UTF-8 および日本語 Windows の Shift-JIS (`CP_ACP`) 等にも対応 |
+| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-*`), Scoop, `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz` | 純 MIT SDK + CLI (`plyfs` / `plyfs-inspect`) + Windows ProjFS / Linux FUSE3 + 25 以上の MIT エンジン (`plyfs-backends`)。ZIP の Info-ZIP `0x7075` UTF-8 および日本語 Windows の Shift-JIS (`CP_ACP`) 等にも対応 |
 | **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-*` およびプラグインパック) | Release CI が `plyfs-plugins-gpl` を tag 単位で統合（**本体リポジトリに GPL submodule なし**）：WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` 同梱 |
 | **デスクトップ GUI＆ソリッド書庫ランダムアクセスエンジン** *(開発中)* | ロードマップ | Website / Releases *(予定)* | グラフィカルなマウント管理ツールおよび大容量ソリッド書庫（7z / RAR5 / Zstd seekable）向け高速ランダムアクセスエンジン |
 
@@ -65,8 +66,8 @@ mkfs.erofs -zlz4hc out.erofs <dir>           # Pure-MIT 読み取り専用圧縮
 リポジトリ同梱の [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2)（`QCOW2 v3 -> GPT -> ISO9660`）でドライバ不要・非管理者でもすぐ確認できます：
 
 ```bash
-plyfs inspect assets/demo-qcow2-iso.qcow2
-plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt   # Linux FUSE3
+plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS (FUSE不要)
+plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (自動パーティション選択)
 ```
 
 ## 開発者向けクイックガイド（C++17 / C11 / 控制 SDK）

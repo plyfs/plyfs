@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_fuse
-    VERSION 0.2.4
+    VERSION 0.2.5
     LANGUAGES C CXX
 )
 
@@ -45,12 +45,28 @@ option(PLYFS_FUSE_REQUIRE_ARCFMT "Require arcfmt package for overlay archive low
 option(PLYFS_FUSE_REQUIRE_BACKENDS "Require plyfs_backends package for FA14/FA15 pure-MIT image lower" OFF)
 option(PLYFS_FUSE_INSTALL "Install plyfs-fuse binaries, licenses, and service templates" ON)
 option(PLYFS_FUSE_INSTALL_FASTGIT "Install plyfs-fastgit helper binary" ON)
+option(PLYFS_FUSE_STATIC "Link Linux FUSE3 binaries statically (for musl static bundles)" OFF)
 
 find_package(plyfs REQUIRED CONFIG)
 find_package(Threads REQUIRED)
+if(PLYFS_FUSE_STATIC)
+    set(ZLIB_USE_STATIC_LIBS ON)
+endif()
 find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
+add_library(plyfs_fuse3_dep INTERFACE)
+if(PLYFS_FUSE_STATIC)
+    find_library(FUSE3_STATIC_LIB NAMES libfuse3.a PATHS ${FUSE3_LIBRARY_DIRS} /usr/lib /usr/local/lib)
+    if(NOT FUSE3_STATIC_LIB)
+        message(FATAL_ERROR "PLYFS_FUSE_STATIC=ON requires libfuse3.a (e.g. Alpine fuse3-static)")
+    endif()
+    target_include_directories(plyfs_fuse3_dep INTERFACE ${FUSE3_INCLUDE_DIRS})
+    target_compile_options(plyfs_fuse3_dep INTERFACE ${FUSE3_CFLAGS_OTHER})
+    target_link_libraries(plyfs_fuse3_dep INTERFACE "${FUSE3_STATIC_LIB}")
+else()
+    target_link_libraries(plyfs_fuse3_dep INTERFACE PkgConfig::FUSE3)
+endif()
 if(PLYFS_FUSE_REQUIRE_ARCFMT)
     find_package(arcfmt REQUIRED CONFIG)
 else()
@@ -92,7 +108,7 @@ target_compile_definitions(plyfs_fuse_ro PUBLIC FUSE_USE_VERSION=31)
 target_compile_options(plyfs_fuse_ro PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(plyfs_fuse_ro PUBLIC
     plyfs::plyfs
-    PkgConfig::FUSE3
+    plyfs_fuse3_dep
     Threads::Threads
 )
 
@@ -264,10 +280,14 @@ if(PLYFS_FUSE_BUILD_TESTS)
 endif()
 
 foreach(_bin IN LISTS PLYFS_FUSE_INSTALL_BINS)
-    set_target_properties(${_bin} PROPERTIES
-        INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
-        BUILD_RPATH_USE_ORIGIN ON
-    )
+    if(PLYFS_FUSE_STATIC)
+        target_link_options(${_bin} PRIVATE -static)
+    else()
+        set_target_properties(${_bin} PROPERTIES
+            INSTALL_RPATH "\$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+            BUILD_RPATH_USE_ORIGIN ON
+        )
+    endif()
 endforeach()
 
 if(PLYFS_FUSE_INSTALL)

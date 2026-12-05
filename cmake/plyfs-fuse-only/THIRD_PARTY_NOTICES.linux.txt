@@ -1,4 +1,4 @@
-plyfs-fuse (Linux FUSE3 Package: linux-mit-fuse3)
+plyfs (Linux FUSE3 Pure-MIT Package: linux-mit-fuse3)
 Third-Party Notices and License Boundary Summary
 ==================================================
 
@@ -6,29 +6,29 @@ Disclaimer: This file records factual build, link, and runtime loading relations
 the Linux FUSE3 distribution slice and does not constitute formal legal advice.
 
 1. First-Party Project Components (MIT License, see LICENSE)
-   - plyfs (src/vfsbridge/)
-   - arcfmt (src/backends/archive/, portable random-read/sidecar core)
-   - plyfs-fuse (src/frontends/fuse3/, including control plane, overlay store,
-     GitLowerSource, and plyfs-fastgit CLI)
+   - plyfs (https://github.com/plyfs/plyfs): VFS core, C11 ABI, FUSE3 frontend,
+     control plane, overlay store, and unified POSIX CLI.
+   - plyfs-backends (https://github.com/plyfs/plyfs-backends): pure-MIT container and
+     filesystem parsers (ISO9660, UDF, ASAR, WIM, Ext2/3/4, exFAT, EROFS, F2FS, APFS,
+     Btrfs, XFS, QCOW2, VHD/VHDX, DMG, GPT/MBR, Android Sparse/super, HTTP Range) and
+     plyfs-inspect CLI.
 
-2. Statically Embedded Permissive Decoders in arcfmt
-   - zstd_decompress (Meta Platforms Zstandard decompression subset): BSD-3-Clause
-     (BSD-3-Clause selected under BSD/GPLv2 dual license) + xxHash (BSD-2-Clause)
-   - rar5 decoder (Grzegorz Antoniak, adapted from libarchive): BSD-2-Clause
-   - BLAKE2 reference implementation (Samuel Neves): CC0-1.0
-   - PPMd7 (Igor Pavlov / Dmitry Shkarin): Public-Domain
-   - BCJ architecture decode filters (from XZ Utils / liblzma): 0BSD
-   - Lizard decompression subset & xxHash: BSD-2-Clause
-
-3. System Dynamic Libraries (Linked by Binaries)
+2. Third-Party Libraries
    - libfuse3 (fuse3): LGPL-2.1-only
-     Binaries link dynamically against system libfuse3. Users remain able to replace
-     libfuse3 with an interface-compatible modified library.
+     * glibc distribution (.tar.gz / .deb / .rpm): dynamically links system libfuse3.
+       Users can replace libfuse3 with any ABI-compatible modified library.
+     * static musl distribution (.tar.gz / .apk): statically links libfuse3.a together
+       with 100% open-source MIT PlyFS source code. Complete corresponding build scripts
+       and source code are published at https://github.com/plyfs/plyfs and
+       https://github.com/plyfs/plyfs-backends so any user can rebuild and relink against
+       a modified libfuse3 in full compliance with LGPL-2.1.
+     * Note: Non-root FUSE3 mounting invokes the host system's setuid `fusermount3` helper.
    - zlib (libz): Zlib License
-   - Standard C/C++ runtime & pthreads from host distribution (musl / glibc, libstdc++, libgcc_s).
+   - zstd (libzstd, when linked for Btrfs zstd extents): BSD-3-Clause
+   - Standard C/C++ runtime & pthreads (glibc / musl, libstdc++, libgcc).
 
-4. Explicitly Excluded Components (NOT Present in This Package)
+3. Explicitly Excluded Components (NOT Present in This Package)
    - GPL DwarFS / libdwarfs / dwarfs-backend
    - libarchive dynamic dependency
-   - Windows-only 7z adapter (sevenzip_archive.cpp)
    - WinFsp (GPLv3+FLOSS) and Dokan (LGPLv3) Windows driver frontends
+   - ntfs-3g (GPLv2+) and fuse2fs (GPLv2+) plugins

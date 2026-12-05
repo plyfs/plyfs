@@ -1,15 +1,17 @@
 #!/bin/sh
-# FA12 LNX-5 / M2：可重定位 Linux (linux-mit-fuse3) 发行包构建、闭环校验与解压/.deb 打包脚本。
+# FA12 LNX-5 / M2.7：可重定位 Linux (linux-mit-fuse3) 发行包构建、glibc/static 门禁、闭环校验与打包脚本。
 #
 # 用法：
-#   sh tools/posix/package_linux_release.sh [--no-fuse-mount] [--mit-only] [--deb] [--out-dir <dir>] [仓库根]
+#   sh tools/posix/package_linux_release.sh [--no-fuse-mount] [--mit-only] [--static] [--max-glibc 2.28] [--deb] [--version <ver>] [--out-dir <dir>] [仓库根]
 
 set -eu
 
 NO_FUSE_MOUNT=0
 MIT_ONLY=0
+STATIC_BUILD=0
+MAX_GLIBC=""
 BUILD_DEB=0
-PKG_VER="0.2.4"
+PKG_VER="0.2.5"
 OUT_DIR=""
 REPO=""
 
@@ -22,6 +24,14 @@ while [ "$#" -gt 0 ]; do
         --mit-only)
             MIT_ONLY=1
             shift
+            ;;
+        --static)
+            STATIC_BUILD=1
+            shift
+            ;;
+        --max-glibc)
+            MAX_GLIBC="$2"
+            shift 2
             ;;
         --deb)
             BUILD_DEB=1
@@ -36,7 +46,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--no-fuse-mount] [--mit-only] [--deb] [--version <ver>] [--out-dir <dir>] [repo_root]"
+            echo "Usage: $0 [--no-fuse-mount] [--mit-only] [--static] [--max-glibc <ver>] [--deb] [--version <ver>] [--out-dir <dir>] [repo_root]"
             exit 0
             ;;
         *)
@@ -91,16 +101,42 @@ trap cleanup EXIT INT TERM
 rm -rf "$WORK"
 mkdir -p "$WORK" "$STAGE"
 
+ver_gt() {
+    # returns 0 (true) if $1 > $2 (dot-separated numeric version)
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, va, "."); nb = split(b, vb, ".");
+        n = (na > nb ? na : nb);
+        for (i = 1; i <= n; i++) {
+            xa = (i <= na ? va[i] + 0 : 0);
+            xb = (i <= nb ? vb[i] + 0 : 0);
+            if (xa > xb) exit 0;
+            if (xa < xb) exit 1;
+        }
+        exit 1;
+    }'
+}
+
 echo "=== P1) 依赖方向门禁 ==="
 cmake -DSRC_ROOT="$REPO" -P "$REPO/cmake/check_layer_boundaries.cmake"
 
+PLYFS_SHARED_OPT="ON"
+STATIC_FIND_ARG=""
+BACKENDS_STATIC_OPT="OFF"
+FUSE_STATIC_OPT="OFF"
+if [ "$STATIC_BUILD" -eq 1 ]; then
+    PLYFS_SHARED_OPT="OFF"
+    STATIC_FIND_ARG="-DCMAKE_FIND_LIBRARY_SUFFIXES=.a"
+    BACKENDS_STATIC_OPT="ON"
+    FUSE_STATIC_OPT="ON"
+fi
+
 echo
-echo "=== P2) 构建并安装可重定位包 ($PKG_NAME) ==="
+echo "=== P2) 构建并安装可重定位包 ($PKG_NAME, static=$STATIC_BUILD) ==="
 cmake -G "$GENERATOR" \
     -S "$REPO/cmake/plyfs-only" \
     -B "$WORK/bld-plyfs" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DPLYFS_BUILD_SHARED=ON \
+    -DPLYFS_BUILD_SHARED="$PLYFS_SHARED_OPT" \
     -DPLYFS_BUILD_TESTS=OFF \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_INSTALL_PREFIX="$STAGE"
@@ -128,19 +164,20 @@ cmake -G "$GENERATOR" \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_INSTALL_PREFIX="$STAGE" \
     -DPLYFS_BACKENDS_BUILD_TESTS=OFF \
-    -DPLYFS_BACKENDS_INSTALL=ON
+    -DPLYFS_BACKENDS_BUILD_CLI=ON \
+    -DPLYFS_BACKENDS_STATIC="$BACKENDS_STATIC_OPT" \
+    -DPLYFS_BACKENDS_INSTALL=ON \
+    ${STATIC_FIND_ARG:+"$STATIC_FIND_ARG"}
 cmake --build "$WORK/bld-backends" --parallel
 cmake --install "$WORK/bld-backends"
 
 FUSE_REQ_ARCFMT="ON"
 FUSE_INSTALL_FASTGIT="ON"
-LINUX_BINS="plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay plyfs-fastgit"
-LINUX_SO_USERS="plyfs-fuse-ro|plyfs-fuse-overlay|plyfs-fastgit"
+LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay plyfs-fastgit"
 if [ "$MIT_ONLY" -eq 1 ]; then
     FUSE_REQ_ARCFMT="OFF"
     FUSE_INSTALL_FASTGIT="OFF"
-    LINUX_BINS="plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay"
-    LINUX_SO_USERS="plyfs-fuse-ro|plyfs-fuse-overlay"
+    LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay"
 fi
 
 cmake -G "$GENERATOR" \
@@ -152,39 +189,95 @@ cmake -G "$GENERATOR" \
     -DCMAKE_INSTALL_PREFIX="$STAGE" \
     -DPLYFS_FUSE_REQUIRE_ARCFMT="$FUSE_REQ_ARCFMT" \
     -DPLYFS_FUSE_REQUIRE_BACKENDS=ON \
+    -DPLYFS_FUSE_STATIC="$FUSE_STATIC_OPT" \
     -DPLYFS_FUSE_INSTALL=ON \
     -DPLYFS_FUSE_INSTALL_FASTGIT="$FUSE_INSTALL_FASTGIT" \
-    -DPLYFS_FUSE_BUILD_TESTS=OFF
+    -DPLYFS_FUSE_BUILD_TESTS=OFF \
+    ${STATIC_FIND_ARG:+"$STATIC_FIND_ARG"}
 cmake --build "$WORK/bld-fuse" --parallel
 cmake --install "$WORK/bld-fuse"
 
 echo
-echo "=== P3) ldd 依赖闭包与 \$ORIGIN RPATH 校验 ==="
+echo "=== P3) ELF 依赖闭包、静态门禁与 GLIBC 符号上限校验 ==="
 for b in $LINUX_BINS; do
     bin_path="$STAGE/bin/$b"
     test -x "$bin_path" || { echo "Missing installed binary: $bin_path" >&2; exit 1; }
-    ldd_out=$(env -u LD_LIBRARY_PATH ldd "$bin_path" 2>&1 || true)
-    if echo "$ldd_out" | grep -qi "not found"; then
-        echo "Unresolved library in $bin_path:" >&2
-        echo "$ldd_out" >&2
-        exit 1
-    fi
-    if echo "$ldd_out" | grep -qE "libdwarfs|libarchive|$WORK/bld-"; then
-        echo "Forbidden dependency or build path leak in $bin_path:" >&2
-        echo "$ldd_out" >&2
-        exit 1
-    fi
-    case "$b" in
-        plyfs-fuse-ro|plyfs-fuse-overlay|plyfs-fastgit)
-            if ! echo "$ldd_out" | grep -qE "$STAGE/(bin/\.\./)?lib/libplyfs\.so"; then
-                echo "Expected $bin_path to resolve libplyfs.so via \$ORIGIN/../lib, got:" >&2
-                echo "$ldd_out" >&2
+    if [ "$STATIC_BUILD" -eq 1 ]; then
+        if command -v readelf >/dev/null 2>&1; then
+            if readelf -l "$bin_path" | grep -q "INTERP"; then
+                echo "Expected fully static binary (no PT_INTERP), but found dynamic interpreter in $bin_path:" >&2
+                readelf -l "$bin_path" | grep -A1 "INTERP" >&2
                 exit 1
             fi
-            ;;
-    esac
-    echo "  ldd OK: $b"
+        elif command -v file >/dev/null 2>&1; then
+            file_out=$(file "$bin_path")
+            if ! echo "$file_out" | grep -qi "static"; then
+                echo "Expected static binary for $bin_path, got: $file_out" >&2
+                exit 1
+            fi
+        fi
+        echo "  static OK (zero .so deps): $b"
+    else
+        ldd_out=$(env -u LD_LIBRARY_PATH ldd "$bin_path" 2>&1 || true)
+        if echo "$ldd_out" | grep -qi "not found"; then
+            echo "Unresolved library in $bin_path:" >&2
+            echo "$ldd_out" >&2
+            exit 1
+        fi
+        if echo "$ldd_out" | grep -qE "libdwarfs|libarchive|$WORK/bld-"; then
+            echo "Forbidden dependency or build path leak in $bin_path:" >&2
+            echo "$ldd_out" >&2
+            exit 1
+        fi
+        case "$b" in
+            plyfs-inspect|plyfs-fuse-ro|plyfs-fuse-overlay|plyfs-fastgit)
+                if ! echo "$ldd_out" | grep -qE "$STAGE/(bin/\.\./)?lib/libplyfs\.so"; then
+                    echo "Expected $bin_path to resolve libplyfs.so via \$ORIGIN/../lib, got:" >&2
+                    echo "$ldd_out" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        echo "  ldd OK: $b"
+    fi
 done
+
+if [ -n "$MAX_GLIBC" ]; then
+    echo "Checking max GLIBC symbol version <= $MAX_GLIBC ..."
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "readelf is required for --max-glibc verification" >&2
+        exit 1
+    fi
+    ELF_TARGETS=""
+    for b in $LINUX_BINS; do
+        ELF_TARGETS="$ELF_TARGETS $STAGE/bin/$b"
+    done
+    for libf in "$STAGE"/lib/libplyfs.so*; do
+        if [ -f "$libf" ] && [ ! -L "$libf" ]; then
+            ELF_TARGETS="$ELF_TARGETS $libf"
+        fi
+    done
+    for ef in $ELF_TARGETS; do
+        max_seen=$(readelf -V "$ef" 2>/dev/null | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -V | tail -n 1 || true)
+        if [ -n "$max_seen" ]; then
+            if ver_gt "$max_seen" "$MAX_GLIBC"; then
+                echo "GLIBC gate FAILED for $ef: found GLIBC_$max_seen > max allowed GLIBC_$MAX_GLIBC" >&2
+                exit 1
+            fi
+            echo "  GLIBC OK (max=$max_seen <= $MAX_GLIBC): $(basename "$ef")"
+        fi
+        if [ "$MAX_GLIBC" = "2.28" ]; then
+            max_cxx=$(readelf -V "$ef" 2>/dev/null | grep -oE 'GLIBCXX_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBCXX_//' | sort -V | tail -n 1 || true)
+            if [ -n "$max_cxx" ]; then
+                if ver_gt "$max_cxx" "3.4.25"; then
+                    echo "GLIBCXX gate FAILED for $ef: found GLIBCXX_$max_cxx > max RHEL8/EL8 GLIBCXX_3.4.25" >&2
+                    exit 1
+                fi
+                echo "  GLIBCXX OK (max=$max_cxx <= 3.4.25): $(basename "$ef")"
+            fi
+        fi
+    done
+fi
 
 if [ "$MIT_ONLY" -eq 1 ] && [ -e "$STAGE/bin/plyfs-fastgit" ]; then
     echo "Unexpected plyfs-fastgit in --mit-only stage!" >&2
@@ -209,8 +302,9 @@ MANIFEST="$STAGE/release-manifest.json"
     printf '  "version": "%s",\n' "$PKG_VER"
     printf '  "arch": "%s",\n' "$PKG_ARCH"
     printf '  "libc": "%s",\n' "$PKG_LIBC"
+    printf '  "static": %s,\n' "$([ "$STATIC_BUILD" -eq 1 ] && echo true || echo false)"
     if [ "$MIT_ONLY" -eq 1 ]; then
-        printf '  "excluded_components": ["dwarfs", "arcfmt", "libarchive", "sevenzip_archive"],\n'
+        printf '  "excluded_components": ["dwarfs", "libarchive", "sevenzip_archive"],\n'
     else
         printf '  "excluded_components": ["dwarfs", "libarchive", "sevenzip_archive"],\n'
     fi
@@ -281,6 +375,13 @@ for b in plyfs $LINUX_BINS; do
 done
 env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" --version | grep -q "^plyfs ${PKG_BASE_VER}$"
 echo "  relocated --version OK: plyfs ${PKG_BASE_VER}"
+env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" doctor --json >/dev/null
+echo "  relocated doctor OK"
+if [ -f "$REPO/assets/demo-qcow2-iso.qcow2" ]; then
+    env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" inspect "$REPO/assets/demo-qcow2-iso.qcow2" --json | grep -q '"detected_fs": "iso"'
+    env -u LD_LIBRARY_PATH "$UNPACKED/bin/plyfs" cat "$REPO/assets/demo-qcow2-iso.qcow2" /HELLO.TXT | grep -q "Hello from plyfs"
+    echo "  relocated inspect/cat auto-partition OK (demo-qcow2-iso.qcow2)"
+fi
 
 if [ "$NO_FUSE_MOUNT" -eq 0 ]; then
     echo

@@ -1,14 +1,14 @@
 #!/bin/sh
-# PlyFS Linux installer (MIT).
+# PlyFS Linux & macOS installer (MIT).
 # Usage:
 #   curl -fsSL https://plyfs.github.io/install.sh | sh
 # Options / environment:
-#   PLYFS_VERSION=0.2.4   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
-#   sh install.sh [--version 0.2.4] [--uninstall] [--help]
+#   PLYFS_VERSION=0.2.5   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
+#   sh install.sh [--version 0.2.5] [--uninstall] [--help]
 
 set -eu
 
-VERSION="${PLYFS_VERSION:-0.2.4}"
+VERSION="${PLYFS_VERSION:-0.2.5}"
 REPO_OWNER="${PLYFS_REPO_OWNER:-plyfs}"
 REPO_NAME="${PLYFS_REPO_NAME:-plyfs}"
 INSTALL_DIR="${PLYFS_INSTALL_DIR:-${HOME}/.local/share/plyfs}"
@@ -18,14 +18,14 @@ UNINSTALL=0
 
 usage() {
     cat <<'EOF'
-PlyFS Linux Installer
+PlyFS Linux & macOS Installer
 
 Usage:
   curl -fsSL https://plyfs.github.io/install.sh | sh
   sh install.sh [--version <ver>] [--uninstall] [--help]
 
 Environment variables:
-  PLYFS_VERSION       Release version to install (default: 0.2.4)
+  PLYFS_VERSION       Release version to install (default: 0.2.5)
   PLYFS_INSTALL_DIR   Target root directory (default: $HOME/.local/share/plyfs)
   PLYFS_BIN_DIR       Symlink bin directory (default: $HOME/.local/bin)
   PLYFS_LOCAL_TARBALL Install from a local .tar.gz tarball (for offline testing)
@@ -58,7 +58,6 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-# 规范化尾斜杠，防止通过 "/usr/" 或 "$HOME" 绕过路径安全守卫
 while [ "${#INSTALL_DIR}" -gt 1 ]; do
     case "$INSTALL_DIR" in
         */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
@@ -75,7 +74,7 @@ case "$INSTALL_DIR" in
 esac
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    for name in plyfs plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
+    for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
         link_path="$BIN_DIR/$name"
         if [ -L "$link_path" ]; then
             target=$(readlink "$link_path" 2>/dev/null || true)
@@ -97,26 +96,40 @@ fi
 
 OS=$(uname -s)
 RAW_ARCH=$(uname -m)
-if [ "$OS" != "Linux" ]; then
-    echo "plyfs-install: prebuilt CLI packages currently target Linux (x86_64/aarch64); on $OS see Releases or build from source:" >&2
+PKG_DESC=""
+PKG_NAME=""
+if [ "$OS" = "Linux" ]; then
+    case "$RAW_ARCH" in
+        x86_64|amd64) ARCH="x86_64" ;;
+        aarch64|arm64) ARCH="aarch64" ;;
+        *)
+            echo "plyfs-install: unsupported Linux architecture '$RAW_ARCH' (x86_64/aarch64 prebuilt supported); build from source:" >&2
+            echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
+            exit 1
+            ;;
+    esac
+    LIBC="glibc"
+    if ldd --version 2>&1 | grep -qi musl; then
+        LIBC="musl"
+    elif ldd /bin/sh 2>&1 | grep -qi musl; then
+        LIBC="musl"
+    fi
+    PKG_NAME="plyfs-linux-mit-${VERSION}-${ARCH}-${LIBC}.tar.gz"
+    PKG_DESC="${LIBC} ${ARCH}"
+elif [ "$OS" = "Darwin" ]; then
+    case "$RAW_ARCH" in
+        arm64|aarch64|x86_64) ;;
+        *)
+            echo "plyfs-install: unsupported macOS architecture '$RAW_ARCH'" >&2
+            exit 1
+            ;;
+    esac
+    PKG_NAME="plyfs-macos-mit-${VERSION}-universal.tar.gz"
+    PKG_DESC="macOS universal (arm64+x86_64)"
+else
+    echo "plyfs-install: prebuilt POSIX packages currently target Linux and macOS; on $OS see Releases or build from source:" >&2
     echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
     exit 1
-fi
-case "$RAW_ARCH" in
-    x86_64|amd64) ARCH="x86_64" ;;
-    aarch64|arm64) ARCH="aarch64" ;;
-    *)
-        echo "plyfs-install: unsupported architecture '$RAW_ARCH' (x86_64/aarch64 prebuilt supported); build from source:" >&2
-        echo "  https://github.com/$REPO_OWNER/$REPO_NAME#build--install" >&2
-        exit 1
-        ;;
-esac
-
-LIBC="glibc"
-if ldd --version 2>&1 | grep -qi musl; then
-    LIBC="musl"
-elif ldd /bin/sh 2>&1 | grep -qi musl; then
-    LIBC="musl"
 fi
 
 download_file() {
@@ -163,9 +176,8 @@ if [ -n "$LOCAL_TARBALL" ]; then
         cp -f "${LOCAL_TARBALL}.sha256" "$SHA_PATH"
     fi
 else
-    PKG_NAME="plyfs-linux-mit-${VERSION}-${ARCH}-${LIBC}.tar.gz"
     BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/v${VERSION}"
-    echo "Downloading PlyFS v${VERSION} (${LIBC} ${ARCH}) ..."
+    echo "Downloading PlyFS v${VERSION} (${PKG_DESC}) ..."
     download_file "${BASE_URL}/${PKG_NAME}" "$TAR_PATH"
     download_file "${BASE_URL}/${PKG_NAME}.sha256" "$SHA_PATH"
 fi
@@ -205,7 +217,7 @@ rm -rf "$INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 cp -a "$SRC_ROOT"/. "$INSTALL_DIR"/
 
-for name in plyfs plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
+for name in plyfs plyfs-inspect plyfs-fuse-ro plyfs-fuse-overlay plyfs-daemon plyfs-ctl; do
     if [ -x "$INSTALL_DIR/bin/$name" ]; then
         ln -sf "$INSTALL_DIR/bin/$name" "$BIN_DIR/$name"
     fi
@@ -221,4 +233,11 @@ case ":$PATH:" in
         ;;
 esac
 echo "Quick start:"
-echo "  plyfs mount <image-or-dir> /tmp/plyfs-mnt"
+if [ "$OS" = "Darwin" ]; then
+    echo "  plyfs inspect <image>"
+    echo "  plyfs ls <image> /"
+else
+    echo "  plyfs doctor"
+    echo "  plyfs inspect <image>"
+    echo "  plyfs mount <image-or-dir> /tmp/plyfs-mnt"
+fi

@@ -7,11 +7,12 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10초 빠른 설치** ([**Releases**](https://github.com/plyfs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
-> - Windows (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux (FUSE3): `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11 (PowerShell): `irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux (`glibc >= 2.28` / 정적 `musl`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.2.4-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.4_amd64.deb` / `sudo dnf install ./plyfs-0.2.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.4-x86_64.apk`
+> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.2.5-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
+> - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원), Linux `glibc >= 2.28` 및 완전 정적 `musl` (`x86_64`/`arm64`, 비루트 FUSE3 마운트는 `/dev/fuse` + `fusermount3` 필요), macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 v0.3.x 예정)
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
 
@@ -39,7 +40,7 @@ flowchart LR
 
 | 에디션 | 라이선스 | 배포 채널 | 주요 특징 |
 |---|---|---|---|
-| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-*`), Scoop, WinGet (*심사 중*), `.deb`/`.rpm`/`.apk` | 순수 MIT SDK + CLI (`plyfs`) + Windows ProjFS / Linux FUSE3 + 25개 이상 MIT 엔진 (`plyfs-backends`). Info-ZIP `0x7075` UTF-8 및 한국어 Windows CP949 (`CP_ACP`) ZIP 파일명 자동 호환 |
+| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-*`), Scoop, `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz` | 순수 MIT SDK + CLI (`plyfs` / `plyfs-inspect`) + Windows ProjFS / Linux FUSE3 + 25개 이상 MIT 엔진 (`plyfs-backends`). Info-ZIP `0x7075` UTF-8 및 한국어 Windows CP949 (`CP_ACP`) ZIP 파일명 자동 호환 |
 | **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-*` 및 플러그인 팩) | Release CI에서 tag 기준으로 `plyfs-plugins-gpl` 통합 (**핵심 저장소에 GPL submodule 없음**): WinFsp / Dokany 2 / DwarFS / `ntfs-3g` / `fuse2fs` 포함 |
 | **데스크톱 GUI 및 솔리드 아카이브 랜덤 읽기 엔진** *(개발 중)* | 로드맵 | Website / Releases *(예정)* | 시각적 마운트 관리 UI 및 대용량 솔리드 압축 파일(7z / RAR5 / Zstd seekable)용 고속 랜덤 읽기 엔진 |
 
@@ -65,8 +66,8 @@ mkfs.erofs -zlz4hc out.erofs <dir>           # Pure-MIT 읽기 전용 압축 FS
 저장소에 포함된 [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2) (`QCOW2 v3 -> GPT -> ISO9660`) 파일로 별도 드라이버나 관리자 권한 없이 즉시 테스트할 수 있습니다:
 
 ```bash
-plyfs inspect assets/demo-qcow2-iso.qcow2
-plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt   # Linux FUSE3
+plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS (FUSE 불필요)
+plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (자동 파티션 선택)
 ```
 
 ## 개발자 가이드 (C++17 / C11 ABI / Control SDK)

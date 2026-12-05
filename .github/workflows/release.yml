@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.2.4 or 0.2.4-rc1)
+        description: Release version (e.g. 0.2.5 or 0.2.5-rc1)
         required: true
-        default: '0.2.4'
+        default: '0.2.5'
       rebuild_dwarfs_reader:
         description: Rebuild dwarfs.dll from mhx/dwarfs source instead of using pinned release asset
         type: boolean
@@ -35,22 +35,32 @@ jobs:
           repository: plyfs/plyfs-backends
           ref: ${{ github.ref }}
           path: backends
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ pkg-config zlib1g-dev libfuse3-dev fuse3 curl
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.2.4' }}"
+          VER="${{ inputs.version || '0.2.5' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
-          mkdir -p merged dist stage-glibc
-          cp -a plyfs/. merged/
-          cp -a backends/src/backends/. merged/src/backends/
-          mkdir -p merged/cmake/plyfs-backends-only merged/poc
-          cp -a backends/CMakeLists.txt merged/cmake/plyfs-backends-only/CMakeLists.txt
-          cp -a backends/plyfs_backendsConfig.cmake.in merged/cmake/plyfs-backends-only/
-          cp -a backends/poc/libsquash merged/poc/
-          sh merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir "$PWD/dist" "$PWD/merged"
-          tar -xzf "dist/plyfs-linux-mit-${VER}-${{ matrix.arch }}-glibc.tar.gz" -C stage-glibc
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${{ matrix.nfpm_arch }}.tar.gz" | tar -xz -C . nfpm
-          sh merged/tools/posix/build_linux_packages.sh "stage-glibc/plyfs-linux-mit-${VER}-${{ matrix.arch }}-glibc" "$PWD/dist" "$VER" glibc ./nfpm
+          mkdir -p dist
+          docker run --rm -v "$PWD:/work" -w /work \
+            -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
+            almalinux:8 bash -euo pipefail -c '
+              dnf install -y epel-release dnf-plugins-core
+              dnf config-manager --set-enabled powertools
+              dnf install -y gcc-toolset-12-gcc-c++ cmake ninja-build pkgconf-pkg-config zlib-devel libzstd-devel fuse3-devel binutils curl tar
+              source /opt/rh/gcc-toolset-12/enable
+              mkdir -p /tmp/merged /tmp/stage-glibc
+              cp -a /work/plyfs/. /tmp/merged/
+              cp -a /work/backends/src/backends/. /tmp/merged/src/backends/
+              mkdir -p /tmp/merged/cmake/plyfs-backends-only /tmp/merged/poc /tmp/merged/tools
+              cp -a /work/backends/CMakeLists.txt /tmp/merged/cmake/plyfs-backends-only/CMakeLists.txt
+              cp -a /work/backends/plyfs_backendsConfig.cmake.in /tmp/merged/cmake/plyfs-backends-only/
+              cp -a /work/backends/tools/plyfs_inspect_main.cpp /tmp/merged/tools/plyfs_inspect_main.cpp
+              cp -a /work/backends/poc/libsquash /tmp/merged/poc/
+              sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --max-glibc 2.28 --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
+              tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-glibc.tar.gz" -C /tmp/stage-glibc
+              curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
+              sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-glibc/plyfs-linux-mit-${VER}-${ARCH}-glibc" /work/dist "$VER" glibc /tmp/nfpm
+              chmod -R a+rwX /work/dist
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-glibc-${{ matrix.arch }}
@@ -81,21 +91,22 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.2.4' }}"
+          VER="${{ inputs.version || '0.2.5' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
             -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
             alpine:3.21 sh -eu -c '
-              apk add --no-cache cmake ninja g++ pkgconf zlib-dev fuse3-dev git curl tar coreutils
+              apk add --no-cache cmake ninja g++ pkgconf zlib-dev zlib-static zstd-dev zstd-static fuse3-dev fuse3-static binutils git curl tar coreutils
               mkdir -p /tmp/merged /tmp/stage-musl
               cp -a /work/plyfs/. /tmp/merged/
               cp -a /work/backends/src/backends/. /tmp/merged/src/backends/
-              mkdir -p /tmp/merged/cmake/plyfs-backends-only /tmp/merged/poc
+              mkdir -p /tmp/merged/cmake/plyfs-backends-only /tmp/merged/poc /tmp/merged/tools
               cp -a /work/backends/CMakeLists.txt /tmp/merged/cmake/plyfs-backends-only/CMakeLists.txt
               cp -a /work/backends/plyfs_backendsConfig.cmake.in /tmp/merged/cmake/plyfs-backends-only/
+              cp -a /work/backends/tools/plyfs_inspect_main.cpp /tmp/merged/tools/plyfs_inspect_main.cpp
               cp -a /work/backends/poc/libsquash /tmp/merged/poc/
-              sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
+              sh /tmp/merged/tools/posix/package_linux_release.sh --mit-only --static --no-fuse-mount --version "$VER" --out-dir /work/dist /tmp/merged
               tar -xzf "/work/dist/plyfs-linux-mit-${VER}-${ARCH}-musl.tar.gz" -C /tmp/stage-musl
               curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_${NFPM_ARCH}.tar.gz" | tar -xz -C /tmp nfpm
               sh /tmp/merged/tools/posix/build_linux_packages.sh "/tmp/stage-musl/plyfs-linux-mit-${VER}-${ARCH}-musl" /work/dist "$VER" musl /tmp/nfpm
@@ -107,7 +118,7 @@ jobs:
           path: |
             dist/*.tar.gz*
             dist/*.apk*
-  macos-mit-arm64:
+  macos-mit-universal:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,26 +131,57 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.2.4' }}"
+          VER="${{ inputs.version || '0.2.5' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
-          PKG_NAME="plyfs-macos-mit-${VER}-arm64"
+          PKG_NAME="plyfs-macos-mit-${VER}-universal"
           STAGE="$PWD/stage-macos/$PKG_NAME"
-          mkdir -p "$STAGE" "$PWD/dist"
-          cmake -G "$GEN" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_SHARED=ON -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$STAGE"
+          mkdir -p "$STAGE/bin" "$PWD/dist"
+          cmake -G "$GEN" -S plyfs -B bld-plyfs -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DPLYFS_BUILD_SHARED=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="$STAGE"
           cmake --build bld-plyfs --parallel
           ctest --test-dir bld-plyfs --output-on-failure
           cmake --install bld-plyfs
-          cmake -G "$GEN" -S backends -B bld-backends -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$STAGE" -DPLYFS_BACKENDS_INSTALL=ON
+          cmake -G "$GEN" -S backends -B bld-backends -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_PREFIX_PATH="$STAGE" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="$STAGE" \
+            -DPLYFS_BACKENDS_INSTALL=ON \
+            -DPLYFS_BACKENDS_BUILD_CLI=ON \
+            -DPLYFS_BACKENDS_ENABLE_ZSTD=OFF \
+            -DPLYFS_BACKENDS_ENABLE_SFTP=OFF
           cmake --build bld-backends --parallel
           DYLD_LIBRARY_PATH="$STAGE/lib" ctest --test-dir bld-backends --output-on-failure
           cmake --install bld-backends
+          install -m 0755 plyfs/tools/posix/plyfs "$STAGE/bin/plyfs"
           cp plyfs/LICENSE "$STAGE/LICENSE"
+
+          echo "=== macOS Universal Binary & minos 13.0 Gates ==="
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect"; do
+            info=$(lipo -info "$f")
+            echo "$info"
+            echo "$info" | grep -q 'arm64'
+            echo "$info" | grep -q 'x86_64'
+            vtool -show-build "$f" | grep -q 'minos 13.0'
+          done
+          echo "=== macOS Relocated CLI Smoke ==="
+          BASE_VER="${VER%%-*}"
+          "$STAGE/bin/plyfs" --version | grep -q "^plyfs ${BASE_VER}$"
+          "$STAGE/bin/plyfs" doctor --json
+          "$STAGE/bin/plyfs" inspect plyfs/assets/demo-qcow2-iso.qcow2 --json | grep -q '"detected_fs": "iso"'
+          "$STAGE/bin/plyfs" cat plyfs/assets/demo-qcow2-iso.qcow2 /HELLO.TXT | grep -q "Hello from plyfs"
+
           tar -C "$PWD/stage-macos" -czf "$PWD/dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
           (cd "$PWD/dist" && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-arm64
+          name: release-macos-universal
           path: |
             dist/*.tar.gz*
   windows-mit:
@@ -165,7 +207,7 @@ jobs:
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.4' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.5' }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
@@ -328,7 +370,7 @@ jobs:
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.4' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.2.5' }
           $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -PluginsGplRoot plyfs-plugins-gpl -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -357,7 +399,7 @@ jobs:
             dist/*.tar.xz*
             dist/*.7z*
   publish:
-    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-arm64, windows-mit, windows-full-gpl]
+    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-universal, windows-mit, windows-full-gpl]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:

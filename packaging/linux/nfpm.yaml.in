@@ -17,6 +17,10 @@ contents:
     dst: "/usr/bin/plyfs"
     file_info:
       mode: 0755
+  - src: "@STAGE_DIR@/bin/plyfs-inspect"
+    dst: "/usr/bin/plyfs-inspect"
+    file_info:
+      mode: 0755
   - src: "@STAGE_DIR@/bin/plyfs-fuse-ro"
     dst: "/usr/bin/plyfs-fuse-ro"
     file_info:
@@ -33,8 +37,7 @@ contents:
     dst: "/usr/bin/plyfs-ctl"
     file_info:
       mode: 0755
-  - src: "@STAGE_DIR@/lib/libplyfs.so*"
-    dst: "/usr/lib/"
+@LIB_BLOCK@
   - src: "@SERVICE_FILE@"
     dst: "/usr/lib/systemd/user/plyfs-daemon.service"
     file_info:

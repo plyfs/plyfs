@@ -1,6 +1,5 @@
 #!/bin/sh
-# PlyFS Linux unified CLI dispatcher (MIT).
-# Dispatches subcommands cleanly to plyfs-fuse-overlay / plyfs-fuse-ro / plyfs-ctl / plyfs-daemon.
+# PlyFS POSIX unified CLI dispatcher (MIT) — Linux FUSE3 + macOS/Linux inspect CLI.
 
 set -eu
 
@@ -12,16 +11,53 @@ else
 fi
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
 
-PLYFS_VERSION="0.2.4"
+PLYFS_VERSION="0.2.5"
+HOST_OS=$(uname -s 2>/dev/null || echo "unknown")
 
 print_help() {
+    if [ "$HOST_OS" = "Darwin" ]; then
+        cat <<'EOF'
+usage: plyfs <command> [args...]
+
+Commands:
+  inspect <image> [--json]
+      Inspect container chain, partitions, filesystem format & root entries.
+  ls <image> [path]
+      List files/directories inside a disk or filesystem image (no mount required).
+  cat <image> <path>
+      Stream a file from inside a disk or filesystem image to stdout.
+  doctor [--json]
+      Check PlyFS CLI environment and platform capabilities.
+  version | --version | -v | -V
+      Print plyfs CLI version.
+  help [<command>] | --help | -h | -?
+      Show this help message or command-specific help.
+
+Examples:
+  plyfs inspect demo-qcow2-iso.qcow2
+  plyfs ls demo-qcow2-iso.qcow2 /
+  plyfs cat demo-qcow2-iso.qcow2 /HELLO.TXT
+EOF
+        return
+    fi
     cat <<'EOF'
 usage: plyfs <command> [args...]
 
 Commands:
   mount <source> <mountpoint> [--upper <dir>] [--ro] [extra-args...]
-      Mount a local directory or disk/filesystem image via FUSE3.
-      Images auto-select overlay (using --upper or an ephemeral temp dir).
+      Mount a local directory or disk/filesystem image via FUSE3 (auto-creates mountpoint).
+      Images auto-select overlay (using --upper or an ephemeral temp dir) and auto-pick
+      the first recognizable partition when #part= is omitted.
+  unmount <mountpoint> | umount <mountpoint>
+      Unmount a FUSE3 mountpoint (uses fusermount3 -u / fusermount -u / umount).
+  inspect <image> [--json]
+      Inspect container chain, partitions, filesystem format & root entries (no FUSE needed).
+  ls <image> [path]
+      List files/directories inside a disk or filesystem image without mounting.
+  cat <image> <path>
+      Stream a file from inside a disk or filesystem image to stdout without mounting.
+  doctor [--json]
+      Check Linux FUSE3 readiness (/dev/fuse, fusermount3, binaries, libc).
   ctl <args...>
       Forward subcommands to plyfs-ctl (runtime mount control).
   daemon <args...>
@@ -32,7 +68,9 @@ Commands:
       Show this help message or command-specific help.
 
 Examples:
-  plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
+  plyfs inspect assets/demo-qcow2-iso.qcow2
+  plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/plyfs-mnt
+  plyfs mount ./rootfs.erofs /tmp/erofs-mnt --upper /tmp/cow-upper
   plyfs mount ./game-dir /tmp/game-mnt --ro
 EOF
 }
@@ -43,15 +81,27 @@ print_command_help() {
             cat <<'EOF'
 usage: plyfs mount <source> <mountpoint> [--upper <dir>] [--ro] [extra-args...]
 
-Mount a directory, archive, or compound disk image via Linux FUSE3.
+Mount a directory or disk/filesystem image via Linux FUSE3.
   --upper <dir>   Persist Copy-On-Write changes into <dir> (default: ephemeral temp dir)
   --ro            Mount directory source strictly read-only via plyfs-fuse-ro
 
 Examples:
-  plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt
-  plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
+  plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/plyfs-mnt
+  plyfs mount ./disk.qcow2#part=1 /tmp/plyfs-mnt --upper /tmp/cow-upper
   plyfs mount ./game-dir /tmp/game-mnt --ro
 EOF
+            ;;
+        unmount|umount)
+            echo "usage: plyfs unmount <mountpoint>  (unmounts a Linux FUSE3 mountpoint)"
+            ;;
+        inspect|ls|cat)
+            if [ -x "$BIN_DIR/plyfs-inspect" ]; then
+                exec "$BIN_DIR/plyfs-inspect" --help
+            fi
+            echo "usage: plyfs $1 <image> [args...]"
+            ;;
+        doctor)
+            echo "usage: plyfs doctor [--json]  (check environment and FUSE3 mount readiness)"
             ;;
         ctl)
             echo "usage: plyfs ctl <args...>  (forwards directly to plyfs-ctl)"
@@ -63,6 +113,82 @@ EOF
             print_help
             ;;
     esac
+}
+
+run_doctor() {
+    JSON_OUT=0
+    if [ "${1:-}" = "--json" ]; then
+        JSON_OUT=1
+    fi
+    ARCH=$(uname -m 2>/dev/null || echo "unknown")
+    LIBC="darwin"
+    if [ "$HOST_OS" = "Linux" ]; then
+        if ldd --version 2>&1 | grep -qi musl; then
+            LIBC="musl"
+        else
+            LIBC="glibc"
+        fi
+    fi
+    HAS_INSPECT="false"
+    [ -x "$BIN_DIR/plyfs-inspect" ] && HAS_INSPECT="true"
+    HAS_FUSE_OVERLAY="false"
+    [ -x "$BIN_DIR/plyfs-fuse-overlay" ] && HAS_FUSE_OVERLAY="true"
+    DEV_FUSE_EXISTS="false"
+    DEV_FUSE_RW="false"
+    if [ -e /dev/fuse ]; then
+        DEV_FUSE_EXISTS="true"
+        if [ -r /dev/fuse ] && [ -w /dev/fuse ]; then
+            DEV_FUSE_RW="true"
+        fi
+    fi
+    FUSERMOUNT3_PATH=$(command -v fusermount3 2>/dev/null || true)
+    HAS_FUSERMOUNT3="false"
+    [ -n "$FUSERMOUNT3_PATH" ] && HAS_FUSERMOUNT3="true"
+
+    MOUNT_READY="false"
+    if [ "$HOST_OS" = "Linux" ] && [ "$HAS_FUSE_OVERLAY" = "true" ] && [ "$DEV_FUSE_RW" = "true" ]; then
+        if [ "$HAS_FUSERMOUNT3" = "true" ] || [ "$(id -u)" -eq 0 ]; then
+            MOUNT_READY="true"
+        fi
+    fi
+
+    if [ "$JSON_OUT" -eq 1 ]; then
+        printf '{\n'
+        printf '  "version": "%s",\n' "$PLYFS_VERSION"
+        printf '  "os": "%s",\n' "$HOST_OS"
+        printf '  "arch": "%s",\n' "$ARCH"
+        printf '  "libc": "%s",\n' "$LIBC"
+        printf '  "plyfs_inspect_ready": %s,\n' "$HAS_INSPECT"
+        printf '  "fuse3_binary_ready": %s,\n' "$HAS_FUSE_OVERLAY"
+        printf '  "dev_fuse_exists": %s,\n' "$DEV_FUSE_EXISTS"
+        printf '  "dev_fuse_rw": %s,\n' "$DEV_FUSE_RW"
+        printf '  "fusermount3_found": %s,\n' "$HAS_FUSERMOUNT3"
+        printf '  "fusermount3_path": "%s",\n' "$FUSERMOUNT3_PATH"
+        printf '  "mount_ready": %s\n' "$MOUNT_READY"
+        printf '}\n'
+        return 0
+    fi
+
+    echo "PlyFS Doctor ($PLYFS_VERSION)"
+    echo "  OS / Arch       : $HOST_OS / $ARCH ($LIBC)"
+    echo "  plyfs-inspect   : $HAS_INSPECT"
+    if [ "$HOST_OS" = "Darwin" ]; then
+        echo "  CLI mode        : inspect / ls / cat + C/C++ SDK (ready)"
+        echo "  System mount    : planned via kext-less Apple FSKit (macOS 15.4+)"
+        return 0
+    fi
+    echo "  plyfs-fuse3     : $HAS_FUSE_OVERLAY"
+    echo "  /dev/fuse       : exists=$DEV_FUSE_EXISTS rw=$DEV_FUSE_RW"
+    echo "  fusermount3     : ${FUSERMOUNT3_PATH:-missing}"
+    echo "  Mount ready     : $MOUNT_READY"
+    if [ "$DEV_FUSE_EXISTS" = "false" ]; then
+        echo "Tip: /dev/fuse is missing. Enable FUSE in the kernel/container (e.g. --device /dev/fuse)."
+    elif [ "$DEV_FUSE_RW" = "false" ]; then
+        echo "Tip: No read/write permission on /dev/fuse. Add your user to the 'fuse' group or check udev permissions."
+    fi
+    if [ "$HAS_FUSERMOUNT3" = "false" ] && [ "$(id -u)" -ne 0 ]; then
+        echo "Tip: Non-root FUSE3 mount requires fusermount3. Install it via: sudo apt install fuse3 / sudo dnf install fuse3 / sudo apk add fuse3"
+    fi
 }
 
 if [ "$#" -eq 0 ]; then
@@ -86,7 +212,44 @@ case "$CMD" in
         printf 'plyfs %s\n' "$PLYFS_VERSION"
         exit 0
         ;;
+    inspect|ls|cat)
+        if [ ! -x "$BIN_DIR/plyfs-inspect" ]; then
+            echo "plyfs: plyfs-inspect binary not found next to $BIN_DIR/plyfs" >&2
+            exit 1
+        fi
+        exec "$BIN_DIR/plyfs-inspect" "$CMD" "$@"
+        ;;
+    doctor)
+        run_doctor "$@"
+        exit $?
+        ;;
+    unmount|umount)
+        if [ "$HOST_OS" = "Darwin" ]; then
+            echo "plyfs unmount: macOS system mount frontend is planned for v0.3.x." >&2
+            exit 2
+        fi
+        if [ "$#" -lt 1 ]; then
+            echo "plyfs unmount requires <mountpoint>" >&2
+            exit 2
+        fi
+        MNT=$1
+        if command -v fusermount3 >/dev/null 2>&1; then
+            exec fusermount3 -u "$MNT"
+        elif command -v fusermount >/dev/null 2>&1; then
+            exec fusermount -u "$MNT"
+        elif command -v umount >/dev/null 2>&1; then
+            exec umount "$MNT"
+        else
+            echo "plyfs unmount: neither fusermount3, fusermount, nor umount found in PATH" >&2
+            exit 1
+        fi
+        ;;
     mount)
+        if [ "$HOST_OS" = "Darwin" ]; then
+            echo "plyfs mount: macOS system mount frontend (kext-less Apple FSKit) is planned for v0.3.x." >&2
+            echo "On macOS today, use 'plyfs inspect <image>', 'plyfs ls <image> [path]', or 'plyfs cat <image> <path>' without mounting." >&2
+            exit 2
+        fi
         if [ "$#" -lt 2 ]; then
             echo "plyfs mount requires <source> <mountpoint>" >&2
             print_help >&2
@@ -126,6 +289,10 @@ case "$CMD" in
                     ;;
             esac
         done
+
+        if [ ! -e "$MNT" ]; then
+            mkdir -p "$MNT"
+        fi
 
         if [ "$RO_ONLY" -eq 1 ]; then
             if [ -d "$SRC" ]; then

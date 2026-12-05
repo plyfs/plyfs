@@ -46,7 +46,7 @@ void print_usage(const char *prog) {
     std::fprintf(
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
-        "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs] "
+        "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
         "--upper <dir> --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
@@ -500,10 +500,10 @@ int main(int argc, char **argv) {
                          lower_type.c_str());
         } else {
             std::fprintf(stderr,
-                         "Archive lower requires arcfmt (disabled in this pure-MIT build); "
+                         "Archive formats (.zip/.tar) are not yet supported by the Linux FUSE3 CLI; "
                          "supported types: dir, git"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-                         ", image/iso/udf/asar/wim/ext2/ext4/exfat/erofs/f2fs/apfs"
+                         ", image/iso/udf/asar/wim/ext2/ext4/exfat/erofs/f2fs/apfs/btrfs/xfs"
 #endif
                          "\n");
         }

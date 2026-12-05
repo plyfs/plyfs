@@ -7,11 +7,11 @@
 [官网](https://plyfs.github.io) | [命令行指南](docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
-> - Windows（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
-> - Linux（FUSE3 一行安装）：`curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - Windows 10 1809+ / 11（PowerShell 一行安装）：`irm https://plyfs.github.io/install.ps1 | iex`
+> - Linux（`glibc >= 2.28` / 全静态 `musl`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.2.4-x64.exe`
-> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.2.4_amd64.deb` / `sudo dnf install ./plyfs-0.2.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.4-x86_64.apk`
+> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.2.5-x64.exe`
+> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.2.5_amd64.deb` / `sudo dnf install ./plyfs-0.2.5-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.2.5-x86_64.apk`
 
 ![plyfs 实机演示（Animated WebP）](assets/demo-wave1.webp)
 
@@ -27,10 +27,13 @@
 | **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（Dokany 主引擎 + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.2.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
 | **CowGit / 并行 AI Agent 零拷贝 CoW 沙盒**（零拷贝共享 `node_modules` + 1 秒时光机回滚 + MCP） | **Roadmap 预告** | `plyfs sandbox spawn --share node_modules` | [**AI Agent 沙盒预告**](https://plyfs.github.io/agents/) |
 
-> **`v0.2.4` 三端成熟度说明**：
-> - **Windows x64**：完整桌面可用版（向导安装包、资源管理器右键菜单、Dokany 零写入首选引擎 + ProjFS/WinFsp，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。
-> - **Linux（`x86_64` / `arm64`，glibc 与 musl）**：FUSE3 纯 MIT 预览版（`.tar.gz`/`.deb`/`.rpm`/`.apk`，已通过 WSL2 真实 `/dev/fuse` 挂载验证；Linux 端暂不含 GPL 插件）。
-> - **macOS（`arm64`）**：实验性 C/C++ 核心库（`libplyfs.dylib` + 纯 MIT 后端库；暂不含系统挂载前端）。
+> **`v0.2.5` 系统支持矩阵与三端成熟度**：
+> - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（向导安装包、资源管理器右键菜单、Dokany 零写入首选引擎 + ProjFS/WinFsp，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
+> - **Linux（`x86_64` / `arm64`）**：
+>   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
+>   - **全静态 `musl`**（`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 中直接运行；提供 `.tar.gz`/`.apk`）。
+>   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
+> - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 v0.3.x。）*
 
 `plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行（`plyfs` / `plyfs.exe`，支持 Windows FUSE `ProjFS`/可选 `WinFsp`/`Dokany` 与 Linux `FUSE3` 挂载压缩包及磁盘镜像如 `ZIP`/`TAR`/`ISO`/`DMG`/`QCOW2`/`VHDX`/`APFS`/`Ext4`/`SquashFS`/可选 `DwarFS`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
 
@@ -57,8 +60,8 @@ flowchart LR
 
 | 发行版 | 许可证 | 发布渠道 | 核心定位 |
 |---|---|---|---|
-| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.2.4`）、Scoop、WinGet（*Pending PR*）、`.deb`/`.rpm`/`.apk` | 纯 MIT SDK + 统一 CLI（`plyfs` / `plyfs-sshfs`）+ `FuseOpsAdapter` + ProjFS（自动盘符 `X:`）/ FUSE3 + 26+ 纯 MIT 引擎 |
-| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.2.4` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / 静态 MSVC `dwarfs.dll` / `ntfs-3g` / `fuse2fs` |
+| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.2.5`）、Scoop、`.deb`/`.rpm`/`.apk`、macOS Universal `.tar.gz` | 纯 MIT SDK + 统一 CLI（`plyfs` / `plyfs-inspect` / `plyfs-sshfs`）+ `FuseOpsAdapter` + ProjFS（自动盘符 `X:`）/ FUSE3 + 26+ 纯 MIT 引擎 |
+| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.2.5` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / 静态 MSVC `dwarfs.dll` / `ntfs-3g` / `fuse2fs` |
 | **桌面管理界面与固实归档随机读** *(内部开发中)* | 路线规划 | 即将推出 | 图形化挂载管理及面向大体积固实压缩包（7z / RAR5 / Zstd seekable）的高速随机读引擎，正在开发中 |
 
 ## 28+ 格式与生态支持矩阵
@@ -84,12 +87,12 @@ flowchart LR
 | GPT / MBR 分区表 | `plyfs-backends`（`partition_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android Sparse 镜像 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android `super` 动态分区 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
-| FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Win / Linux / macOS | Beta |
-| SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Win / Linux / macOS | Beta |
-| ZIP（`Store`/`Deflate`/`BZip2`/`Zstd`，`0x7075` + `CP_ACP`）/ TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends`（`archive_basic`） | MIT | Win / Linux / macOS | Beta |
-| SFTP / SSHFS（`sftp://`、`plyfs sshfs`） | `plyfs-backends`（`sftp-backend` + `libssh2`） | MIT（+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL） | Win / Linux / macOS | Beta |
+| FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Windows | Beta |
+| SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Windows | Beta |
+| ZIP（`Store`/`Deflate`/`BZip2`/`Zstd`，`0x7075` + `CP_ACP`）/ TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends`（`archive_basic`） | MIT | Windows | Beta |
+| SFTP / SSHFS（`sftp://`、`plyfs sshfs`） | `plyfs-backends`（`sftp-backend` + `libssh2`） | MIT（+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL） | Windows（CLI）/ POSIX（SDK） | Beta |
 | HTTP/HTTPS Range 远程块设备 | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
-| LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Win / Linux / macOS | Experimental |
+| LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Windows | Experimental |
 | Git 对象/Pack 虚拟树 | `plyfs-backends`（`git-backend`） | MIT | Win / Linux | Beta |
 | DwarFS（`.dwarfs`） | `plyfs-plugins-gpl`（`dwarfs-backend`） | MIT 桥接 + GPL-3.0 `dwarfs.dll` | Windows | Beta |
 | NTFS（`ntfs-3g`） | `plyfs-plugins-gpl`（`ntfs-backend`） | GPL-2.0-or-later | Windows | Beta |
@@ -120,17 +123,18 @@ cmake --install build --prefix /usr/local
 ```
 
 完整运行时安装（[**Releases**](https://github.com/plyfs/plyfs/releases) 同页提供 MIT 与 Full-GPL 版）：
-- **Windows（纯 MIT）**：安装向导 `plyfs-setup-0.2.4-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）、便携包 `plyfs-windows-x64-mit-0.2.4.zip` 或 `winget install PlyFS.PlyFS`（*Pending winget-pkgs PR*）；
-- **Windows（Full GPLv3 全能版）**：`plyfs-windows-x64-full-gpl-0.2.4.zip`（内置静态 MSVC `dwarfs.dll`，或独立扩展 `plyfs-plugins-gpl-windows-x64-0.2.4.zip`，可在 `.exe` 安装向导按需勾选在线下载）；
-- **Linux（纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc`/`musl`）、`.deb` / `.rpm` / `.apk` 或可重定位 `.tar.gz`。
+- **Windows 10 1809+ / 11（纯 MIT）**：安装向导 `plyfs-setup-0.2.5-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）或便携包 `plyfs-windows-x64-mit-0.2.5.zip`；
+- **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`plyfs-windows-x64-full-gpl-0.2.5.zip`（内置静态 MSVC `dwarfs.dll`，或独立扩展 `plyfs-plugins-gpl-windows-x64-0.2.5.zip`，可在 `.exe` 安装向导按需勾选在线下载）；
+- **Linux（`glibc >= 2.28` / 全静态 `musl`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc`/`musl`）、`.deb` / `.rpm` / `.apk` 或可重定位 `.tar.gz`；
+- **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.2.5-universal.tar.gz`。
 
 ## 两行命令体验复合镜像（仅 14 KB 示例包）
 
 仓库自带 [`assets/demo-qcow2-iso.qcow2`](assets/demo-qcow2-iso.qcow2)（`QCOW2 v3 -> GPT -> ISO9660` 复合镜像），安装 `plyfs` 后即可零门槛试玩：
 
 ```bash
-plyfs inspect assets/demo-qcow2-iso.qcow2                     # Windows 免驱动穿透（无需管理员）
-plyfs mount assets/demo-qcow2-iso.qcow2#part=1 /tmp/plyfs-mnt # Linux FUSE3 零拷贝挂载
+plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS（免驱动/免 FUSE）
+plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3（自动建目录并自动选 #part=1）
 ```
 
 ## 二次开发指引（3 种接入方式）
