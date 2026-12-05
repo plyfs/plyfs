@@ -325,7 +325,7 @@ if ($objdumpCmd) {
         'ws2_32.dll','winhttp.dll','crypt32.dll','secur32.dll','projectedfslib.dll',
         'ucrtbase.dll','comctl32.dll','gdi32.dll','oleaut32.dll','version.dll','xmllite.dll',
         'propsys.dll','netapi32.dll','userenv.dll','wtsapi32.dll','iphlpapi.dll',
-        'mpr.dll','ktmw32.dll','psapi.dll','dokan2.dll','winfsp-x64.dll','dwarfs.dll'
+        'mpr.dll','ktmw32.dll','psapi.dll','rstrtmgr.dll','dokan2.dll','winfsp-x64.dll','dwarfs.dll'
     )) { [void]$allowedExternalDlls.Add($ext) }
 
     $peTargets = @()
