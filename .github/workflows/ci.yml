@@ -23,6 +23,9 @@ jobs:
           /tmp/plyfs-stg/bin/cowgit --version
           /tmp/plyfs-stg/bin/git-cow --version
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | /tmp/plyfs-stg/bin/cowgit mcp | grep -q 'sandbox_create'
+          if [ "$(uname -s)" = "Darwin" ]; then
+            sh tests/test_cowgit_posix_e2e.sh /tmp/plyfs-stg/bin/cowgit
+          fi
   windows:
     runs-on: windows-latest
     steps:

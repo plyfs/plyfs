@@ -27,6 +27,8 @@
 static constexpr uint32_t kAttrReadonly = 0x1;   // FILE_ATTRIBUTE_READONLY
 static constexpr uint32_t kAttrNormal   = 0x80;  // FILE_ATTRIBUTE_NORMAL
 
+static size_t cow_lock_index(const std::wstring &path);
+
 /* ================================================================ */
 /*  构造                                                             */
 /* ================================================================ */
@@ -416,11 +418,7 @@ int OverlayFs::write(FileHandle fh, const void *buf, size_t size,
     size_t *out_written = bytes_written ? bytes_written : &local_written;
     *out_written = 0;
 
-    // 先写入 upper
-    int rc = upper_->write(fh, buf, size, offset, out_written);
-    if (rc != 0) return rc;
-
-    // 如果是稀疏 COW handle，标记 cowmap 块
+    // 检查是否为稀疏 COW handle
     bool is_sparse = false;
     SparseCowInfo info{};
     {
@@ -431,7 +429,74 @@ int OverlayFs::write(FileHandle fh, const void *buf, size_t size,
             info = it->second;
         }
     }
-    if (is_sparse && *out_written > 0) {
+
+    if (!is_sparse) {
+        return upper_->write(fh, buf, size, offset, out_written);
+    }
+
+    if (size == 0) {
+        return upper_->write(fh, buf, size, offset, out_written);
+    }
+    if (size > std::numeric_limits<uint64_t>::max() - offset) {
+        return EINVAL;
+    }
+
+    std::lock_guard<std::mutex> blk_lk(cow_locks_[cow_lock_index(info.lower_path)]);
+
+    const uint64_t req_end = offset + size;
+    const uint64_t req_first_block = offset / COW_BLOCK_SIZE;
+    const uint64_t req_last_block = (req_end - 1) / COW_BLOCK_SIZE;
+
+    // 部分块写入前先从 lower 回填该 64 KiB 块未覆盖的字节，避免标记整块为脏后出现伪零洞
+    auto hydrate_partial_block = [&](uint64_t bi) -> int {
+        const uint64_t block_start = bi * COW_BLOCK_SIZE;
+        const uint64_t block_end = block_start + COW_BLOCK_SIZE;
+        if (offset <= block_start && req_end >= block_end) {
+            return 0;
+        }
+        bool written = false;
+        int qr = upper_->query_block(info.lower_path, bi, &written);
+        if (qr != 0 || written) {
+            return 0;
+        }
+        if (info.lower_idx < 0 || static_cast<size_t>(info.lower_idx) >= lowers_.size()) {
+            return EIO;
+        }
+        Backend *lower = lowers_[static_cast<size_t>(info.lower_idx)].get();
+        if (!lower) return EIO;
+
+        FileHandle lh = nullptr;
+        int lrc = lower->open(info.lower_path, &lh, false);
+        if (lrc != 0 || !lh) {
+            return lrc != 0 ? lrc : EIO;
+        }
+        std::vector<char> block_buf(COW_BLOCK_SIZE);
+        size_t rd = 0;
+        lrc = lower->read(lh, block_buf.data(), COW_BLOCK_SIZE, block_start, &rd);
+        lower->close(lh);
+        if (lrc != 0) return lrc;
+
+        if (rd > 0) {
+            size_t bw = 0;
+            int wrc = upper_->write(fh, block_buf.data(), rd, block_start, &bw);
+            if (wrc != 0) return wrc;
+            if (bw != rd) return EIO;
+        }
+        return 0;
+    };
+
+    int hrc = hydrate_partial_block(req_first_block);
+    if (hrc != 0) return hrc;
+    if (req_last_block != req_first_block) {
+        hrc = hydrate_partial_block(req_last_block);
+        if (hrc != 0) return hrc;
+    }
+
+    // 写入 upper
+    int rc = upper_->write(fh, buf, size, offset, out_written);
+    if (rc != 0) return rc;
+
+    if (*out_written > 0) {
         if (*out_written > std::numeric_limits<uint64_t>::max() - offset)
             return EINVAL;
         uint64_t end = offset + *out_written;

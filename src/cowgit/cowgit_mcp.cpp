@@ -322,9 +322,26 @@ std::string handle_tool_call(const std::string &tool_name,
     if (tool_name == "sandbox_reset") {
         std::string snap_id;
         json::get_string(args_json, "snapshot_id", &snap_id);
+        const bool was_mounted = engine_status(entry).mounted;
+#ifndef __APPLE__
+        if (was_mounted && !engine_unmount(entry, false, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+#endif
         if (!reset_cow_to_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs, entry.git_dir_abs, snap_id, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
+#ifndef __APPLE__
+        if (was_mounted) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            if (!engine_mount(entry, mopts, &err)) {
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
+        }
+#else
+        (void)was_mounted;
+#endif
         return make_tool_result("{\"ok\":true,\"id\":" + json::quote(entry.id) +
                                 ",\"snapshot_id\":" + json::quote(snap_id) + "}", false);
     }

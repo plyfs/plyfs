@@ -520,9 +520,17 @@ bool engine_mount(const StoreEntry &entry,
     std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back(L'\0');
 
-    const DWORD flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    if (!CreateProcessW(exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
-                        flags, nullptr, nullptr, &si, &pi)) {
+    const DWORD base_flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    BOOL ok = CreateProcessW(exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                             base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        // Fallback when parent Job Object disallows CREATE_BREAKAWAY_FROM_JOB
+        cmd_buf.assign(cmdline.begin(), cmdline.end());
+        cmd_buf.push_back(L'\0');
+        ok = CreateProcessW(exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                            base_flags, nullptr, nullptr, &si, &pi);
+    }
+    if (!ok) {
         if (err_out) *err_out = "CreateProcessW failed spawning cowgit mount worker (err=" +
                                 std::to_string(GetLastError()) + ")";
         return false;

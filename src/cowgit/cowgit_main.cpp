@@ -406,17 +406,20 @@ int cmd_sandbox(const std::vector<std::string> &args,
             if (args[i] == "--snapshot" && i + 1 < args.size()) snap_id = args[++i];
         }
         const bool was_mounted = engine_status(entry).mounted;
+#ifndef __APPLE__
         if (was_mounted) {
             if (!engine_unmount(entry, false, &err)) {
                 print_error(as_json, err);
                 return 1;
             }
         }
+#endif
         if (!reset_cow_to_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs,
                                    entry.git_dir_abs, snap_id, &err)) {
             print_error(as_json, err);
             return 1;
         }
+#ifndef __APPLE__
         if (was_mounted) {
             MountOptions mopts;
             mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
@@ -425,6 +428,9 @@ int cmd_sandbox(const std::vector<std::string> &args,
                 return 1;
             }
         }
+#else
+        (void)was_mounted;
+#endif
         if (as_json) {
             std::printf("{\"ok\": true, \"sandbox_id\": %s, \"snapshot_id\": %s}\n",
                         json::quote(entry.id).c_str(),
@@ -1005,18 +1011,53 @@ int cmd_restore(const std::vector<std::string> &args,
         return 2;
     }
 
+    const fs::path mp(entry.mount_point_abs);
+    std::error_code ec;
+    std::vector<CowChange> applied;
+#ifdef __APPLE__
+    const fs::path stashed = fs::path(entry.meta_dir_abs) / "apfs-stashed-view";
+    if (fs::is_directory(stashed, ec)) {
+        if (!prepare_mountpoint_for_mount(mp, true, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        fs::rename(stashed, mp, ec);
+        if (ec) {
+            print_error(as_json, "failed restoring stashed APFS working tree: " + ec.message());
+            return 1;
+        }
+    } else if (!fs::is_directory(mp, ec)) {
+        if (!prepare_mountpoint_for_mount(mp, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+    } else {
+        fs::remove(mp / "_COWGIT_NOT_MOUNTED.txt", ec);
+    }
+    fs::remove(fs::path(entry.meta_dir_abs) / "apfs.mounted", ec);
+    if (fs::exists(mp / ".git", ec)) {
+        remove_all_force(mp / ".git", ec);
+    }
+    fs::rename(entry.git_dir_abs, mp / ".git", ec);
+    if (ec) {
+        print_error(as_json, "failed moving .git back: " + ec.message());
+        return 1;
+    }
+    if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
+        print_error(as_json, "failed reapplying cow edits: " + err);
+        return 1;
+    }
+#else
     if (!engine_unmount(entry, false, &err)) {
         print_error(as_json, err);
         return 1;
     }
 
-    const fs::path mp(entry.mount_point_abs);
     if (!prepare_mountpoint_for_mount(mp, false, &err)) {
         print_error(as_json, err);
         return 1;
     }
 
-    std::error_code ec;
     // Move real .git back into mountpoint
     fs::rename(entry.git_dir_abs, mp / ".git", ec);
     if (ec) {
@@ -1032,11 +1073,11 @@ int cmd_restore(const std::vector<std::string> &args,
     }
 
     // Re-apply COW edits & deletions on top
-    std::vector<CowChange> applied;
     if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
         print_error(as_json, "failed reapplying cow edits: " + err);
         return 1;
     }
+#endif
 
     remove_all_force(entry.store_dir_abs, ec);
     remove_registry_entry(cg_root, entry.id);

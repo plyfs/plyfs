@@ -51,7 +51,7 @@ void print_usage(const char *prog) {
         "--upper <dir> --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] "
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
-        "[--gitfile-target <gitdir>] "
+        "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
         "[--allow-other] [--single-thread] [--debug]\n",
@@ -290,6 +290,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> exclude_top;
     std::vector<std::string> extra_lowers;
     std::vector<std::string> extra_includes;
+    std::vector<std::string> cow_lowers;
     std::string gitfile_target;
     plyfs_fuse::SymlinkPolicy symlink_policy =
         plyfs_fuse::SymlinkPolicy::RejectEscape;
@@ -322,6 +323,8 @@ int main(int argc, char **argv) {
             extra_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--extra-include") == 0 && i + 1 < argc) {
             extra_includes.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--cow-lower") == 0 && i + 1 < argc) {
+            cow_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
             gitfile_target = argv[++i];
         } else if (std::strcmp(arg, "--symlink-policy") == 0 && i + 1 < argc) {
@@ -561,6 +564,20 @@ int main(int argc, char **argv) {
             layers.push_back(std::move(extra_src));
         }
         lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
+    }
+    for (const auto &cdir : cow_lowers) {
+        auto cow_low = std::make_shared<plyfs_fuse::OverlayLowerSource>(
+            std::move(lower), cdir, symlink_policy);
+        std::string cow_err;
+        if (!cow_low->open(&cow_err)) {
+            std::fprintf(stderr, "open cow lower failed (%s): %s\n",
+                         cdir.c_str(), cow_err.c_str());
+            plyfs_instance_close(inst);
+            plyfs_instance_release(inst);
+            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+            return 1;
+        }
+        lower = std::move(cow_low);
     }
     if (!gitfile_target.empty()) {
         lower = std::make_shared<plyfs_fuse::VirtualGitfileLowerSource>(

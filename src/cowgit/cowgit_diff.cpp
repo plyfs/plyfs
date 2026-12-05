@@ -30,6 +30,116 @@ namespace {
 constexpr const char *kWhiteoutPrefix = ".wh.";
 constexpr const char *kWhiteoutSuffix = ".wh";
 constexpr const char *kOpaqueWhiteout = ".wh..opq";
+constexpr uint64_t kSparseCowBlockSize = 65536u;
+
+bool has_cowmap_sidecar(const fs::path &cow_file, fs::path *cowmap_out = nullptr) {
+    std::error_code ec;
+    fs::path cm = cow_file;
+    cm += ".cowmap";
+    if (fs::is_regular_file(cm, ec)) {
+        if (cowmap_out) *cowmap_out = std::move(cm);
+        return true;
+    }
+    return false;
+}
+
+/// Reconstruct a full logical file from a Windows block-level sparse COW upper
+/// file (`cow_file` + `cowmap_file`) merged with unmodified 64 KiB blocks from
+/// `base_file`. Writes atomically via a temporary file so `dst_file == base_file`
+/// is always safe.
+bool materialize_sparse_cow_to_file(const fs::path &base_file,
+                                    const fs::path &cow_file,
+                                    const fs::path &cowmap_file,
+                                    const fs::path &dst_file,
+                                    std::string *err_out) {
+    std::error_code ec;
+    const uint64_t logical_size = fs::file_size(cow_file, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed stating sparse cow file: " + ec.message();
+        return false;
+    }
+    std::vector<uint8_t> bitmap;
+    {
+        std::ifstream mf(cowmap_file, std::ios::binary);
+        if (!mf) {
+            if (err_out) *err_out = "failed opening cowmap: " + cowmap_file.string();
+            return false;
+        }
+        mf.seekg(0, std::ios::end);
+        const auto sz = mf.tellg();
+        if (sz > 0) {
+            bitmap.resize(static_cast<std::size_t>(sz));
+            mf.seekg(0, std::ios::beg);
+            mf.read(reinterpret_cast<char *>(bitmap.data()), sz);
+        }
+    }
+
+    std::ifstream cow_in(cow_file, std::ios::binary);
+    if (!cow_in) {
+        if (err_out) *err_out = "failed opening sparse cow file: " + cow_file.string();
+        return false;
+    }
+    std::ifstream base_in;
+    uint64_t base_size = 0;
+    if (!base_file.empty() && fs::is_regular_file(base_file, ec)) {
+        base_size = fs::file_size(base_file, ec);
+        base_in.open(base_file, std::ios::binary);
+    }
+
+    fs::create_directories(dst_file.parent_path(), ec);
+    const fs::path tmp_dst = dst_file.string() + ".cowgit-merge." + generate_short_id(dst_file.string());
+    {
+        std::ofstream out(tmp_dst, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            if (err_out) *err_out = "failed creating temp merge file: " + tmp_dst.string();
+            return false;
+        }
+        std::vector<char> buf(kSparseCowBlockSize);
+        const uint64_t total_blocks = (logical_size + kSparseCowBlockSize - 1) / kSparseCowBlockSize;
+        for (uint64_t b = 0; b < total_blocks; ++b) {
+            const uint64_t off = b * kSparseCowBlockSize;
+            const std::size_t want = static_cast<std::size_t>(
+                std::min<uint64_t>(kSparseCowBlockSize, logical_size - off));
+            const uint64_t byte_idx = b / 8u;
+            const uint8_t mask = static_cast<uint8_t>(1u << (b % 8u));
+            const bool dirty = (byte_idx < bitmap.size()) && ((bitmap[static_cast<std::size_t>(byte_idx)] & mask) != 0);
+
+            std::memset(buf.data(), 0, want);
+            if (dirty) {
+                cow_in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+                cow_in.read(buf.data(), static_cast<std::streamsize>(want));
+                cow_in.clear();
+            } else if (base_in.is_open() && off < base_size) {
+                const std::size_t base_want = static_cast<std::size_t>(
+                    std::min<uint64_t>(want, base_size - off));
+                base_in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+                base_in.read(buf.data(), static_cast<std::streamsize>(base_want));
+                base_in.clear();
+            }
+            out.write(buf.data(), static_cast<std::streamsize>(want));
+            if (!out) {
+                if (err_out) *err_out = "write failed during sparse COW merge: " + tmp_dst.string();
+                out.close();
+                fs::remove(tmp_dst, ec);
+                return false;
+            }
+        }
+    }
+    if (base_in.is_open()) base_in.close();
+    cow_in.close();
+
+    remove_all_force(dst_file, ec);
+    fs::rename(tmp_dst, dst_file, ec);
+    if (ec) {
+        fs::copy_file(tmp_dst, dst_file, fs::copy_options::overwrite_existing, ec);
+        fs::remove(tmp_dst, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed finalizing sparse COW merge into " + dst_file.string() + ": " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
 
 std::string now_utc_str() {
     const auto now = std::chrono::system_clock::now();
@@ -326,10 +436,12 @@ bool format_cow_diff(const fs::path &base_dir,
     }
     if (!stat_only && !changes.empty()) {
         fs::path src_root = cow_dir;
+        fs::path old_root = base_dir;
 #ifdef __APPLE__
         fs::path apfs_view, apfs_base;
         if (is_apfs_workspace(cow_dir, &apfs_view, &apfs_base)) {
             src_root = apfs_view;
+            old_root = apfs_base;
         }
 #endif
         os << "\n";
@@ -339,13 +451,19 @@ bool format_cow_diff(const fs::path &base_dir,
                 continue;
             }
             const fs::path new_p = src_root / c.rel_path;
-            const fs::path old_p = (c.kind == ChangeKind::Modified && !base_dir.empty())
-                                       ? (base_dir / c.rel_path)
+            const fs::path old_p = (c.kind == ChangeKind::Modified && !old_root.empty())
+                                       ? (old_root / c.rel_path)
 #ifdef _WIN32
                                        : fs::path("NUL");
 #else
                                        : fs::path("/dev/null");
 #endif
+            fs::path cm_path;
+            if (has_cowmap_sidecar(new_p, &cm_path)) {
+                os << "--- a/" << c.rel_path << "\n+++ b/" << c.rel_path
+                   << "\n@@ sparse-COW binary/large file modified (" << c.size << " bytes) @@\n";
+                continue;
+            }
             auto r = run_process({"git", "diff", "--no-index", "--no-color",
                                   old_p.string(), new_p.string()});
             if (!r.stdout_str.empty()) {
@@ -382,7 +500,7 @@ bool apply_cow_changes(const fs::path &base_dir,
 
         const fs::path dst = target_dir / c.rel_path;
         if (c.kind == ChangeKind::Deleted) {
-            fs::remove_all(dst, ec);
+            remove_all_force(dst, ec);
             if (ec) {
                 if (err_out) *err_out = "failed deleting " + dst.string() + ": " + ec.message();
                 return false;
@@ -391,11 +509,20 @@ bool apply_cow_changes(const fs::path &base_dir,
             const fs::path src = src_root / c.rel_path;
             const auto st = fs::symlink_status(src, ec);
             fs::create_directories(dst.parent_path(), ec);
+            fs::path cm_path;
+            if (!fs::is_symlink(st) && has_cowmap_sidecar(src, &cm_path)) {
+                const fs::path base_src = base_dir.empty() ? fs::path{} : (base_dir / c.rel_path);
+                if (!materialize_sparse_cow_to_file(base_src, src, cm_path, dst, err_out)) {
+                    return false;
+                }
+                continue;
+            }
             if (fs::is_symlink(st)) {
                 const fs::path target = fs::read_symlink(src, ec);
-                fs::remove_all(dst, ec);
+                remove_all_force(dst, ec);
                 fs::create_symlink(target, dst, ec);
             } else {
+                if (fs::exists(dst, ec)) remove_all_force(dst, ec);
                 fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
             }
             if (ec) {

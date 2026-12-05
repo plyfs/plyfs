@@ -93,6 +93,46 @@ bool write_protected_gitfile(const fs::path &view_dir,
     return true;
 }
 
+bool overlay_cow_into_view(const fs::path &cow_dir,
+                           const fs::path &dst_dir,
+                           std::string *err_out) {
+    std::error_code ec;
+    if (!fs::is_directory(cow_dir, ec)) return true;
+    for (const auto &it : fs::directory_iterator(cow_dir, ec)) {
+        if (ec) {
+            if (err_out) *err_out = "directory_iterator failed on cow dir: " + ec.message();
+            return false;
+        }
+        const std::string name = it.path().filename().string();
+        if (name == ".git") continue;
+        const fs::path dst = dst_dir / name;
+        const auto st = fs::symlink_status(it.path(), ec);
+        if (fs::is_directory(st)) {
+            if (fs::is_directory(dst, ec)) {
+                if (!overlay_cow_into_view(it.path(), dst, err_out)) return false;
+                fs::remove(it.path(), ec);
+                continue;
+            }
+            if (fs::exists(fs::symlink_status(dst, ec))) remove_all_force(dst, ec);
+            fs::rename(it.path(), dst, ec);
+            if (ec) {
+                ec.clear();
+                if (!clone_tree_apfs_or_copy(it.path(), dst, err_out)) return false;
+                remove_all_force(it.path(), ec);
+            }
+        } else {
+            if (fs::exists(fs::symlink_status(dst, ec))) remove_all_force(dst, ec);
+            fs::rename(it.path(), dst, ec);
+            if (ec) {
+                ec.clear();
+                if (!clone_tree_apfs_or_copy(it.path(), dst, err_out)) return false;
+                remove_all_force(it.path(), ec);
+            }
+        }
+    }
+    return true;
+}
+
 bool is_materialized_marker_present(const StoreEntry &entry) {
     std::error_code ec;
     return fs::is_regular_file(fs::path(entry.meta_dir_abs) / "apfs.mounted", ec);
@@ -131,6 +171,13 @@ bool engine_mount(const StoreEntry &entry,
             if (err_out) *err_out = "failed restoring stashed APFS view: " + ec.message();
             return false;
         }
+        write_text_file_atomic(mounted_marker, "apfs\n");
+        return true;
+    }
+
+    // If APFS sandbox view was already initialized (e.g. remount after soft unmount/reset), preserve it
+    if (entry.kind == EntryKind::Sandbox && fs::is_directory(baseline, ec) &&
+        fs::is_directory(mp, ec) && fs::exists(mp / ".git", ec)) {
         write_text_file_atomic(mounted_marker, "apfs\n");
         return true;
     }
@@ -192,6 +239,9 @@ bool engine_mount(const StoreEntry &entry,
              "--work-tree=" + entry.mount_point_abs, "checkout", "-f", "HEAD"});
         if (co.exit_code != 0) {
             if (err_out) *err_out = "git checkout failed for APFS managed repo: " + co.stderr_str;
+            return false;
+        }
+        if (!overlay_cow_into_view(entry.cow_dir_abs, mp, err_out)) {
             return false;
         }
         if (!write_protected_gitfile(mp, entry.git_dir_abs, err_out)) {

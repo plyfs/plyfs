@@ -157,8 +157,9 @@ bool engine_mount(const StoreEntry &entry,
                 "--lower", entry.git_dir_abs,
                 "--lower-type", "git",
             });
-            if (!opts.base_repo_cow_dir.empty() && fs::is_directory(opts.base_repo_cow_dir, ec)) {
-                argv.insert(argv.end(), {"--extra-lower", opts.base_repo_cow_dir});
+            if (entry.include_dirty && !opts.base_repo_cow_dir.empty() &&
+                fs::is_directory(opts.base_repo_cow_dir, ec)) {
+                argv.insert(argv.end(), {"--cow-lower", opts.base_repo_cow_dir});
             }
             if (!entry.share_ignored.empty() && !entry.base_repo.empty()) {
                 argv.insert(argv.end(), {"--extra-lower", entry.base_repo});
@@ -193,6 +194,7 @@ bool engine_mount(const StoreEntry &entry,
         "--mount", entry.mount_point_abs,
         "--ready-file", ready_file.string(),
         "--control-sock", control_sock.string(),
+        "--symlink-policy", "raw",
     });
 
     const pid_t pid = ::fork();

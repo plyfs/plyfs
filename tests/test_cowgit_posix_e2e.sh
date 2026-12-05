@@ -1,0 +1,312 @@
+#!/usr/bin/env sh
+# Comprehensive POSIX / macOS APFS E2E test suite for CowGit (Pure MIT).
+# Usage: sh tests/test_cowgit_posix_e2e.sh <path-to-cowgit-bin>
+set -eu
+
+COWGIT="${1:-cowgit}"
+case "$COWGIT" in
+    */*) COWGIT="$(cd "$(dirname "$COWGIT")" && pwd)/$(basename "$COWGIT")" ;;
+esac
+WORK="$(mktemp -d /tmp/cowgit-posix-e2e.XXXXXX)"
+cleanup() {
+    cd /tmp 2>/dev/null || true
+    if [ -n "${WORK:-}" ] && [ -d "$WORK" ]; then
+        if command -v mount >/dev/null 2>&1; then
+            mount | awk -v w="$WORK" '$3 ~ w {print $3}' | while IFS= read -r m; do
+                fusermount3 -u "$m" 2>/dev/null || umount "$m" 2>/dev/null || true
+            done
+        fi
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup EXIT
+
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
+json_field() {
+    python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get(sys.argv[1], ""))' "$1"
+}
+
+echo "=== CowGit POSIX/macOS E2E ($(uname -s) $(uname -m)) ==="
+"$COWGIT" --version
+
+# 0) Create realistic base repo with packfile, 500 ignored node_modules files, .env, and 8 MiB binary
+mkdir -p "$WORK/work"
+cd "$WORK/work"
+BASE="$WORK/work/real-app"
+mkdir -p "$BASE/src/sub" "$BASE/node_modules/pkg"
+git -C "$BASE" init -b main >/dev/null
+git -C "$BASE" config user.name "CowGit E2E"
+git -C "$BASE" config user.email "cowgit-e2e@example.invalid"
+
+printf '# Real App\ninitial\n' > "$BASE/README.md"
+printf 'console.log("v1");\n' > "$BASE/src/app.js"
+printf 'export const x = 1;\n' > "$BASE/src/sub/mod.js"
+printf 'node_modules/\n.env\n' > "$BASE/.gitignore"
+
+# Deterministic 8 MiB non-zero binary
+python3 -c '
+p = "'"$BASE"'/test_8mb.bin"
+chunk = bytes([0xA5, 0x5A] * 32768)
+with open(p, "wb") as f:
+    for _ in range(128):
+        f.write(chunk)
+'
+ORIG_8MB_SHA="$(sha256_file "$BASE/test_8mb.bin")"
+
+git -C "$BASE" add .
+git -C "$BASE" commit -m "initial commit" >/dev/null
+git -C "$BASE" gc --aggressive >/dev/null 2>&1 || git -C "$BASE" repack -ad >/dev/null
+test -n "$(ls "$BASE/.git/objects/pack"/*.pack 2>/dev/null || true)"
+
+# Add dirty edit + 500 ignored node_modules files + .env
+printf 'console.log("dirty-from-base");\n' > "$BASE/src/app.js"
+printf 'API_KEY=secret-base\n' > "$BASE/.env"
+python3 -c '
+import os
+root = "'"$BASE"'/node_modules"
+for d in range(10):
+    sub = os.path.join(root, f"dep-{d}")
+    os.makedirs(sub, exist_ok=True)
+    for i in range(50):
+        with open(os.path.join(sub, f"f{i}.js"), "w") as f:
+            f.write(f"module.exports = {d * 50 + i};\n")
+'
+BASE_HEAD="$(git -C "$BASE" rev-parse HEAD)"
+
+echo "--- 1) Sandbox: dirty + ignored + 8 MiB patch + snapshot/reset + rebase/stash + apply + promote ---"
+SB_JSON="$("$COWGIT" sandbox create "$BASE" --name e2e-main --json)"
+SB_ID="$(printf '%s' "$SB_JSON" | json_field id)"
+SB_PATH="$(printf '%s' "$SB_JSON" | json_field view_path)"
+test -n "$SB_ID"
+test -d "$SB_PATH"
+
+grep -q 'dirty-from-base' "$SB_PATH/src/app.js"
+grep -q 'API_KEY=secret-base' "$SB_PATH/.env"
+test "$(find "$SB_PATH/node_modules" -type f | wc -l | tr -d ' ')" -eq 500
+
+# Verify 0 copied packfiles in sandbox .git/objects/pack
+SB_STORE="$(dirname "$SB_PATH")"
+test -f "$SB_STORE/.git/objects/info/alternates"
+test -z "$(ls "$SB_STORE/.git/objects/pack"/*.pack 2>/dev/null || true)"
+
+# Patch 128 bytes at offset 4 MiB in test_8mb.bin
+python3 -c '
+p = "'"$SB_PATH"'/test_8mb.bin"
+with open(p, "r+b") as f:
+    f.seek(4 * 1024 * 1024)
+    f.write(b"\xFF" * 128)
+'
+PATCHED_8MB_SHA="$(sha256_file "$SB_PATH/test_8mb.bin")"
+test "$PATCHED_8MB_SHA" != "$ORIG_8MB_SHA"
+test "$(sha256_file "$BASE/test_8mb.bin")" = "$ORIG_8MB_SHA"
+
+# Snapshot -> delete whole directory + write junk -> reset -> verify exact restoration
+SNAP_JSON="$("$COWGIT" sandbox snapshot "$SB_ID" --label ckpt1 --json)"
+SNAP_ID="$(printf '%s' "$SNAP_JSON" | json_field snapshot_id)"
+test -n "$SNAP_ID"
+
+rm -rf "$SB_PATH/src/sub"
+printf 'junk\n' > "$SB_PATH/junk.txt"
+test ! -d "$SB_PATH/src/sub"
+
+"$COWGIT" sandbox reset "$SB_ID" --snapshot ckpt1 >/dev/null
+test -f "$SB_PATH/src/sub/mod.js"
+test ! -e "$SB_PATH/junk.txt"
+test "$(sha256_file "$SB_PATH/test_8mb.bin")" = "$PATCHED_8MB_SHA"
+
+# Diff + Apply back to base
+DIFF_JSON="$("$COWGIT" sandbox diff "$SB_ID" --json)"
+printf '%s' "$DIFF_JSON" | grep -q 'test_8mb.bin'
+"$COWGIT" sandbox apply "$SB_ID" >/dev/null
+test "$(sha256_file "$BASE/test_8mb.bin")" = "$PATCHED_8MB_SHA"
+
+# Complex Git ops inside sandbox: branch, commit, stash, stash pop, promote
+git -C "$SB_PATH" checkout -b exp/feature >/dev/null 2>&1
+printf 'export const feat = 42;\n' > "$SB_PATH/src/feat.js"
+git -C "$SB_PATH" add src/feat.js
+git -C "$SB_PATH" commit -m "feat commit in sandbox" >/dev/null
+printf 'temp stash edit\n' >> "$SB_PATH/README.md"
+git -C "$SB_PATH" stash push -m "wip" >/dev/null
+git -C "$SB_PATH" stash pop >/dev/null
+grep -q 'temp stash edit' "$SB_PATH/README.md"
+
+"$COWGIT" sandbox promote "$SB_ID" --branch promoted-e2e >/dev/null
+git -C "$BASE" rev-parse --verify promoted-e2e >/dev/null
+git -C "$BASE" show promoted-e2e:src/feat.js | grep -q 'feat = 42'
+test "$(git -C "$BASE" rev-parse HEAD)" = "$BASE_HEAD"
+git -C "$BASE" fsck --full >/dev/null
+
+"$COWGIT" sandbox destroy "$SB_ID" >/dev/null
+test ! -d "$SB_STORE"
+
+echo "--- 2) Worktree with .cowgit.toml selective COW ignored deps ---"
+printf '[worktree]\nshare_ignored = ["node_modules", ".env"]\n' > "$BASE/.cowgit.toml"
+WT_JSON="$("$COWGIT" worktree add --base "$BASE" -b feat/wt-e2e --json)"
+WT_ID="$(printf '%s' "$WT_JSON" | json_field id)"
+WT_PATH="$(printf '%s' "$WT_JSON" | json_field path)"
+test -d "$WT_PATH"
+
+# Dirty edit from base MUST NOT leak; git status must be 100% clean
+test -z "$(git -C "$WT_PATH" status --porcelain)"
+grep -q 'console.log("v1");' "$WT_PATH/src/app.js"
+test "$(find "$WT_PATH/node_modules" -type f | wc -l | tr -d ' ')" -eq 500
+grep -q 'API_KEY=secret-base' "$WT_PATH/.env"
+
+# Isolate edits to .env inside worktree
+printf 'API_KEY=wt-override\n' > "$WT_PATH/.env"
+grep -q 'API_KEY=secret-base' "$BASE/.env"
+
+# Commit inside worktree appears immediately in base
+printf 'wt commit\n' > "$WT_PATH/wt_note.txt"
+git -C "$WT_PATH" add wt_note.txt
+git -C "$WT_PATH" commit -m "worktree commit" >/dev/null
+git -C "$BASE" log feat/wt-e2e -1 --oneline | grep -q 'worktree commit'
+
+# Unmount sentinel -> remount -> remove
+"$COWGIT" unmount "$WT_ID" >/dev/null
+test -f "$WT_PATH/_COWGIT_NOT_MOUNTED.txt"
+"$COWGIT" mount "$WT_ID" >/dev/null
+test ! -f "$WT_PATH/_COWGIT_NOT_MOUNTED.txt"
+test -f "$WT_PATH/wt_note.txt"
+"$COWGIT" worktree remove "$WT_ID" >/dev/null
+
+echo "--- 3) 3 Concurrent Sandboxes Isolation ---"
+S1="$("$COWGIT" sandbox create "$BASE" --name c1 --json)"
+S2="$("$COWGIT" sandbox create "$BASE" --name c2 --json)"
+S3="$("$COWGIT" sandbox create "$BASE" --name c3 --json)"
+ID1="$(printf '%s' "$S1" | json_field id)"; P1="$(printf '%s' "$S1" | json_field view_path)"
+ID2="$(printf '%s' "$S2" | json_field id)"; P2="$(printf '%s' "$S2" | json_field view_path)"
+ID3="$(printf '%s' "$S3" | json_field id)"; P3="$(printf '%s' "$S3" | json_field view_path)"
+printf 'from-c1\n' > "$P1/README.md"
+printf 'from-c2\n' > "$P2/README.md"
+printf 'from-c3\n' > "$P3/README.md"
+grep -qx 'from-c1' "$P1/README.md"
+grep -qx 'from-c2' "$P2/README.md"
+grep -qx 'from-c3' "$P3/README.md"
+grep -q 'initial' "$BASE/README.md"
+"$COWGIT" sandbox destroy "$ID1" >/dev/null
+"$COWGIT" sandbox destroy "$ID2" >/dev/null
+"$COWGIT" sandbox destroy "$ID3" >/dev/null
+
+echo "--- 4) cowgit run (--on-exit discard & apply) ---"
+(cd "$BASE" && "$COWGIT" run --on-exit discard -- sh -c 'echo ephem > ephem.txt')
+test ! -e "$BASE/ephem.txt"
+(cd "$BASE" && "$COWGIT" run --on-exit apply -- sh -c 'echo kept > kept_by_run.txt')
+test -f "$BASE/kept_by_run.txt"
+
+echo "--- 5) workspace init + clone + nested sandbox + unmount/restore + convert --in-place ---"
+MGD="$WORK/managed"
+mkdir -p "$MGD"
+"$COWGIT" workspace init "$MGD" >/dev/null
+"$COWGIT" clone "$BASE" "$MGD/cloned-app" >/dev/null
+printf 'cloned-edit\n' >> "$MGD/cloned-app/README.md"
+
+# Nested sandbox on top of a managed CowGit repo must see managed dirty edits
+NS_JSON="$("$COWGIT" sandbox create "$MGD/cloned-app" --name nested-mgd --json)"
+NS_ID="$(printf '%s' "$NS_JSON" | json_field id)"
+NS_PATH="$(printf '%s' "$NS_JSON" | json_field view_path)"
+grep -q 'cloned-edit' "$NS_PATH/README.md"
+(cd "$MGD" && "$COWGIT" sandbox destroy "$NS_ID" >/dev/null)
+
+"$COWGIT" unmount "$MGD/cloned-app" >/dev/null
+test -f "$MGD/cloned-app/_COWGIT_NOT_MOUNTED.txt"
+"$COWGIT" restore "$MGD/cloned-app" >/dev/null
+test -d "$MGD/cloned-app/.git"
+grep -q 'cloned-edit' "$MGD/cloned-app/README.md"
+
+# convert --in-place CWD guard + ignored preservation (both while mounted AND after restore)
+INP="$MGD/inplace-app"
+git clone "$BASE" "$INP" >/dev/null 2>&1
+printf 'SECRET=stay\n' > "$INP/.env"
+mkdir -p "$INP/node_modules/x"
+printf 'ok\n' > "$INP/node_modules/x/a.js"
+if (cd "$INP" && "$COWGIT" convert --in-place . --yes >/dev/null 2>&1); then
+    echo "ERROR: convert --in-place from inside repo should have failed!" >&2
+    exit 1
+fi
+"$COWGIT" convert --in-place "$INP" --yes >/dev/null
+grep -q 'SECRET=stay' "$INP/.env"
+test -f "$INP/node_modules/x/a.js"
+"$COWGIT" restore "$INP" >/dev/null
+test -d "$INP/.git"
+grep -q 'SECRET=stay' "$INP/.env"
+test -f "$INP/node_modules/x/a.js"
+
+echo "--- 5b) Real Python .venv symlink execution + Node/Python run inside sandbox ---"
+if python3 -m venv "$BASE/.venv" >/dev/null 2>&1; then
+    printf '.venv/\n' >> "$BASE/.gitignore"
+    VS_JSON="$("$COWGIT" sandbox create "$BASE" --name venv-check --json)"
+    VS_ID="$(printf '%s' "$VS_JSON" | json_field id)"
+    VS_PATH="$(printf '%s' "$VS_JSON" | json_field view_path)"
+    "$VS_PATH/.venv/bin/python" -c 'import sys; assert sys.version_info.major == 3; print("VENV_OK", sys.executable)'
+    "$COWGIT" sandbox destroy "$VS_ID" >/dev/null
+    rm -rf "$BASE/.venv"
+fi
+
+echo "--- 6) cowgit mcp 7-tool stdio JSON-RPC 2.0 E2E ---"
+python3 - "$COWGIT" "$BASE" <<'PY'
+import json, os, subprocess, sys
+
+cowgit, base = sys.argv[1], sys.argv[2]
+p = subprocess.Popen([cowgit, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+def call(req_id, method, params=None):
+    msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        msg["params"] = params
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+    line = p.stdout.readline()
+    assert line, f"EOF waiting for {method}"
+    return json.loads(line)
+
+r = call(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+assert r["result"]["serverInfo"]["name"] == "cowgit"
+
+r = call(2, "tools/list", {})
+names = {t["name"] for t in r["result"]["tools"]}
+expected = {"sandbox_create", "sandbox_snapshot", "sandbox_reset", "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy"}
+assert names == expected, f"missing tools: {expected - names}"
+
+def tool(req_id, name, args):
+    r = call(req_id, "tools/call", {"name": name, "arguments": args})
+    assert not r["result"]["isError"], f"{name} error: {r}"
+    return json.loads(r["result"]["content"][0]["text"])
+
+sb = tool(3, "sandbox_create", {"base_repo": base, "name": "mcp-apfs"})
+sb_id, sb_path = sb["id"], sb["path"]
+
+with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
+    f.write("v1\n")
+snap = tool(4, "sandbox_snapshot", {"sandbox_id": sb_id, "label": "s1"})
+with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
+    f.write("broken\n")
+tool(5, "sandbox_reset", {"sandbox_id": sb_id, "snapshot_id": snap["snapshot_id"]})
+with open(os.path.join(sb_path, "mcp_file.txt")) as f:
+    assert f.read().strip() == "v1"
+
+d = tool(6, "sandbox_diff", {"sandbox_id": sb_id})
+assert d["added"] >= 1
+ap = tool(7, "sandbox_apply", {"sandbox_id": sb_id})
+assert ap["applied_count"] >= 1
+assert os.path.isfile(os.path.join(base, "mcp_file.txt"))
+
+subprocess.run(["git", "-C", sb_path, "add", "mcp_file.txt"], check=True)
+subprocess.run(["git", "-C", sb_path, "commit", "-m", "mcp commit"], check=True, stdout=subprocess.DEVNULL)
+tool(8, "sandbox_promote", {"sandbox_id": sb_id, "branch": "mcp-promoted"})
+tool(9, "sandbox_destroy", {"sandbox_id": sb_id})
+
+p.stdin.close()
+assert p.wait() == 0
+PY
+
+git -C "$BASE" rev-parse --verify mcp-promoted >/dev/null
+git -C "$BASE" fsck --full >/dev/null
+echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

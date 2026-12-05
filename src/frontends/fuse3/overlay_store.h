@@ -36,11 +36,12 @@ public:
     OverlayStore(const OverlayStore &) = delete;
     OverlayStore &operator=(const OverlayStore &) = delete;
 
-    /// 打开独立可写 upper 目录并绑定只读 lower；自动清扫残留 *.copyup.tmp.*。
+    /// 打开独立可写 upper 目录并绑定只读 lower；read_only=true 时不修改/清理 upper。
     bool open(std::shared_ptr<LowerSource> lower,
               const std::string &upper_dir,
               SymlinkPolicy symlink_policy = SymlinkPolicy::RejectEscape,
-              std::string *err_out = nullptr);
+              std::string *err_out = nullptr,
+              bool read_only = false);
 
     void close() noexcept;
     bool is_open() const noexcept { return upper_fd_ >= 0 && lower_ != nullptr; }
@@ -154,6 +155,97 @@ private:
     mutable std::mutex handles_mu_;
     std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> open_handles_;
     std::atomic<uint64_t> next_handle_{1};
+};
+
+/// Read-only LowerSource adapter over an existing OverlayStore (lower + COW upper dir).
+/// Used when layering a sandbox on top of a managed repo that has uncommitted COW edits/whiteouts.
+class OverlayLowerSource final : public LowerSource {
+public:
+    OverlayLowerSource(std::shared_ptr<LowerSource> inner,
+                       std::string cow_upper_dir,
+                       SymlinkPolicy symlink_policy = SymlinkPolicy::RejectEscape)
+        : inner_(std::move(inner)),
+          cow_upper_dir_(std::move(cow_upper_dir)),
+          symlink_policy_(symlink_policy) {}
+
+    bool open(std::string *err_out = nullptr) {
+        return store_.open(inner_, cow_upper_dir_, symlink_policy_, err_out, true);
+    }
+
+    const char *kind_name() const noexcept override { return "cow-overlay"; }
+
+    void set_symlink_policy(SymlinkPolicy policy) noexcept override {
+        symlink_policy_ = policy;
+        if (inner_) inner_->set_symlink_policy(policy);
+    }
+
+    SymlinkPolicy symlink_policy() const noexcept override {
+        return inner_ ? inner_->symlink_policy() : symlink_policy_;
+    }
+
+    bool is_protected_path(const char *fuse_path) const noexcept override {
+        return inner_ ? inner_->is_protected_path(fuse_path) : false;
+    }
+
+    std::string head_commit() const override {
+        return inner_ ? inner_->head_commit() : std::string{};
+    }
+
+    int stat_path(const char *fuse_path, struct stat *st_out) const override {
+        if (inner_ && inner_->is_protected_path(fuse_path)) {
+            return inner_->stat_path(fuse_path, st_out);
+        }
+        return store_.stat_path(fuse_path, st_out);
+    }
+
+    int list_dir(const char *fuse_path,
+                 std::vector<plyfs::ViewEntry> *entries_out) const override {
+        return store_.list_dir(fuse_path, entries_out);
+    }
+
+    int read_symlink(const char *fuse_path,
+                     std::string *target_out) const override {
+        if (inner_ && inner_->is_protected_path(fuse_path)) {
+            return inner_->read_symlink(fuse_path, target_out);
+        }
+        return store_.read_symlink(fuse_path, target_out);
+    }
+
+    int open_readonly_file(const char *fuse_path,
+                           uint64_t *handle_out,
+                           uint64_t *size_out = nullptr) const override {
+        const int rc = store_.open_file(fuse_path, O_RDONLY, handle_out, nullptr);
+        if (rc == 0 && size_out) {
+            struct stat st{};
+            if (store_.stat_path(fuse_path, &st) == 0) {
+                *size_out = static_cast<uint64_t>(st.st_size);
+            } else {
+                *size_out = 0;
+            }
+        }
+        return rc;
+    }
+
+    ssize_t pread_handle(uint64_t handle,
+                         void *buf,
+                         size_t size,
+                         uint64_t offset) const override {
+        return store_.pread_handle(handle, buf, size, offset);
+    }
+
+    void close_handle(uint64_t handle) const override {
+        store_.release_handle(handle);
+    }
+
+    int stat_fs(struct statvfs *st_out) const override {
+        return store_.stat_fs(st_out);
+    }
+
+private:
+    std::shared_ptr<LowerSource> inner_;
+    std::string cow_upper_dir_;
+    SymlinkPolicy symlink_policy_;
+    mutable OverlayStore store_;
 };
 
 } // namespace plyfs_fuse

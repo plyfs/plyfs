@@ -281,7 +281,8 @@ bool OverlayStore::is_reserved_name(const std::string &name) {
 bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
                         const std::string &upper_dir,
                         SymlinkPolicy symlink_policy,
-                        std::string *err_out) {
+                        std::string *err_out,
+                        bool read_only) {
     std::unique_lock<std::shared_mutex> lk(mu_);
     close();
 
@@ -332,7 +333,9 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
     upper_dir_ = upper_dir;
     symlink_policy_ = symlink_policy;
     recovered_temp_cleaned_ = 0;
-    recover_upper_dir_temps(upper_fd_);
+    if (!read_only) {
+        recover_upper_dir_temps(upper_fd_);
+    }
     return true;
 }
 
