@@ -21,7 +21,11 @@ Install **PlyFS & CowGit `v0.3.1+`** so `cowgit` is on your `PATH`:
   ```powershell
   irm https://plyfs.github.io/install-full.ps1 | iex
   ```
-- **Linux / macOS**:
+- **macOS / Linuxbrew (Homebrew)**:
+  ```bash
+  brew install plyfs/tap/plyfs    # or: brew install plyfs/tap/cowgit
+  ```
+- **Linux / macOS (shell installer)**:
   ```bash
   curl -fsSL https://plyfs.github.io/install.sh | sh
   ```

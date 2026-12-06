@@ -5,6 +5,9 @@ param(
     [string] $Version,
     [string] $ZipPath = '',
     [string] $Sha256 = '',
+    [string] $MacSha256 = '',
+    [string] $LinuxIntelStaticSha256 = '',
+    [string] $LinuxArmStaticSha256 = '',
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs',
     [string] $PackagingRoot = '',
@@ -37,12 +40,13 @@ if ([string]::IsNullOrWhiteSpace($ReleaseDate)) {
 
 $wingetDir = Join-Path $pkgRoot 'winget'
 $scoopPath = Join-Path (Join-Path $pkgRoot 'scoop') 'plyfs.json'
+$brewPath = Join-Path (Join-Path $pkgRoot 'homebrew') 'plyfs.rb'
 $versionYaml = Join-Path $wingetDir 'PlyFS.PlyFS.yaml'
 $installerYaml = Join-Path $wingetDir 'PlyFS.PlyFS.installer.yaml'
 $localeEnYaml = Join-Path $wingetDir 'PlyFS.PlyFS.locale.en-US.yaml'
 $localeZhYaml = Join-Path $wingetDir 'PlyFS.PlyFS.locale.zh-CN.yaml'
 
-foreach ($f in @($versionYaml, $installerYaml, $localeEnYaml, $localeZhYaml, $scoopPath)) {
+foreach ($f in @($versionYaml, $installerYaml, $localeEnYaml, $localeZhYaml, $scoopPath, $brewPath)) {
     Assert-Condition (Test-Path -LiteralPath $f -PathType Leaf) "缺少包管理器清单文件: $f"
 }
 
@@ -94,7 +98,27 @@ if (-not $CheckOnly) {
     $scoopObj.architecture.'64bit'.hash = $resolvedShaLower
     $scoopJson = $scoopObj | ConvertTo-Json -Depth 8
     Write-Utf8Lf $scoopPath $scoopJson
-    Write-Host "UPDATED: WinGet + Scoop ($Version, sha256=$resolvedShaLower)"
+
+    $brewTxt = Get-Content -LiteralPath $brewPath -Raw -Encoding UTF8
+    $brewTxt = [regex]::Replace($brewTxt, '(?m)^(\s*version\s+)"[^"]+"', "`$1`"$Version`"")
+    $brewTxt = [regex]::Replace($brewTxt, '(?m)^(\s*assert_match\s+)"plyfs [^"]+"', "`$1`"plyfs $Version`"")
+    $macUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-macos-mit-$Version-universal.tar.gz"
+    $linuxIntelUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-linux-mit-$Version-x86_64-static.tar.gz"
+    $linuxArmUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-linux-mit-$Version-aarch64-static.tar.gz"
+    if (-not [string]::IsNullOrWhiteSpace($MacSha256)) {
+        Assert-Condition ($MacSha256 -match '^[0-9A-Fa-f]{64}$') "MacSha256 必须为 64 位十六进制字符串"
+        $brewTxt = [regex]::Replace($brewTxt, '(?ms)(url\s+)"[^"]*plyfs-macos-mit-[^"]*"(\s*version\s+"[^"]+"\s*sha256\s+)"[0-9A-Fa-f]{64}"', "`$1`"$macUrl`"`$2`"$($MacSha256.ToLowerInvariant())`"")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LinuxIntelStaticSha256)) {
+        Assert-Condition ($LinuxIntelStaticSha256 -match '^[0-9A-Fa-f]{64}$') "LinuxIntelStaticSha256 必须为 64 位十六进制字符串"
+        $brewTxt = [regex]::Replace($brewTxt, '(?ms)(on_intel\s+do\s+url\s+)"[^"]*"(\s+sha256\s+)"[0-9A-Fa-f]{64}"', "`$1`"$linuxIntelUrl`"`$2`"$($LinuxIntelStaticSha256.ToLowerInvariant())`"")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LinuxArmStaticSha256)) {
+        Assert-Condition ($LinuxArmStaticSha256 -match '^[0-9A-Fa-f]{64}$') "LinuxArmStaticSha256 必须为 64 位十六进制字符串"
+        $brewTxt = [regex]::Replace($brewTxt, '(?ms)(on_arm\s+do\s+url\s+)"[^"]*"(\s+sha256\s+)"[0-9A-Fa-f]{64}"', "`$1`"$linuxArmUrl`"`$2`"$($LinuxArmStaticSha256.ToLowerInvariant())`"")
+    }
+    Write-Utf8Lf $brewPath $brewTxt
+    Write-Host "UPDATED: WinGet + Scoop + Homebrew ($Version, sha256=$resolvedShaLower)"
 }
 
 # 严格一致性校验（无论是更新后还是 -CheckOnly 模式均执行）
@@ -122,4 +146,10 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedShaLower)) {
     Assert-Condition ($instShaLower -eq $resolvedShaLower) "清单中的 SHA-256 与给定/计算值不一致"
 }
 
-Write-Host "PASS: WinGet & Scoop manifests verified ($Version, sha256=$instShaLower)"
+$brewCheck = Get-Content -LiteralPath $brewPath -Raw -Encoding UTF8
+Assert-Condition ($brewCheck -match "(?m)^\s*version\s+`"$([regex]::Escape($Version))`"") "Homebrew formula version 与 $Version 不匹配"
+Assert-Condition ($brewCheck -match [regex]::Escape("https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-macos-mit-$Version-universal.tar.gz")) "Homebrew macOS URL 与 $Version 不匹配"
+Assert-Condition ($brewCheck -match [regex]::Escape("https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-linux-mit-$Version-x86_64-static.tar.gz")) "Homebrew Linux x86_64 URL 与 $Version 不匹配"
+Assert-Condition ($brewCheck -match [regex]::Escape("https://github.com/$RepoOwner/$RepoName/releases/download/v$Version/plyfs-linux-mit-$Version-aarch64-static.tar.gz")) "Homebrew Linux aarch64 URL 与 $Version 不匹配"
+
+Write-Host "PASS: WinGet, Scoop & Homebrew manifests verified ($Version, sha256=$instShaLower)"

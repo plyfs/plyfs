@@ -10,6 +10,7 @@
 > - Windows 10 1809+ / 11（完整桌面版，推荐：UAC 全局安装 + 预选 Dokany 2 驱动与 DwarFS/NTFS/Ext4 插件 + 右键菜单）：`irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11（纯 MIT 免 UAC 命令行版）：`irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux（`glibc >= 2.28` / 全静态 `static`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - macOS / Linuxbrew（Homebrew）：`brew install plyfs/tap/plyfs`（或 `brew install plyfs/tap/cowgit`）
 > - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.3.1-x64.exe`
 > - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.3.1_amd64.deb` / `sudo dnf install ./plyfs-0.3.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.1-x86_64.apk`
@@ -127,7 +128,7 @@ cmake --install build --prefix /usr/local
 - **Windows 10 1809+ / 11（纯 MIT）**：安装向导 `plyfs-setup-0.3.1-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）或便携包 `plyfs-windows-x64-mit-0.3.1.zip`；
 - **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`irm https://plyfs.github.io/install-full.ps1 | iex`（自动下载校验 `plyfs-setup-0.3.1-x64.exe` 并预选 Dokany 2 + GPL 插件），或便携包 `plyfs-windows-x64-full-gpl-0.3.1.zip`（内置静态 MSVC `dwarfs.dll`）；
 - **Linux（`glibc >= 2.28` / 全静态 `static`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc` 或回退 `static`）、`.deb` / `.rpm` / `.apk` 或可重定位 `plyfs-linux-mit-0.3.1-{x86_64,aarch64}-{glibc,static}.tar.gz`；
-- **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.3.1-universal.tar.gz`。
+- **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`brew install plyfs/tap/plyfs`（或 `plyfs/tap/cowgit`）、`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.3.1-universal.tar.gz`。
 
 ## 两行命令体验复合镜像（仅 14 KB 示例包）
 

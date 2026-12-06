@@ -10,6 +10,7 @@
 > - Windows 10 1809+ / 11 (풀 데스크톱 — UAC 전역 설치 + Dokany 2 & GPL 플러그인): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (순수 MIT CLI, UAC 불필요): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (`glibc >= 2.28` / 범용 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (또는 `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.3.1-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.3.1_amd64.deb` / `sudo dnf install ./plyfs-0.3.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.1-x86_64.apk`

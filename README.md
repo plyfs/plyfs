@@ -10,6 +10,7 @@
 > - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, Dokany 2 + DwarFS/NTFS/Ext4 GPL plugins + Explorer menu): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (Pure-MIT user-space CLI, no UAC): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (`glibc >= 2.28` / distro-agnostic `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
+> - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (or `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (Installer): download `plyfs-setup-0.3.1-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.3.1_amd64.deb` / `sudo dnf install ./plyfs-0.3.1-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.1-x86_64.apk`
@@ -130,7 +131,7 @@ Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://gith
 - **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.3.1-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.3.1.zip`
 - **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.3.1-x64.exe` with Dokany 2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.3.1.zip` (with static MSVC `dwarfs.dll`)
 - **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.3.1-{x86_64,aarch64}-{glibc,static}.tar.gz`
-- **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.3.1-universal.tar.gz`
+- **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `brew install plyfs/tap/plyfs` (or `plyfs/tap/cowgit`), `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.3.1-universal.tar.gz`
 
 ## 2-Line Compound Image Playground (14 KB Demo)
 
