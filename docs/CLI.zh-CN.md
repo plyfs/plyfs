@@ -262,6 +262,9 @@ share_ignored = ["node_modules", ".venv", ".env"]
 
 # 一键打包多格式镜像并输出体积 / 压缩比 / 耗时对比矩阵
 .\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast
+
+# 一键运行多格式端到端实挂回归与微基准矩阵（覆盖 Dokany + WinFsp 双前端只读校验与 6 项 COW 隔离校验）
+.\tools\verify-image-matrix.ps1 -t fast -f dokan,winfsp --mode all
 ```
 
-可通过 `PLYFS_MKFS_WSL_DISTRO`（默认 `Alpine`）指定用于 Linux 镜像工具（`mkfs.erofs`、`mke2fs` 等）的 WSL 发行版，并通过 `PLYFS_MKFS_TOOL_DIRS` 追加自定义 Windows 工具目录。
+可通过 `PLYFS_MKFS_WSL_DISTRO`（默认 `Alpine`）指定用于 Linux 镜像工具（`mkfs.erofs`、`mke2fs` 等）的 WSL 发行版，通过 `PLYFS_MKFS_TOOL_DIRS` 追加自定义 Windows 工具目录，并通过 `PLYFS_WINFSP_META_TIMEOUT_MS` 调整 WinFsp 内核元数据缓存超时（只读挂载默认 `30000` ms，读写叠加默认 `1000` ms）。

@@ -263,6 +263,9 @@ For local testing and benchmarking across image formats on Windows (bridging Win
 
 # Pack into multiple formats and print a size / ratio / elapsed matrix
 .\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast
+
+# Run automated end-to-end RO + COW mount regression & micro-benchmark matrix across Dokany & WinFsp
+.\tools\verify-image-matrix.ps1 -t fast -f dokan,winfsp --mode all
 ```
 
-Set `PLYFS_MKFS_WSL_DISTRO` (default `Alpine`) to choose the WSL distro for Linux-only builders (`mkfs.erofs`, `mke2fs`, etc.) and `PLYFS_MKFS_TOOL_DIRS` to prepend custom Windows tool directories.
+Set `PLYFS_MKFS_WSL_DISTRO` (default `Alpine`) to choose the WSL distro for Linux-only builders (`mkfs.erofs`, `mke2fs`, etc.), `PLYFS_MKFS_TOOL_DIRS` to prepend custom Windows tool directories, and `PLYFS_WINFSP_META_TIMEOUT_MS` to tune WinFsp kernel metadata TTL (defaults to `30000` ms on read-only mounts and `1000` ms on writable overlays).
