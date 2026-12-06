@@ -560,7 +560,22 @@ int OverlayFs::mkdir(const std::wstring &path) {
 
     int prc = ensure_parent(path);
     if (prc != 0) return prc;
-    return upper_->mkdir(path);
+    int mrc = upper_->mkdir(path);
+    if (mrc != 0) return mrc;
+
+    // 若同路径（未被祖先遮挡）在 lower 中存在目录，写入 .opaque 防止旧 lower 子项复活
+    if (!is_lower_blocked_by_ancestor(path) && find_lower(path) >= 0) {
+        std::wstring opaque_path = path.empty() ? opaque_marker_name()
+                                                : path + L"\\" + opaque_marker_name();
+        if (!upper_->exists(opaque_path)) {
+            FileHandle oh = nullptr;
+            int orc = upper_->create(opaque_path, 0, &oh);
+            if (orc == 0 && oh) upper_->close(oh);
+            else if (orc != 0 && orc != EEXIST && !upper_->exists(opaque_path))
+                return orc;
+        }
+    }
+    return 0;
 }
 
 /* ================================================================ */
@@ -580,8 +595,26 @@ int OverlayFs::delete_path(const std::wstring &path) {
     std::wstring name = (slash != std::wstring::npos) ? path.substr(slash + 1) : path;
     std::wstring parent = (slash != std::wstring::npos) ? path.substr(0, slash) : L"";
 
-    // 如果文件在 upper 中 → 先删除 upper 中的文件并检查错误码
+    // 如果文件在 upper 中 → 先删除 upper 中的文件/目录并检查错误码
     if (r.layer == Layer::Upper) {
+        if (r.stat.is_directory) {
+            // 若 overlay 视图仍可见子项则不可删；否则先清理 upper 中的 .wh / .opaque / .cowtmp 内部标记
+            std::vector<DirEntry> visible;
+            if (readdir(path, &visible) == 0 && !visible.empty())
+                return ENOTEMPTY;
+            std::vector<DirEntry> raw;
+            if (upper_->readdir(path, &raw) == 0) {
+                for (const auto &e : raw) {
+                    if (e.name == L"." || e.name == L"..") continue;
+                    if ((e.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+                        (is_whiteout_name(e.name) ||
+                         e.name == opaque_marker_name() ||
+                         is_internal_tmp_name(e.name))) {
+                        upper_->unlink(path.empty() ? e.name : path + L"\\" + e.name);
+                    }
+                }
+            }
+        }
         int del_rc = r.stat.is_directory ? upper_->rmdir(path) : upper_->unlink(path);
         if (del_rc != 0)
             return del_rc;
@@ -592,49 +625,20 @@ int OverlayFs::delete_path(const std::wstring &path) {
         }
     }
 
-    // 如果文件在 lower（或原本在 lower 中）→ 按 lower 实际类型创建遮挡标记
+    // 如果路径在 lower 中存在（无论文件还是目录）→ 创建 .wh 遮挡标记，使目录真正在视图中消失
     int li = is_lower_blocked_by_ancestor(path) ? -1 : find_lower(path);
     if (r.layer == Layer::Lower || li >= 0) {
-        bool lower_is_dir = r.stat.is_directory;
-        if (li >= 0) {
-            FileStat lst{};
-            if (lowers_[static_cast<size_t>(li)]->stat(path, &lst) == 0) {
-                lower_is_dir = lst.is_directory;
-            }
-        }
-        if (lower_is_dir) {
-            // 目录遮挡：在 upper 中创建空目录，并添加 .opaque 标记
-            // 使 readdir 完全忽略 lower 层中的同名目录
-            if (!upper_->exists(path)) {
-                int rc = ensure_parent(path);
-                if (rc != 0) return rc;
-                rc = upper_->mkdir(path);
-                if (rc != 0) return rc;
-            }
-            // 添加 .opaque 标记
-            std::wstring opaque_path = path.empty() ? opaque_marker_name()
-                                                     : path + L"\\" + opaque_marker_name();
-            if (!upper_->exists(opaque_path)) {
-                FileHandle oh = nullptr;
-                int rc = upper_->create(opaque_path, 0, &oh);
-                if (rc == 0 && oh) upper_->close(oh);
-                else if (rc != 0 && rc != EEXIST && !upper_->exists(opaque_path))
-                    return rc;
-            }
-        } else {
-            // 文件：创建 whiteout 标记（空文件）
-            std::wstring wh_path = parent.empty() ? to_whiteout_name(name)
-                                                  : parent + L"\\" + to_whiteout_name(name);
-            int prc = ensure_parent(wh_path);
-            if (prc != 0) return prc;
-            if (!upper_->exists(wh_path)) {
-                FileHandle wh_handle = nullptr;
-                int rc = upper_->create(wh_path, 0, &wh_handle);
-                if (rc == 0 && wh_handle)
-                    upper_->close(wh_handle);
-                else if (rc != 0 && rc != EEXIST && !upper_->exists(wh_path))
-                    return rc;
-            }
+        std::wstring wh_path = parent.empty() ? to_whiteout_name(name)
+                                              : parent + L"\\" + to_whiteout_name(name);
+        int prc = ensure_parent(wh_path);
+        if (prc != 0) return prc;
+        if (!upper_->exists(wh_path)) {
+            FileHandle wh_handle = nullptr;
+            int rc = upper_->create(wh_path, 0, &wh_handle);
+            if (rc == 0 && wh_handle)
+                upper_->close(wh_handle);
+            else if (rc != 0 && rc != EEXIST && !upper_->exists(wh_path))
+                return rc;
         }
     }
 
@@ -796,44 +800,21 @@ int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
         }
     }
 
-    // 如果原路径在 lower 中存在，按 lower 实际类型在 from 位置留下遮挡
-    if (!is_lower_blocked_by_ancestor(from)) {
-        int from_li = find_lower(from);
-        if (from_li >= 0) {
-            FileStat lst{};
-            const bool lower_is_dir =
-                (lowers_[static_cast<size_t>(from_li)]->stat(from, &lst) == 0 && lst.is_directory);
-            if (lower_is_dir) {
-                int mrc = ensure_parent(from);
-                if (mrc != 0) return mrc;
-                if (!upper_->exists(from)) {
-                    mrc = upper_->mkdir(from);
-                    if (mrc != 0 && mrc != EEXIST) return mrc;
-                }
-                std::wstring opq = from + L"\\" + opaque_marker_name();
-                if (!upper_->exists(opq)) {
-                    FileHandle oh = nullptr;
-                    int orc = upper_->create(opq, 0, &oh);
-                    if (orc == 0 && oh) upper_->close(oh);
-                    else if (orc != 0 && orc != EEXIST && !upper_->exists(opq))
-                        return orc;
-                }
-            } else {
-                size_t slash = from.rfind(L'\\');
-                std::wstring name = (slash != std::wstring::npos) ? from.substr(slash + 1) : from;
-                std::wstring parent = (slash != std::wstring::npos) ? from.substr(0, slash) : L"";
-                std::wstring wh = parent.empty() ? to_whiteout_name(name)
-                                                 : parent + L"\\" + to_whiteout_name(name);
-                int wprc = ensure_parent(wh);
-                if (wprc != 0) return wprc;
-                FileHandle wh_handle = nullptr;
-                int wrc = upper_->create(wh, 0, &wh_handle);
-                if (wrc == 0 && wh_handle)
-                    upper_->close(wh_handle);
-                else if (wrc != 0 && wrc != EEXIST && !upper_->exists(wh))
-                    return wrc;
-            }
-        }
+    // 如果原路径在 lower 中存在，在 from 位置留下 whiteout（确保原路径立即从视图中消失）
+    if (!is_lower_blocked_by_ancestor(from) && find_lower(from) >= 0) {
+        size_t slash = from.rfind(L'\\');
+        std::wstring name = (slash != std::wstring::npos) ? from.substr(slash + 1) : from;
+        std::wstring parent = (slash != std::wstring::npos) ? from.substr(0, slash) : L"";
+        std::wstring wh = parent.empty() ? to_whiteout_name(name)
+                                         : parent + L"\\" + to_whiteout_name(name);
+        int wprc = ensure_parent(wh);
+        if (wprc != 0) return wprc;
+        FileHandle wh_handle = nullptr;
+        int wrc = upper_->create(wh, 0, &wh_handle);
+        if (wrc == 0 && wh_handle)
+            upper_->close(wh_handle);
+        else if (wrc != 0 && wrc != EEXIST && !upper_->exists(wh))
+            return wrc;
     }
 
     return 0;

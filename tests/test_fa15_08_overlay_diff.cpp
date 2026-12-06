@@ -468,9 +468,9 @@ int main() {
         // 删除 OBSOLETE.TXT（生成 .wh）
         st.check("Overlay 删除 OBSOLETE.TXT", ovl.delete_path(L"OBSOLETE.TXT") == 0);
 
-        // Opaque 目录替换 REPLACED：delete_path 在 lower 存在同名目录时会自动重建空目录并写入 .opaque
-        st.check("Overlay 删除原 REPLACED 并自动建立 opaque 目录",
-                 ovl.delete_path(L"REPLACED") == 0);
+        // 删除原 REPLACED 并 mkdir 同名目录，触发 .opaque 遮蔽旧 lower 目录项
+        st.check("Overlay 删除原 REPLACED 并 mkdir 重建 opaque 目录",
+                 ovl.delete_path(L"REPLACED") == 0 && ovl.mkdir(L"REPLACED") == 0);
         {
             FileHandle fh = nullptr;
             size_t bw = 0;
