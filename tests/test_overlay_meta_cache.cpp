@@ -274,6 +274,52 @@ int main() {
                  err.load() == 0 && mt_cache.size() <= 128);
     }
 
+    // 6. OverlayFs empty-RO-upper fast path & LookupResult::lower_index single-stat guarantee
+    {
+        auto ro_upper = std::make_unique<MockBackend>(L"ro-empty-upper", /*readonly_flag=*/true);
+        auto *upper_ptr = ro_upper.get();
+        auto lower0 = std::make_unique<MockBackend>(L"lower0", /*readonly_flag=*/true);
+        auto lower1 = std::make_unique<MockBackend>(L"lower1", /*readonly_flag=*/true);
+        auto *l0_ptr = lower0.get();
+        auto *l1_ptr = lower1.get();
+
+        FileStat f0{};
+        f0.file_size = 111;
+        f0.attributes = FILE_ATTRIBUTE_NORMAL;
+        l0_ptr->add_entry(L"base_only.dat", f0);
+        l0_ptr->add_entry(L"shadowed.dat", f0);
+
+        FileStat f1{};
+        f1.file_size = 222;
+        f1.attributes = FILE_ATTRIBUTE_NORMAL;
+        l1_ptr->add_entry(L"shadowed.dat", f1);
+
+        std::vector<std::unique_ptr<Backend>> lowers;
+        lowers.push_back(std::move(lower0));
+        lowers.push_back(std::move(lower1));
+        OverlayFs ovl(std::move(ro_upper), std::move(lowers));
+
+        const uint64_t upper_after_ctor = upper_ptr->stat_calls();
+        st.check("空只读 upper 构造后启用 empty_ro_upper 快路径", ovl.has_empty_readonly_upper());
+
+        OverlayMetaCache mc(64);
+        int li = -1;
+        LookupResult r1 = mc.cached_lookup(&ovl, /*read_only=*/true, L"shadowed.dat", &li);
+        st.check("多 lower 顶层命中仅触发 1 次 lower1 stat、0 次 upper/lower0 stat",
+                 r1.layer == Layer::Lower && r1.lower_index == 1 && li == 1 &&
+                     r1.stat.file_size == 222 &&
+                     upper_ptr->stat_calls() == upper_after_ctor &&
+                     l1_ptr->stat_calls() == 1 && l0_ptr->stat_calls() == 0);
+
+        int li0 = -1;
+        LookupResult r0 = mc.cached_lookup(&ovl, /*read_only=*/true, L"base_only.dat", &li0);
+        st.check("底层命中返回 lower_index==0 且每层最多 1 次 stat（无二次 stat）",
+                 r0.layer == Layer::Lower && r0.lower_index == 0 && li0 == 0 &&
+                     r0.stat.file_size == 111 &&
+                     upper_ptr->stat_calls() == upper_after_ctor &&
+                     l1_ptr->stat_calls() == 2 && l0_ptr->stat_calls() == 1);
+    }
+
     std::printf("test_overlay_meta_cache: %d checks, %d failures\n", st.checks, st.failures);
     return st.failures == 0 ? 0 : 1;
 }

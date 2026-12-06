@@ -76,6 +76,7 @@ enum class Layer {
 struct LookupResult {
     Layer  layer = Layer::NotFound;
     FileStat stat = {};
+    int    lower_index = -1;
 };
 
 /* ------------------------------------------------------------------ */
@@ -187,6 +188,9 @@ public:
     /// 稀疏 COW handle → 对应 lower 源信息
     std::map<FileHandle, SparseCowInfo> sparse_cow_handles_;
 
+    /// 判断是否为空只读 upper（例如 NullReadOnlyUpperBackend），可跳过 upper/whiteout 查询
+    bool has_empty_readonly_upper() const noexcept { return empty_ro_upper_; }
+
     // ------------------------------------------------------------------
     // Snapshot / Rollback
     // ------------------------------------------------------------------
@@ -205,9 +209,9 @@ private:
     /// Copy-Up：将"最上层含有该路径的 lower"拷贝到 upper
     int copy_up(const std::wstring &path);
 
-    /// 从高到低查找第一个存在该路径的 lower；返回其在 lowers_ 中的下标。
+    /// 从高到低查找第一个存在该路径的 lower；返回其在 lowers_ 中的下标并可选回填 FileStat。
     /// 未找到返回 -1。
-    int find_lower(const std::wstring &path) const;
+    int find_lower(const std::wstring &path, FileStat *out_stat = nullptr) const;
 
     /// 确保路径的父目录在 upper 中存在（copy-up 时自动创建）
     int ensure_parent(const std::wstring &path);
@@ -233,5 +237,7 @@ private:
     std::vector<std::wstring> protected_paths_lower_;
     std::array<std::mutex, 64> cow_locks_;
     std::mutex sparse_mutex_;
+    std::atomic<size_t> sparse_handle_count_{0};
     std::atomic<uint64_t> tmp_seq_{0};
+    bool empty_ro_upper_ = false;
 };

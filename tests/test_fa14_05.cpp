@@ -61,6 +61,10 @@ int main() {
     const std::string payload_a(8192, 'A');
     const std::string payload_b(8192, 'B');
     const std::string payload_c(8192, 'C');
+    std::string payload_big(32768, '\0');
+    for (size_t i = 0; i < payload_big.size(); ++i) {
+        payload_big[i] = static_cast<char>('0' + ((i / 256 + i) % 74));
+    }
     {
         auto port = std::make_unique<unionfs_backends::FileBlockImagePort>(img_path, false);
         auto fs = std::make_unique<ext2_backend::Ext2Fs>(std::move(port));
@@ -73,12 +77,15 @@ int main() {
         cached_rw->write(fh, payload_a.data(), payload_a.size(), 0, &bw);
         cached_rw->close(fh);
 
-        st.check("可写模式 create b.bin & c.bin",
+        st.check("可写模式 create b.bin / c.bin / big.bin",
                  cached_rw->create("b.bin", 0644, &fh) == 0 &&
                      cached_rw->write(fh, payload_b.data(), payload_b.size(), 0, &bw) == 0 &&
                      cached_rw->close(fh) == 0 &&
                      cached_rw->create("c.bin", 0644, &fh) == 0 &&
                      cached_rw->write(fh, payload_c.data(), payload_c.size(), 0, &bw) == 0 &&
+                     cached_rw->close(fh) == 0 &&
+                     cached_rw->create("big.bin", 0644, &fh) == 0 &&
+                     cached_rw->write(fh, payload_big.data(), payload_big.size(), 0, &bw) == 0 &&
                      cached_rw->close(fh) == 0);
 
         plyfs::PosixStat pst{};
@@ -207,6 +214,77 @@ int main() {
         st.check("trim_idle_ms(0) 彻底清理 meta/handle/data",
                  trimmed >= 1 && cs_after.meta_entries == 0 &&
                      cs_after.handle_entries == 0 && cs_after.data_entries == 0);
+    }
+
+    // 3. 大文件分块 LRU 缓存验证（文件大小 > data_max_per_file 且 > whole_file_preload_max）
+    {
+        auto sec_port = std::make_unique<unionfs_backends::SectionBlockImagePort>(
+            hSec, img_size, "fa14-05-chunked");
+        auto fs = std::make_unique<ext2_backend::Ext2Fs>(std::move(sec_port));
+
+        plyfs::PosixCacheConfig cfg;
+        cfg.meta_capacity = 16;
+        cfg.handle_capacity = 8;
+        cfg.data_max_bytes = 12288;         // 最多缓存 3 个 4 KiB chunk
+        cfg.data_max_per_file = 16384;      // big.bin (32 KiB) 超过单文件阈值，必须走分块缓存
+        cfg.whole_file_preload_max = 8192;
+        cfg.chunk_size = 4096;
+
+        plyfs::CachedPosixFsOps chunked(std::move(fs), cfg);
+        void *fh = nullptr;
+        st.check("分块缓存模式 open big.bin 成功", chunked.open("big.bin", false, &fh) == 0 && fh != nullptr);
+
+        // 首次只读 512 字节 -> 仅填充 1 个 4 KiB chunk（不整文件读 32 KiB）
+        std::string head(512, '\0');
+        size_t br = 0;
+        st.check("大文件首次 512B 读内容一致且仅缓存 1 个 4KiB chunk",
+                 chunked.read(fh, head.data(), head.size(), 0, &br) == 0 &&
+                     br == 512 && head == payload_big.substr(0, 512) &&
+                     chunked.cache_stats().cached_data_bytes == 4096 &&
+                     chunked.cache_stats().data_misses == 1);
+
+        // 同一 chunk 内继续顺序读 7 次 512B -> 全部命中缓存，0 新增 miss
+        bool same_chunk_ok = true;
+        for (int i = 1; i < 8; ++i) {
+            std::string slice(512, '\0');
+            size_t n = 0;
+            const uint64_t off = static_cast<uint64_t>(i) * 512ULL;
+            if (chunked.read(fh, slice.data(), slice.size(), off, &n) != 0 ||
+                n != 512 || slice != payload_big.substr(static_cast<size_t>(off), 512)) {
+                same_chunk_ok = false;
+                break;
+            }
+        }
+        auto cs_hit = chunked.cache_stats();
+        st.check("同 chunk 后续 7 次小读全部命中缓存 (0 新增 miss)",
+                 same_chunk_ok && cs_hit.data_hits == 7 && cs_hit.data_misses == 1);
+
+        // 跨 chunk 边界读（offset=3840, len=1024 -> chunk 0 命中 + chunk 1 填充）
+        std::string cross(1024, '\0');
+        size_t cross_n = 0;
+        st.check("跨 chunk 边界读 1024B 字节精确一致",
+                 chunked.read(fh, cross.data(), cross.size(), 3840, &cross_n) == 0 &&
+                     cross_n == 1024 && cross == payload_big.substr(3840, 1024));
+        auto cs_cross = chunked.cache_stats();
+        st.check("跨边界读触发 1 次 hit + 1 次 miss 且缓存 8KiB",
+                 cs_cross.data_hits == 8 && cs_cross.data_misses == 2 &&
+                     cs_cross.cached_data_bytes == 8192);
+
+        // 读取后续 3 个 chunk 触发 12KiB 上限 LRU 淘汰
+        bool evict_ok = true;
+        for (uint64_t off : {8192ULL, 12288ULL, 16384ULL}) {
+            std::string blk(512, '\0');
+            size_t n = 0;
+            if (chunked.read(fh, blk.data(), blk.size(), off, &n) != 0 ||
+                n != 512 || blk != payload_big.substr(static_cast<size_t>(off), 512)) {
+                evict_ok = false;
+            }
+        }
+        auto cs_evict = chunked.cache_stats();
+        st.check("大文件分块缓存严格遵守 data_max_bytes (<=12288)",
+                 evict_ok && cs_evict.cached_data_bytes <= 12288 && cs_evict.data_entries <= 3);
+
+        chunked.close(fh);
     }
 
     if (hSec) CloseHandle(hSec);

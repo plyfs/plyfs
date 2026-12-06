@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +18,8 @@ struct PosixCacheConfig {
     size_t handle_capacity = 256;
     size_t data_max_bytes = 256ull * 1024ull * 1024ull;
     size_t data_max_per_file = 32ull * 1024ull * 1024ull;
+    size_t whole_file_preload_max = 256ull * 1024ull;
+    size_t chunk_size = 256ull * 1024ull;
 };
 
 struct PosixCacheStats {
@@ -97,6 +100,24 @@ private:
         std::atomic<bool> has_known_size{false};
     };
 
+    static constexpr uint64_t kWholeFileChunk = (std::numeric_limits<uint64_t>::max)();
+
+    struct DataCacheKey {
+        std::string path;
+        uint64_t chunk_index = kWholeFileChunk;
+        bool operator==(const DataCacheKey &o) const noexcept {
+            return chunk_index == o.chunk_index && path == o.path;
+        }
+    };
+
+    struct DataCacheKeyHash {
+        size_t operator()(const DataCacheKey &k) const noexcept {
+            const size_t h1 = std::hash<std::string>{}(k.path);
+            const size_t h2 = std::hash<uint64_t>{}(k.chunk_index);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     bool caching_enabled() const noexcept {
         return inner_ && inner_->is_readonly();
     }
@@ -112,7 +133,7 @@ private:
 
     BoundedLruCache<std::string, PosixStat> meta_cache_;
     BoundedLruCache<std::string, std::shared_ptr<PooledHandle>> handle_cache_;
-    BoundedLruCache<std::string, std::shared_ptr<const std::vector<uint8_t>>> data_cache_;
+    BoundedLruCache<DataCacheKey, std::shared_ptr<const std::vector<uint8_t>>, DataCacheKeyHash> data_cache_;
     size_t data_bytes_ = 0;
 };
 

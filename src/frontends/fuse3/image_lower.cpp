@@ -59,17 +59,34 @@ bool PosixImageLowerSource::open(const std::string &image_spec,
         image_spec, format_hint, /*readonly=*/true, &fmt, err_out);
     if (!ops) return false;
     if (ops->is_readonly()) {
-        plyfs::PosixCacheConfig cfg;
+        bool has_env_mb = false;
+        size_t env_mb = 0;
         if (const char *env = std::getenv("PLYFS_FUSE_IMAGE_DATA_CACHE_MB")) {
             char *end = nullptr;
             const unsigned long long mb = std::strtoull(env, &end, 10);
             if (end && end != env && *end == '\0') {
                 const unsigned long long clamped = mb > 2048ULL ? 2048ULL : mb;
-                cfg.data_max_bytes =
-                    static_cast<size_t>(clamped) * 1024ULL * 1024ULL;
+                env_mb = static_cast<size_t>(clamped);
+                has_env_mb = true;
             }
         }
-        ops = std::make_unique<plyfs::CachedPosixFsOps>(std::move(ops), cfg);
+        if (auto *existing = dynamic_cast<plyfs::CachedPosixFsOps *>(ops.get())) {
+            if (has_env_mb) {
+                BackendCacheHints hints;
+                hints.has_data_cache_mb = true;
+                hints.data_cache_mb = env_mb;
+                if (env_mb == 0) {
+                    hints.prefer_zero_data_cache = true;
+                }
+                existing->configure_cache(hints);
+            }
+        } else {
+            plyfs::PosixCacheConfig cfg;
+            if (has_env_mb) {
+                cfg.data_max_bytes = env_mb * 1024ULL * 1024ULL;
+            }
+            ops = std::make_unique<plyfs::CachedPosixFsOps>(std::move(ops), cfg);
+        }
     }
     fs_ = std::move(ops);
     detected_format_ = std::move(fmt);

@@ -283,8 +283,11 @@ bool sanitize_relative_vfs_path(std::string_view raw,
         return false;
     }
 
-    std::vector<std::string_view> segs;
     size_t i = 0;
+    size_t seg_count = 0;
+    if (normalized_out) {
+        normalized_out->reserve(rest.size());
+    }
     while (i < rest.size()) {
         while (i < rest.size() && is_fs_sep(rest[i])) {
             ++i;
@@ -301,33 +304,23 @@ bool sanitize_relative_vfs_path(std::string_view raw,
         if (seg == ".") {
             continue;
         }
-        if (seg == "..") {
+        if (seg == ".." || !is_safe_vfs_entry_name(seg, enforce_windows_rules)) {
+            if (normalized_out) normalized_out->clear();
             return false;
         }
-        if (!is_safe_vfs_entry_name(seg, enforce_windows_rules)) {
+        // 折叠 "." 段之后再次拒绝首段盘符形式（防止 "./C:/foo" 绕过前导校验）
+        if (seg_count == 0 && seg.size() >= 2 &&
+            is_ascii_alpha(seg[0]) && seg[1] == ':') {
+            if (normalized_out) normalized_out->clear();
             return false;
         }
-        segs.push_back(seg);
-    }
-
-    // 折叠 "." 段之后再次拒绝首段盘符形式（防止 "./C:/foo" 绕过前导校验）
-    if (!segs.empty() && segs[0].size() >= 2 &&
-        is_ascii_alpha(segs[0][0]) && segs[0][1] == ':') {
-        return false;
-    }
-
-    if (normalized_out) {
-        size_t total = segs.empty() ? 0u : (segs.size() - 1u);
-        for (std::string_view s : segs) {
-            total += s.size();
-        }
-        normalized_out->reserve(total);
-        for (size_t k = 0; k < segs.size(); ++k) {
-            if (k > 0) {
+        if (normalized_out) {
+            if (seg_count > 0) {
                 normalized_out->push_back('/');
             }
-            normalized_out->append(segs[k].data(), segs[k].size());
+            normalized_out->append(seg.data(), seg.size());
         }
+        ++seg_count;
     }
     return true;
 }

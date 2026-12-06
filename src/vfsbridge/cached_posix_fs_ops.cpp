@@ -61,7 +61,7 @@ size_t CachedPosixFsOps::trim_idle_ms(uint64_t idle_ms) {
         std::lock_guard<std::mutex> lk(mu_);
         evicted += data_cache_.trim_idle_ms(
             idle_ms,
-            [&](const std::string &, std::shared_ptr<const std::vector<uint8_t>> &v) {
+            [&](const DataCacheKey &, std::shared_ptr<const std::vector<uint8_t>> &v) {
                 const size_t sz = v ? v->size() : 0;
                 data_bytes_ = (data_bytes_ >= sz) ? (data_bytes_ - sz) : 0;
             },
@@ -126,7 +126,7 @@ void CachedPosixFsOps::evict_data_if_needed(size_t incoming) {
     while (!data_cache_.empty() &&
            (data_bytes_ + incoming > config_.data_max_bytes)) {
         const bool popped = data_cache_.pop_lru(
-            [&](const std::string &, std::shared_ptr<const std::vector<uint8_t>> &v) {
+            [&](const DataCacheKey &, std::shared_ptr<const std::vector<uint8_t>> &v) {
                 const size_t sz = v ? v->size() : 0;
                 data_bytes_ = (data_bytes_ >= sz) ? (data_bytes_ - sz) : 0;
             });
@@ -253,34 +253,7 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
     if (size == 0)
         return 0;
 
-    // 1. 尝试命中 data LRU 缓存（同时在锁内快照容量阈值，避免与 configure_cache 竞争）
-    std::shared_ptr<const std::vector<uint8_t>> cached_bytes;
-    size_t data_max_bytes_snap = 0;
-    size_t data_max_per_file_snap = 0;
-    {
-        const uint64_t now = monotonic_ms();
-        std::lock_guard<std::mutex> lk(mu_);
-        data_max_bytes_snap = config_.data_max_bytes;
-        data_max_per_file_snap = config_.data_max_per_file;
-        if (data_cache_.get(oh->path, &cached_bytes, now)) {
-            ++stats_.data_hits;
-        } else {
-            ++stats_.data_misses;
-        }
-    }
-    if (cached_bytes) {
-        if (offset >= cached_bytes->size()) {
-            if (bytes_read) *bytes_read = 0;
-            return 0;
-        }
-        const size_t avail =
-            std::min<size_t>(size, cached_bytes->size() - static_cast<size_t>(offset));
-        std::memcpy(buf, cached_bytes->data() + offset, avail);
-        if (bytes_read) *bytes_read = avail;
-        return 0;
-    }
-
-    // 2. 未命中：若文件大小已知且 <= data_max_per_file，整文件预加载入 data cache
+    // 1. 先获取已知文件大小，决定走小文件整读缓存还是大文件分块缓存
     bool have_size = oh->has_known_size.load(std::memory_order_acquire);
     uint64_t file_size = have_size ? oh->known_size.load(std::memory_order_relaxed) : 0;
     if (!have_size) {
@@ -292,10 +265,51 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
             have_size = true;
         }
     }
+    if (have_size && (file_size == 0 || offset >= file_size)) {
+        if (bytes_read) *bytes_read = 0;
+        return 0;
+    }
 
-    if (have_size && file_size > 0 &&
-        file_size <= data_max_per_file_snap &&
-        file_size <= data_max_bytes_snap) {
+    size_t data_max_bytes_snap = 0;
+    size_t data_max_per_file_snap = 0;
+    size_t whole_preload_snap = 0;
+    size_t chunk_size_snap = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        data_max_bytes_snap = config_.data_max_bytes;
+        data_max_per_file_snap = config_.data_max_per_file;
+        whole_preload_snap = config_.whole_file_preload_max;
+        chunk_size_snap = config_.chunk_size;
+    }
+
+    const size_t whole_limit =
+        (std::min)(data_max_bytes_snap, (std::min)(data_max_per_file_snap, whole_preload_snap));
+
+    // 2. 小文件整文件预加载路径（<= whole_limit）
+    if (have_size && file_size > 0 && file_size <= whole_limit) {
+        const DataCacheKey whole_key{oh->path, kWholeFileChunk};
+        std::shared_ptr<const std::vector<uint8_t>> cached_bytes;
+        {
+            const uint64_t now = monotonic_ms();
+            std::lock_guard<std::mutex> lk(mu_);
+            if (data_cache_.get(whole_key, &cached_bytes, now)) {
+                ++stats_.data_hits;
+            } else {
+                ++stats_.data_misses;
+            }
+        }
+        if (cached_bytes) {
+            if (offset >= cached_bytes->size()) {
+                if (bytes_read) *bytes_read = 0;
+                return 0;
+            }
+            const size_t avail =
+                std::min<size_t>(size, cached_bytes->size() - static_cast<size_t>(offset));
+            std::memcpy(buf, cached_bytes->data() + offset, avail);
+            if (bytes_read) *bytes_read = avail;
+            return 0;
+        }
+
         const size_t expected_size = static_cast<size_t>(file_size);
         std::vector<uint8_t> full(expected_size);
         size_t total_rd = 0;
@@ -329,15 +343,113 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
             const uint64_t store_now = monotonic_ms();
             std::lock_guard<std::mutex> lk(mu_);
             if (config_.data_max_bytes >= vec_ptr->size() &&
-                !data_cache_.contains(oh->path)) {
+                !data_cache_.contains(whole_key)) {
                 evict_data_if_needed(vec_ptr->size());
                 data_bytes_ += vec_ptr->size();
-                data_cache_.put(oh->path, std::move(vec_ptr), store_now);
+                data_cache_.put(whole_key, std::move(vec_ptr), store_now);
             }
         }
         return 0;
     }
 
+    // 3. 中/大文件分块对齐 LRU 缓存路径（覆盖 >whole_limit 与 >32 MiB 大文件，避免小读触发整文件预读）
+    if (have_size && file_size > 0 &&
+        chunk_size_snap > 0 &&
+        data_max_bytes_snap >= chunk_size_snap &&
+        size <= chunk_size_snap * 4) {
+        const uint64_t remain = file_size - offset;
+        const size_t target_bytes =
+            static_cast<size_t>(std::min<uint64_t>(remain, static_cast<uint64_t>(size)));
+        const uint64_t end = offset + target_bytes;
+        uint64_t cur = offset;
+        size_t copied = 0;
+        auto *dst = static_cast<uint8_t *>(buf);
+
+        while (cur < end) {
+            const uint64_t chunk_idx = cur / chunk_size_snap;
+            const uint64_t chunk_start = chunk_idx * chunk_size_snap;
+            const size_t chunk_expected = static_cast<size_t>(
+                std::min<uint64_t>(chunk_size_snap, file_size - chunk_start));
+            const size_t in_off = static_cast<size_t>(cur - chunk_start);
+            const size_t want = static_cast<size_t>(
+                std::min<uint64_t>(end - cur, chunk_expected - in_off));
+            const DataCacheKey chunk_key{oh->path, chunk_idx};
+
+            std::shared_ptr<const std::vector<uint8_t>> cached_chunk;
+            {
+                const uint64_t now = monotonic_ms();
+                std::lock_guard<std::mutex> lk(mu_);
+                if (data_cache_.get(chunk_key, &cached_chunk, now)) {
+                    ++stats_.data_hits;
+                } else {
+                    ++stats_.data_misses;
+                }
+            }
+
+            if (cached_chunk) {
+                if (in_off < cached_chunk->size()) {
+                    const size_t avail =
+                        std::min<size_t>(want, cached_chunk->size() - in_off);
+                    std::memcpy(dst + copied, cached_chunk->data() + in_off, avail);
+                    copied += avail;
+                    cur += avail;
+                    if (avail < want) break;
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            std::vector<uint8_t> chunk_buf(chunk_expected);
+            size_t total_rd = 0;
+            {
+                std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
+                while (total_rd < chunk_buf.size()) {
+                    size_t n = 0;
+                    const int rc = inner_->read(oh->pooled->inner_fh,
+                                                chunk_buf.data() + total_rd,
+                                                chunk_buf.size() - total_rd,
+                                                chunk_start + total_rd,
+                                                &n);
+                    if (rc != 0)
+                        return rc;
+                    if (n == 0)
+                        break;
+                    total_rd += n;
+                }
+            }
+            chunk_buf.resize(total_rd);
+
+            size_t avail = 0;
+            if (in_off < chunk_buf.size()) {
+                avail = std::min<size_t>(want, chunk_buf.size() - in_off);
+                std::memcpy(dst + copied, chunk_buf.data() + in_off, avail);
+                copied += avail;
+                cur += avail;
+            }
+
+            if (total_rd == chunk_expected) {
+                auto vec_ptr = std::make_shared<const std::vector<uint8_t>>(std::move(chunk_buf));
+                const uint64_t store_now = monotonic_ms();
+                std::lock_guard<std::mutex> lk(mu_);
+                if (config_.data_max_bytes >= vec_ptr->size() &&
+                    !data_cache_.contains(chunk_key)) {
+                    evict_data_if_needed(vec_ptr->size());
+                    data_bytes_ += vec_ptr->size();
+                    data_cache_.put(chunk_key, std::move(vec_ptr), store_now);
+                }
+            }
+            if (avail < want) break;
+        }
+        if (bytes_read) *bytes_read = copied;
+        return 0;
+    }
+
+    // 4. 旁路直读（零缓存模式、单次超大流式读或未知文件大小）
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++stats_.data_misses;
+    }
     std::lock_guard<std::mutex> io_lk(oh->pooled->io_mu);
     return inner_->read(oh->pooled->inner_fh, buf, size, offset, bytes_read);
 }
