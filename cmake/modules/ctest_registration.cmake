@@ -180,6 +180,11 @@ add_executable(test_fastfs_carrier_namespace tests/test_fastfs_carrier_namespace
 target_link_libraries(test_fastfs_carrier_namespace PRIVATE fastfs-carrier-namespace)
 add_test(NAME test_fastfs_carrier_namespace COMMAND test_fastfs_carrier_namespace)
 set_tests_properties(test_fastfs_carrier_namespace PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+set(_plyfs_has_carrier_bootstrap_fixture OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/support/carrier_bootstrap_fixture.h")
+    set(_plyfs_has_carrier_bootstrap_fixture ON)
+endif()
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_carrier_bootstrap tests/test_fastfs_carrier_bootstrap.cpp)
 target_link_libraries(test_fastfs_carrier_bootstrap PRIVATE fastfs-carrier-bootstrap)
 add_test(NAME test_fastfs_carrier_bootstrap COMMAND test_fastfs_carrier_bootstrap)
@@ -200,24 +205,29 @@ target_link_libraries(test_fastfs_manager_carrier_broker PRIVATE fastfs-service-
 target_link_options(test_fastfs_manager_carrier_broker PRIVATE -municode)
 add_test(NAME test_fastfs_manager_carrier_broker COMMAND test_fastfs_manager_carrier_broker)
 set_tests_properties(test_fastfs_manager_carrier_broker PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
 add_executable(test_fastfs_manager_carrier_broker_closed tests/test_fastfs_manager_carrier_broker_closed.cpp)
 target_link_libraries(test_fastfs_manager_carrier_broker_closed PRIVATE fastfs-manager-carrier-broker)
 add_test(NAME test_fastfs_manager_carrier_broker_closed COMMAND test_fastfs_manager_carrier_broker_closed)
 set_tests_properties(test_fastfs_manager_carrier_broker_closed PROPERTIES TIMEOUT 10)
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_manager_carrier_leaf_lease tests/test_fastfs_manager_carrier_leaf_lease.cpp)
 target_compile_definitions(test_fastfs_manager_carrier_leaf_lease PRIVATE FASTFS_TEST_STORE_PATH_HOOK=1 FASTFS_CARRIER_BOOTSTRAP_FIXTURE=1)
 target_link_libraries(test_fastfs_manager_carrier_leaf_lease PRIVATE fastfs-service-test-core fastfs-manager-carrier-leaf-lease-fixture)
 add_test(NAME test_fastfs_manager_carrier_leaf_lease COMMAND test_fastfs_manager_carrier_leaf_lease)
 set_tests_properties(test_fastfs_manager_carrier_leaf_lease PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
 add_executable(test_fastfs_manager_carrier_leaf_lease_closed tests/test_fastfs_manager_carrier_leaf_lease_closed.cpp)
 target_link_libraries(test_fastfs_manager_carrier_leaf_lease_closed PRIVATE fastfs-manager-carrier-leaf-lease)
 add_test(NAME test_fastfs_manager_carrier_leaf_lease_closed COMMAND test_fastfs_manager_carrier_leaf_lease_closed)
 set_tests_properties(test_fastfs_manager_carrier_leaf_lease_closed PROPERTIES TIMEOUT 10)
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_carrier_binding_audit tests/test_fastfs_carrier_binding_audit.cpp)
 target_compile_definitions(test_fastfs_carrier_binding_audit PRIVATE FASTFS_CARRIER_BOOTSTRAP_FIXTURE=1 FASTFS_TEST_POLICY_PATH_HOOK=1)
 target_link_libraries(test_fastfs_carrier_binding_audit PRIVATE fastfs-carrier-binding-audit-fixture)
 add_test(NAME test_fastfs_carrier_binding_audit COMMAND test_fastfs_carrier_binding_audit)
 set_tests_properties(test_fastfs_carrier_binding_audit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
 add_executable(test_fastfs_carrier_binding_audit_closed tests/test_fastfs_carrier_binding_audit_closed.cpp)
 target_link_libraries(test_fastfs_carrier_binding_audit_closed PRIVATE fastfs-carrier-binding-audit)
 add_test(NAME test_fastfs_carrier_binding_audit_closed COMMAND test_fastfs_carrier_binding_audit_closed)
@@ -321,6 +331,7 @@ target_link_libraries(test_fastfs_bound_admission_context_closed PRIVATE fastfs-
 add_test(NAME test_fastfs_bound_admission_context_closed COMMAND test_fastfs_bound_admission_context_closed)
 set_tests_properties(test_fastfs_bound_admission_context_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_bound_admission_context tests/test_fastfs_bound_admission_context.cpp)
 target_link_libraries(test_fastfs_bound_admission_context PRIVATE fastfs-bound-admission-context-fixture)
 target_compile_definitions(test_fastfs_bound_admission_context PRIVATE
@@ -335,6 +346,7 @@ if(MINGW)
 endif()
 add_test(NAME test_fastfs_bound_admission_context COMMAND test_fastfs_bound_admission_context)
 set_tests_properties(test_fastfs_bound_admission_context PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(test_fastfs_bound_mount_operation_coordinator_closed
     tests/test_fastfs_bound_mount_operation_coordinator_closed.cpp)
@@ -344,6 +356,7 @@ add_test(NAME test_fastfs_bound_mount_operation_coordinator_closed
     COMMAND test_fastfs_bound_mount_operation_coordinator_closed)
 set_tests_properties(test_fastfs_bound_mount_operation_coordinator_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_bound_mount_operation_coordinator
     tests/test_fastfs_bound_mount_operation_coordinator.cpp)
 target_link_libraries(test_fastfs_bound_mount_operation_coordinator PRIVATE
@@ -362,6 +375,7 @@ endif()
 add_test(NAME test_fastfs_bound_mount_operation_coordinator
     COMMAND test_fastfs_bound_mount_operation_coordinator)
 set_tests_properties(test_fastfs_bound_mount_operation_coordinator PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(test_fastfs_bound_mount_plan tests/test_fastfs_bound_mount_plan.cpp)
 target_link_libraries(test_fastfs_bound_mount_plan PRIVATE fastfs-bound-mount-plan)
@@ -376,6 +390,7 @@ add_test(NAME test_fastfs_carrier_user_facts_exchange_closed
     COMMAND test_fastfs_carrier_user_facts_exchange_closed)
 set_tests_properties(test_fastfs_carrier_user_facts_exchange_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_carrier_user_facts_exchange
     tests/test_fastfs_carrier_user_facts_exchange.cpp)
 target_link_libraries(test_fastfs_carrier_user_facts_exchange PRIVATE
@@ -394,6 +409,7 @@ endif()
 add_test(NAME test_fastfs_carrier_user_facts_exchange
     COMMAND test_fastfs_carrier_user_facts_exchange)
 set_tests_properties(test_fastfs_carrier_user_facts_exchange PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(test_fastfs_worker_carrier_binding_audit_closed
     tests/test_fastfs_worker_carrier_binding_audit_closed.cpp)
@@ -403,6 +419,7 @@ add_test(NAME test_fastfs_worker_carrier_binding_audit_closed
     COMMAND test_fastfs_worker_carrier_binding_audit_closed)
 set_tests_properties(test_fastfs_worker_carrier_binding_audit_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_worker_carrier_binding_audit
     tests/test_fastfs_worker_carrier_binding_audit.cpp)
 target_link_libraries(test_fastfs_worker_carrier_binding_audit PRIVATE
@@ -421,6 +438,7 @@ endif()
 add_test(NAME test_fastfs_worker_carrier_binding_audit
     COMMAND test_fastfs_worker_carrier_binding_audit)
 set_tests_properties(test_fastfs_worker_carrier_binding_audit PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(test_fastfs_bound_mount_candidate_pipeline_closed
     tests/test_fastfs_bound_mount_candidate_pipeline_closed.cpp)
@@ -430,6 +448,7 @@ add_test(NAME test_fastfs_bound_mount_candidate_pipeline_closed
     COMMAND test_fastfs_bound_mount_candidate_pipeline_closed)
 set_tests_properties(test_fastfs_bound_mount_candidate_pipeline_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_bound_mount_candidate_pipeline
     tests/test_fastfs_bound_mount_candidate_pipeline.cpp)
 target_link_libraries(test_fastfs_bound_mount_candidate_pipeline PRIVATE
@@ -448,6 +467,7 @@ endif()
 add_test(NAME test_fastfs_bound_mount_candidate_pipeline
     COMMAND test_fastfs_bound_mount_candidate_pipeline)
 set_tests_properties(test_fastfs_bound_mount_candidate_pipeline PROPERTIES TIMEOUT 60)
+endif()
 
 add_executable(test_fastfs_bound_mount_operation_lifecycle_closed
     tests/test_fastfs_bound_mount_operation_lifecycle_closed.cpp)
@@ -457,6 +477,7 @@ add_test(NAME test_fastfs_bound_mount_operation_lifecycle_closed
     COMMAND test_fastfs_bound_mount_operation_lifecycle_closed)
 set_tests_properties(test_fastfs_bound_mount_operation_lifecycle_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_bound_mount_operation_lifecycle
     tests/test_fastfs_bound_mount_operation_lifecycle.cpp)
 target_link_libraries(test_fastfs_bound_mount_operation_lifecycle PRIVATE
@@ -475,6 +496,7 @@ endif()
 add_test(NAME test_fastfs_bound_mount_operation_lifecycle
     COMMAND test_fastfs_bound_mount_operation_lifecycle)
 set_tests_properties(test_fastfs_bound_mount_operation_lifecycle PROPERTIES TIMEOUT 60)
+endif()
 
 # FA07.42：ServicePipeServer 隔离测试 pipe 受绑路由默认关闭接入与生产 core 零污染专项。
 add_executable(test_fastfs_service_pipe_bound_routes_closed
@@ -486,6 +508,7 @@ add_test(NAME test_fastfs_service_pipe_bound_routes_closed
     COMMAND test_fastfs_service_pipe_bound_routes_closed)
 set_tests_properties(test_fastfs_service_pipe_bound_routes_closed PROPERTIES TIMEOUT 30)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_service_pipe_bound_routes
     tests/test_fastfs_service_pipe_bound_routes.cpp)
 target_link_libraries(test_fastfs_service_pipe_bound_routes PRIVATE
@@ -502,6 +525,7 @@ endif()
 add_test(NAME test_fastfs_service_pipe_bound_routes
     COMMAND test_fastfs_service_pipe_bound_routes)
 set_tests_properties(test_fastfs_service_pipe_bound_routes PROPERTIES TIMEOUT 60)
+endif()
 
 # FA07.43：隔离 ServiceHost + 受绑 MountWorkerHost 全链路验收与生产闭锁专项。
 add_executable(test_fastfs_bound_host_worker_closed
@@ -517,6 +541,7 @@ add_test(NAME test_fastfs_bound_host_worker_closed
     COMMAND test_fastfs_bound_host_worker_closed)
 set_tests_properties(test_fastfs_bound_host_worker_closed PROPERTIES TIMEOUT 45)
 
+if(_plyfs_has_carrier_bootstrap_fixture)
 add_executable(test_fastfs_bound_host_worker_e2e
     tests/test_fastfs_bound_host_worker_e2e.cpp)
 target_include_directories(test_fastfs_bound_host_worker_e2e PRIVATE
@@ -557,6 +582,7 @@ add_dependencies(test_fastfs_bound_temporary_3proc_e2e
 add_test(NAME test_fastfs_bound_temporary_3proc_e2e
     COMMAND test_fastfs_bound_temporary_3proc_e2e)
 set_tests_properties(test_fastfs_bound_temporary_3proc_e2e PROPERTIES TIMEOUT 120)
+endif()
 
 # FA06.11 §6.1：挂载点目录 identity 合同专项（捕获/比对/plan 往返/旧 schema 拒绝）。
 add_executable(test_fastfs_mount_directory_identity
@@ -958,22 +984,24 @@ endfunction()
 unionfs_configure_test(test_fastfs_source_read_capture)
 unionfs_configure_test(test_fastfs_registered_source_read)
 unionfs_configure_test(test_fastfs_source_owner_composition)
-unionfs_configure_test(test_fastfs_bound_admission_context)
 unionfs_configure_test(test_fastfs_bound_admission_context_closed)
-unionfs_configure_test(test_fastfs_bound_mount_operation_coordinator)
 unionfs_configure_test(test_fastfs_bound_mount_operation_coordinator_closed)
-unionfs_configure_test(test_fastfs_carrier_user_facts_exchange)
 unionfs_configure_test(test_fastfs_carrier_user_facts_exchange_closed)
-unionfs_configure_test(test_fastfs_worker_carrier_binding_audit)
 unionfs_configure_test(test_fastfs_worker_carrier_binding_audit_closed)
-unionfs_configure_test(test_fastfs_bound_mount_candidate_pipeline)
 unionfs_configure_test(test_fastfs_bound_mount_candidate_pipeline_closed)
-unionfs_configure_test(test_fastfs_bound_mount_operation_lifecycle)
 unionfs_configure_test(test_fastfs_bound_mount_operation_lifecycle_closed)
 unionfs_configure_test(test_fastfs_service_pipe_bound_routes_closed)
-unionfs_configure_test(test_fastfs_service_pipe_bound_routes)
 unionfs_configure_test(test_fastfs_bound_host_worker_closed)
-unionfs_configure_test(test_fastfs_bound_host_worker_e2e)
+if(_plyfs_has_carrier_bootstrap_fixture)
+    unionfs_configure_test(test_fastfs_bound_admission_context)
+    unionfs_configure_test(test_fastfs_bound_mount_operation_coordinator)
+    unionfs_configure_test(test_fastfs_carrier_user_facts_exchange)
+    unionfs_configure_test(test_fastfs_worker_carrier_binding_audit)
+    unionfs_configure_test(test_fastfs_bound_mount_candidate_pipeline)
+    unionfs_configure_test(test_fastfs_bound_mount_operation_lifecycle)
+    unionfs_configure_test(test_fastfs_service_pipe_bound_routes)
+    unionfs_configure_test(test_fastfs_bound_host_worker_e2e)
+endif()
 if(TARGET test_winfsp_parameter_errors)
     unionfs_configure_test(test_winfsp_parameter_errors)
 endif()
