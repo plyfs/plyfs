@@ -26,6 +26,7 @@ struct FuseOverlayContext {
     OverlayStore *store = nullptr;
     std::string ready_file_path;
     std::atomic<bool> ready_written{false};
+    double kernel_cache_timeout_sec = -1.0;
 };
 
 void fill_overlay_fuse_operations(struct fuse_operations *ops);

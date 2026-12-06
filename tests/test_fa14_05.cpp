@@ -190,6 +190,23 @@ int main() {
         FileHandle dummy_fh = nullptr;
         st.check("Section 只读视图拒绝 create (EROFS)",
                  adapter.create(L"nope.bin", FILE_ATTRIBUTE_ARCHIVE, &dummy_fh) == EROFS);
+
+        // configure_cache(prefer_zero_data_cache) 与 trim_idle_ms(0) 边界校验
+        BackendCacheHints zero_hints;
+        zero_hints.prefer_zero_data_cache = true;
+        c_ptr->configure_cache(zero_hints);
+        auto cs_zero = c_ptr->cache_stats();
+        st.check("configure_cache(prefer_zero_data_cache) 清空 data cache 且可读一致",
+                 cs_zero.cached_data_bytes == 0 && cs_zero.data_entries == 0 &&
+                     read_file_via_adapter(L"a.bin", payload_a));
+        st.check("zero data cache 下不再增长 cached_data_bytes",
+                 c_ptr->cache_stats().cached_data_bytes == 0);
+
+        const size_t trimmed = c_ptr->trim_idle_ms(0);
+        const auto cs_after = c_ptr->cache_stats();
+        st.check("trim_idle_ms(0) 彻底清理 meta/handle/data",
+                 trimmed >= 1 && cs_after.meta_entries == 0 &&
+                     cs_after.handle_entries == 0 && cs_after.data_entries == 0);
     }
 
     if (hSec) CloseHandle(hSec);

@@ -7,11 +7,13 @@
 #include "image_lower.h"
 
 #include <common/posix_image_factory.h>
+#include <vfsbridge/cached_posix_fs_ops.h>
 #include <vfsbridge/plyfs_path.h>
 #include <vfsbridge/posix_backend_adapter.h>
 
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -56,6 +58,19 @@ bool PosixImageLowerSource::open(const std::string &image_spec,
     auto ops = unionfs_backends::open_posix_image_fs(
         image_spec, format_hint, /*readonly=*/true, &fmt, err_out);
     if (!ops) return false;
+    if (ops->is_readonly()) {
+        plyfs::PosixCacheConfig cfg;
+        if (const char *env = std::getenv("PLYFS_FUSE_IMAGE_DATA_CACHE_MB")) {
+            char *end = nullptr;
+            const unsigned long long mb = std::strtoull(env, &end, 10);
+            if (end && end != env && *end == '\0') {
+                const unsigned long long clamped = mb > 2048ULL ? 2048ULL : mb;
+                cfg.data_max_bytes =
+                    static_cast<size_t>(clamped) * 1024ULL * 1024ULL;
+            }
+        }
+        ops = std::make_unique<plyfs::CachedPosixFsOps>(std::move(ops), cfg);
+    }
     fs_ = std::move(ops);
     detected_format_ = std::move(fmt);
     kind_label_ = detected_format_.empty() ? "image" : ("image:" + detected_format_);

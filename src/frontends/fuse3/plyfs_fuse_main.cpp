@@ -12,6 +12,7 @@
 #include "readonly_lower.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -21,7 +22,7 @@ void print_usage(const char *prog) {
     std::fprintf(
         stderr,
         "Usage: %s --lower <dir> --mount <dir> [--ready-file <path>] "
-        "[--symlink-policy raw|reject-escape] "
+        "[--symlink-policy raw|reject-escape] [--cache-timeout <sec>] "
         "[--allow-other] [--single-thread] [--debug]\n",
         prog ? prog : "plyfs-fuse-ro");
 }
@@ -33,6 +34,7 @@ int main(int argc, char **argv) {
     std::string mount_dir;
     std::string ready_file;
     plyfs_fuse::SymlinkPolicy symlink_policy = plyfs_fuse::SymlinkPolicy::RejectEscape;
+    double cache_timeout_sec = -1.0;
     bool allow_other = false;
     bool single_thread = false;
     bool debug = false;
@@ -55,6 +57,15 @@ int main(int argc, char **argv) {
                 std::fprintf(stderr, "Invalid --symlink-policy: %s\n", val);
                 return 2;
             }
+        } else if (std::strcmp(arg, "--cache-timeout") == 0 && i + 1 < argc) {
+            const char *val = argv[++i];
+            char *end = nullptr;
+            const double parsed = std::strtod(val, &end);
+            if (!end || end == val || *end != '\0' || parsed < 0.0) {
+                std::fprintf(stderr, "Invalid --cache-timeout: %s\n", val);
+                return 2;
+            }
+            cache_timeout_sec = parsed;
         } else if (std::strcmp(arg, "--allow-other") == 0) {
             allow_other = true;
         } else if (std::strcmp(arg, "--single-thread") == 0) {
@@ -136,6 +147,7 @@ int main(int argc, char **argv) {
     plyfs_fuse::FuseReadonlyContext ctx;
     ctx.lower = &lower;
     ctx.ready_file_path = ready_file;
+    ctx.kernel_cache_timeout_sec = cache_timeout_sec;
 
     struct fuse_operations ops{};
     plyfs_fuse::fill_readonly_fuse_operations(&ops);

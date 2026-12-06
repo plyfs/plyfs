@@ -5,6 +5,7 @@
  */
 
 #include "fuse3_overlay_ops.h"
+#include "fuse3_readonly_ops.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -59,9 +60,8 @@ void *op_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     (void)conn;
     FuseOverlayContext *ctx = current_ctx();
     if (cfg) {
-        cfg->entry_timeout = 0.0;
-        cfg->attr_timeout = 0.0;
-        cfg->negative_timeout = 0.0;
+        apply_fuse_kernel_cache_config(
+            cfg, ctx ? ctx->kernel_cache_timeout_sec : -1.0);
         cfg->use_ino = 0;
     }
     if (ctx && !ctx->ready_file_path.empty() &&

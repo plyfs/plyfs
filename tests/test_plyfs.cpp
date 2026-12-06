@@ -12,6 +12,7 @@
 
 #include "vfsbridge/vfsbridge.h"
 #include "vfsbridge/vfsbridge_c.h"
+#include "vfsbridge/bounded_lru_cache.h"
 #include "vfsbridge/cooperative_object_abi.h"
 #include "vfsbridge/object_digest.h"
 #include "vfsbridge/plyfs_error.h"
@@ -1156,6 +1157,66 @@ int main()
         auto auto_fe = create_vfsbridge(FrontendType::Auto, rw_cfg, &auto_err);
         state.check("FA14.01 Auto 对单层可写后端跳过 ProjFS 选择 WinFsp",
                     auto_fe != nullptr && std::string(auto_fe->name()) == "MockWinFsp");
+    }
+
+    // ---------------------------------------------------------- BoundedLruCache 边界测试
+    {
+        plyfs::BoundedLruCache<std::string, int> zero_cap(0);
+        zero_cap.put("a", 1, 100);
+        int tmp_v = 0;
+        state.check("BoundedLruCache capacity=0 禁止写入与命中",
+                    zero_cap.size() == 0 && !zero_cap.get("a", &tmp_v, 101) &&
+                        !zero_cap.peek("a", &tmp_v));
+
+        std::vector<std::string> evicted;
+        plyfs::BoundedLruCache<std::string, int> lru(2);
+        auto on_evict = [&](const std::string &k, int &) { evicted.push_back(k); };
+        lru.put("a", 1, on_evict, 100);
+        lru.put("b", 2, on_evict, 200);
+        // peek 不应刷新 LRU 顺序，"a" 仍为最旧条目
+        state.check("BoundedLruCache peek 返回值且不扰动顺序",
+                    lru.peek("a", &tmp_v) && tmp_v == 1);
+        lru.put("c", 3, on_evict, 300);
+        state.check("BoundedLruCache 满容量淘汰 LRU 队尾 (a)",
+                    evicted.size() == 1 && evicted[0] == "a" &&
+                        !lru.contains("a") && lru.contains("b") && lru.contains("c"));
+
+        // get("b") 刷新 "b"，接下来插入 "d" 应淘汰 "c"
+        state.check("BoundedLruCache get 命中刷新顺序",
+                    lru.get("b", &tmp_v, 350) && tmp_v == 2);
+        lru.put("d", 4, on_evict, 400);
+        state.check("BoundedLruCache 二次淘汰 c 而保留 b/d",
+                    evicted.size() == 2 && evicted[1] == "c" &&
+                        lru.contains("b") && lru.contains("d"));
+
+        // 单调空闲 TTL 裁剪：b=350ms, d=400ms; now=850ms, idle=500ms -> b 刚好过期(850-350==500), d 保留
+        std::vector<std::string> ttl_evicted;
+        const size_t n_trim = lru.trim_idle_ms(
+            500, [&](const std::string &k, int &) { ttl_evicted.push_back(k); }, 850);
+        state.check("BoundedLruCache trim_idle_ms 精确边界裁剪",
+                    n_trim == 1 && ttl_evicted.size() == 1 && ttl_evicted[0] == "b" &&
+                        lru.contains("d") && lru.size() == 1);
+
+        // erase_if 前缀测试 + set_capacity 收缩 + idle=0 全清
+        plyfs::BoundedLruCache<std::string, int> tree(8);
+        tree.put("dir", 1, 10);
+        tree.put("dir/a", 2, 20);
+        tree.put("dir/b/c", 3, 30);
+        tree.put("dir2/x", 4, 40);
+        const std::string prefix = "dir/";
+        const size_t erased = tree.erase_if([&](const std::string &k, const int &) {
+            return k == "dir" || k.compare(0, prefix.size(), prefix) == 0;
+        });
+        state.check("BoundedLruCache erase_if 精准删除子树不误伤 dir2",
+                    erased == 3 && tree.size() == 1 && tree.contains("dir2/x"));
+        tree.put("k1", 5, 50);
+        tree.put("k2", 6, 60);
+        tree.set_capacity(1);
+        state.check("BoundedLruCache set_capacity(1) 截断多余条目",
+                    tree.size() == 1);
+        const size_t cleared = tree.trim_idle_ms(0, [](const std::string &, int &) {}, 100);
+        state.check("BoundedLruCache trim_idle_ms(0) 清空剩余条目",
+                    cleared == 1 && tree.empty());
     }
 
     std::printf("plyfs contract: %d checks, %d failures\n", state.tests,

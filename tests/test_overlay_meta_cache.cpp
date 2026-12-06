@@ -1,0 +1,279 @@
+/**
+ * @file test_overlay_meta_cache.cpp
+ *
+ * 共享 OverlayMetaCache 与缓存配置解析回归测试：
+ *   1. normalize_key 大小写与斜杠归一；
+ *   2. capacity 淘汰与 put_dir_entries 批量预填充（含 alloc_size 对齐与 . / .. 过滤）；
+ *   3. invalidate_tree 子树前缀失效（不误伤兄弟前缀）；
+ *   4. cached_lookup 在读写模式（仅缓存 Lower）与只读模式（含负查找缓存）下的表现；
+ *   5. trim_idle_ms 与 read_overlay_env_u64 / load_overlay_backend_cache_hints 边界校验；
+ *   6. 多线程高并发 put / get / put_dir_entries / invalidate_tree / trim_idle_ms 竞态验证。
+ */
+
+#include "frontends/common/overlay_meta_cache.h"
+#include "unionfs/overlayfs.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+struct TestState {
+    int checks = 0;
+    int failures = 0;
+
+    void check(const char *name, bool ok) {
+        ++checks;
+        if (!ok) {
+            ++failures;
+            std::printf("[FAIL] %s\n", name);
+        } else {
+            std::printf("[PASS] %s\n", name);
+        }
+        std::fflush(stdout);
+    }
+};
+
+class MockBackend final : public Backend {
+public:
+    explicit MockBackend(std::wstring id, bool readonly_flag = false)
+        : id_(std::move(id)), readonly_(readonly_flag) {}
+
+    void add_entry(const std::wstring &rel, const FileStat &st) {
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_[OverlayMetaCache::normalize_key(rel)] = st;
+    }
+
+    int stat(const std::wstring &rel, FileStat *out) override {
+        stat_calls_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = entries_.find(OverlayMetaCache::normalize_key(rel));
+        if (it == entries_.end()) return ENOENT;
+        if (out) *out = it->second;
+        return 0;
+    }
+
+    int open(const std::wstring &, FileHandle *, bool) override { return ENOTSUP; }
+    int create(const std::wstring &, uint32_t, FileHandle *) override { return EROFS; }
+    int read(FileHandle, void *, size_t, uint64_t, size_t *) override { return ENOTSUP; }
+    int write(FileHandle, const void *, size_t, uint64_t, size_t *) override { return EROFS; }
+    int close(FileHandle) override { return 0; }
+    int readdir(const std::wstring &, std::vector<DirEntry> *) override { return 0; }
+    int mkdir(const std::wstring &) override { return EROFS; }
+    int unlink(const std::wstring &) override { return EROFS; }
+    int rmdir(const std::wstring &) override { return EROFS; }
+    int rename(const std::wstring &, const std::wstring &) override { return EROFS; }
+
+    std::wstring base_path() const override { return id_; }
+    bool is_readonly() const override { return readonly_; }
+
+    int create_sparse(const std::wstring &, uint64_t, uint32_t, FileHandle *) override { return EROFS; }
+    int query_block(const std::wstring &, uint64_t, bool *) override { return ENOENT; }
+    int mark_block(const std::wstring &, uint64_t) override { return EROFS; }
+    int snapshot(const std::wstring &, const std::wstring &) override { return EROFS; }
+    int rollback(const std::wstring &, const std::wstring &) override { return EROFS; }
+
+    uint64_t stat_calls() const {
+        return stat_calls_.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::wstring id_;
+    bool readonly_ = false;
+    mutable std::mutex mu_;
+    std::unordered_map<std::wstring, FileStat> entries_;
+    std::atomic<uint64_t> stat_calls_{0};
+};
+
+} // namespace
+
+int main() {
+    TestState st;
+
+    // 1. normalize_key & capacity eviction
+    {
+        st.check("normalize_key 统一大小写、斜杠与首尾分隔符",
+                 OverlayMetaCache::normalize_key(L"\\Dir/Sub//File.TXT/") == L"dir\\sub\\\\file.txt" &&
+                     OverlayMetaCache::normalize_key(L"/") == L"");
+
+        OverlayMetaCache cache(2);
+        OverlayCachedMeta m1;
+        m1.layer = Layer::Lower;
+        m1.lower_index = 0;
+        m1.stat.file_size = 111;
+        cache.put(L"Dir/One.txt", m1);
+
+        OverlayCachedMeta m2 = m1;
+        m2.stat.file_size = 222;
+        cache.put(L"dir/two.txt", m2);
+
+        OverlayCachedMeta m3 = m1;
+        m3.stat.file_size = 333;
+        cache.put(L"dir/three.txt", m3);
+
+        OverlayCachedMeta out;
+        st.check("capacity=2 淘汰最久未用的 One.txt，大小写不敏感命中 Two/Three",
+                 !cache.get(L"dir\\one.txt", &out) &&
+                     cache.get(L"DIR\\TWO.TXT", &out) && out.stat.file_size == 222 &&
+                     cache.get(L"dir/THREE.txt", &out) && out.stat.file_size == 333);
+    }
+
+    // 2. put_dir_entries & invalidate_tree prefix boundary
+    {
+        OverlayMetaCache cache(64);
+        std::vector<DirEntry> entries;
+        DirEntry dot{};
+        dot.name = L".";
+        dot.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        entries.push_back(dot);
+
+        DirEntry dotdot{};
+        dotdot.name = L"..";
+        dotdot.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        entries.push_back(dotdot);
+
+        DirEntry f1{};
+        f1.name = L"Alpha.CPP";
+        f1.attributes = FILE_ATTRIBUTE_ARCHIVE;
+        f1.file_size = 5000;
+        entries.push_back(f1);
+
+        DirEntry dsub{};
+        dsub.name = L"SubDir";
+        dsub.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        entries.push_back(dsub);
+
+        cache.put_dir_entries(L"src", entries, 0);
+
+        OverlayCachedMeta out;
+        st.check("put_dir_entries 忽略 . / .. 并填充 canonical_name 与 4KB alloc_size",
+                 cache.size() == 2 &&
+                     !cache.get(L"src/.", &out) &&
+                     !cache.get(L"src/..", &out) &&
+                     cache.get(L"SRC/alpha.cpp", &out) &&
+                     out.canonical_name == L"Alpha.CPP" &&
+                     out.stat.alloc_size == 8192);
+
+        OverlayCachedMeta extra;
+        extra.layer = Layer::Lower;
+        extra.lower_index = 0;
+        extra.stat.file_size = 7;
+        cache.put(L"src/SubDir/deep/leaf.txt", extra);
+        cache.put(L"src/SubDir2/keep.txt", extra);
+
+        const size_t removed = cache.invalidate_tree(L"SRC\\subdir");
+        st.check("invalidate_tree 精准移除 SubDir 及后代且不误伤 SubDir2 与 alpha.cpp",
+                 removed == 2 &&
+                     !cache.get(L"src/SubDir", &out) &&
+                     !cache.get(L"src/SubDir/deep/leaf.txt", &out) &&
+                     cache.get(L"src/SubDir2/keep.txt", &out) &&
+                     cache.get(L"src/alpha.cpp", &out));
+    }
+
+    // 3. cached_lookup (RW vs RO negative cache) & trim_idle_ms
+    {
+        auto upper = std::make_unique<MockBackend>(L"upper", false);
+        auto lower0_ptr = std::make_unique<MockBackend>(L"lower0", true);
+        MockBackend *lower0 = lower0_ptr.get();
+        FileStat lower_file{};
+        lower_file.attributes = FILE_ATTRIBUTE_ARCHIVE;
+        lower_file.file_size = 4096;
+        lower0->add_entry(L"pkg/data.bin", lower_file);
+
+        std::vector<std::unique_ptr<Backend>> lowers;
+        lowers.push_back(std::move(lower0_ptr));
+        OverlayFs ovl(std::move(upper), std::move(lowers));
+
+        // RW mode: Lower hit cached, NotFound NOT cached
+        OverlayMetaCache rw_cache(64);
+        int li = -1;
+        auto r1 = rw_cache.cached_lookup(&ovl, false, L"pkg/data.bin", &li);
+        const uint64_t calls_after_first_hit = lower0->stat_calls();
+        auto r2 = rw_cache.cached_lookup(&ovl, false, L"PKG\\DATA.BIN", &li);
+        st.check("RW 模式 Lower 查找命中 OverlayMetaCache（二次零后端 stat）",
+                 r1.layer == Layer::Lower && r2.layer == Layer::Lower && li == 0 &&
+                     r2.stat.file_size == 4096 &&
+                     lower0->stat_calls() == calls_after_first_hit);
+
+        auto m1 = rw_cache.cached_lookup(&ovl, false, L"pkg/missing.txt", &li);
+        const uint64_t calls_after_miss1 = lower0->stat_calls();
+        auto m2 = rw_cache.cached_lookup(&ovl, false, L"pkg/missing.txt", &li);
+        st.check("RW 模式不负缓存 NotFound",
+                 m1.layer == Layer::NotFound && m2.layer == Layer::NotFound &&
+                     lower0->stat_calls() > calls_after_miss1);
+
+        // RO mode: NotFound IS negative-cached
+        OverlayMetaCache ro_cache(64);
+        auto rm1 = ro_cache.cached_lookup(&ovl, true, L"pkg/missing.txt", &li);
+        const uint64_t ro_calls1 = lower0->stat_calls();
+        auto rm2 = ro_cache.cached_lookup(&ovl, true, L"pkg/missing.txt", &li);
+        st.check("RO 模式开启负查找缓存（二次零后端 stat）",
+                 rm1.layer == Layer::NotFound && rm2.layer == Layer::NotFound &&
+                     lower0->stat_calls() == ro_calls1);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const size_t idle_evicted = ro_cache.trim_idle_ms(20);
+        st.check("trim_idle_ms 到期清理负缓存条目",
+                 idle_evicted == 1 && ro_cache.size() == 0);
+    }
+
+    // 4. Env hints clamping
+    {
+        SetEnvironmentVariableW(L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", L"99999");
+        SetEnvironmentVariableW(L"PLYFS_CACHE_IDLE_TTL_SEC", L"invalid_val");
+        const auto hints = load_overlay_backend_cache_hints(256, 180ULL);
+        SetEnvironmentVariableW(L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", L"99999999999999999999999");
+        const uint64_t overflow_chk = read_overlay_env_u64(L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", 123ULL, 2048ULL);
+        SetEnvironmentVariableW(L"PLYFS_DWARFS_WINFSP_DATA_CACHE_MB", nullptr);
+        SetEnvironmentVariableW(L"PLYFS_CACHE_IDLE_TTL_SEC", nullptr);
+        st.check("load_overlay_backend_cache_hints 钳位/非法回退/溢出保护正常",
+                 hints.data_cache_mb == 2048 && hints.idle_ttl_sec == 180 &&
+                     overflow_chk == 123);
+    }
+
+    // 5. Multi-threaded concurrency storm on OverlayMetaCache
+    {
+        OverlayMetaCache mt_cache(128);
+        std::atomic<bool> stop{false};
+        std::atomic<int> err{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 8; ++t) {
+            workers.emplace_back([&, t]() {
+                OverlayCachedMeta m;
+                m.layer = Layer::Lower;
+                m.lower_index = 0;
+                for (int i = 0; i < 400; ++i) {
+                    const std::wstring key =
+                        L"tree" + std::to_wstring(t % 3) + L"\\f" + std::to_wstring(i % 60);
+                    m.stat.file_size = static_cast<uint64_t>(i);
+                    mt_cache.put(key, m);
+                    OverlayCachedMeta out;
+                    mt_cache.get(key, &out);
+                    if (i % 50 == 0) {
+                        mt_cache.invalidate_tree(L"tree" + std::to_wstring(t % 3));
+                    }
+                    if (i % 90 == 0) {
+                        mt_cache.trim_idle_ms(10);
+                    }
+                }
+                if (mt_cache.size() > 128) {
+                    err.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto &th : workers) th.join();
+        (void)stop;
+        st.check("8 线程并发 put/get/invalidate_tree/trim_idle_ms 容量与安全不变量",
+                 err.load() == 0 && mt_cache.size() <= 128);
+    }
+
+    std::printf("test_overlay_meta_cache: %d checks, %d failures\n", st.checks, st.failures);
+    return st.failures == 0 ? 0 : 1;
+}

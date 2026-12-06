@@ -3761,3 +3761,20 @@ target_include_directories(test_dokany_unmount_guard PRIVATE
 )
 endif()
 
+# 共享 OverlayMetaCache 边界与并发测试（WinFsp + Dokany 公共元数据缓存）
+if(PLYFS_HAS_PLUGINS_GPL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_overlay_meta_cache.cpp")
+add_executable(test_overlay_meta_cache
+    tests/test_overlay_meta_cache.cpp
+)
+target_include_directories(test_overlay_meta_cache PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_PLUGINS_GPL_DIR}/src
+)
+target_link_libraries(test_overlay_meta_cache PRIVATE
+    unionfs_shared
+    vfsbridge
+)
+unionfs_copy_runtime_dlls(test_overlay_meta_cache)
+add_test(NAME test_overlay_meta_cache COMMAND test_overlay_meta_cache)
+endif()
+

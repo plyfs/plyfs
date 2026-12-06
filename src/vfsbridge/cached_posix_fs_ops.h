@@ -1,14 +1,13 @@
 #pragma once
 
+#include "bounded_lru_cache.h"
 #include "posix_backend_adapter.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace plyfs {
@@ -98,24 +97,6 @@ private:
         std::atomic<bool> has_known_size{false};
     };
 
-    struct MetaEntry {
-        PosixStat st{};
-        std::list<std::string>::iterator lru_it;
-        uint64_t last_access_ms = 0;
-    };
-
-    struct HandlePoolEntry {
-        std::shared_ptr<PooledHandle> pooled;
-        std::list<std::string>::iterator lru_it;
-        uint64_t last_access_ms = 0;
-    };
-
-    struct DataEntry {
-        std::vector<uint8_t> bytes;
-        std::list<std::string>::iterator lru_it;
-        uint64_t last_access_ms = 0;
-    };
-
     bool caching_enabled() const noexcept {
         return inner_ && inner_->is_readonly();
     }
@@ -129,14 +110,9 @@ private:
     mutable std::mutex mu_;
     PosixCacheStats stats_;
 
-    std::list<std::string> meta_lru_;
-    std::unordered_map<std::string, MetaEntry> meta_map_;
-
-    std::list<std::string> handle_lru_;
-    std::unordered_map<std::string, HandlePoolEntry> handle_map_;
-
-    std::list<std::string> data_lru_;
-    std::unordered_map<std::string, DataEntry> data_map_;
+    BoundedLruCache<std::string, PosixStat> meta_cache_;
+    BoundedLruCache<std::string, std::shared_ptr<PooledHandle>> handle_cache_;
+    BoundedLruCache<std::string, std::shared_ptr<const std::vector<uint8_t>>> data_cache_;
     size_t data_bytes_ = 0;
 };
 

@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
@@ -64,9 +66,8 @@ void *op_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     (void)conn;
     FuseReadonlyContext *ctx = current_ctx();
     if (cfg) {
-        cfg->entry_timeout = 0.0;
-        cfg->attr_timeout = 0.0;
-        cfg->negative_timeout = 0.0;
+        apply_fuse_kernel_cache_config(
+            cfg, ctx ? ctx->kernel_cache_timeout_sec : -1.0);
         cfg->use_ino = 0;
     }
     if (ctx && !ctx->ready_file_path.empty() &&
@@ -302,6 +303,28 @@ const plyfs_impl_ops_t kPlyfsImplOps = {
 };
 
 } // namespace
+
+void apply_fuse_kernel_cache_config(struct fuse_config *cfg,
+                                    double configured_timeout_sec) {
+    if (!cfg) return;
+    double timeout = configured_timeout_sec;
+    if (timeout < 0.0) {
+        timeout = 0.0;
+        if (const char *env = std::getenv("PLYFS_FUSE_CACHE_TIMEOUT_SEC")) {
+            char *end = nullptr;
+            const double parsed = std::strtod(env, &end);
+            if (end && end != env && *end == '\0' && std::isfinite(parsed) &&
+                parsed >= 0.0) {
+                timeout = parsed;
+            }
+        }
+    }
+    if (!std::isfinite(timeout) || timeout < 0.0) timeout = 0.0;
+    if (timeout > 86400.0) timeout = 86400.0;
+    cfg->entry_timeout = timeout;
+    cfg->attr_timeout = timeout;
+    cfg->negative_timeout = timeout;
+}
 
 void fill_readonly_fuse_operations(struct fuse_operations *ops) {
     if (!ops) return;

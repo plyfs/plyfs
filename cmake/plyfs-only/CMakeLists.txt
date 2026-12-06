@@ -109,7 +109,8 @@ endif()
 
 if(PLYFS_INSTALL)
     include(CMakePackageConfigHelpers)
-    file(GLOB PLYFS_VFSBRIDGE_HEADERS "${UNIONFS_ROOT}/src/vfsbridge/*.h")
+    file(GLOB PLYFS_VFSBRIDGE_HEADERS CONFIGURE_DEPENDS
+        "${UNIONFS_ROOT}/src/vfsbridge/*.h")
     install(FILES ${PLYFS_VFSBRIDGE_HEADERS}
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge")
     install(FILES ${PLYFS_PORT_HEADERS}
