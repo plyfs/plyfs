@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       formats:
-        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,ext4,iso,zip)"
+        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip)"
         required: false
-        default: "squashfs-lz4,erofs,wim-xpress,ext4,iso,zip"
+        default: "squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip"
       mode:
-        description: "Windows verification mode: all (inspect+ro+cow) | ro | inspect"
+        description: "Verification mode: all (inspect+ro+cow) | ro | inspect"
         required: false
         default: "all"
   schedule:
@@ -27,7 +27,7 @@ jobs:
             squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full
       - name: Pack deterministic multi-format fixture images
         env:
-          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,ext4,iso,zip' }}
+          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip' }}
         run: |
           python3 tools/verify_image_matrix.py \
             --pack-only \
@@ -41,6 +41,52 @@ jobs:
           name: plyfs-matrix-images
           path: ${{ runner.temp }}/matrix-images
           retention-days: 1
+
+  verify-linux-fuse3:
+    needs: pack-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plyfs
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          path: plyfs-backends
+      - name: Download pre-packed image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: plyfs-matrix-images
+          path: matrix-images
+      - name: Install FUSE3 and compression libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libfuse3-dev fuse3 zlib1g-dev libzstd-dev liblz4-dev liblzma-dev
+      - name: Build plyfs, plyfs-backends, and plyfs-fuse-overlay
+        run: |
+          cmake -S plyfs/cmake/plyfs-only -B bld-plyfs -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPLYFS_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX="$PWD/stg"
+          cmake --build bld-plyfs --parallel
+          cmake --install bld-plyfs
+          cmake -S plyfs-backends -B bld-backends -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/stg" -DCMAKE_INSTALL_PREFIX="$PWD/stg"
+          cmake --build bld-backends --parallel
+          cmake --install bld-backends
+          cmake -S plyfs/cmake/plyfs-fuse-only -B bld-fuse -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$PWD/stg"
+          cmake --build bld-fuse --parallel --target plyfs-fuse-overlay
+      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso)
+        env:
+          MATRIX_MODE: ${{ inputs.mode || 'all' }}
+        run: |
+          LD_LIBRARY_PATH="$PWD/stg/lib" python3 plyfs/tools/verify_image_matrix.py \
+            --images-dir "$PWD/matrix-images" \
+            -t erofs,wim-lzx,ext4,iso \
+            -f fuse3 \
+            --fuse-overlay-exe "$PWD/bld-fuse/plyfs-fuse-overlay" \
+            --mode "$MATRIX_MODE" \
+            --strict
 
   verify-windows-winfsp:
     needs: pack-linux
@@ -75,7 +121,10 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-zlib mingw-w64-x86_64-zstd
+          install: >-
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-zlib mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4
+            mingw-w64-x86_64-xz mingw-w64-x86_64-bzip2
       - name: Build plyfs, dwarfs-union, WinFsp frontend, and image backends
         shell: msys2 {0}
         run: |
@@ -92,16 +141,19 @@ jobs:
           cmake --build bld-matrix --parallel --target \
             winfsp-frontend squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
           cmake --build bld-matrix --parallel --target plyfs dwarfs-union
-          for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll zlib1.dll libzstd.dll; do
+          for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll zlib1.dll libzstd.dll liblz4.dll liblzma-5.dll libbz2-1.dll; do
             [ -f "/mingw64/bin/$dll" ] && cp -f "/mingw64/bin/$dll" bld-matrix/
           done
+          [ -f "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" ] && cp -f "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" bld-matrix/
           cygpath -w /mingw64/bin >> "$GITHUB_PATH"
       - name: Run zero-WSL multi-format RO + COW live mount matrix on WinFsp
         shell: pwsh
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
+          PYTHONUTF8: "1"
+          PLYFS_LANG: en
         run: |
-          $env:PATH = "$PWD\bld-matrix;$env:PATH"
+          $env:PATH = "$PWD\bld-matrix;C:\Program Files (x86)\WinFsp\bin;$env:PATH"
           python plyfs\tools\verify_image_matrix.py `
             --images-dir "$PWD\matrix-images" `
             --plyfs-exe "$PWD\bld-matrix\plyfs.exe" `

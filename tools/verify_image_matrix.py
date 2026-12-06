@@ -350,7 +350,16 @@ class MountedView:
                 if os.name == "nt":
                     ctypes.windll.kernel32.GenerateConsoleCtrlEvent(1, self.proc.pid)
                 else:
-                    self.proc.send_signal(signal.SIGINT)
+                    # On Linux FUSE3, try fusermount3 -u first so kernel releases mount cleanly
+                    for umount_cmd in (
+                        ["fusermount3", "-u", str(self.mount_dir)],
+                        ["fusermount", "-u", str(self.mount_dir)],
+                    ):
+                        if shutil.which(umount_cmd[0]):
+                            subprocess.run(umount_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0)
+                            break
+                    if self.proc.poll() is None:
+                        self.proc.send_signal(signal.SIGINT)
                 try:
                     self.proc.wait(timeout=8.0)
                 except subprocess.TimeoutExpired:
@@ -373,7 +382,13 @@ class MountedView:
         time.sleep(0.15)
 
 
-def verify_ro_mount(mnt: Path, manifest: FixtureManifest, *, fmt: str = "") -> dict[str, Any]:
+def verify_ro_mount(
+    mnt: Path,
+    manifest: FixtureManifest,
+    *,
+    fmt: str = "",
+    check_ro_reject: bool = True,
+) -> dict[str, Any]:
     # 1. Cold full tree walk + size + SHA-256 verification (fail loudly on any unreadable dir!)
     t_cold0 = time.perf_counter()
     seen_dirs: set[str] = set()
@@ -426,15 +441,16 @@ def verify_ro_mount(mnt: Path, manifest: FixtureManifest, *, fmt: str = "") -> d
                     f"Slice mismatch at off={off} len={length}: got_len={len(got_bytes)}"
                 )
 
-    # 3. Read-only enforcement: creating a new file must fail
-    ro_probe = mnt / "__plyfs_ro_write_should_fail__.tmp"
-    write_rejected = False
-    try:
-        ro_probe.write_bytes(b"nope")
-    except OSError:
-        write_rejected = True
-    if not write_rejected:
-        raise AssertionError("RO mount unexpectedly allowed creating a file")
+    # 3. Read-only enforcement: creating a new file must fail (only on RO mounts)
+    if check_ro_reject:
+        ro_probe = mnt / "__plyfs_ro_write_should_fail__.tmp"
+        write_rejected = False
+        try:
+            ro_probe.write_bytes(b"nope")
+        except OSError:
+            write_rejected = True
+        if not write_rejected:
+            raise AssertionError("RO mount unexpectedly allowed creating a file")
 
     # 4. Warm metadata `stat` benchmark (10 passes over all fixture files)
     stat_targets = [mnt / Path(rel) for rel in sorted(manifest.files)]
@@ -580,7 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--wsl-distro", default=None, help="Override WSL distro passed to mkfs-tool.py")
     p.add_argument("--plyfs-exe", default=None, help="Path to plyfs.exe (or plyfs-inspect on Linux)")
-    p.add_argument("--union-exe", default=None, help="Path to dwarfs-union.exe (for COW overlay mounts)")
+    p.add_argument("--union-exe", default=None, help="Path to dwarfs-union.exe (for Windows COW overlay mounts)")
+    p.add_argument("--fuse-overlay-exe", default=None, help="Path to plyfs-fuse-overlay (for Linux FUSE3 live mounts)")
     p.add_argument(
         "--pack-only",
         action="store_true",
@@ -805,6 +822,10 @@ def run_inspect_check(plyfs_exe: Path, img_path: Path, env: dict[str, str]) -> d
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
     if args.pack_only and args.images_dir:
         print("error: --pack-only and --images-dir are mutually exclusive", file=sys.stderr)
@@ -927,25 +948,37 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if failures else 0
 
     # --- Mode 2: Verify (inspect / ro / cow / all), either via --images-dir or on-the-fly packing ---
-    if os.name != "nt" and args.mode != "inspect":
-        print("error: Windows RO/COW live mount matrix requires Windows host (use --mode inspect or --pack-only elsewhere)", file=sys.stderr)
+    fe_tokens = [x.lower() for x in parse_csv_or_list(args.frontends)]
+    is_linux_fuse = (os.name != "nt") and (fe_tokens == ["fuse3"] or (fe_tokens == ["auto"] and args.mode != "inspect"))
+
+    if os.name != "nt" and args.mode != "inspect" and not is_linux_fuse:
+        print("error: On Linux use -f fuse3 (with --fuse-overlay-exe) or --mode inspect / --pack-only", file=sys.stderr)
         return 2
 
     exe_candidates = ("plyfs.exe",) if os.name == "nt" else ("plyfs-inspect", "plyfs")
     plyfs_exe = find_exe(args.plyfs_exe, exe_candidates)
     union_exe = find_exe(args.union_exe, ("dwarfs-union.exe",)) if os.name == "nt" else None
-    if not plyfs_exe:
+    fuse_overlay_exe = find_exe(args.fuse_overlay_exe, ("plyfs-fuse-overlay",)) if os.name != "nt" else None
+
+    if os.name == "nt" and not plyfs_exe:
         print(f"error: plyfs CLI not found ({', '.join(exe_candidates)}; pass --plyfs-exe)", file=sys.stderr)
         return 2
-    if args.mode in ("cow", "all") and not union_exe:
+    if os.name == "nt" and args.mode in ("cow", "all") and not union_exe:
         print("error: dwarfs-union.exe not found (build it or pass --union-exe, or use --mode ro)", file=sys.stderr)
+        return 2
+    if is_linux_fuse and not fuse_overlay_exe:
+        print("error: plyfs-fuse-overlay not found (build cmake/plyfs-fuse-only or pass --fuse-overlay-exe)", file=sys.stderr)
+        return 2
+    if is_linux_fuse and not Path("/dev/fuse").exists():
+        print("error: /dev/fuse not available for Linux FUSE3 live mount matrix", file=sys.stderr)
         return 2
 
     env = win_env_with_exe(plyfs_exe) if os.name == "nt" else dict(os.environ)
 
-    fe_tokens = [x.lower() for x in parse_csv_or_list(args.frontends)]
     if args.mode == "inspect":
         frontends = ["inspect"]
+    elif is_linux_fuse:
+        frontends = ["fuse3"]
     elif fe_tokens == ["auto"]:
         frontends = detect_available_frontends(plyfs_exe, env)
         if not frontends:
@@ -1058,9 +1091,9 @@ def main(argv: list[str] | None = None) -> int:
             img_path = Path(pdata["output"])
             base_img_sha = pdata["image_sha256"]
 
-            # Ensure `plyfs inspect` runs when using pre-packed images or POSIX packer
+            # Ensure `plyfs inspect` runs when using pre-packed images or POSIX packer (when CLI is present)
             inspect_res = pdata.get("inspect")
-            if not (isinstance(inspect_res, dict) and inspect_res.get("ok")):
+            if plyfs_exe and not (isinstance(inspect_res, dict) and inspect_res.get("ok")):
                 try:
                     inspect_res = run_inspect_check(plyfs_exe, img_path, env)
                     pdata["inspect"] = inspect_res
@@ -1081,44 +1114,71 @@ def main(argv: list[str] | None = None) -> int:
                 rec: dict[str, Any] = {
                     "format": fmt,
                     "frontend": fe,
-                    "backend": (pdata.get("inspect") or {}).get("backend", ""),
+                    "backend": (pdata.get("inspect") or {}).get("backend", canonical_format_name(fmt)),
                     "pack_s": pdata.get("elapsed_s", 0.0),
                     "out_bytes": pdata.get("out_bytes", 0),
                     "ratio_pct": pdata.get("ratio_pct", 0.0),
                     "status": "PASS",
                 }
                 try:
-                    if args.mode in ("ro", "all"):
-                        mnt_ro = work_root / f"mnt_ro_{fmt}_{fe}"
-                        ro_cmd = [str(plyfs_exe), "mount", "-d", "-f", fe, str(img_path), str(mnt_ro)]
-                        with MountedView(ro_cmd, mnt_ro, SENTINEL_REL, env=env):
-                            rec["ro"] = verify_ro_mount(mnt_ro, manifest, fmt=fmt)
-                        rmtree_retry(mnt_ro)
-
-                    if args.mode in ("cow", "all"):
-                        mnt_cow = work_root / f"mnt_cow_{fmt}_{fe}"
-                        upper_dir = work_root / f"upper_{fmt}_{fe}"
+                    if fe == "fuse3":
+                        mnt_fuse = work_root / f"mnt_fuse_{fmt}"
+                        upper_dir = work_root / f"upper_fuse_{fmt}"
                         upper_dir.mkdir(parents=True, exist_ok=True)
-                        cow_cmd = [
-                            str(union_exe),
-                            "-u",
-                            str(upper_dir),
-                            "-l",
+                        fuse_cmd = [
+                            str(fuse_overlay_exe),
+                            "--lower",
                             str(img_path),
-                            "-m",
-                            str(mnt_cow),
-                            "-f",
-                            fe,
+                            "--lower-type",
+                            "image",
+                            "--upper",
+                            str(upper_dir),
+                            "--mount",
+                            str(mnt_fuse),
                         ]
-                        with MountedView(cow_cmd, mnt_cow, SENTINEL_REL, env=env):
-                            rec["cow"] = verify_cow_mount(mnt_cow, manifest)
-                        # Verify base image remained 100% immutable after COW mutations + unmount
+                        with MountedView(fuse_cmd, mnt_fuse, SENTINEL_REL, env=env):
+                            if args.mode in ("ro", "all"):
+                                rec["ro"] = verify_ro_mount(mnt_fuse, manifest, fmt=fmt, check_ro_reject=False)
+                            if args.mode in ("cow", "all"):
+                                rec["cow"] = verify_cow_mount(mnt_fuse, manifest)
                         if sha256_file(img_path) != base_img_sha:
-                            raise AssertionError("Base image SHA-256 changed after COW mount!")
-                        if not (upper_dir / "cow_created.txt").is_file():
-                            raise AssertionError("Upper directory missing COW-created file after unmount")
-                        rmtree_retry(mnt_cow)
+                            raise AssertionError("Base image SHA-256 changed after FUSE3 overlay mount!")
+                        if args.mode in ("cow", "all") and not (upper_dir / "cow_created.txt").is_file():
+                            raise AssertionError("Upper directory missing COW-created file after FUSE3 unmount")
+                        rmtree_retry(mnt_fuse)
                         rmtree_retry(upper_dir)
+                    else:
+                        if args.mode in ("ro", "all"):
+                            mnt_ro = work_root / f"mnt_ro_{fmt}_{fe}"
+                            ro_cmd = [str(plyfs_exe), "mount", "-d", "-f", fe, str(img_path), str(mnt_ro)]
+                            with MountedView(ro_cmd, mnt_ro, SENTINEL_REL, env=env):
+                                rec["ro"] = verify_ro_mount(mnt_ro, manifest, fmt=fmt)
+                            rmtree_retry(mnt_ro)
+
+                        if args.mode in ("cow", "all"):
+                            mnt_cow = work_root / f"mnt_cow_{fmt}_{fe}"
+                            upper_dir = work_root / f"upper_{fmt}_{fe}"
+                            upper_dir.mkdir(parents=True, exist_ok=True)
+                            cow_cmd = [
+                                str(union_exe),
+                                "-u",
+                                str(upper_dir),
+                                "-l",
+                                str(img_path),
+                                "-m",
+                                str(mnt_cow),
+                                "-f",
+                                fe,
+                            ]
+                            with MountedView(cow_cmd, mnt_cow, SENTINEL_REL, env=env):
+                                rec["cow"] = verify_cow_mount(mnt_cow, manifest)
+                            # Verify base image remained 100% immutable after COW mutations + unmount
+                            if sha256_file(img_path) != base_img_sha:
+                                raise AssertionError("Base image SHA-256 changed after COW mount!")
+                            if not (upper_dir / "cow_created.txt").is_file():
+                                raise AssertionError("Upper directory missing COW-created file after unmount")
+                            rmtree_retry(mnt_cow)
+                            rmtree_retry(upper_dir)
                 except Exception as exc:  # noqa: BLE001
                     failures += 1
                     rec["status"] = "FAIL"
