@@ -18,6 +18,7 @@ namespace fs = std::filesystem;
 
 struct RepoCowgitConfig {
     std::vector<std::string> share_ignored;
+    std::string mount_base; // Optional non-dot mount root (relative to repo_root or absolute)
     std::string source_file;
 };
 
@@ -27,5 +28,15 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root);
 /// Merge & deduplicate relative path prefixes (filtering out `.git` and path escapes).
 std::vector<std::string> normalize_share_ignored(const std::vector<std::string> &raw_paths,
                                                  const fs::path &base_repo);
+
+/// Resolve mountpoint for a sandbox or worktree honoring explicit path > `.cowgit.toml` `mount_base` > store default.
+/// Rejects `mount_base` paths inside `base_repo` to prevent recursive overlay self-mounting.
+bool resolve_entry_mount_point(const fs::path &base_repo,
+                               const fs::path &default_store_mount,
+                               const RepoCowgitConfig &rcfg,
+                               const std::string &entry_id,
+                               const std::string &explicit_path,
+                               fs::path *mount_point_out,
+                               std::string *err_out = nullptr);
 
 } // namespace cowgit

@@ -98,6 +98,71 @@ void extract_cursor_worktrees_paths(const std::string &content,
     }
 }
 
+void parse_toml_string(const std::string &content,
+                       const std::string &key,
+                       std::string *out) {
+    if (!out) return;
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        bool in_q = false;
+        char q_char = '\0';
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (!in_q && (c == '"' || c == '\'')) {
+                in_q = true;
+                q_char = c;
+            } else if (in_q && c == q_char && (i == 0 || line[i - 1] != '\\')) {
+                in_q = false;
+            } else if (!in_q && c == '#') {
+                line.resize(i);
+                break;
+            }
+        }
+        const std::string t = trim(line);
+        if (t.empty() || t[0] == '[') continue;
+        const std::size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        if (trim(t.substr(0, eq)) != key) continue;
+        std::string rhs = trim(t.substr(eq + 1));
+        if (rhs.size() >= 2 && rhs.front() == '\'' && rhs.back() == '\'') {
+            *out = rhs.substr(1, rhs.size() - 2);
+            return;
+        }
+        if (rhs.size() >= 2 && rhs.front() == '"' && rhs.back() == '"') {
+            std::string parsed;
+            if (json::get_string("{\"k\":" + rhs + "}", "k", &parsed)) {
+                *out = parsed;
+            } else {
+                *out = rhs.substr(1, rhs.size() - 2);
+            }
+            return;
+        }
+    }
+}
+
+bool is_same_or_subpath(const fs::path &cand, const fs::path &root) {
+    const std::string c = to_generic_string(normalize_abs_path(cand));
+    const std::string r = to_generic_string(normalize_abs_path(root));
+    if (r.empty() || c.empty()) return false;
+#ifdef _WIN32
+    auto to_low = [](std::string s) {
+        for (char &ch : s) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return s;
+    };
+    const std::string cl = to_low(c);
+    const std::string rl = to_low(r);
+#else
+    const std::string &cl = c;
+    const std::string &rl = r;
+#endif
+    if (cl == rl) return true;
+    const std::string prefix = (rl.back() == '/') ? rl : (rl + "/");
+    return cl.rfind(prefix, 0) == 0;
+}
+
 } // namespace
 
 RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
@@ -107,6 +172,7 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
     if (read_text_file(toml_path, &txt)) {
         cfg.source_file = to_generic_string(toml_path);
         parse_toml_string_array(txt, "share_ignored", &cfg.share_ignored);
+        parse_toml_string(txt, "mount_base", &cfg.mount_base);
         return cfg;
     }
     const fs::path cursor_path = repo_root / ".cursor" / "worktrees.json";
@@ -115,6 +181,44 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
         extract_cursor_worktrees_paths(txt, &cfg.share_ignored);
     }
     return cfg;
+}
+
+bool resolve_entry_mount_point(const fs::path &base_repo,
+                               const fs::path &default_store_mount,
+                               const RepoCowgitConfig &rcfg,
+                               const std::string &entry_id,
+                               const std::string &explicit_path,
+                               fs::path *mount_point_out,
+                               std::string *err_out) {
+    if (!mount_point_out) return false;
+    if (!explicit_path.empty()) {
+        *mount_point_out = normalize_abs_path(explicit_path);
+        return true;
+    }
+    if (!rcfg.mount_base.empty()) {
+        const fs::path raw_mb(rcfg.mount_base);
+        const fs::path abs_mb = raw_mb.is_absolute()
+                                    ? normalize_abs_path(raw_mb)
+                                    : normalize_abs_path(base_repo / raw_mb);
+        if (is_same_or_subpath(abs_mb, base_repo)) {
+            if (err_out) {
+                *err_out = "mount_base in .cowgit.toml cannot be inside base_repo "
+                           "(would cause recursive overlay mount); use a sibling path like '../_cowgit_mounts': " +
+                           to_generic_string(abs_mb);
+            }
+            return false;
+        }
+        std::error_code ec;
+        fs::create_directories(abs_mb, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed creating mount_base directory: " + ec.message();
+            return false;
+        }
+        *mount_point_out = abs_mb / entry_id;
+        return true;
+    }
+    *mount_point_out = default_store_mount;
+    return true;
 }
 
 std::vector<std::string> normalize_share_ignored(const std::vector<std::string> &raw_paths,

@@ -296,14 +296,17 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::string sb_slug = sanitize_slug(name.empty() ? "agent" : name, "agent");
         const std::string id = repo_slug + "__" + sb_slug + "-" + generate_short_id(repo_slug + sb_slug);
         const fs::path sb_store = base.cowgit_root / "sandboxes" / id;
-        const fs::path view_dir = sb_store / "view";
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        fs::path view_dir;
+        if (!resolve_entry_mount_point(base.repo_root, sb_store / "view", rcfg, id, "", &view_dir, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
         const fs::path git_dir = sb_store / ".git";
         const fs::path cow_dir = sb_store / "cow";
         const fs::path snaps_dir = sb_store / "snapshots";
         const fs::path meta_dir = sb_store / "meta";
 
         std::error_code ec;
-        fs::create_directories(view_dir, ec);
         fs::create_directories(cow_dir, ec);
         fs::create_directories(snaps_dir, ec);
         fs::create_directories(meta_dir, ec);
@@ -339,6 +342,7 @@ std::string handle_tool_call(const std::string &tool_name,
             mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
         }
         if (!engine_mount(e, mopts, &err)) {
+            cleanup_external_mountpoint(e);
             fs::remove_all(sb_store, ec);
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
@@ -415,9 +419,12 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::string entry_id = repo_slug + "__" + wt_label + "-" + short_id;
 
         const fs::path wt_store = base.cowgit_root / "worktrees" / entry_id;
-        const fs::path mount_point = explicit_path.empty()
-                                         ? (wt_store / "view")
-                                         : normalize_abs_path(explicit_path);
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        fs::path mount_point;
+        if (!resolve_entry_mount_point(base.repo_root, wt_store / "view", rcfg, entry_id,
+                                       explicit_path, &mount_point, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
         const fs::path cow_dir = wt_store / "cow";
         const fs::path snaps_dir = wt_store / "snapshots";
         const fs::path meta_dir = wt_store / "meta";
@@ -428,7 +435,6 @@ std::string handle_tool_call(const std::string &tool_name,
         fs::create_directories(meta_dir, ec);
 
         std::vector<std::string> raw_ignored = req_share;
-        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
         raw_ignored.insert(raw_ignored.end(), rcfg.share_ignored.begin(), rcfg.share_ignored.end());
         WorkspaceConfig wcfg;
         if (load_workspace_config(base.cowgit_root, &wcfg)) {
@@ -475,6 +481,7 @@ std::string handle_tool_call(const std::string &tool_name,
         mopts.frontend = frontend;
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            cleanup_external_mountpoint(e);
             fs::remove_all(wt_store, ec);
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
@@ -538,15 +545,8 @@ std::string handle_tool_call(const std::string &tool_name,
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
+        cleanup_external_mountpoint(entry);
         std::error_code ec;
-        const fs::path mp(entry.mount_point_abs);
-        if (fs::is_directory(mp, ec)) {
-#ifdef __APPLE__
-            remove_all_force(mp, ec);
-#else
-            prepare_mountpoint_for_mount(mp, true);
-#endif
-        }
         remove_all_force(entry.store_dir_abs, ec);
         remove_registry_entry(cg_root, entry.id);
         return make_tool_result("{\"ok\":true,\"removed\":" + json::quote(entry.id) + "}", false);
@@ -665,6 +665,7 @@ std::string handle_tool_call(const std::string &tool_name,
         if (!engine_unmount(entry, false, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
+        cleanup_external_mountpoint(entry);
         std::error_code ec;
         remove_all_force(entry.store_dir_abs, ec);
         remove_registry_entry(cg_root, entry.id);
@@ -674,7 +675,428 @@ std::string handle_tool_call(const std::string &tool_name,
     return make_tool_result("{\"ok\":false,\"error\":\"unknown tool: " + tool_name + "\"}", true);
 }
 
+struct JsonMember {
+    std::string key;
+    std::string raw_val;
+};
+
+bool skip_json_value(const std::string &s, std::size_t *pos) {
+    if (!pos) return false;
+    std::size_t i = json::skip_ws(s, *pos);
+    if (i >= s.size()) return false;
+    const char ch = s[i];
+    if (ch == '"') {
+        std::string tmp;
+        if (!json::parse_quoted(s, &i, &tmp)) return false;
+        *pos = i;
+        return true;
+    }
+    if (ch == '{' || ch == '[') {
+        const char open_c = ch;
+        const char close_c = (ch == '{') ? '}' : ']';
+        int depth = 0;
+        bool in_str = false;
+        for (; i < s.size(); ++i) {
+            const char c = s[i];
+            if (in_str) {
+                if (c == '\\' && i + 1 < s.size()) { ++i; continue; }
+                if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') in_str = true;
+            else if (c == open_c) ++depth;
+            else if (c == close_c) {
+                if (--depth == 0) {
+                    *pos = i + 1;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    const std::size_t start = i;
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           !std::isspace(static_cast<unsigned char>(s[i]))) {
+        ++i;
+    }
+    if (i == start) return false;
+    *pos = i;
+    return true;
+}
+
+bool parse_json_object_members(const std::string &obj,
+                               std::vector<JsonMember> *out,
+                               std::string *err_out) {
+    if (!out) return false;
+    out->clear();
+    std::size_t i = json::skip_ws(obj, 0);
+    if (i >= obj.size() || obj[i] != '{') {
+        if (err_out) *err_out = "expected JSON object starting with '{'";
+        return false;
+    }
+    ++i;
+    i = json::skip_ws(obj, i);
+    if (i < obj.size() && obj[i] == '}') {
+        return true;
+    }
+    while (i < obj.size()) {
+        std::string key;
+        if (!json::parse_quoted(obj, &i, &key)) {
+            if (err_out) *err_out = "malformed JSON object key";
+            return false;
+        }
+        i = json::skip_ws(obj, i);
+        if (i >= obj.size() || obj[i] != ':') {
+            if (err_out) *err_out = "expected ':' after JSON key '" + key + "'";
+            return false;
+        }
+        ++i;
+        const std::size_t val_start = json::skip_ws(obj, i);
+        std::size_t val_end = val_start;
+        if (!skip_json_value(obj, &val_end)) {
+            if (err_out) *err_out = "malformed JSON value for key '" + key + "'";
+            return false;
+        }
+        out->push_back(JsonMember{std::move(key), obj.substr(val_start, val_end - val_start)});
+        i = json::skip_ws(obj, val_end);
+        if (i < obj.size() && obj[i] == ',') {
+            ++i;
+            i = json::skip_ws(obj, i);
+            continue;
+        }
+        if (i < obj.size() && obj[i] == '}') {
+            return true;
+        }
+        if (err_out) *err_out = "expected ',' or '}' in JSON object";
+        return false;
+    }
+    if (err_out) *err_out = "unterminated JSON object";
+    return false;
+}
+
+std::string format_mcp_servers_block(const std::vector<JsonMember> &servers) {
+    if (servers.empty()) return "{}";
+    std::ostringstream os;
+    os << "{\n";
+    for (std::size_t i = 0; i < servers.size(); ++i) {
+        os << "    " << json::quote(servers[i].key) << ": " << servers[i].raw_val;
+        if (i + 1 < servers.size()) os << ",";
+        os << "\n";
+    }
+    os << "  }";
+    return os.str();
+}
+
+bool patch_mcp_json_config(const std::string &existing,
+                           const std::string &server_key,
+                           const std::string &server_val_json,
+                           bool remove_only,
+                           std::string *out,
+                           std::string *err_out) {
+    std::string trimmed = existing;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+    std::size_t lead = 0;
+    while (lead < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[lead]))) ++lead;
+    trimmed = trimmed.substr(lead);
+    if (trimmed.empty()) trimmed = "{}";
+
+    std::vector<JsonMember> root;
+    if (!parse_json_object_members(trimmed, &root, err_out)) {
+        return false;
+    }
+
+    int mcp_idx = -1;
+    for (std::size_t i = 0; i < root.size(); ++i) {
+        if (root[i].key == "mcpServers") {
+            mcp_idx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    std::vector<JsonMember> servers;
+    if (mcp_idx >= 0) {
+        if (!parse_json_object_members(root[static_cast<std::size_t>(mcp_idx)].raw_val, &servers, err_out)) {
+            return false;
+        }
+    } else if (remove_only) {
+        *out = trimmed + "\n";
+        return true;
+    }
+
+    servers.erase(std::remove_if(servers.begin(), servers.end(),
+                                 [&](const JsonMember &m) { return m.key == server_key; }),
+                  servers.end());
+    if (!remove_only) {
+        servers.push_back(JsonMember{server_key, server_val_json});
+    }
+
+    const std::string servers_str = format_mcp_servers_block(servers);
+    if (mcp_idx >= 0) {
+        root[static_cast<std::size_t>(mcp_idx)].raw_val = servers_str;
+    } else {
+        root.push_back(JsonMember{"mcpServers", servers_str});
+    }
+
+    std::ostringstream os;
+    os << "{\n";
+    for (std::size_t i = 0; i < root.size(); ++i) {
+        os << "  " << json::quote(root[i].key) << ": " << root[i].raw_val;
+        if (i + 1 < root.size()) os << ",";
+        os << "\n";
+    }
+    os << "}\n";
+    *out = os.str();
+    return true;
+}
+
+std::string patch_codex_toml_config(const std::string &existing,
+                                    const std::string &server_key,
+                                    const std::string &command_val,
+                                    bool remove_only) {
+    const std::string hdr_exact = "[mcp_servers." + server_key + "]";
+    const std::string hdr_sub   = "[mcp_servers." + server_key + ".";
+
+    std::vector<std::string> kept;
+    std::istringstream iss(existing);
+    std::string line;
+    bool skipping = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string t = line;
+        std::size_t b = 0;
+        while (b < t.size() && std::isspace(static_cast<unsigned char>(t[b]))) ++b;
+        std::size_t e = t.size();
+        while (e > b && std::isspace(static_cast<unsigned char>(t[e - 1]))) --e;
+        t = t.substr(b, e - b);
+
+        if (!t.empty() && t.front() == '[') {
+            if (t == hdr_exact || t.rfind(hdr_sub, 0) == 0) {
+                skipping = true;
+                while (!kept.empty() && kept.back().empty()) kept.pop_back();
+                continue;
+            }
+            skipping = false;
+        }
+        if (!skipping) {
+            kept.push_back(line);
+        }
+    }
+
+    while (!kept.empty() && kept.back().empty()) {
+        kept.pop_back();
+    }
+
+    std::ostringstream os;
+    for (const auto &l : kept) {
+        os << l << "\n";
+    }
+    if (!remove_only) {
+        if (!kept.empty()) os << "\n";
+        os << hdr_exact << "\n"
+           << "command = " << json::quote(command_val) << "\n"
+           << "args = [\"mcp\"]\n";
+    }
+    return os.str();
+}
+
+enum class McpClientKind { Agy, Claude, Codex, Cursor };
+
+struct McpClientTarget {
+    McpClientKind kind;
+    const char *id;
+    const char *display_name;
+    fs::path config_path;
+    bool detected = false;
+};
+
+std::vector<McpClientTarget> build_mcp_targets(const fs::path &home) {
+    std::error_code ec;
+    McpClientTarget agy{McpClientKind::Agy, "agy", "Antigravity",
+                        home / ".gemini" / "config" / "mcp_config.json",
+                        fs::exists(home / ".gemini" / "config", ec) || fs::exists(home / ".gemini", ec)};
+    McpClientTarget claude{McpClientKind::Claude, "claude", "Claude Code",
+                           home / ".claude.json",
+                           fs::exists(home / ".claude.json", ec) || fs::exists(home / ".claude", ec)};
+    McpClientTarget codex{McpClientKind::Codex, "codex", "Codex CLI",
+                          home / ".codex" / "config.toml",
+                          fs::exists(home / ".codex", ec)};
+    McpClientTarget cursor{McpClientKind::Cursor, "cursor", "Cursor",
+                           home / ".cursor" / "mcp.json",
+                           fs::exists(home / ".cursor", ec)};
+    return {agy, claude, codex, cursor};
+}
+
 } // namespace
+
+int cmd_mcp(const std::vector<std::string> &args,
+            const std::string &explicit_store_dir,
+            bool as_json) {
+    if (args.empty()) {
+        return run_mcp_server(explicit_store_dir);
+    }
+
+    const std::string &sub = args[0];
+    if (sub == "-h" || sub == "--help" || sub == "help") {
+        std::printf(
+            "Usage:\n"
+            "  cowgit mcp                                     Start stdio JSON-RPC 2.0 MCP server (11 tools)\n"
+            "  cowgit mcp install [targets...] [options]      Register cowgit MCP in agent configs\n"
+            "  cowgit mcp uninstall [targets...] [options]    Remove cowgit MCP from agent configs\n\n"
+            "Targets (defaults to auto-detecting installed clients):\n"
+            "  --agy       Antigravity (~/.gemini/config/mcp_config.json)\n"
+            "  --claude    Claude Code (~/.claude.json)\n"
+            "  --codex     Codex CLI (~/.codex/config.toml)\n"
+            "  --cursor    Cursor (~/.cursor/mcp.json)\n"
+            "  --all       All supported clients\n\n"
+            "Options:\n"
+            "  --command <path>   Override MCP binary command (default: cowgit)\n"
+            "  -n, --dry-run      Preview changes without modifying config files\n"
+            "  --json             Machine-readable JSON output\n");
+        return 0;
+    }
+
+    if (sub != "install" && sub != "uninstall") {
+        if (as_json) std::printf("{\"ok\":false,\"error\":%s}\n", json::quote("unknown mcp subcommand: " + sub).c_str());
+        else std::fprintf(stderr, "cowgit: unknown mcp subcommand: %s\n", sub.c_str());
+        return 2;
+    }
+
+    const bool remove_only = (sub == "uninstall");
+    bool want_agy = false, want_claude = false, want_codex = false, want_cursor = false, want_all = false;
+    bool dry_run = false;
+    std::string command_val = "cowgit";
+
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string &a = args[i];
+        if (a == "--agy") want_agy = true;
+        else if (a == "--claude") want_claude = true;
+        else if (a == "--codex") want_codex = true;
+        else if (a == "--cursor") want_cursor = true;
+        else if (a == "--all") want_all = true;
+        else if (a == "--dry-run" || a == "-n") dry_run = true;
+        else if (a == "--command" && i + 1 < args.size()) command_val = args[++i];
+        else if (a == "-h" || a == "--help") {
+            return cmd_mcp({"help"}, explicit_store_dir, as_json);
+        } else {
+            if (as_json) std::printf("{\"ok\":false,\"error\":%s}\n", json::quote("unknown option: " + a).c_str());
+            else std::fprintf(stderr, "cowgit: unknown option: %s\n", a.c_str());
+            return 2;
+        }
+    }
+
+    const fs::path home = get_user_home_dir();
+    if (home.empty()) {
+        if (as_json) std::printf("{\"ok\":false,\"error\":\"cannot determine user home directory (USERPROFILE/HOME unset)\"}\n");
+        else std::fprintf(stderr, "cowgit: cannot determine user home directory (USERPROFILE/HOME unset)\n");
+        return 1;
+    }
+
+    const auto all_targets = build_mcp_targets(home);
+    const bool explicit_any = want_agy || want_claude || want_codex || want_cursor || want_all;
+    std::vector<McpClientTarget> selected;
+    for (const auto &t : all_targets) {
+        bool pick = want_all ||
+                    (t.kind == McpClientKind::Agy && want_agy) ||
+                    (t.kind == McpClientKind::Claude && want_claude) ||
+                    (t.kind == McpClientKind::Codex && want_codex) ||
+                    (t.kind == McpClientKind::Cursor && want_cursor);
+        if (!explicit_any) pick = t.detected;
+        if (pick) selected.push_back(t);
+    }
+
+    if (selected.empty()) {
+        const std::string msg = "no supported AI agent config directories detected under " +
+                                to_generic_string(home) +
+                                " (pass --agy, --claude, --codex, --cursor, or --all)";
+        if (as_json) {
+            std::printf("{\"ok\":true,\"dry_run\":%s,\"targets\":[] ,\"note\":%s}\n",
+                        dry_run ? "true" : "false", json::quote(msg).c_str());
+        } else {
+            std::printf("%s\n", msg.c_str());
+        }
+        return 0;
+    }
+
+    struct TargetOutcome {
+        std::string id;
+        std::string name;
+        std::string config_path;
+        std::string status;
+    };
+    std::vector<TargetOutcome> outcomes;
+
+    for (const auto &t : selected) {
+        std::string existing;
+        const bool had_file = read_text_file(t.config_path, &existing);
+        if (remove_only && !had_file) {
+            outcomes.push_back({t.id, t.display_name, to_generic_string(t.config_path), "not_found"});
+            continue;
+        }
+
+        std::string next_content;
+        std::string err;
+        if (t.kind == McpClientKind::Codex) {
+            next_content = patch_codex_toml_config(existing, "cowgit", command_val, remove_only);
+        } else {
+            const std::string server_obj =
+                (t.kind == McpClientKind::Claude)
+                    ? ("{\"type\": \"stdio\", \"command\": " + json::quote(command_val) + ", \"args\": [\"mcp\"]}")
+                    : ("{\"command\": " + json::quote(command_val) + ", \"args\": [\"mcp\"]}");
+            if (!patch_mcp_json_config(existing, "cowgit", server_obj, remove_only, &next_content, &err)) {
+                if (as_json) {
+                    std::printf("{\"ok\":false,\"target\":%s,\"config\":%s,\"error\":%s}\n",
+                                json::quote(t.id).c_str(),
+                                json::quote(to_generic_string(t.config_path)).c_str(),
+                                json::quote(err).c_str());
+                } else {
+                    std::fprintf(stderr, "cowgit: failed patching %s (%s): %s\n",
+                                 t.display_name, to_generic_string(t.config_path).c_str(), err.c_str());
+                }
+                return 1;
+            }
+        }
+
+        if (!dry_run && !write_text_file_atomic(t.config_path, next_content, &err)) {
+            if (as_json) {
+                std::printf("{\"ok\":false,\"target\":%s,\"config\":%s,\"error\":%s}\n",
+                            json::quote(t.id).c_str(),
+                            json::quote(to_generic_string(t.config_path)).c_str(),
+                            json::quote(err).c_str());
+            } else {
+                std::fprintf(stderr, "cowgit: failed writing %s (%s): %s\n",
+                             t.display_name, to_generic_string(t.config_path).c_str(), err.c_str());
+            }
+            return 1;
+        }
+
+        const std::string status = dry_run
+                                       ? (remove_only ? "would_remove" : "would_install")
+                                       : (remove_only ? "removed" : "installed");
+        outcomes.push_back({t.id, t.display_name, to_generic_string(t.config_path), status});
+    }
+
+    if (as_json) {
+        std::printf("{\"ok\":true,\"action\":%s,\"dry_run\":%s,\"command\":%s,\"targets\":[",
+                    json::quote(sub).c_str(),
+                    dry_run ? "true" : "false",
+                    json::quote(command_val).c_str());
+        for (std::size_t i = 0; i < outcomes.size(); ++i) {
+            if (i > 0) std::printf(",");
+            std::printf("{\"id\":%s,\"name\":%s,\"config\":%s,\"status\":%s}",
+                        json::quote(outcomes[i].id).c_str(),
+                        json::quote(outcomes[i].name).c_str(),
+                        json::quote(outcomes[i].config_path).c_str(),
+                        json::quote(outcomes[i].status).c_str());
+        }
+        std::printf("]}\n");
+    } else {
+        for (const auto &o : outcomes) {
+            std::printf("[%s] %-11s -> %s\n",
+                        o.status.c_str(), o.name.c_str(), o.config_path.c_str());
+        }
+    }
+    return 0;
+}
 
 int run_mcp_server(const std::string &explicit_store_dir) {
     std::string msg;

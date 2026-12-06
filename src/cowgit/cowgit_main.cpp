@@ -68,6 +68,7 @@ void print_usage() {
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n\n"
         "AI Agent & Git Integration:\n"
         "  mcp                               Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)\n"
+        "  mcp install [--agy|--claude|--codex|--cursor]  Register CowGit MCP in agent configs\n"
         "  shim <enable|disable|status>      Manage opt-in reversible PATH Git shim\n\n"
         "Options:\n"
         "  --store-dir <dir>                 Override .cowgit/ store root\n"
@@ -117,7 +118,11 @@ bool create_sandbox_impl(const fs::path &base_path,
     const std::string entry_id = repo_slug + "__" + sb_slug + "-" + short_id;
 
     const fs::path sb_dir = base.cowgit_root / "sandboxes" / entry_id;
-    const fs::path view_dir = sb_dir / "view";
+    const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+    fs::path view_dir;
+    if (!resolve_entry_mount_point(base.repo_root, sb_dir / "view", rcfg, entry_id, "", &view_dir, err_out)) {
+        return false;
+    }
     const fs::path git_dir = sb_dir / ".git";
     const fs::path cow_dir = sb_dir / "cow";
     const fs::path snaps_dir = sb_dir / "snapshots";
@@ -157,7 +162,6 @@ bool create_sandbox_impl(const fs::path &base_path,
 
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
     if (!include_dirty || base.kind == BaseRepoKind::ManagedCowgit) {
-        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
         e.share_ignored = normalize_share_ignored(rcfg.share_ignored, base.repo_root);
     }
 
@@ -174,12 +178,14 @@ bool create_sandbox_impl(const fs::path &base_path,
     }
 
     if (!engine_mount(e, mopts, err_out)) {
+        cleanup_external_mountpoint(e);
         fs::remove_all(sb_dir, ec);
         return false;
     }
 
     if (!upsert_registry_entry(base.cowgit_root, e, err_out)) {
         engine_unmount(e, false);
+        cleanup_external_mountpoint(e);
         fs::remove_all(sb_dir, ec);
         return false;
     }
@@ -198,19 +204,8 @@ bool destroy_entry_impl(const fs::path &cowgit_root,
     }
     if (entry.kind == EntryKind::Worktree) {
         remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
-        std::error_code ec;
-        const fs::path mp(entry.mount_point_abs);
-        // Remove external mountpoint cleanly
-        if (fs::is_directory(mp, ec)) {
-#ifdef __APPLE__
-            remove_all_force(mp, ec);
-#else
-            if (prepare_mountpoint_for_mount(mp, true)) {
-                // cleanly removed
-            }
-#endif
-        }
     }
+    cleanup_external_mountpoint(entry);
     std::error_code ec;
     remove_all_force(entry.store_dir_abs, ec);
     if (ec) {
@@ -726,9 +721,13 @@ int cmd_worktree(const std::vector<std::string> &args,
         const std::string entry_id = repo_slug + "__" + wt_label + "-" + short_id;
 
         const fs::path wt_store = base.cowgit_root / "worktrees" / entry_id;
-        const fs::path mount_point = explicit_path.empty()
-                                         ? (wt_store / "view")
-                                         : normalize_abs_path(explicit_path);
+        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+        fs::path mount_point;
+        if (!resolve_entry_mount_point(base.repo_root, wt_store / "view", rcfg, entry_id,
+                                       explicit_path, &mount_point, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
         const fs::path cow_dir = wt_store / "cow";
         const fs::path snaps_dir = wt_store / "snapshots";
         const fs::path meta_dir = wt_store / "meta";
@@ -740,7 +739,6 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         // Merge repo config (.cowgit.toml / .cursor/worktrees.json) + workspace config + CLI flags
         std::vector<std::string> raw_ignored = cli_share;
-        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
         raw_ignored.insert(raw_ignored.end(), rcfg.share_ignored.begin(), rcfg.share_ignored.end());
         WorkspaceConfig wcfg;
         if (load_workspace_config(base.cowgit_root, &wcfg)) {
@@ -789,6 +787,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         mopts.frontend = frontend;
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            cleanup_external_mountpoint(e);
             fs::remove_all(wt_store, ec);
             print_error(as_json, err);
             return 1;
@@ -1245,7 +1244,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> sub(pos.begin() + 1, pos.end());
 
     if (cmd == "_mount-worker") return engine_run_worker(sub);
-    if (cmd == "mcp") return run_mcp_server(explicit_store_dir);
+    if (cmd == "mcp") return cmd_mcp(sub, explicit_store_dir, as_json);
     if (cmd == "shim") return cmd_shim(sub, as_json);
     if (cmd == "workspace") return cmd_workspace(sub, explicit_store_dir, as_json);
     if (cmd == "sandbox") return cmd_sandbox(sub, explicit_store_dir, as_json);

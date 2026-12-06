@@ -343,4 +343,68 @@ git -C "$BASE" rev-parse --verify mcp-promoted >/dev/null
 git -C "$BASE" rev-parse --verify mcp-wt-branch >/dev/null
 git -C "$BASE" show mcp-wt-branch:mcp_wt.txt | grep -q 'from mcp worktree'
 git -C "$BASE" fsck --full >/dev/null
+
+echo "--- 7) cowgit mcp install/uninstall + .cowgit.toml non-dot mount_base ---"
+FAKE_HOME="$WORK/fake-home"
+mkdir -p "$FAKE_HOME/.gemini/config" "$FAKE_HOME/.codex" "$FAKE_HOME/.cursor"
+printf '{"mcpServers":{"other":{"command":"echo"}}}\n' > "$FAKE_HOME/.gemini/config/mcp_config.json"
+printf '{"numStartups":7,"mcpServers":{"keepme":{"command":"npx"}}}\n' > "$FAKE_HOME/.claude.json"
+printf '[model_providers.test]\nname = "Test"\n\n[mcp_servers.other]\ncommand = "echo"\n' > "$FAKE_HOME/.codex/config.toml"
+
+HOME="$FAKE_HOME" "$COWGIT" mcp install --all --command "$COWGIT" --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and len(d["targets"]) == 4, d
+'
+python3 - "$FAKE_HOME" << 'PY'
+import json, os, sys
+home = sys.argv[1]
+agy = json.load(open(os.path.join(home, ".gemini/config/mcp_config.json")))
+assert "other" in agy["mcpServers"] and "cowgit" in agy["mcpServers"]
+claude = json.load(open(os.path.join(home, ".claude.json")))
+assert claude["numStartups"] == 7 and "keepme" in claude["mcpServers"]
+assert claude["mcpServers"]["cowgit"]["type"] == "stdio"
+cursor = json.load(open(os.path.join(home, ".cursor/mcp.json")))
+assert "cowgit" in cursor["mcpServers"]
+toml = open(os.path.join(home, ".codex/config.toml")).read()
+assert "[mcp_servers.other]" in toml and "[mcp_servers.cowgit]" in toml
+PY
+
+HOME="$FAKE_HOME" "$COWGIT" mcp uninstall --all --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and len(d["targets"]) == 4, d
+'
+python3 - "$FAKE_HOME" << 'PY'
+import json, os, sys
+home = sys.argv[1]
+agy = json.load(open(os.path.join(home, ".gemini/config/mcp_config.json")))
+assert "other" in agy["mcpServers"] and "cowgit" not in agy["mcpServers"]
+claude = json.load(open(os.path.join(home, ".claude.json")))
+assert claude["numStartups"] == 7 and "keepme" in claude["mcpServers"] and "cowgit" not in claude["mcpServers"]
+toml = open(os.path.join(home, ".codex/config.toml")).read()
+assert "[mcp_servers.other]" in toml and "[mcp_servers.cowgit]" not in toml
+PY
+
+# Verify .cowgit.toml non-dot mount_base for sandboxes + reject self-nested mount_base
+printf '[worktree]\nshare_ignored = ["node_modules", ".env"]\nmount_base = "../_cowgit_mounts"\n' > "$BASE/.cowgit.toml"
+MB_JSON=$("$COWGIT" sandbox create "$BASE" --name nodot --json)
+MB_PATH=$(printf '%s' "$MB_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("view_path") or d["path"])')
+MB_ID=$(printf '%s' "$MB_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"])')
+case "$MB_PATH" in
+  *"/.cowgit/"*) echo "ERROR: mount_base still has /.cowgit/: $MB_PATH" >&2; exit 1 ;;
+  *"/_cowgit_mounts/"*) : ;;
+  *) echo "ERROR: unexpected mount_base path: $MB_PATH" >&2; exit 1 ;;
+esac
+test -f "$MB_PATH/README.md"
+"$COWGIT" sandbox destroy "$MB_ID" >/dev/null
+test ! -d "$MB_PATH"
+
+printf '[worktree]\nmount_base = "_inside_self"\n' > "$BASE/.cowgit.toml"
+if "$COWGIT" sandbox create "$BASE" --name bad-self --json >/dev/null 2>&1; then
+  echo "ERROR: expected self-nested mount_base inside base_repo to fail" >&2
+  exit 1
+fi
+printf '[worktree]\nshare_ignored = ["node_modules", ".env"]\n' > "$BASE/.cowgit.toml"
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

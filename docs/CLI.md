@@ -208,8 +208,19 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)
+# Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools), or auto-register in AI agents
 cowgit mcp
+cowgit mcp install --all        # Antigravity, Claude Code, Codex CLI, Cursor (or --agy/--claude/--codex/--cursor)
+cowgit mcp uninstall --all --dry-run
+```
+
+Add `.cowgit.toml` at the repository root to auto-share gitignored dependencies across worktrees or customize the mount directory (e.g., non-dot `mount_base` for Node/Express servers):
+
+```toml
+mount_base = "../_cowgit_mounts"
+
+[worktree]
+share_ignored = ["node_modules", ".venv", ".env"]
 ```
 
 See [CowGit Design Specification](cowgit/DESIGN.md) and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).

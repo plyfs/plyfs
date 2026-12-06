@@ -124,6 +124,12 @@ bool write_text_file_atomic(const fs::path &path,
                             std::string *err_out = nullptr);
 bool read_text_file(const fs::path &path, std::string *out);
 
+/// Return current user's home directory (`USERPROFILE` / `HOME`).
+fs::path get_user_home_dir();
+
+/// Remove an external mountpoint directory if `mount_point_abs` lies outside `store_dir_abs`.
+void cleanup_external_mountpoint(const StoreEntry &entry);
+
 /// Remove a directory tree forcefully (clears Windows ReadOnly attributes such
 /// as Git loose objects before calling `fs::remove_all`).
 std::uintmax_t remove_all_force(const fs::path &path, std::error_code &ec);

@@ -99,17 +99,20 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# Environment diagnostics
-cowgit doctor
+# One-click MCP registration (Antigravity, Claude Code, Codex CLI, Cursor)
+cowgit mcp install --all        # or --agy / --claude / --codex / --cursor / --dry-run
+cowgit mcp uninstall --all
 ```
 
 ---
 
 ## Project Config (`.cowgit.toml`)
 
-Add a `.cowgit.toml` at the repository root to share gitignored dependencies automatically across all worktrees:
+Add a `.cowgit.toml` at the repository root to share gitignored dependencies automatically across all worktrees and optionally move sandbox/worktree mountpoints outside `.cowgit/`:
 
 ```toml
+mount_base = "../_cowgit_mounts"
+
 [worktree]
 share_ignored = ["node_modules", ".venv", "target", ".env"]
 ```
@@ -119,7 +122,7 @@ share_ignored = ["node_modules", ".venv", "target", ".env"]
 ## Platform Caveats & Recovery
 
 - **Windows (Dokany 2 / WinFsp)**: Never hold an open shell CWD or file handle inside `<mountpoint>` when calling `sandbox_reset`, `sandbox_destroy`, or `worktree_remove`. Switch CWD out (e.g., to `base_repo`) before unmounting.
-- **Node/Express static servers & dot-prefixed paths**: Default sandboxes mount under `.cowgit/sandboxes/...`. Express `send` rejects dotfiles when any ancestor starts with `.`. For web apps affected by this, pass an external non-dot `path` to `worktree_add` (or `--store-dir` via CLI).
+- **Node/Express static servers & dot-prefixed paths**: Default sandboxes mount under `.cowgit/sandboxes/...`, and Express `send` rejects dotfiles when any ancestor starts with `.`. Set `mount_base = "../_cowgit_mounts"` in `.cowgit.toml` (outside `base_repo` to avoid recursive overlay mounts) so both sandboxes and default worktrees mount under non-dot paths.
 - **Linux FUSE3**: External symlinks such as `.venv/bin/python` work out of the box (`--symlink-policy raw`).
 - **macOS (`13.0+`)**: Uses native zero-kext APFS `clonefile(2)` with automatic `copyfile(3)` fallback.
 - **After context compaction**: Call `sandbox_list(base_repo=...)` or `worktree_list(base_repo=...)` first to recover existing handles before creating duplicates.

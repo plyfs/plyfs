@@ -58,6 +58,7 @@ bool is_same_volume(const fs::path &a, const fs::path &b) {
 fs::path get_home_dir() {
 #ifdef _WIN32
     const char *p = std::getenv("USERPROFILE");
+    if (!p || !*p) p = std::getenv("HOME");
 #else
     const char *p = std::getenv("HOME");
 #endif
@@ -578,6 +579,40 @@ std::uintmax_t remove_all_force(const fs::path &path, std::error_code &ec) {
     return n;
 #else
     return fs::remove_all(path, ec);
+#endif
+}
+
+fs::path get_user_home_dir() {
+    return get_home_dir();
+}
+
+void cleanup_external_mountpoint(const StoreEntry &entry) {
+    if (entry.mount_point_abs.empty()) return;
+    std::error_code ec;
+    const fs::path mp(entry.mount_point_abs);
+    if (!fs::is_directory(mp, ec)) return;
+    if (!entry.store_dir_abs.empty()) {
+        std::string mp_s = to_generic_string(normalize_abs_path(mp));
+        std::string st_s = to_generic_string(normalize_abs_path(entry.store_dir_abs));
+#ifdef _WIN32
+        auto low = [](std::string s) {
+            for (char &c : s) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            return s;
+        };
+        mp_s = low(mp_s);
+        st_s = low(st_s);
+#endif
+        const std::string st_prefix = (st_s.back() == '/') ? st_s : (st_s + "/");
+        if (mp_s == st_s || mp_s.rfind(st_prefix, 0) == 0) {
+            return; // Inside store_dir_abs; caller's remove_all_force(store_dir_abs) handles it
+        }
+    }
+#ifdef __APPLE__
+    remove_all_force(mp, ec);
+#else
+    prepare_mountpoint_for_mount(mp, true);
 #endif
 }
 

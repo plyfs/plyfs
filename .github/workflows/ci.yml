@@ -22,7 +22,7 @@ jobs:
           cmake --install build-cowgit
           /tmp/plyfs-stg/bin/cowgit --version
           /tmp/plyfs-stg/bin/git-cow --version
-          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | /tmp/plyfs-stg/bin/cowgit mcp | grep -q 'sandbox_create'
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | /tmp/plyfs-stg/bin/cowgit mcp | grep -q 'worktree_remove'
           if [ "$(uname -s)" = "Darwin" ]; then
             sh tests/test_cowgit_posix_e2e.sh /tmp/plyfs-stg/bin/cowgit
           fi
@@ -43,3 +43,9 @@ jobs:
           cmake -G Ninja -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/inst"
           cmake --build build-ex --parallel
           PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure
+          "$PWD/inst/bin/cowgit.exe" --version
+          "$PWD/inst/bin/git-cow.exe" --version
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$PWD/inst/bin/cowgit.exe" mcp | grep -q 'worktree_remove'
+          TMP_HOME_WIN="$(cygpath -w "$RUNNER_TEMP/cowgit-ci-home")"
+          USERPROFILE="$TMP_HOME_WIN" "$PWD/inst/bin/cowgit.exe" mcp install --all --json | grep -q '"ok":true'
+          USERPROFILE="$TMP_HOME_WIN" "$PWD/inst/bin/cowgit.exe" mcp uninstall --all --json | grep -q '"ok":true'

@@ -207,8 +207,19 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 11 个沙箱与 worktree 工具）
+# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 11 个沙箱与 worktree 工具），或一键写入 Agent 配置
 cowgit mcp
+cowgit mcp install --all        # 自动配置 Antigravity、Claude Code、Codex CLI、Cursor（或指定 --agy/--claude/--codex/--cursor）
+cowgit mcp uninstall --all --dry-run
+```
+
+在仓库根目录添加 `.cowgit.toml` 可为所有 worktree 自动共享被 gitignore 忽略的重型依赖，或指定无前导 `.` 的挂载根目录（如适配 Node/Express 静态文件服务）：
+
+```toml
+mount_base = "../_cowgit_mounts"
+
+[worktree]
+share_ignored = ["node_modules", ".venv", ".env"]
 ```
 
 完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
