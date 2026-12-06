@@ -185,6 +185,10 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
+直接调用 FUSE3 二进制（`plyfs-fuse-ro` / `plyfs-fuse-overlay`）时，可按需调整内核元数据缓存与只读镜像数据缓存：
+- `--cache-timeout <秒>`（`plyfs-fuse-ro`）或环境变量 `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<秒>`（默认 `0`，保证底层目录外部变更立即可见；挂载静态只读树时可设为如 `60`）。
+- `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>`（0–2048 MiB），用于控制只读镜像底层有界 LRU 数据缓存容量。
+
 ---
 
 ## 8. CowGit（`cowgit` / `git-cow`）与 AI Agent MCP（`v0.3.1+`）
@@ -211,6 +215,10 @@ cowgit worktree remove <id>
 cowgit mcp
 cowgit mcp install --all        # 自动配置 Antigravity、Claude Code、Codex CLI、Cursor（或指定 --agy/--claude/--codex/--cursor）
 cowgit mcp uninstall --all --dry-run
+
+# 可选：clone/import 时显式指定前端，或管理可选 git PATH Shim
+cowgit clone <repo-url> <dest> --frontend winfsp
+cowgit shim status              # enable | disable | status（内部调用自动通过 COWGIT_SHIM_BYPASS=1 旁路）
 ```
 
 在仓库根目录添加 `.cowgit.toml` 可为所有 worktree 自动共享被 gitignore 忽略的重型依赖，或指定无前导 `.` 的挂载根目录（如适配 Node/Express 静态文件服务）：
@@ -235,3 +243,25 @@ share_ignored = ["node_modules", ".venv", ".env"]
 | `Client-ProjFS` 未就绪 | Windows 可选功能未开启 | 以管理员打开终端运行 `plyfs doctor --fix` |
 | 异常崩溃后挂载目录残留占位符 | 进程被强杀未正常卸载 | 运行 `plyfs cleanup-shadow <目录>` 清理 |
 | 旧版终端中文显示乱码 | 控制台代码页不匹配 | 升级至 `v0.1.2+`（CLI 自动切换 UTF-8），或设置 `PLYFS_LANG=en` |
+
+---
+
+## 10. 多格式镜像制作脚手架（`tools/mkfs-tool`）
+
+在 Windows 上需要跨 Windows 原生工具、MSYS2 与 WSL 统一制作多格式测试镜像并做横向对比时，可使用 `tools/mkfs-tool.ps1` / `tools/mkfs-tool.bat`（底层调用 `tools/mkfs-tool.py`）：
+
+```powershell
+# 检查本机 Windows / MSYS2 / WSL 打包工具与 plyfs inspect 就绪状态
+.\tools\mkfs-tool.ps1 doctor
+
+# 查看全部 13 种支持格式（dwarfs、squashfs-lz4/zstd、erofs-lz4/lz4hc/raw、wim-lzx/xpress、iso、ext4/ext2、7z、zip）
+.\tools\mkfs-tool.ps1 formats
+
+# 打包单个目录并自动运行 `plyfs inspect --json` 校验
+.\tools\mkfs-tool.ps1 pack C:\path\to\app -t dwarfs
+
+# 一键打包多格式镜像并输出体积 / 压缩比 / 耗时对比矩阵
+.\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast
+```
+
+可通过 `PLYFS_MKFS_WSL_DISTRO`（默认 `Alpine`）指定用于 Linux 镜像工具（`mkfs.erofs`、`mke2fs` 等）的 WSL 发行版，并通过 `PLYFS_MKFS_TOOL_DIRS` 追加自定义 Windows 工具目录。

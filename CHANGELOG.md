@@ -2,6 +2,23 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
+## [Unreleased]
+
+### Added
+- **Shared Bounded LRU Cache & FUSE3 Caching Controls**:
+  - Added generic `plyfs::BoundedLruCache` ([`src/vfsbridge/bounded_lru_cache.h`](src/vfsbridge/bounded_lru_cache.h)) and refactored `CachedPosixFsOps` onto it (shared across POSIX/Windows VFS backends and Linux FUSE3 image lower layers via `PosixImageLowerSource`).
+  - Added FUSE3 kernel dentry/attr/negative cache TTL configuration (`--cache-timeout <sec>` on `plyfs-fuse-ro` and `PLYFS_FUSE_CACHE_TIMEOUT_SEC`, defaulting to `0.0`) plus configurable image data cache size (`PLYFS_FUSE_IMAGE_DATA_CACHE_MB`).
+  - Added unit/concurrency test [`tests/test_overlay_meta_cache.cpp`](tests/test_overlay_meta_cache.cpp) covering the shared WinFsp/Dokany `OverlayMetaCache` in `plyfs-plugins-gpl` (capacity eviction, directory prefetch, subtree prefix invalidation, negative caching, idle trim, and multi-threaded stress).
+- **Unified Multi-Format Image Packaging Scaffold (`tools/mkfs-tool`)**:
+  - Added [`tools/mkfs-tool.py`](tools/mkfs-tool.py) with `.bat` and `.ps1` wrappers supporting 13 target formats across Windows native tools, MSYS2, and WSL (`doctor`, `formats`, `pack`, `matrix`) with automatic `plyfs inspect --json` verification.
+
+### Fixed
+- **OverlayFS Directory Whiteout & Opaque Semantics**: Updated `OverlayFs::mkdir()`, `delete_path()`, and `rename()` in [`src/unionfs/overlayfs.cpp`](src/unionfs/overlayfs.cpp) to mark recreated directories over lower layers with `.opaque`, write `.wh` whiteouts on lower directory deletion/rename so removed directories disappear cleanly from the merged view, and clean internal `.wh`/`.opaque`/`.cowtmp` markers before `rmdir`.
+- **CowGit Shim, Frontend Detection & Sandbox Gitdir Fixes**:
+  - Added `COWGIT_SHIM_BYPASS=1` recursion guard on internal `git` invocations, explicit `--cowgit-cli` dispatch for Windows file-copy shims, automatic `.cowgit/` exclusion in `.git/info/exclude`, `--frontend` override for `cowgit clone`/`import`, automatic Dokany/WinFsp fallback detection on Windows, and sandbox `git_dir_abs` lower mounting.
+  - Extended [`tests/test_cowgit_posix_e2e.sh`](tests/test_cowgit_posix_e2e.sh) with end-to-end `git` shim interception and passthrough verification.
+- **CLI Frontend Error Reporting**: Printed `frontend->last_error()` to `stderr` when `frontend->run()` exits non-zero in [`src/cli/main.cpp`](src/cli/main.cpp).
+
 ## [0.3.1] - 2026-12-06 (CowGit MCP Server Expansion: 11 Sandbox & Worktree Tools + Cross-CWD Resolution)
 
 ### Added

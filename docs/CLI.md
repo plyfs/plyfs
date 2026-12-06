@@ -186,6 +186,10 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
+For direct FUSE3 binaries (`plyfs-fuse-ro` / `plyfs-fuse-overlay`), kernel metadata caching and read-only image data caching can be tuned via:
+- `--cache-timeout <sec>` (on `plyfs-fuse-ro`) or `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<sec>` (default `0`, keeping external lower changes immediately visible; set e.g. `60` for static read-only trees).
+- `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>` (0–2048 MiB) to size the bounded LRU data cache for read-only image lower layers.
+
 ---
 
 ## 8. CowGit (`cowgit` / `git-cow`) & AI Agent MCP (`v0.3.1+`)
@@ -212,6 +216,10 @@ cowgit worktree remove <id>
 cowgit mcp
 cowgit mcp install --all        # Antigravity, Claude Code, Codex CLI, Cursor (or --agy/--claude/--codex/--cursor)
 cowgit mcp uninstall --all --dry-run
+
+# Optional: override mount frontend on clone/import, or manage opt-in git PATH shim
+cowgit clone <repo-url> <dest> --frontend winfsp
+cowgit shim status              # enable | disable | status (bypassed automatically via COWGIT_SHIM_BYPASS=1)
 ```
 
 Add `.cowgit.toml` at the repository root to auto-share gitignored dependencies across worktrees or customize the mount directory (e.g., non-dot `mount_base` for Node/Express servers):
@@ -236,3 +244,25 @@ See [CowGit Design Specification](cowgit/DESIGN.md) and the cross-harness [`plyf
 | `Client-ProjFS` not ready | Windows optional feature disabled | Run `plyfs doctor --fix` in an Administrator terminal |
 | Leftover virtual folder after crash | Process was killed before clean unmount | Run `plyfs cleanup-shadow <dir>` |
 | Garbled characters in older terminals | Console code page mismatch | Upgrade to `v0.1.2+` (CLI sets UTF-8 automatically) or set `PLYFS_LANG=en` |
+
+---
+
+## 10. Multi-Format Image Packaging Helper (`tools/mkfs-tool`)
+
+For local testing and benchmarking across image formats on Windows (bridging Windows native tools, MSYS2, and WSL), use `tools/mkfs-tool.ps1` / `tools/mkfs-tool.bat` (wrappers around `tools/mkfs-tool.py`):
+
+```powershell
+# Inspect detected packaging tools (Windows / MSYS2 / WSL) and plyfs inspect readiness
+.\tools\mkfs-tool.ps1 doctor
+
+# List all 13 supported formats (dwarfs, squashfs-lz4/zstd, erofs-lz4/lz4hc/raw, wim-lzx/xpress, iso, ext4/ext2, 7z, zip)
+.\tools\mkfs-tool.ps1 formats
+
+# Pack one directory and auto-verify with `plyfs inspect --json`
+.\tools\mkfs-tool.ps1 pack C:\path\to\app -t dwarfs
+
+# Pack into multiple formats and print a size / ratio / elapsed matrix
+.\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast
+```
+
+Set `PLYFS_MKFS_WSL_DISTRO` (default `Alpine`) to choose the WSL distro for Linux-only builders (`mkfs.erofs`, `mke2fs`, etc.) and `PLYFS_MKFS_TOOL_DIRS` to prepend custom Windows tool directories.
