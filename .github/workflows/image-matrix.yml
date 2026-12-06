@@ -71,7 +71,8 @@ jobs:
           if ($proc.ExitCode -ne 0) {
             throw "WinFsp MSI install failed with exit code $($proc.ExitCode)"
           }
-      - uses: msys2/setup-msys2@v2
+      - id: msys
+        uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-zlib mingw-w64-x86_64-zstd
@@ -89,14 +90,15 @@ jobs:
             -DUNIONFS_BUILD_SFTP=OFF \
             -DUNIONFS_BUILD_INJECT=OFF
           cmake --build bld-matrix --parallel --target \
-            plyfs dwarfs-union winfsp-frontend \
-            squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
+            winfsp-frontend squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
+          cmake --build bld-matrix --parallel --target plyfs dwarfs-union
       - name: Run zero-WSL multi-format RO + COW live mount matrix on WinFsp
         shell: pwsh
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
+          MSYS_MINGW_BIN: ${{ steps.msys.outputs.msystem-location }}\bin
         run: |
-          $env:PATH = "$PWD\bld-matrix;C:\msys64\mingw64\bin;$env:PATH"
+          $env:PATH = "$PWD\bld-matrix;$env:MSYS_MINGW_BIN;$env:PATH"
           python plyfs\tools\verify_image_matrix.py `
             --images-dir "$PWD\matrix-images" `
             --plyfs-exe "$PWD\bld-matrix\plyfs.exe" `

@@ -108,17 +108,19 @@ def find_exe(explicit: str | None, candidates_names: tuple[str, ...]) -> Path | 
 
 def win_env_with_exe(exe_path: Path | None) -> dict[str, str]:
     env = dict(os.environ)
-    extra: list[str] = []
+    prefix: list[str] = []
+    suffix: list[str] = []
     if exe_path:
-        extra.append(str(exe_path.parent))
+        prefix.append(str(exe_path.parent))
     for d in (
         r"C:\DevTools\Tools\msys64\mingw64\bin",
         r"C:\msys64\mingw64\bin",
     ):
         if os.path.isdir(d):
-            extra.append(d)
+            suffix.append(d)
     cur = env.get("PATH", "")
-    env["PATH"] = os.pathsep.join(extra + ([cur] if cur else []))
+    parts = prefix + ([cur] if cur else []) + suffix
+    env["PATH"] = os.pathsep.join(parts)
     return env
 
 
