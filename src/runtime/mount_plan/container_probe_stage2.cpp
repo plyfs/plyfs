@@ -23,6 +23,7 @@ using unionfs_backends::DynamicVhdBlockImagePort;
 using unionfs_backends::FixedVhdBlockImagePort;
 using unionfs_backends::Luks2BlockImagePort;
 using unionfs_backends::Qcow2BlockImagePort;
+using unionfs_backends::SeekableZstdBlockImagePort;
 using unionfs_backends::SparseBlockImagePort;
 using unionfs_backends::VhdxBlockImagePort;
 
@@ -66,6 +67,16 @@ bool unwrap_stage2_block_containers(
         }
         port = std::move(sparse);
         if (containers_out != nullptr) containers_out->push_back("sparse");
+    }
+
+    if (SeekableZstdBlockImagePort::is_seekable_zstd(port.get())) {
+        auto sz = std::make_unique<SeekableZstdBlockImagePort>(std::move(port));
+        if (!sz->is_open()) {
+            set_prefixed_error(error_out, error_prefix, "invalid Seekable Zstd container");
+            return false;
+        }
+        port = std::move(sz);
+        if (containers_out != nullptr) containers_out->push_back("seekable-zstd");
     }
 
     if (VhdxBlockImagePort::is_vhdx(port.get())) {

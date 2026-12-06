@@ -255,11 +255,15 @@ For local testing and benchmarking across image formats on Windows (bridging Win
 # Inspect detected packaging tools (Windows / MSYS2 / WSL) and plyfs inspect readiness
 .\tools\mkfs-tool.ps1 doctor
 
-# List all 13 supported formats (dwarfs, squashfs-lz4/zstd, erofs-lz4/lz4hc/raw, wim-lzx/xpress, iso, ext4/ext2, 7z, zip)
+# List all 15 supported formats (dwarfs, squashfs-lz4/zstd, erofs-lz4/lz4hc/raw, wim-lzx/xpress, iso, ext4/ext2, vhdx-ext4/vhdx-ntfs, 7z, zip)
 .\tools\mkfs-tool.ps1 formats
 
 # Pack one directory and auto-verify with `plyfs inspect --json`
 .\tools\mkfs-tool.ps1 pack C:\path\to\app -t dwarfs
+.\tools\mkfs-tool.ps1 pack C:\path\to\app -t vhdx-ext4   # Zero-admin WSL ext4 + qemu-img dynamic VHDX
+
+# Create a native Windows differencing VHDX backed by a read-only parent VHDX
+.\tools\mkfs-tool.ps1 diff-vhdx base.vhdx diff.vhdx
 
 # Pack into multiple formats and print a size / ratio / elapsed matrix
 .\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast

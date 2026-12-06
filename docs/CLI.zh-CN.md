@@ -254,11 +254,15 @@ share_ignored = ["node_modules", ".venv", ".env"]
 # 检查本机 Windows / MSYS2 / WSL 打包工具与 plyfs inspect 就绪状态
 .\tools\mkfs-tool.ps1 doctor
 
-# 查看全部 13 种支持格式（dwarfs、squashfs-lz4/zstd、erofs-lz4/lz4hc/raw、wim-lzx/xpress、iso、ext4/ext2、7z、zip）
+# 查看全部 15 种支持格式（dwarfs、squashfs-lz4/zstd、erofs-lz4/lz4hc/raw、wim-lzx/xpress、iso、ext4/ext2、vhdx-ext4/vhdx-ntfs、7z、zip）
 .\tools\mkfs-tool.ps1 formats
 
 # 打包单个目录并自动运行 `plyfs inspect --json` 校验
 .\tools\mkfs-tool.ps1 pack C:\path\to\app -t dwarfs
+.\tools\mkfs-tool.ps1 pack C:\path\to\app -t vhdx-ext4   # 免管理员 WSL ext4 + qemu-img 动态 VHDX
+
+# 基于只读父 VHDX 创建 Windows 原生差分 VHDX
+.\tools\mkfs-tool.ps1 diff-vhdx base.vhdx diff.vhdx
 
 # 一键打包多格式镜像并输出体积 / 压缩比 / 耗时对比矩阵
 .\tools\mkfs-tool.ps1 matrix C:\path\to\app -t fast

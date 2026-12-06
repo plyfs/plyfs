@@ -4,7 +4,8 @@
  * FA14.10 回归测试：
  *   1. Dynamic VHD：未分配块读零、已分配块按 bitmap 读、写入动态扩块并重开校验、GPT+#part=1 挂载 ext2；
  *   2. VHDX：Header1/2 序列号与 CRC-32C 选择、Region/Metadata 解析、BAT Interleave、GPT+#part=1 挂载 ext2；
- *   3. QCOW2 v2/v3：未分配/zero 簇、标准未压缩簇、zlib raw-deflate 压缩簇、v3 zstd 压缩簇、MBR+#part=1 挂载 ext2。
+ *   3. QCOW2 v2/v3：未分配/zero 簇、标准未压缩簇、zlib raw-deflate 压缩簇、v3 zstd 压缩簇、MBR+#part=1 挂载 ext2；
+ *   4. Seekable Zstd：多帧 seek table 解析（含/不含 checksum）、跨帧随机读、只读拦截、坏表拒绝、直挂 ext2 镜像。
  */
 
 #include "backends/common/block_image_port.h"
@@ -579,9 +580,97 @@ int main() {
                  verify_ext2_file(std::move(part1_zstd), "hello.txt", ext2_payload));
     }
 
+    // =========================================================================
+    // 4. Seekable Zstd：多帧压缩容器、跨帧随机读、带 checksum 表、损坏表拒绝、直挂 ext2
+    // =========================================================================
+    {
+        auto build_seekable_zstd = [](const std::vector<uint8_t> &raw,
+                                      size_t frame_bytes,
+                                      bool with_checksum) {
+            std::vector<uint8_t> out;
+            struct Entry { uint32_t c_sz; uint32_t d_sz; uint32_t crc; };
+            std::vector<Entry> entries;
+            for (size_t off = 0; off < raw.size(); off += frame_bytes) {
+                const size_t chunk = std::min(frame_bytes, raw.size() - off);
+                const size_t bound = ZSTD_compressBound(chunk);
+                std::vector<uint8_t> cbuf(bound);
+                const size_t csz = ZSTD_compress(cbuf.data(), cbuf.size(), raw.data() + off, chunk, 1);
+                if (ZSTD_isError(csz)) {
+                    out.clear();
+                    return out;
+                }
+                cbuf.resize(csz);
+                out.insert(out.end(), cbuf.begin(), cbuf.end());
+                entries.push_back(Entry{static_cast<uint32_t>(csz),
+                                        static_cast<uint32_t>(chunk),
+                                        crc32_ieee(raw.data() + off, chunk)});
+            }
+            const uint32_t entry_sz = with_checksum ? 12u : 8u;
+            const uint32_t payload_sz = static_cast<uint32_t>(entries.size()) * entry_sz + 9u;
+            uint8_t hdr[8] = {};
+            wr32_le(hdr + 0, 0x184D2A5Eu); // kSkippableSeekMagic
+            wr32_le(hdr + 4, payload_sz);
+            out.insert(out.end(), hdr, hdr + 8);
+            for (const auto &e : entries) {
+                uint8_t eb[12] = {};
+                wr32_le(eb + 0, e.c_sz);
+                wr32_le(eb + 4, e.d_sz);
+                if (with_checksum) wr32_le(eb + 8, e.crc);
+                out.insert(out.end(), eb, eb + entry_sz);
+            }
+            uint8_t footer[9] = {};
+            wr32_le(footer + 0, static_cast<uint32_t>(entries.size()));
+            footer[4] = with_checksum ? 0x80u : 0x00u;
+            wr32_le(footer + 5, 0x8F92EAB1u); // kSeekTableFooterMagic
+            out.insert(out.end(), footer, footer + 9);
+            return out;
+        };
+
+        // 4a. 多帧 64 KiB Seekable Zstd 包装 ext2 镜像（不带 checksum）
+        const std::wstring sz_ext2_path = work_dir + L"\\ext2_seekable.img.zst";
+        auto sz_bytes = build_seekable_zstd(ext2_bytes, 64u * 1024u, false);
+        st.check("构建 Seekable Zstd (64KiB/帧) ext2 镜像",
+                 !sz_bytes.empty() && sz_bytes.size() < ext2_bytes.size() &&
+                     write_all_bytes(sz_ext2_path, sz_bytes));
+
+        auto sz_port = unionfs_backends::open_block_container(sz_ext2_path, false);
+        std::vector<uint8_t> cross_buf(5000u, 0);
+        const uint64_t cross_off = 64ull * 1024ull - 1234ull;
+        st.check("Seekable Zstd 自动探测、只读、跨帧随机读与越界拦截",
+                 sz_port != nullptr && sz_port->is_readonly() &&
+                     sz_port->size() == ext2_bytes.size() &&
+                     sz_port->pread(cross_buf.data(), cross_buf.size(), cross_off) &&
+                     std::memcmp(cross_buf.data(), ext2_bytes.data() + cross_off, cross_buf.size()) == 0 &&
+                     !sz_port->pread(cross_buf.data(), 16, ext2_bytes.size() - 8) &&
+                     !sz_port->pwrite("x", 1, 0));
+
+        st.check("Seekable Zstd 链式直挂 ext2 读回 hello.txt",
+                 verify_ext2_file(std::move(sz_port), "hello.txt", ext2_payload));
+
+        // 4b. 带 checksum 位 (0x80) 的 Seekable Zstd 镜像
+        const std::wstring sz_crc_path = work_dir + L"\\ext2_seekable_crc.img.zst";
+        auto sz_crc_bytes = build_seekable_zstd(ext2_bytes, 128u * 1024u, true);
+        st.check("构建带 Checksum 的 Seekable Zstd 镜像",
+                 !sz_crc_bytes.empty() && write_all_bytes(sz_crc_path, sz_crc_bytes));
+        auto sz_crc_port = unionfs_backends::open_block_container(sz_crc_path, true);
+        st.check("Seekable Zstd (with checksum) 直挂 ext2 读回 hello.txt",
+                 verify_ext2_file(std::move(sz_crc_port), "hello.txt", ext2_payload));
+
+        // 4c. 篡改 seek table reserved bit / 截断表项 -> 拒绝识别或打开失败
+        auto bad_bytes = sz_bytes;
+        bad_bytes[bad_bytes.size() - 5] = 0x01u; // 非法 reserved bit
+        const std::wstring sz_bad_path = work_dir + L"\\bad_seekable.zst";
+        write_all_bytes(sz_bad_path, bad_bytes);
+        auto bad_raw = std::make_unique<unionfs_backends::FileBlockImagePort>(sz_bad_path, true);
+        st.check("Seekable Zstd 非法 reserved bits 拒绝识别",
+                 !unionfs_backends::SeekableZstdBlockImagePort::is_seekable_zstd(bad_raw.get()));
+    }
+
     // 清理临时目录
     for (const wchar_t *fn : {L"inner.ext2.img", L"dyn_test.vhd", L"dyn_gpt_ext2.vhd",
-                              L"wsl2_sim.vhdx", L"disk_v2.qcow2", L"disk_v3_zstd.qcow2"}) {
+                              L"wsl2_sim.vhdx", L"disk_v2.qcow2", L"disk_v3_zstd.qcow2",
+                              L"ext2_seekable.img.zst", L"ext2_seekable_crc.img.zst",
+                              L"bad_seekable.zst"}) {
         DeleteFileW((work_dir + L"\\" + fn).c_str());
     }
     RemoveDirectoryW(work_dir.c_str());
