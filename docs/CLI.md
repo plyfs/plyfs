@@ -266,6 +266,10 @@ For local testing and benchmarking across image formats on Windows (bridging Win
 
 # Run automated end-to-end RO + COW mount regression & micro-benchmark matrix across Dokany & WinFsp
 .\tools\verify-image-matrix.ps1 -t fast -f dokan,winfsp --mode all
+
+# Zero-WSL CI handoff: pack natively on Linux (--pack-only), then verify pre-packed artifact on Windows (--images-dir)
+python3 tools/verify_image_matrix.py --pack-only --out-dir ./matrix-images -t squashfs-lz4,erofs,wim-xpress,ext4,iso,zip --strict
+.\tools\verify-image-matrix.ps1 --images-dir .\matrix-images -f winfsp --mode all --strict
 ```
 
 Set `PLYFS_MKFS_WSL_DISTRO` (default `Alpine`) to choose the WSL distro for Linux-only builders (`mkfs.erofs`, `mke2fs`, etc.), `PLYFS_MKFS_TOOL_DIRS` to prepend custom Windows tool directories, and `PLYFS_WINFSP_META_TIMEOUT_MS` to tune WinFsp kernel metadata TTL (defaults to `30000` ms on read-only mounts and `1000` ms on writable overlays).

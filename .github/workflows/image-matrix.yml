@@ -1,0 +1,106 @@
+name: plyfs-image-matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      formats:
+        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,ext4,iso,zip)"
+        required: false
+        default: "squashfs-lz4,erofs,wim-xpress,ext4,iso,zip"
+      mode:
+        description: "Windows verification mode: all (inspect+ro+cow) | ro | inspect"
+        required: false
+        default: "all"
+  schedule:
+    # Weekly Sunday 03:30 UTC regression run (zero WSL dependency)
+    - cron: "30 3 * * 0"
+
+jobs:
+  pack-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native Linux image builders
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full
+      - name: Pack deterministic multi-format fixture images
+        env:
+          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,ext4,iso,zip' }}
+        run: |
+          python3 tools/verify_image_matrix.py \
+            --pack-only \
+            --out-dir "$RUNNER_TEMP/matrix-images" \
+            -t "$MATRIX_FORMATS" \
+            --strict
+          ls -lh "$RUNNER_TEMP/matrix-images"
+      - name: Upload pre-packed image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plyfs-matrix-images
+          path: ${{ runner.temp }}/matrix-images
+          retention-days: 1
+
+  verify-windows-winfsp:
+    needs: pack-linux
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plyfs
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          path: plyfs-backends
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-plugins-gpl
+          path: plyfs-plugins-gpl
+      - name: Download pre-packed image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: plyfs-matrix-images
+          path: matrix-images
+      - name: Install WinFsp (driver + SDK, no reboot required)
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP\winfsp.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" -OutFile $msi
+          $proc = Start-Process msiexec -ArgumentList "/i", $msi, "/qn", "INSTALLLEVEL=1000" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "WinFsp MSI install failed with exit code $($proc.ExitCode)"
+          }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-zlib mingw-w64-x86_64-zstd
+      - name: Build plyfs, dwarfs-union, WinFsp frontend, and image backends
+        shell: msys2 {0}
+        run: |
+          cmake -S plyfs -B bld-matrix -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPLYFS_BUILD_RUNTIME=ON \
+            -DUNIONFS_ENABLE_ARCFMT=OFF \
+            -DUNIONFS_BUILD_WINFSP=ON \
+            -DUNIONFS_BUILD_DOKAN=OFF \
+            -DUNIONFS_BUILD_DWARFS=OFF \
+            -DUNIONFS_BUILD_NTFS3G=OFF \
+            -DUNIONFS_BUILD_FUSE2FS=OFF \
+            -DUNIONFS_BUILD_SFTP=OFF \
+            -DUNIONFS_BUILD_INJECT=OFF
+          cmake --build bld-matrix --parallel --target \
+            plyfs dwarfs-union winfsp-frontend \
+            squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
+      - name: Run zero-WSL multi-format RO + COW live mount matrix on WinFsp
+        shell: pwsh
+        env:
+          MATRIX_MODE: ${{ inputs.mode || 'all' }}
+        run: |
+          $env:PATH = "$PWD\bld-matrix;C:\msys64\mingw64\bin;$env:PATH"
+          python plyfs\tools\verify_image_matrix.py `
+            --images-dir "$PWD\matrix-images" `
+            --plyfs-exe "$PWD\bld-matrix\plyfs.exe" `
+            --union-exe "$PWD\bld-matrix\dwarfs-union.exe" `
+            -f winfsp `
+            --mode "$env:MATRIX_MODE" `
+            --strict

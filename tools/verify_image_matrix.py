@@ -41,6 +41,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MKFS_TOOL = REPO_ROOT / "tools" / "mkfs-tool.py"
@@ -576,31 +577,369 @@ def build_parser() -> argparse.ArgumentParser:
         help="Verification stages to execute (default: all = inspect + ro + cow)",
     )
     p.add_argument("--wsl-distro", default=None, help="Override WSL distro passed to mkfs-tool.py")
-    p.add_argument("--plyfs-exe", default=None, help="Path to plyfs.exe")
+    p.add_argument("--plyfs-exe", default=None, help="Path to plyfs.exe (or plyfs-inspect on Linux)")
     p.add_argument("--union-exe", default=None, help="Path to dwarfs-union.exe (for COW overlay mounts)")
+    p.add_argument(
+        "--pack-only",
+        action="store_true",
+        help="Generate fixture, pack requested formats + manifest.json into --out-dir, and exit (works natively on Linux without WSL)",
+    )
+    p.add_argument("--out-dir", default=None, help="Output directory for --pack-only (images + manifest.json)")
+    p.add_argument(
+        "--images-dir",
+        default=None,
+        help="Use pre-packed images + manifest.json from this directory (skips packing/WSL; ideal for Windows CI)",
+    )
     p.add_argument("--strict", action="store_true", help="Fail if any requested format builder is missing")
     p.add_argument("--keep-tmp", action="store_true", help="Keep temporary fixture/images directory on exit")
     p.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
     return p
 
 
+POSIX_FORMAT_EXT: dict[str, str] = {
+    "dwarfs": ".dwarfs",
+    "squashfs-lz4": ".lz4.squashfs",
+    "squashfs-zstd": ".squashfs",
+    "erofs-lz4": ".erofs",
+    "erofs-lz4hc": ".hc.erofs",
+    "erofs-raw": ".raw.erofs",
+    "wim-xpress": ".xpress.wim",
+    "wim-lzx": ".wim",
+    "iso": ".iso",
+    "ext4": ".ext4",
+    "ext2": ".ext2",
+    "7z": ".7z",
+    "zip": ".zip",
+}
+
+
+def canonical_format_name(fmt: str) -> str:
+    return {
+        "erofs": "erofs-lz4",
+        "squashfs": "squashfs-zstd",
+        "wim": "wim-lzx",
+    }.get(fmt.lower(), fmt.lower())
+
+
+def pack_one_posix(fmt: str, src: Path, out: Path, src_bytes: int) -> dict[str, Any] | None:
+    """Pack one format natively on Linux/POSIX without WSL. Returns None if builder missing."""
+    canon = canonical_format_name(fmt)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+
+    t0 = time.perf_counter()
+    if canon == "zip":
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, dirnames, filenames in os.walk(src):
+                rel_dir = Path(dirpath).relative_to(src)
+                if str(rel_dir) not in ("", ".") and not dirnames and not filenames:
+                    zf.writestr(rel_dir.as_posix() + "/", b"")
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    zf.write(fp, fp.relative_to(src).as_posix())
+    elif canon == "dwarfs":
+        tool = shutil.which("mkdwarfs")
+        if not tool:
+            return None
+        cmd = [tool, "-i", str(src), "-o", str(out), "-f", "-l", "4", "--log-level", "warn"]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mkdwarfs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon in ("squashfs-lz4", "squashfs-zstd"):
+        tool = shutil.which("mksquashfs")
+        if not tool:
+            return None
+        comp = "lz4" if canon == "squashfs-lz4" else "zstd"
+        cmd = [tool, str(src), str(out), "-noappend", "-comp", comp, "-no-progress"]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mksquashfs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon in ("erofs-lz4", "erofs-lz4hc", "erofs-raw"):
+        tool = shutil.which("mkfs.erofs")
+        if not tool:
+            return None
+        cmd = [tool, "-x-1", "-d0"]
+        if canon == "erofs-lz4":
+            cmd.append("-zlz4")
+        elif canon == "erofs-lz4hc":
+            cmd.append("-zlz4hc,level=9")
+        cmd.extend([str(out), str(src)])
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mkfs.erofs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon in ("wim-xpress", "wim-lzx"):
+        tool = shutil.which("wimlib-imagex")
+        if not tool:
+            return None
+        comp = "xpress" if canon == "wim-xpress" else "lzx"
+        cmd = [tool, "capture", str(src), str(out), "image", f"--compress={comp}", "--no-acls"]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"wimlib-imagex failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon == "iso":
+        tool = shutil.which("xorriso")
+        if not tool:
+            return None
+        cmd = [tool, "-as", "mkisofs", "-R", "-J", "-joliet-long", "-iso-level", "3", "-o", str(out), str(src)]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"xorriso failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon in ("ext4", "ext2"):
+        tool = shutil.which("mke2fs") or shutil.which("mkfs.ext4")
+        if not tool:
+            return None
+        fs_type = "ext2" if canon == "ext2" else "ext4"
+        cmd = [tool, "-t", fs_type, "-q", "-F", "-m", "0", "-N", "2048", "-d", str(src), str(out), "10M"]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mke2fs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon == "7z":
+        tool = shutil.which("7z") or shutil.which("7zz")
+        if not tool:
+            return None
+        proc = subprocess.run(
+            [tool, "a", "-t7z", "-y", "-bd", str(out.resolve()), "."],
+            cwd=str(src),
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180.0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"7z failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    else:
+        raise RuntimeError(f"Unsupported format: {fmt}")
+
+    elapsed_s = time.perf_counter() - t0
+    out_bytes = out.stat().st_size
+    ratio = (out_bytes / src_bytes * 100.0) if src_bytes > 0 else 0.0
+    return {
+        "format": fmt,
+        "output": str(out),
+        "filename": out.name,
+        "out_bytes": out_bytes,
+        "ratio_pct": round(ratio, 2),
+        "elapsed_s": round(elapsed_s, 3),
+        "image_sha256": sha256_file(out),
+    }
+
+
+def save_manifest(out_dir: Path, manifest: FixtureManifest, packed: dict[str, dict[str, Any]]) -> Path:
+    payload = {
+        "schema": 1,
+        "dirs": sorted(manifest.dirs),
+        "files": {k: [sz, h] for k, (sz, h) in sorted(manifest.files.items())},
+        "slices": [[off, ln, h] for off, ln, h in manifest.slices],
+        "images": [
+            {
+                "format": fmt,
+                "filename": Path(pdata["output"]).name,
+                "pack_s": pdata.get("elapsed_s", 0.0),
+                "out_bytes": pdata.get("out_bytes", 0),
+                "ratio_pct": pdata.get("ratio_pct", 0.0),
+                "image_sha256": pdata["image_sha256"],
+            }
+            for fmt, pdata in packed.items()
+        ],
+    }
+    mf_path = out_dir / "manifest.json"
+    mf_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return mf_path
+
+
+def load_manifest(images_dir: Path) -> tuple[FixtureManifest, dict[str, dict[str, Any]]]:
+    mf_path = images_dir / "manifest.json"
+    if not mf_path.is_file():
+        raise FileNotFoundError(f"manifest.json not found in --images-dir: {images_dir}")
+    data = json.loads(mf_path.read_text(encoding="utf-8"))
+    manifest = FixtureManifest(
+        root=images_dir,
+        dirs=set(data.get("dirs", [])),
+        files={k: (int(v[0]), str(v[1])) for k, v in data.get("files", {}).items()},
+        slices=[(int(s[0]), int(s[1]), str(s[2])) for s in data.get("slices", [])],
+    )
+    packed: dict[str, dict[str, Any]] = {}
+    for img in data.get("images", []):
+        img_path = (images_dir / img["filename"]).resolve()
+        if not img_path.is_file():
+            raise FileNotFoundError(f"Pre-packed image missing: {img_path}")
+        packed[img["format"]] = {
+            "format": img["format"],
+            "output": str(img_path),
+            "elapsed_s": float(img.get("pack_s", 0.0)),
+            "out_bytes": int(img.get("out_bytes", img_path.stat().st_size)),
+            "ratio_pct": float(img.get("ratio_pct", 0.0)),
+            "image_sha256": str(img.get("image_sha256") or sha256_file(img_path)),
+        }
+    return manifest, packed
+
+
+def run_inspect_check(plyfs_exe: Path, img_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    # Support both `plyfs.exe inspect <path> --json` and standalone `plyfs-inspect <path> --json`
+    if plyfs_exe.stem.lower() == "plyfs-inspect":
+        cmd = [str(plyfs_exe), str(img_path), "--json"]
+    else:
+        cmd = [str(plyfs_exe), "inspect", str(img_path), "--json"]
+    proc = run_capture(cmd, env=env, timeout=30.0)
+    parsed: dict[str, Any] = {}
+    if proc.returncode == 0:
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            parsed = {}
+    root_fs = parsed.get("root_filesystem") if isinstance(parsed, dict) else {}
+    if not isinstance(root_fs, dict):
+        root_fs = {}
+    ok = proc.returncode == 0 and bool(parsed.get("ok")) and bool(root_fs.get("detected"))
+    if not ok:
+        err_detail = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        raise RuntimeError(f"plyfs inspect failed for {img_path.name}: {err_detail}")
+    return {
+        "ok": True,
+        "backend": str(root_fs.get("backend") or ""),
+        "plugin": str(root_fs.get("plugin") or ""),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if os.name != "nt" and args.mode != "inspect":
-        print("error: Windows RO/COW live mount matrix requires Windows host (use --mode inspect elsewhere)", file=sys.stderr)
+    if args.pack_only and args.images_dir:
+        print("error: --pack-only and --images-dir are mutually exclusive", file=sys.stderr)
         return 2
 
-    plyfs_exe = find_exe(args.plyfs_exe, ("plyfs.exe",))
-    union_exe = find_exe(args.union_exe, ("dwarfs-union.exe",))
+    formats = parse_formats(args.formats)
+    results: list[dict[str, Any]] = []
+    failures = 0
+
+    # --- Mode 1: --pack-only (native Linux or Windows pack + manifest.json) ---
+    if args.pack_only:
+        if not args.out_dir:
+            print("error: --pack-only requires --out-dir <dir>", file=sys.stderr)
+            return 2
+        out_dir = Path(args.out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        work_root = Path(tempfile.mkdtemp(prefix="plyfs_pack_only_"))
+        try:
+            fixture_dir = work_root / "fixture"
+            manifest = generate_fixture(fixture_dir, include_unicode=True)
+            src_bytes = sum(sz for sz, _ in manifest.files.values())
+            packed: dict[str, dict[str, Any]] = {}
+
+            if os.name != "nt":
+                for fmt in formats:
+                    canon = canonical_format_name(fmt)
+                    ext = POSIX_FORMAT_EXT.get(canon, f".{fmt}")
+                    out_file = out_dir / f"fixture_{fmt}{ext}"
+                    try:
+                        pdata = pack_one_posix(fmt, fixture_dir, out_file, src_bytes)
+                    except Exception as exc:  # noqa: BLE001
+                        failures += 1
+                        results.append({"format": fmt, "frontend": "pack", "status": "FAIL", "error": str(exc)})
+                        continue
+                    if pdata is None:
+                        msg = f"builder missing for format '{fmt}'"
+                        if args.strict:
+                            failures += 1
+                            results.append({"format": fmt, "frontend": "pack", "status": "FAIL", "error": msg})
+                        else:
+                            results.append({"format": fmt, "frontend": "pack", "status": "SKIP", "error": msg})
+                        continue
+                    packed[fmt] = pdata
+                    results.append({
+                        "format": fmt,
+                        "frontend": "pack",
+                        "backend": "-",
+                        "pack_s": pdata["elapsed_s"],
+                        "out_bytes": pdata["out_bytes"],
+                        "ratio_pct": pdata["ratio_pct"],
+                        "status": "PASS",
+                    })
+            else:
+                env = win_env_with_exe(None)
+                doc_cmd = [sys.executable, str(MKFS_TOOL)]
+                if args.wsl_distro:
+                    doc_cmd.extend(["--wsl-distro", args.wsl_distro])
+                doc_cmd.extend(["doctor", "--json"])
+                doc_proc = run_capture(doc_cmd, env=env, timeout=30.0)
+                if doc_proc.returncode != 0:
+                    print(f"error: mkfs-tool doctor failed: {doc_proc.stderr}", file=sys.stderr)
+                    return 2
+                doc_info = json.loads(doc_proc.stdout)
+                ext_lookup = {r["format"]: r["ext"] for r in doc_info.get("formats", [])}
+                ready_map = {r["format"]: bool(r.get("ready")) for r in doc_info.get("formats", [])}
+                for fmt in formats:
+                    canon = canonical_format_name(fmt)
+                    if canon in ready_map and not ready_map[canon]:
+                        msg = f"builder missing for format '{fmt}'"
+                        if args.strict:
+                            failures += 1
+                            results.append({"format": fmt, "frontend": "pack", "status": "FAIL", "error": msg})
+                        else:
+                            results.append({"format": fmt, "frontend": "pack", "status": "SKIP", "error": msg})
+                        continue
+                    ext = ext_lookup.get(canon, f".{fmt}")
+                    out_file = out_dir / f"fixture_{fmt}{ext}"
+                    pack_cmd = [sys.executable, str(MKFS_TOOL)]
+                    if args.wsl_distro:
+                        pack_cmd.extend(["--wsl-distro", args.wsl_distro])
+                    pack_cmd.extend(["pack", str(fixture_dir), "-t", fmt, "-f", "--no-inspect", "--json", "-o", str(out_file)])
+                    pproc = run_capture(pack_cmd, env=env, timeout=180.0)
+                    if pproc.returncode != 0:
+                        failures += 1
+                        err_msg = (pproc.stderr or pproc.stdout or f"rc={pproc.returncode}").strip().splitlines()[-1]
+                        results.append({"format": fmt, "frontend": "pack", "status": "FAIL", "error": err_msg})
+                        continue
+                    pdata = json.loads(pproc.stdout)
+                    pdata["image_sha256"] = sha256_file(Path(pdata["output"]))
+                    packed[fmt] = pdata
+                    results.append({
+                        "format": fmt,
+                        "frontend": "pack",
+                        "backend": "-",
+                        "pack_s": pdata.get("elapsed_s", 0.0),
+                        "out_bytes": pdata.get("out_bytes", 0),
+                        "ratio_pct": pdata.get("ratio_pct", 0.0),
+                        "status": "PASS",
+                    })
+
+            mf_path = save_manifest(out_dir, manifest, packed)
+        finally:
+            if not args.keep_tmp:
+                rmtree_retry(work_root)
+
+        payload = {
+            "mode": "pack-only",
+            "out_dir": str(out_dir),
+            "manifest": str(mf_path),
+            "failures": failures,
+            "results": results,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Packed {len(packed)} format(s) into {out_dir} (manifest: {mf_path.name})")
+            for r in results:
+                extra = f" ({r['error']})" if r.get("error") else ""
+                print(f"  {r['format']:<14} {r['status']:<5} {r.get('ratio_pct', 0.0):>6.1f}%{extra}")
+        return 1 if failures else 0
+
+    # --- Mode 2: Verify (inspect / ro / cow / all), either via --images-dir or on-the-fly packing ---
+    if os.name != "nt" and args.mode != "inspect":
+        print("error: Windows RO/COW live mount matrix requires Windows host (use --mode inspect or --pack-only elsewhere)", file=sys.stderr)
+        return 2
+
+    exe_candidates = ("plyfs.exe",) if os.name == "nt" else ("plyfs-inspect", "plyfs")
+    plyfs_exe = find_exe(args.plyfs_exe, exe_candidates)
+    union_exe = find_exe(args.union_exe, ("dwarfs-union.exe",)) if os.name == "nt" else None
     if not plyfs_exe:
-        print("error: plyfs.exe not found (build it or pass --plyfs-exe)", file=sys.stderr)
+        print(f"error: plyfs CLI not found ({', '.join(exe_candidates)}; pass --plyfs-exe)", file=sys.stderr)
         return 2
     if args.mode in ("cow", "all") and not union_exe:
         print("error: dwarfs-union.exe not found (build it or pass --union-exe, or use --mode ro)", file=sys.stderr)
         return 2
 
-    env = win_env_with_exe(plyfs_exe)
-    formats = parse_formats(args.formats)
+    env = win_env_with_exe(plyfs_exe) if os.name == "nt" else dict(os.environ)
 
     fe_tokens = [x.lower() for x in parse_csv_or_list(args.frontends)]
     if args.mode == "inspect":
@@ -613,76 +952,128 @@ def main(argv: list[str] | None = None) -> int:
     else:
         frontends = fe_tokens
 
-    # Query mkfs-tool doctor once to identify available builders
-    doc_cmd = [sys.executable, str(MKFS_TOOL)]
-    if args.wsl_distro:
-        doc_cmd.extend(["--wsl-distro", args.wsl_distro])
-    doc_cmd.extend(["doctor", "--json"])
-    doc_proc = run_capture(doc_cmd, env=env, timeout=30.0)
-    if doc_proc.returncode != 0:
-        print(f"error: mkfs-tool doctor failed: {doc_proc.stderr}", file=sys.stderr)
-        return 2
-    doc_info = json.loads(doc_proc.stdout)
-    ready_map: dict[str, bool] = {}
-    for row in doc_info.get("formats", []):
-        ready_map[row["format"]] = bool(row.get("ready"))
-    # Handle common aliases from mkfs-tool
-    if "erofs-lz4" in ready_map:
-        ready_map["erofs"] = ready_map["erofs-lz4"]
-    if "squashfs-zstd" in ready_map:
-        ready_map["squashfs"] = ready_map["squashfs-zstd"]
-    if "wim-lzx" in ready_map:
-        ready_map["wim"] = ready_map["wim-lzx"]
-
     work_root = Path(tempfile.mkdtemp(prefix="plyfs_img_matrix_"))
-    results: list[dict[str, Any]] = []
-    failures = 0
 
     try:
-        fixture_dir = work_root / "fixture"
-        images_dir = work_root / "images"
-        images_dir.mkdir(parents=True, exist_ok=True)
-        manifest = generate_fixture(fixture_dir, include_unicode=True)
-
-        # Pack each requested format once
         packed: dict[str, dict[str, Any]] = {}
-        for fmt in formats:
-            if fmt in ready_map and not ready_map[fmt]:
-                msg = f"builder missing for format '{fmt}'"
-                if args.strict:
-                    failures += 1
-                    results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": msg})
+        if args.images_dir:
+            manifest, loaded_packed = load_manifest(Path(args.images_dir).resolve())
+            explicit_formats = parse_csv_or_list(args.formats)
+            if explicit_formats in (["fast"], ["all"]):
+                # When consuming a pre-packed artifact without explicit filter, verify all images in manifest
+                selected = list(loaded_packed.keys())
+            else:
+                selected = explicit_formats
+            for fmt in selected:
+                if fmt in loaded_packed:
+                    packed[fmt] = loaded_packed[fmt]
                 else:
-                    results.append({"format": fmt, "frontend": "-", "status": "SKIP", "error": msg})
-                continue
+                    msg = f"pre-packed image for format '{fmt}' missing from manifest.json"
+                    if args.strict:
+                        failures += 1
+                        results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": msg})
+                    else:
+                        results.append({"format": fmt, "frontend": "-", "status": "SKIP", "error": msg})
+        else:
+            # On-the-fly packing via mkfs-tool.py (Windows) or native POSIX packer (Linux)
+            fixture_dir = work_root / "fixture"
+            images_dir = work_root / "images"
+            images_dir.mkdir(parents=True, exist_ok=True)
+            manifest = generate_fixture(fixture_dir, include_unicode=True)
 
-            pack_cmd = [sys.executable, str(MKFS_TOOL), "--plyfs-exe", str(plyfs_exe)]
-            if args.wsl_distro:
-                pack_cmd.extend(["--wsl-distro", args.wsl_distro])
-            out_file = images_dir / f"fixture_{fmt.replace('-', '_')}.img"
-            # Let mkfs-tool choose canonical extension in images_dir
-            pack_cmd.extend(["pack", str(fixture_dir), "-t", fmt, "-f", "--json"])
-            # Place output inside images_dir using mkfs-tool's canonical extension? No, pass -o with canonical ext:
-            ext_lookup = {r["format"]: r["ext"] for r in doc_info.get("formats", [])}
-            canonical_fmt = {"erofs": "erofs-lz4", "squashfs": "squashfs-zstd", "wim": "wim-lzx"}.get(fmt, fmt)
-            ext = ext_lookup.get(canonical_fmt, f".{fmt}")
-            out_file = images_dir / f"fixture_{fmt}{ext}"
-            pack_cmd.extend(["-o", str(out_file)])
+            if os.name != "nt":
+                src_bytes = sum(sz for sz, _ in manifest.files.values())
+                for fmt in formats:
+                    canon = canonical_format_name(fmt)
+                    ext = POSIX_FORMAT_EXT.get(canon, f".{fmt}")
+                    out_file = images_dir / f"fixture_{fmt}{ext}"
+                    try:
+                        pdata = pack_one_posix(fmt, fixture_dir, out_file, src_bytes)
+                    except Exception as exc:  # noqa: BLE001
+                        failures += 1
+                        results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": f"pack: {exc}"})
+                        continue
+                    if pdata is None:
+                        msg = f"builder missing for format '{fmt}'"
+                        if args.strict:
+                            failures += 1
+                            results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": msg})
+                        else:
+                            results.append({"format": fmt, "frontend": "-", "status": "SKIP", "error": msg})
+                        continue
+                    packed[fmt] = pdata
+            else:
+                doc_cmd = [sys.executable, str(MKFS_TOOL)]
+                if args.wsl_distro:
+                    doc_cmd.extend(["--wsl-distro", args.wsl_distro])
+                doc_cmd.extend(["doctor", "--json"])
+                doc_proc = run_capture(doc_cmd, env=env, timeout=30.0)
+                if doc_proc.returncode != 0:
+                    print(f"error: mkfs-tool doctor failed: {doc_proc.stderr}", file=sys.stderr)
+                    return 2
+                doc_info = json.loads(doc_proc.stdout)
+                ready_map: dict[str, bool] = {}
+                for row in doc_info.get("formats", []):
+                    ready_map[row["format"]] = bool(row.get("ready"))
+                if "erofs-lz4" in ready_map:
+                    ready_map["erofs"] = ready_map["erofs-lz4"]
+                if "squashfs-zstd" in ready_map:
+                    ready_map["squashfs"] = ready_map["squashfs-zstd"]
+                if "wim-lzx" in ready_map:
+                    ready_map["wim"] = ready_map["wim-lzx"]
+                ext_lookup = {r["format"]: r["ext"] for r in doc_info.get("formats", [])}
 
-            pproc = run_capture(pack_cmd, env=env, timeout=180.0)
-            if pproc.returncode != 0:
-                failures += 1
-                err_msg = (pproc.stderr or pproc.stdout or f"rc={pproc.returncode}").strip().splitlines()[-1]
-                results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": f"pack: {err_msg}"})
-                continue
-            pdata = json.loads(pproc.stdout)
-            pdata["image_sha256"] = sha256_file(Path(pdata["output"]))
-            packed[fmt] = pdata
+                for fmt in formats:
+                    if fmt in ready_map and not ready_map[fmt]:
+                        msg = f"builder missing for format '{fmt}'"
+                        if args.strict:
+                            failures += 1
+                            results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": msg})
+                        else:
+                            results.append({"format": fmt, "frontend": "-", "status": "SKIP", "error": msg})
+                        continue
+
+                    canon = canonical_format_name(fmt)
+                    ext = ext_lookup.get(canon, f".{fmt}")
+                    out_file = images_dir / f"fixture_{fmt}{ext}"
+                    pack_cmd = [sys.executable, str(MKFS_TOOL), "--plyfs-exe", str(plyfs_exe)]
+                    if args.wsl_distro:
+                        pack_cmd.extend(["--wsl-distro", args.wsl_distro])
+                    pack_cmd.extend(["pack", str(fixture_dir), "-t", fmt, "-f", "--json", "-o", str(out_file)])
+
+                    pproc = run_capture(pack_cmd, env=env, timeout=180.0)
+                    if pproc.returncode != 0:
+                        failures += 1
+                        err_msg = (pproc.stderr or pproc.stdout or f"rc={pproc.returncode}").strip().splitlines()[-1]
+                        results.append({"format": fmt, "frontend": "-", "status": "FAIL", "error": f"pack: {err_msg}"})
+                        continue
+                    pdata = json.loads(pproc.stdout)
+                    pdata["image_sha256"] = sha256_file(Path(pdata["output"]))
+                    packed[fmt] = pdata
 
         # Verify each packed format across requested frontends
         for fmt, pdata in packed.items():
             img_path = Path(pdata["output"])
             base_img_sha = pdata["image_sha256"]
+
+            # Ensure `plyfs inspect` runs when using pre-packed images or POSIX packer
+            inspect_res = pdata.get("inspect")
+            if not (isinstance(inspect_res, dict) and inspect_res.get("ok")):
+                try:
+                    inspect_res = run_inspect_check(plyfs_exe, img_path, env)
+                    pdata["inspect"] = inspect_res
+                except Exception as exc:  # noqa: BLE001
+                    failures += 1
+                    results.append({
+                        "format": fmt,
+                        "frontend": "inspect",
+                        "pack_s": pdata.get("elapsed_s", 0.0),
+                        "out_bytes": pdata.get("out_bytes", 0),
+                        "ratio_pct": pdata.get("ratio_pct", 0.0),
+                        "status": "FAIL",
+                        "error": str(exc),
+                    })
+                    continue
 
             for fe in frontends:
                 rec: dict[str, Any] = {
