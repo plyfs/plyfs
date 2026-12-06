@@ -84,6 +84,6 @@ plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (自動パー�
 - **Approvers**: [PlyFS Owners](https://github.com/orgs/plyfs/people?query=role%3Aowner) (`@nieyuanhong`)
 - **Privacy policy**: ユーザーまたはインストール・操作者が明示的に要求した場合（例：リモート `http(s)://` イメージ参照やインストーラでの任意プラグイン/ドライバ取得）を除き、外部ネットワークへ情報を送信しません。詳細は [SECURITY.md](SECURITY.md#code-signing--release-verification-policy) をご覧ください。
 
-## Wave-2 ロードマップ投票
+## CowGit & Wave-2 ロードマップ投票
 
-**PlyFS Desktop GUI**、**CowGit（ゼロコピー APFS `clonefile` / ProjFS / OverlayFS ワークスペース + MCP Server）**、**SFTP / SSHFS** のどれを優先すべきか、GitHub Discussions の投票にぜひご参加ください！
+**CowGit（ゼロコピー APFS `clonefile` / Dokany / FUSE3 CoW サンドボックス＆ワークツリー + 11 ツール MCP）** および **AI エージェント向け統合プラグイン（[`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md)）** は `v0.3.1` で利用可能になりました。次期 Wave-2 で優先すべき機能（**PlyFS Desktop GUI**、**macOS `FSKit` ネイティブマウント**、**ソリッド書庫の高速ランダムアクセス**、**さらなる書き込み対応 FS**）について、GitHub Discussions の投票にぜひご参加ください！

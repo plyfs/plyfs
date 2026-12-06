@@ -188,7 +188,35 @@ plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 
 ---
 
-## 8. Troubleshooting
+## 8. CowGit (`cowgit` / `git-cow`) & AI Agent MCP (`v0.3.1+`)
+
+`cowgit` (also callable via `git cow <subcommand>`) provides instant Copy-on-Write Git sandboxes and worktrees across Windows (Dokany 2 / WinFsp), Linux (FUSE3), and macOS (native APFS `clonefile(2)`):
+
+```bash
+# Run an experiment safely and choose apply / branch / discard on exit
+cowgit run -- npm test
+
+# Explicit sandbox lifecycle with snapshots and promotion
+cowgit sandbox create --name exp-1
+cowgit sandbox snapshot <id> --label before-refactor
+cowgit sandbox diff <id>
+cowgit sandbox promote <id> --branch feat/exp-1   # or: cowgit sandbox apply <id>
+cowgit sandbox destroy <id>
+
+# Standard clean-HEAD worktree sharing gitignored dependencies (.cowgit.toml or --share-ignored)
+cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
+cowgit worktree list
+cowgit worktree remove <id>
+
+# Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)
+cowgit mcp
+```
+
+See [CowGit Design Specification](cowgit/DESIGN.md) and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).
+
+---
+
+## 9. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|

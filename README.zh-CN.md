@@ -26,7 +26,7 @@
 | **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.2.0`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
 | **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> QCOW2/VHDX/DMG -> GPT -> APFS/Ext4/ISO/WIM/ZIP`） | **已就绪（`v0.2.0`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
 | **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（Dokany 主引擎 + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.2.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
-| **CowGit / 并行 AI Agent 零拷贝 CoW 沙盒**（零拷贝共享 `node_modules` + 1 秒时光机回滚 + MCP） | **Roadmap 预告** | `plyfs sandbox spawn --share node_modules` | [**AI Agent 沙盒预告**](https://plyfs.github.io/agents/) |
+| **CowGit / AI Agent 零拷贝 CoW 沙盒与 Worktree**（`cowgit` / `git-cow`：毫秒级零拷贝共享 `node_modules`/`.venv` + 快照回滚 + 11 工具 MCP + `plyfs-cowgit` 插件） | **已就绪（`v0.3.1`）** | `cowgit run -- npm test` | [**设计文档**](docs/cowgit/DESIGN.md) · [**Agent 插件**](plugins/plyfs-cowgit/README.md) |
 
 > **`v0.3.1` 系统支持矩阵与三端成熟度**：
 > - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（向导安装包、资源管理器右键菜单、Dokany 零写入首选引擎 + ProjFS/WinFsp，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
@@ -211,4 +211,4 @@ fastfs_ctrl_client_destroy(client);
 
 ## 投票决定 Wave-2 优先方向
 
-下一波你最希望优先落地 **PlyFS 桌面端 GUI**、**CowGit（AI Agent 零拷贝工作区 + MCP Server）**、**免驱动 SFTP 挂载**，还是更多文件系统写支持？欢迎在 GitHub Discussions 置顶投票中表态！
+随着 **CowGit + 11 工具 Agent MCP（`v0.3.1`）** 与 **现代 SFTP/SSHFS（`v0.2.4`）** 已正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5 / Zstd seekable）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！

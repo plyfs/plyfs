@@ -187,7 +187,35 @@ plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 
 ---
 
-## 8. 常见问题排错
+## 8. CowGit（`cowgit` / `git-cow`）与 AI Agent MCP（`v0.3.1+`）
+
+`cowgit`（安装后也可直接使用 `git cow <子命令>`）基于 Windows Dokany 2 / WinFsp、Linux FUSE3 与 macOS 原生 APFS `clonefile(2)`，提供毫秒级零拷贝 Git 沙箱与 Worktree 隔离：
+
+```bash
+# 在隔离沙箱中运行高风险命令，退出后按提示选择 apply / branch / discard
+cowgit run -- npm test
+
+# 手动控制沙箱生命周期（快照检查点 / diff / 回写 / 合入分支 / 销毁）
+cowgit sandbox create --name exp-1
+cowgit sandbox snapshot <id> --label before-refactor
+cowgit sandbox diff <id>
+cowgit sandbox promote <id> --branch feat/exp-1   # 或回写工作区: cowgit sandbox apply <id>
+cowgit sandbox destroy <id>
+
+# 标准 clean-HEAD Worktree，通过 .cowgit.toml 或 --share-ignored 共享 node_modules/.venv
+cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
+cowgit worktree list
+cowgit worktree remove <id>
+
+# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 11 个沙箱与 worktree 工具）
+cowgit mcp
+```
+
+完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
+
+---
+
+## 9. 常见问题排错
 
 | 现象 | 常见原因 | 解决方案 |
 |---|---|---|

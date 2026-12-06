@@ -26,7 +26,7 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 | **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.2.0`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
 | **Archives & Chained Disk Images** (`HTTP Range -> QCOW2/VHDX/DMG -> GPT -> APFS/Ext4/ISO/WIM/ZIP`) | **Ready (`v0.2.0`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
 | **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, Dokany primary + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.2.4`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
-| **CowGit & Parallel AI Agent CoW Sandboxes** (zero-copy `node_modules` + 1-second rollback + MCP) | **Roadmap Preview** | `plyfs sandbox spawn --share node_modules` | [**AI Agent Sandbox Preview**](https://plyfs.github.io/agents/) |
+| **CowGit & AI Agent CoW Sandboxes / Worktrees** (`cowgit` / `git-cow`, instant COW `node_modules`/`.venv` sharing + snapshots + 11-tool MCP + `plyfs-cowgit` plugin) | **Ready (`v0.3.1`)** | `cowgit run -- npm test` | [**CowGit Design**](docs/cowgit/DESIGN.md) · [**Agent Plugin**](plugins/plyfs-cowgit/README.md) |
 
 > **v0.3.1 OS Support Matrix & Platform Readiness**:
 > - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer, Explorer context menu, Dokany zero-write primary engine + ProjFS/WinFsp, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*
@@ -214,4 +214,4 @@ Official releases are built publicly via GitHub Actions from tagged commits and 
 
 ## Vote on the Wave-2 Roadmap
 
-Should we prioritize **PlyFS Desktop GUI**, **CowGit (zero-copy APFS `clonefile` / ProjFS / OverlayFS workspaces + MCP Server)**, **SFTP / SSHFS**, or new filesystems & write support? Join the pinned polls in GitHub Discussions!
+With **CowGit + 11-tool Agent MCP (`v0.3.1`)** and **Modern SFTP/SSHFS (`v0.2.4`)** now shipped, what should we prioritize next: **PlyFS Desktop GUI**, **macOS kext-less Apple `FSKit` mounting**, **solid-archive (`7z` / `RAR5` / seekable Zstd) fast random-read**, or **more writable filesystems**? Join the pinned polls in GitHub Discussions!
