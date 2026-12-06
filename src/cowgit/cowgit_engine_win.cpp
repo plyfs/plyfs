@@ -278,6 +278,8 @@ std::string make_stop_event_name(const StoreEntry &entry) {
 } // namespace
 
 const char *default_platform_frontend() noexcept {
+    if (is_dokany_runtime_available()) return "dokan";
+    if (is_winfsp_runtime_available()) return "winfsp";
     return "dokan";
 }
 
@@ -459,11 +461,12 @@ bool engine_mount(const StoreEntry &entry,
 
     if (entry.kind == EntryKind::Sandbox) {
         if (opts.base_is_managed_repo) {
-            // Base is a managed repo: mount base/.git (+ base cow/ if include_dirty)
+            // Base is a managed repo: mount sandbox HEAD gitdir (+ base cow/ if include_dirty)
             wargs.push_back("--need-git");
             wargs.push_back("--lower");
-            wargs.push_back(to_generic_string(fs::path(entry.base_repo) / ".git"));
-            if (entry.include_dirty && !opts.base_repo_cow_dir.empty()) {
+            wargs.push_back(entry.git_dir_abs);
+            if (entry.include_dirty && !opts.base_repo_cow_dir.empty() &&
+                fs::is_directory(opts.base_repo_cow_dir, ec)) {
                 wargs.push_back("--lower");
                 wargs.push_back(opts.base_repo_cow_dir);
             }
@@ -478,10 +481,10 @@ bool engine_mount(const StoreEntry &entry,
             wargs.push_back("--exclude-top");
             wargs.push_back(".git");
         } else {
-            // Clean committed tree only
+            // Clean committed tree only (use sandbox git_dir_abs so native worktrees/gitfiles also work)
             wargs.push_back("--need-git");
             wargs.push_back("--lower");
-            wargs.push_back(to_generic_string(fs::path(entry.base_repo) / ".git"));
+            wargs.push_back(entry.git_dir_abs);
         }
         wargs.push_back("--gitfile-target");
         wargs.push_back(entry.git_dir_abs);

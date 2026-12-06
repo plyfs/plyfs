@@ -1134,6 +1134,9 @@ int wmain(int argc, wchar_t **argv) {
     int rc = frontend->run();
     SetConsoleCtrlHandler(cli_ctrl_handler, FALSE);
     g_active_cli_frontend.store(nullptr);
+    if (rc != 0 && !frontend->last_error().empty()) {
+        fprintf(stderr, "%s: %s\n", PROGNAME, frontend->last_error().c_str());
+    }
     frontend->unmount();
     return rc;
 }

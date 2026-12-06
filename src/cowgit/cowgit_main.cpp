@@ -111,6 +111,7 @@ bool create_sandbox_impl(const fs::path &base_path,
     if (!ensure_cowgit_root(base.cowgit_root, false, err_out)) {
         return false;
     }
+    ensure_cowgit_excluded(base);
 
     const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
     const std::string sb_slug = sanitize_slug(name_opt.empty() ? "sb" : name_opt, "sb");
@@ -710,6 +711,7 @@ int cmd_worktree(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+        ensure_cowgit_excluded(base);
 
         const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
         const std::string wt_label = !branch.empty()
@@ -900,9 +902,11 @@ int cmd_clone_or_import(bool is_import,
                         bool as_json) {
     std::string src;
     std::string dest;
+    std::string frontend = "auto";
     bool full_clone = is_import;
     for (std::size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--full") full_clone = true;
+        else if (args[i] == "--frontend" && i + 1 < args.size()) frontend = args[++i];
         else if (!args[i].empty() && args[i][0] != '-') {
             if (src.empty()) src = args[i];
             else if (dest.empty()) dest = args[i];
@@ -960,7 +964,7 @@ int cmd_clone_or_import(bool is_import,
     e.cow_dir_abs = to_generic_string(cow_dir);
     e.snapshots_dir_abs = to_generic_string(snaps_dir);
     e.meta_dir_abs = to_generic_string(meta_dir);
-    e.frontend = default_platform_frontend();
+    e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
 
     if (!write_entry_state(e, &err)) {
         fs::remove_all(repo_store, ec);
@@ -969,6 +973,7 @@ int cmd_clone_or_import(bool is_import,
     }
 
     MountOptions mopts;
+    mopts.frontend = frontend;
     if (!engine_mount(e, mopts, &err)) {
         fs::remove_all(repo_store, ec);
         print_error(as_json, err);
@@ -1210,7 +1215,13 @@ int cmd_prune(const std::vector<std::string> &args,
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc > 0 && invoked_as_git_shim(argv[0])) {
+    if (argc >= 2 && std::string(argv[1]) == "--cowgit-cli") {
+        // Explicit CLI dispatch marker (used when shim/git.exe is a file copy on Windows).
+        for (int i = 1; i + 1 < argc; ++i) {
+            argv[i] = argv[i + 1];
+        }
+        --argc;
+    } else if (argc > 0 && invoked_as_git_shim(argv[0])) {
         return run_git_shim_dispatch(argc, argv);
     }
 
@@ -1310,13 +1321,16 @@ int main(int argc, char **argv) {
         bool in_place = false;
         bool yes = false;
         std::string target;
-        for (const auto &a : sub) {
+        std::string frontend = "auto";
+        for (std::size_t i = 0; i < sub.size(); ++i) {
+            const auto &a = sub[i];
             if (a == "--in-place") in_place = true;
             else if (a == "--yes" || a == "-y") yes = true;
+            else if (a == "--frontend" && i + 1 < sub.size()) frontend = sub[++i];
             else if (!a.empty() && a[0] != '-') target = a;
         }
         if (!in_place || target.empty()) {
-            print_error(as_json, "usage: cowgit convert --in-place <repo> [--yes]\n"
+            print_error(as_json, "usage: cowgit convert --in-place <repo> [--frontend <f>] [--yes]\n"
                                  "(For zero-touch usage, prefer `cowgit run`, `cowgit sandbox`, `cowgit worktree`, or `cowgit import`)");
             return 2;
         }
@@ -1419,10 +1433,11 @@ int main(int argc, char **argv) {
         e.cow_dir_abs = to_generic_string(cow_dir);
         e.snapshots_dir_abs = to_generic_string(snaps_dir);
         e.meta_dir_abs = to_generic_string(meta_dir);
-        e.frontend = default_platform_frontend();
+        e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
 
         write_entry_state(e);
         MountOptions mopts;
+        mopts.frontend = frontend;
         if (!engine_mount(e, mopts, &err)) {
             // Transactional rollback: restore .git & checkout HEAD
             fs::rename(git_dir, base.repo_root / ".git", ec);

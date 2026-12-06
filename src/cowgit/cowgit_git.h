@@ -57,6 +57,9 @@ bool detect_base_repo(const fs::path &path,
                       BaseRepoInfo *out,
                       std::string *err_out = nullptr);
 
+/// Ensure `.cowgit/` is listed in `<common_git_dir>/info/exclude` if `.cowgit/` resides inside `repo_root`.
+void ensure_cowgit_excluded(const BaseRepoInfo &base);
+
 /// Initialize an isolated lightweight `.git/` directory for a sandbox:
 /// - Shares base `objects/` read-only via `objects/info/alternates` (zero pack copy!)
 /// - Shares base `lfs/` via `lfs.storage` if present

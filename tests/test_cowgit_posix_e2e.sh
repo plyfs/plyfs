@@ -407,4 +407,78 @@ if "$COWGIT" sandbox create "$BASE" --name bad-self --json >/dev/null 2>&1; then
 fi
 printf '[worktree]\nshare_ignored = ["node_modules", ".env"]\n' > "$BASE/.cowgit.toml"
 
+echo "--- 8) git shim: no clone recursion + --bare passthrough + ordinary repo worktree add/remove + COWGIT_REAL_GIT ---"
+SHIM_FAKE_HOME="$WORK/shim-home"
+mkdir -p "$SHIM_FAKE_HOME"
+HOME="$SHIM_FAKE_HOME" "$COWGIT" shim enable --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and d["enabled"], d
+'
+SHIM_BIN_DIR="$SHIM_FAKE_HOME/.local/share/cowgit/shim"
+test -x "$SHIM_BIN_DIR/git"
+
+# 8a) Clone inside workspace_root via shim must NOT self-recurse when calling internal `git clone --bare`,
+#     and `git clone --bare` itself must pass through to real git.
+SHIM_WS="$WORK/shim-ws"
+mkdir -p "$SHIM_WS"
+"$COWGIT" workspace init "$SHIM_WS" >/dev/null
+(
+  cd "$SHIM_WS"
+  PATH="$SHIM_BIN_DIR:$PATH" git clone "$BASE" "$SHIM_WS/shimmed-repo" >/dev/null
+  test -f "$SHIM_WS/shimmed-repo/README.md"
+  "$COWGIT" unmount "$SHIM_WS/shimmed-repo" >/dev/null
+  "$COWGIT" restore "$SHIM_WS/shimmed-repo" >/dev/null
+  test -d "$SHIM_WS/shimmed-repo/.git"
+
+  # --bare must pass through cleanly to real git (not be turned into a CowGit workspace clone)
+  PATH="$SHIM_BIN_DIR:$PATH" git clone --bare "$BASE" "$SHIM_WS/bare-pass.git" >/dev/null 2>&1
+  test -f "$SHIM_WS/bare-pass.git/HEAD"
+  test ! -f "$SHIM_WS/bare-pass.git/_COWGIT_NOT_MOUNTED.txt"
+)
+
+# 8b) Ordinary repo WITHOUT .cowgit.toml or enclosing .cowgit/:
+#     - compatible `git worktree add` uses COW via shim (without modifying base repo)
+#     - unsupported flags (--detach) fall back cleanly to native git
+#     - symmetric `git worktree remove` unmounts & removes CowGit worktree cleanly
+ORD_BASE="$WORK/op/repo"
+mkdir -p "$(dirname "$ORD_BASE")"
+git init -q "$ORD_BASE"
+git -C "$ORD_BASE" config user.email "e2e@cowgit.test"
+git -C "$ORD_BASE" config user.name "CowGit E2E"
+printf 'ordinary\n' > "$ORD_BASE/app.txt"
+git -C "$ORD_BASE" add app.txt
+git -C "$ORD_BASE" commit -q -m "init"
+
+(
+  cd "$ORD_BASE"
+  PATH="$SHIM_BIN_DIR:$PATH" git worktree add "$WORK/owt" -b ocb >/dev/null
+  grep -q 'ordinary' "$WORK/owt/app.txt"
+  # Base repo stayed native Git (`.git` is still a directory) and clean
+  test -d "$ORD_BASE/.git"
+  test -z "$(git -C "$ORD_BASE" status --porcelain)"
+  # Symmetric removal unmounts & cleans registry entry
+  PATH="$SHIM_BIN_DIR:$PATH" git worktree remove "$WORK/owt" >/dev/null
+  test ! -d "$WORK/owt"
+
+  # Unsupported native flags (--detach) must pass through cleanly to native git
+  PATH="$SHIM_BIN_DIR:$PATH" git worktree add --detach "$WORK/nwt" HEAD >/dev/null 2>&1
+  test -f "$WORK/nwt/.git"
+  PATH="$SHIM_BIN_DIR:$PATH" git worktree remove "$WORK/nwt" >/dev/null 2>&1
+)
+
+# 8c) COWGIT_REAL_GIT override works even when no other git exists on PATH (L3 geek binary-replace path)
+REAL_GIT_BIN="$(command -v git)"
+ONLY_SHIM_PATH="$WORK/only-shim"
+mkdir -p "$ONLY_SHIM_PATH"
+ln -s "$COWGIT" "$ONLY_SHIM_PATH/git"
+OUT_VER="$(PATH="$ONLY_SHIM_PATH" COWGIT_REAL_GIT="$REAL_GIT_BIN" "$ONLY_SHIM_PATH/git" --version)"
+echo "$OUT_VER" | grep -q 'git version'
+
+HOME="$SHIM_FAKE_HOME" "$COWGIT" shim disable --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and not d["enabled"], d
+'
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

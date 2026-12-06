@@ -23,6 +23,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #include <sys/stat.h>
@@ -119,35 +120,163 @@ bool paths_same_dir(const fs::path &a, const fs::path &b) {
 #endif
 }
 
-fs::path find_real_git(const fs::path &skip_dir, const fs::path &extra_skip_dir = {}) {
+bool paths_same_file(const fs::path &a, const fs::path &b) {
+    if (a.empty() || b.empty()) return false;
+    std::error_code ec;
+    if (fs::exists(a, ec) && fs::exists(b, ec) && fs::equivalent(a, b, ec)) return true;
+    const std::string sa = to_generic_string(normalize_abs_path(a));
+    const std::string sb = to_generic_string(normalize_abs_path(b));
+#ifdef _WIN32
+    return to_lower_ascii(sa) == to_lower_ascii(sb);
+#else
+    return sa == sb;
+#endif
+}
+
+bool is_valid_git_binary(const fs::path &cand,
+                         const fs::path &skip_dir,
+                         const fs::path &self_exe) {
+    if (cand.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(cand, ec)) return false;
+    if (!skip_dir.empty() && paths_same_dir(cand.parent_path(), skip_dir)) return false;
+    if (!self_exe.empty() && paths_same_file(cand, self_exe)) return false;
+#ifndef _WIN32
+    if (::access(cand.c_str(), X_OK) != 0) return false;
+#endif
+    return true;
+}
+
+fs::path resolve_cowgit_cli_exe(const fs::path &shim_dir, const fs::path &self_exe) {
+    std::string recorded;
+    if (read_text_file(shim_dir / "cowgit.path", &recorded)) {
+        while (!recorded.empty() && (recorded.back() == '\n' || recorded.back() == '\r' || recorded.back() == ' ')) {
+            recorded.pop_back();
+        }
+        if (!recorded.empty()) {
+            const fs::path cand(recorded);
+            std::error_code ec;
+            if (fs::is_regular_file(cand, ec) && !paths_same_dir(cand.parent_path(), shim_dir)) {
+                return cand;
+            }
+        }
+    }
     const char *path_env = std::getenv("PATH");
-    if (!path_env) return {};
+#ifdef _WIN32
+    const char sep = ';';
+    const std::string bin_name = "cowgit.exe";
+#else
+    const char sep = ':';
+    const std::string bin_name = "cowgit";
+#endif
+    if (path_env) {
+        std::string all(path_env);
+        std::size_t pos = 0;
+        std::error_code ec;
+        while (pos <= all.size()) {
+            const std::size_t next = all.find(sep, pos);
+            const std::string item = (next == std::string::npos) ? all.substr(pos) : all.substr(pos, next - pos);
+            pos = (next == std::string::npos) ? (all.size() + 1) : (next + 1);
+            if (item.empty()) continue;
+            const fs::path dir(item);
+            if (!shim_dir.empty() && paths_same_dir(dir, shim_dir)) continue;
+            const fs::path cand = dir / bin_name;
+            if (fs::is_regular_file(cand, ec)) {
+                return cand;
+            }
+        }
+    }
+    return self_exe;
+}
+
+fs::path find_real_git(const fs::path &skip_dir, const fs::path &self_exe = {}) {
+    if (const char *override_git = std::getenv("COWGIT_REAL_GIT"); override_git && *override_git) {
+        const fs::path cand(override_git);
+        if (is_valid_git_binary(cand, skip_dir, self_exe)) {
+            return cand;
+        }
+    }
+
+    const fs::path self_dir = self_exe.empty() ? fs::path{} : self_exe.parent_path();
+    // Prefer an explicit co-located git-real binary (L3 binary replacement) before scanning PATH
+    // so Git-for-Windows cmd/git.exe wrappers earlier in PATH cannot loop back into self_dir.
+    if (!self_dir.empty()) {
+#ifdef _WIN32
+        const fs::path sibling_real = self_dir / "git-real.exe";
+#else
+        const fs::path sibling_real = self_dir / "git-real";
+#endif
+        if (is_valid_git_binary(sibling_real, skip_dir, self_exe)) {
+            return sibling_real;
+        }
+    }
+
+    const char *path_env = std::getenv("PATH");
 #ifdef _WIN32
     const char sep = ';';
     const std::vector<std::string> names = {"git.exe", "git.cmd"};
+    fs::path git_root_to_skip_wrappers;
+    if (!self_dir.empty() && to_lower_ascii(self_dir.filename().string()) == "bin" &&
+        !self_dir.parent_path().empty() &&
+        to_lower_ascii(self_dir.parent_path().filename().string()).rfind("mingw", 0) == 0) {
+        git_root_to_skip_wrappers = self_dir.parent_path().parent_path();
+    }
 #else
     const char sep = ':';
     const std::vector<std::string> names = {"git"};
 #endif
-    std::string all(path_env);
-    std::size_t pos = 0;
-    std::error_code ec;
-    while (pos <= all.size()) {
-        const std::size_t next = all.find(sep, pos);
-        const std::string item = (next == std::string::npos) ? all.substr(pos) : all.substr(pos, next - pos);
-        pos = (next == std::string::npos) ? (all.size() + 1) : (next + 1);
-        if (item.empty()) continue;
-        const fs::path dir(item);
-        if (!skip_dir.empty() && paths_same_dir(dir, skip_dir)) continue;
-        if (!extra_skip_dir.empty() && paths_same_dir(dir, extra_skip_dir)) continue;
-        for (const auto &n : names) {
-            const fs::path cand = dir / n;
-            if (fs::is_regular_file(cand, ec)) {
-#ifndef _WIN32
-                if (::access(cand.c_str(), X_OK) != 0) continue;
-#endif
-                return cand;
+    if (path_env) {
+        std::string all(path_env);
+        std::size_t pos = 0;
+        while (pos <= all.size()) {
+            const std::size_t next = all.find(sep, pos);
+            const std::string item = (next == std::string::npos) ? all.substr(pos) : all.substr(pos, next - pos);
+            pos = (next == std::string::npos) ? (all.size() + 1) : (next + 1);
+            if (item.empty()) continue;
+            const fs::path dir(item);
+            if (!skip_dir.empty() && paths_same_dir(dir, skip_dir)) continue;
+            if (!self_dir.empty() && paths_same_dir(dir, self_dir)) continue;
+#ifdef _WIN32
+            if (!git_root_to_skip_wrappers.empty()) {
+                const std::string leaf = to_lower_ascii(dir.filename().string());
+                if ((leaf == "cmd" || leaf == "bin") &&
+                    paths_same_dir(dir.parent_path(), git_root_to_skip_wrappers)) {
+                    continue;
+                }
             }
+#endif
+            for (const auto &n : names) {
+                const fs::path cand = dir / n;
+                if (is_valid_git_binary(cand, skip_dir, self_exe)) {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    // Fallback probes for geek binary-replacement setups where real git lives in git-core or mingw64.
+    std::vector<fs::path> fallbacks;
+#ifdef _WIN32
+    if (!self_dir.empty() && !self_dir.parent_path().empty()) {
+        const fs::path root = self_dir.parent_path();
+        fallbacks.push_back(root / "mingw64" / "bin" / "git.exe");
+        fallbacks.push_back(root / "mingw64" / "libexec" / "git-core" / "git.exe");
+    }
+    if (const char *pf = std::getenv("ProgramFiles"); pf && *pf) {
+        fallbacks.push_back(fs::path(pf) / "Git" / "mingw64" / "bin" / "git.exe");
+        fallbacks.push_back(fs::path(pf) / "Git" / "mingw64" / "libexec" / "git-core" / "git.exe");
+    }
+    if (const char *pf86 = std::getenv("ProgramFiles(x86)"); pf86 && *pf86) {
+        fallbacks.push_back(fs::path(pf86) / "Git" / "mingw64" / "bin" / "git.exe");
+        fallbacks.push_back(fs::path(pf86) / "Git" / "mingw64" / "libexec" / "git-core" / "git.exe");
+    }
+#else
+    fallbacks.push_back("/usr/lib/git-core/git");
+    fallbacks.push_back("/usr/libexec/git-core/git");
+#endif
+    for (const auto &cand : fallbacks) {
+        if (is_valid_git_binary(cand, skip_dir, self_exe)) {
+            return cand;
         }
     }
     return {};
@@ -259,11 +388,9 @@ void update_posix_rc_file(const fs::path &rc_path, const fs::path &shim_dir, boo
 
 bool current_dir_is_workspace_root() {
     std::error_code ec;
-    const fs::path cfg = fs::current_path(ec) / ".cowgit" / "config.json";
-    std::string raw;
-    if (!read_text_file(cfg, &raw)) return false;
-    bool is_ws = false;
-    return json::get_bool(raw, "workspace_root", &is_ws) && is_ws;
+    const fs::path cg_root = fs::current_path(ec) / kCowgitDirName;
+    WorkspaceConfig wcfg;
+    return load_workspace_config(cg_root, &wcfg) && wcfg.is_workspace;
 }
 
 bool repo_has_cowgit_opt_in() {
@@ -276,10 +403,103 @@ bool repo_has_cowgit_opt_in() {
     return found_store;
 }
 
-int exec_passthrough(const fs::path &real_git, int argc, char **argv) {
+bool is_tty_interactive() {
 #ifdef _WIN32
+    return _isatty(_fileno(stdin)) != 0 && _isatty(_fileno(stderr)) != 0;
+#else
+    return ::isatty(STDIN_FILENO) != 0 && ::isatty(STDERR_FILENO) != 0;
+#endif
+}
+
+bool is_inside_native_work_tree(const fs::path &real_git) {
+    if (real_git.empty()) return false;
+    auto r = run_process({real_git.string(), "rev-parse", "--is-inside-work-tree"}, fs::current_path());
+    if (r.exit_code != 0) return false;
+    std::string out = r.stdout_str;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+    return out == "true";
+}
+
+bool is_compatible_cowgit_worktree_add(int argc, char **argv) {
+    int positional = 0;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-b" || a == "--base" || a == "--frontend" || a == "--share-ignored") {
+            if (i + 1 >= argc) return false;
+            ++i;
+            continue;
+        }
+        if (!a.empty() && a[0] == '-') {
+            // Passthrough unsupported native flags (-B, -d/--detach, --orphan, --no-checkout, -f, -h, etc.)
+            return false;
+        }
+        ++positional;
+    }
+    return positional >= 1 && positional <= 2;
+}
+
+bool should_intercept_clone(int argc, char **argv) {
+    if (!current_dir_is_workspace_root()) return false;
+    int positional = 0;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--full") continue;
+        if (!a.empty() && a[0] == '-') {
+            // Passthrough --bare, --mirror, --depth, -b, --recursive, etc.
+            return false;
+        }
+        ++positional;
+    }
+    return positional >= 1 && positional <= 2;
+}
+
+bool parse_managed_worktree_remove(int argc, char **argv, std::string *target_out, bool *force_out) {
+    bool force = false;
+    std::string target;
+    for (int i = 3; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-f" || a == "--force") {
+            force = true;
+            continue;
+        }
+        if (!a.empty() && a[0] == '-') {
+            return false;
+        }
+        if (!target.empty()) return false;
+        target = a;
+    }
+    if (target.empty()) return false;
+
+    std::error_code ec;
+    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    std::vector<fs::path> candidates;
+    candidates.push_back(resolve_cowgit_root(target, ""));
+    candidates.push_back(resolve_cowgit_root(cwd, ""));
+    candidates.push_back(cwd / kCowgitDirName);
+
+    StoreEntry entry;
+    for (const auto &root : candidates) {
+        if (fs::is_directory(root, ec) && find_registry_entry(root, target, &entry)) {
+            if (entry.kind == EntryKind::Worktree) {
+                if (target_out) *target_out = entry.id;
+                if (force_out) *force_out = force;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int exec_passthrough(const fs::path &real_git, int argc, char **argv, int next_hop) {
+    // Preserve basename "git"/"git.exe" for argv[0] even when real_git is named git-real[.exe],
+    // because native git inspects argv[0] for multicall `git-<builtin>` dispatch.
+    const std::string next_hop_str = std::to_string(next_hop);
+#ifdef _WIN32
+    SetEnvironmentVariableA("COWGIT_SHIM_HOP", next_hop_str.c_str());
+    const fs::path argv0_path =
+        real_git.parent_path().empty() ? fs::path("git.exe") : (real_git.parent_path() / "git.exe");
     std::vector<std::string> cmd;
-    cmd.push_back(real_git.string());
+    cmd.push_back(argv0_path.string());
     for (int i = 1; i < argc; ++i) cmd.push_back(argv[i]);
     // Inherit stdin/stdout/stderr directly
     auto quote = [](const std::string &a) {
@@ -313,10 +533,14 @@ int exec_passthrough(const fs::path &real_git, int argc, char **argv) {
     CloseHandle(pi.hProcess);
     return static_cast<int>(code);
 #else
+    ::setenv("COWGIT_SHIM_HOP", next_hop_str.c_str(), 1);
+    const fs::path argv0_path =
+        real_git.parent_path().empty() ? fs::path("git") : (real_git.parent_path() / "git");
     std::vector<char *> cargv;
     cargv.reserve(static_cast<std::size_t>(argc) + 1);
     std::string gstr = real_git.string();
-    cargv.push_back(const_cast<char *>(gstr.c_str()));
+    std::string argv0_str = argv0_path.string();
+    cargv.push_back(const_cast<char *>(argv0_str.c_str()));
     for (int i = 1; i < argc; ++i) cargv.push_back(argv[i]);
     cargv.push_back(nullptr);
     ::execv(gstr.c_str(), cargv.data());
@@ -334,34 +558,72 @@ bool invoked_as_git_shim(const char *argv0) {
 }
 
 int run_git_shim_dispatch(int argc, char **argv) {
+    int hop = 0;
+    if (const char *hop_env = std::getenv("COWGIT_SHIM_HOP"); hop_env && *hop_env) {
+        hop = std::atoi(hop_env);
+        if (hop >= 8) {
+            std::fprintf(stderr,
+                         "cowgit shim: passthrough recursion detected (hop=%d); "
+                         "set COWGIT_REAL_GIT=/path/to/real/git or place git-real beside replaced git\n",
+                         hop);
+            return 127;
+        }
+    }
+
     const fs::path shim_dir = get_shim_dir();
-    const fs::path self_dir = get_self_exe_path().parent_path();
-    const fs::path real_git = find_real_git(shim_dir, self_dir);
+    const fs::path self_exe = get_self_exe_path();
+    const fs::path cowgit_cli = resolve_cowgit_cli_exe(shim_dir, self_exe);
+    const fs::path real_git = find_real_git(shim_dir, self_exe);
     if (real_git.empty()) {
-        std::fprintf(stderr, "cowgit shim: unable to locate real git binary in PATH\n");
+        std::fprintf(stderr,
+                     "cowgit shim: unable to locate real git binary in PATH (set COWGIT_REAL_GIT=/path/to/git)\n");
         return 127;
     }
 
     // Honor explicit bypass escape hatch
     if (const char *bypass = std::getenv("COWGIT_SHIM_BYPASS"); bypass && std::string(bypass) == "1") {
-        return exec_passthrough(real_git, argc, argv);
+        return exec_passthrough(real_git, argc, argv, hop + 1);
     }
 
-    // Intercept ONLY:
-    //  1. `git worktree add ...` when repo has .cowgit.toml / .cursor/worktrees.json / enclosing .cowgit/
-    //  2. `git clone ...` ONLY inside a `cowgit workspace init` managed root
+    // 1. Intercept compatible `git worktree add ...`:
+    //    - Active in opt-in repos (.cowgit.toml, .cursor/worktrees.json, enclosing .cowgit/)
+    //    - AND for ordinary native work trees when shim is enabled (using base repo read-only without convert)
+    //    - Unsupported flags (-B, --detach, --orphan, --no-checkout, etc.) cleanly pass through to real git.
     if (argc >= 3 && std::string(argv[1]) == "worktree" && std::string(argv[2]) == "add" &&
-        repo_has_cowgit_opt_in()) {
-        std::vector<std::string> args = {get_self_exe_path().string(), "worktree", "add"};
-        for (int i = 3; i < argc; ++i) args.push_back(argv[i]);
-        auto r = run_process(args, fs::current_path());
-        if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
-        if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
-        return r.exit_code;
+        is_compatible_cowgit_worktree_add(argc, argv)) {
+        const bool opt_in = repo_has_cowgit_opt_in();
+        if (opt_in || is_inside_native_work_tree(real_git)) {
+            std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "worktree", "add"};
+            for (int i = 3; i < argc; ++i) args.push_back(argv[i]);
+            auto r = run_process(args, fs::current_path());
+            if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
+            if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
+            if (r.exit_code == 0 && !opt_in && is_tty_interactive() && !std::getenv("COWGIT_QUIET")) {
+                std::fprintf(stderr,
+                             "cowgit: mounted COW worktree over native repo (base repo untouched; add .cowgit.toml to share node_modules/target/.env)\n");
+            }
+            return r.exit_code;
+        }
     }
 
-    if (argc >= 3 && std::string(argv[1]) == "clone" && current_dir_is_workspace_root()) {
-        std::vector<std::string> args = {get_self_exe_path().string(), "clone"};
+    // 2. Symmetric cleanup: `git worktree remove <target>` routes CowGit worktrees through `cowgit worktree remove`
+    //    so active mounts are unmounted before removal; native git worktrees pass straight through.
+    if (argc >= 4 && std::string(argv[1]) == "worktree" && std::string(argv[2]) == "remove") {
+        std::string wt_id;
+        bool force = false;
+        if (parse_managed_worktree_remove(argc, argv, &wt_id, &force)) {
+            std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "worktree", "remove", wt_id};
+            if (force) args.push_back("--force");
+            auto r = run_process(args, fs::current_path());
+            if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
+            if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
+            return r.exit_code;
+        }
+    }
+
+    // 3. Intercept `git clone ...` ONLY inside a `cowgit workspace init` managed root (passthrough --bare/--mirror/etc.)
+    if (argc >= 3 && std::string(argv[1]) == "clone" && should_intercept_clone(argc, argv)) {
+        std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "clone"};
         for (int i = 2; i < argc; ++i) args.push_back(argv[i]);
         auto r = run_process(args, fs::current_path());
         if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
@@ -369,14 +631,14 @@ int run_git_shim_dispatch(int argc, char **argv) {
         return r.exit_code;
     }
 
-    return exec_passthrough(real_git, argc, argv);
+    return exec_passthrough(real_git, argc, argv, hop + 1);
 }
 
 int cmd_shim(const std::vector<std::string> &args, bool as_json) {
     const std::string sub = args.empty() ? "status" : args[0];
     const fs::path shim_dir = get_shim_dir();
     const fs::path shim_bin = get_shim_binary_path();
-    const fs::path real_git = find_real_git(shim_dir);
+    const fs::path real_git = find_real_git(shim_dir, get_self_exe_path());
     std::error_code ec;
 
     if (sub == "status") {
@@ -414,6 +676,7 @@ int cmd_shim(const std::vector<std::string> &args, bool as_json) {
         }
         fs::create_directories(shim_dir, ec);
         fs::remove(shim_bin, ec);
+        write_text_file_atomic(shim_dir / "cowgit.path", to_generic_string(self_exe) + "\n", nullptr);
 #ifdef _WIN32
         fs::copy_file(self_exe, shim_bin, fs::copy_options::overwrite_existing, ec);
         if (ec) {

@@ -16,6 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #else
+#include <cwchar>
 #include <windows.h>
 #include <thread>
 #endif
@@ -31,6 +32,15 @@ std::string trim_ws(std::string s) {
     std::size_t i = 0;
     while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
     return s.substr(i);
+}
+
+bool is_git_program(const std::string &prog) {
+    if (prog.empty()) return false;
+    std::string b = fs::path(prog).filename().string();
+    for (char &c : b) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return b == "git" || b == "git.exe" || b == "git.cmd";
 }
 
 bool copy_dir_recursive_small(const fs::path &src, const fs::path &dst, std::string *err_out) {
@@ -93,6 +103,9 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
         ::close(err_pipe[0]); ::close(err_pipe[1]);
         if (!cwd.empty()) {
             if (::chdir(cwd.c_str()) != 0) _exit(127);
+        }
+        if (is_git_program(argv[0]) && !(argv.size() >= 2 && argv[1] == "--cowgit-cli")) {
+            ::setenv("COWGIT_SHIM_BYPASS", "1", 1);
         }
         std::vector<char *> cargv;
         cargv.reserve(argv.size() + 1);
@@ -235,6 +248,37 @@ void drain_pipe_to_string(HANDLE hPipe, std::string *out) {
     }
 }
 
+std::vector<wchar_t> build_env_with_shim_bypass_w() {
+    std::vector<wchar_t> block;
+    LPWCH raw = GetEnvironmentStringsW();
+    if (!raw) {
+        const wchar_t entry[] = L"COWGIT_SHIM_BYPASS=1";
+        block.insert(block.end(), entry, entry + (sizeof(entry) / sizeof(wchar_t)));
+        block.push_back(L'\0');
+        return block;
+    }
+    const wchar_t *p = raw;
+    while (*p) {
+        const std::size_t len = std::wcslen(p);
+        std::wstring item(p, len);
+        const std::size_t eq = item.find(L'=');
+        std::wstring key = (eq == std::wstring::npos) ? item : item.substr(0, eq);
+        for (wchar_t &c : key) {
+            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (key != L"cowgit_shim_bypass") {
+            block.insert(block.end(), item.begin(), item.end());
+            block.push_back(L'\0');
+        }
+        p += len + 1;
+    }
+    FreeEnvironmentStringsW(raw);
+    const wchar_t entry[] = L"COWGIT_SHIM_BYPASS=1";
+    block.insert(block.end(), entry, entry + (sizeof(entry) / sizeof(wchar_t)));
+    block.push_back(L'\0');
+    return block;
+}
+
 } // namespace
 
 ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
@@ -273,6 +317,13 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
 
     std::wstring cmdline = build_cmdline_w(argv);
     std::wstring wcwd = normalize_win_cwd(cwd);
+    const bool bypass_shim = is_git_program(argv[0]) && !(argv.size() >= 2 && argv[1] == "--cowgit-cli");
+    std::vector<wchar_t> env_block;
+    DWORD flags = CREATE_NO_WINDOW;
+    if (bypass_shim) {
+        env_block = build_env_with_shim_bypass_w();
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(
         nullptr,
@@ -280,8 +331,8 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
         nullptr,
         nullptr,
         TRUE,
-        CREATE_NO_WINDOW,
-        nullptr,
+        flags,
+        env_block.empty() ? nullptr : env_block.data(),
         wcwd.empty() ? nullptr : wcwd.c_str(),
         &si,
         &pi);
@@ -427,6 +478,37 @@ bool detect_base_repo(const fs::path &path,
 
     *out = std::move(info);
     return true;
+}
+
+void ensure_cowgit_excluded(const BaseRepoInfo &base) {
+    if (base.kind != BaseRepoKind::NativeGit ||
+        base.common_git_dir.empty() ||
+        base.repo_root.empty() ||
+        base.cowgit_root.empty()) {
+        return;
+    }
+    const fs::path cg_parent = normalize_abs_path(base.cowgit_root.parent_path());
+    const fs::path repo_abs = normalize_abs_path(base.repo_root);
+    if (cg_parent != repo_abs) {
+        return;
+    }
+
+    const fs::path exclude_file = base.common_git_dir / "info" / "exclude";
+    std::string content;
+    read_text_file(exclude_file, &content);
+    std::istringstream iss(content);
+    std::string line;
+    while (std::getline(iss, line)) {
+        const std::string t = trim_ws(line);
+        if (t == ".cowgit" || t == ".cowgit/" || t == "/.cowgit" || t == "/.cowgit/") {
+            return;
+        }
+    }
+    if (!content.empty() && content.back() != '\n') {
+        content.push_back('\n');
+    }
+    content += ".cowgit/\n";
+    write_text_file_atomic(exclude_file, content, nullptr);
 }
 
 bool init_sandbox_git_dir(const BaseRepoInfo &base,
