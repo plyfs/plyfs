@@ -168,6 +168,23 @@ FORMATS: tuple[FormatSpec, ...] = (
         install_hint="pacman -S mingw64/mingw-w64-x86_64-7zip (fallback Python zipfile)",
         description="ZIP archive",
     ),
+    FormatSpec(
+        name="vhdx-ext4",
+        ext=".vhdx",
+        env_kind="wsl",
+        tool_exe="qemu-img",
+        install_hint="wsl apk add e2fsprogs qemu-img",
+        description="Dynamic VHDX container wrapping ext4 (zero-admin, plyfs-readable)",
+        aliases=("vhdx",),
+    ),
+    FormatSpec(
+        name="vhdx-ntfs",
+        ext=".ntfs.vhdx",
+        env_kind="win",
+        tool_exe="diskpart.exe",
+        install_hint="Built-in Windows diskpart.exe (requires elevated Administrator terminal)",
+        description="Native Windows dynamic NTFS VHDX (vhdmp.sys mountable, requires Admin)",
+    ),
 )
 
 FORMAT_MAP: dict[str, FormatSpec] = {}
@@ -490,6 +507,70 @@ def pack_one(
             inner = [tool_path, *fs_flags, "__MKFS_OUT__", f"{size_mb}M"]
         run_checked(build_wsl_staged_cmd(wsl_distro, to_wsl_path(out), spec.ext, inner), dry_run=dry_run)
 
+    elif spec.name == "vhdx-ext4":
+        size_mb, inodes = estimate_ext_fs_params(src_bytes, file_count, dir_count)
+        mkfs_ext4 = find_wsl_tool("mkfs.ext4", wsl_distro) or find_wsl_tool("mke2fs", wsl_distro)
+        if not mkfs_ext4:
+            raise RuntimeError("Missing mkfs.ext4/mke2fs in WSL for vhdx-ext4 (install e2fsprogs)")
+        py_code = (
+            "import os,shutil,subprocess,sys,tempfile;"
+            "mk,inodes,src,mb,qi,dst=sys.argv[1:7];"
+            "td=tempfile.mkdtemp(prefix=chr(109)+chr(107));"
+            "raw=os.path.join(td,chr(114));"
+            "vh=os.path.join(td,chr(118));"
+            "rc=subprocess.run([mk,chr(45)+chr(113),chr(45)+chr(70),chr(45)+chr(109),chr(48),chr(45)+chr(78),inodes,chr(45)+chr(100),src,raw,mb+chr(77)]).returncode;"
+            "rc=subprocess.run([qi,chr(99)+chr(111)+chr(110)+chr(118)+chr(101)+chr(114)+chr(116),chr(45)+chr(102),chr(114)+chr(97)+chr(119),chr(45)+chr(79),chr(118)+chr(104)+chr(100)+chr(120),chr(45)+chr(111),chr(115)+chr(117)+chr(98)+chr(102)+chr(111)+chr(114)+chr(109)+chr(97)+chr(116)+chr(61)+chr(100)+chr(121)+chr(110)+chr(97)+chr(109)+chr(105)+chr(99),raw,vh]).returncode if rc==0 else rc;"
+            "shutil.copyfile(vh,dst) if rc==0 else None;"
+            "shutil.rmtree(td,ignore_errors=True);"
+            "sys.exit(rc)"
+        )
+        wrapper = [
+            "/usr/bin/python3", "-c", py_code,
+            mkfs_ext4, str(inodes), to_wsl_path(src), str(size_mb), tool_path, to_wsl_path(out),
+        ]
+        run_checked(build_wsl_cmd(wsl_distro, wrapper), dry_run=dry_run)
+
+    elif spec.name == "vhdx-ntfs":
+        import tempfile
+        size_mb, _ = estimate_ext_fs_params(src_bytes, file_count, dir_count)
+        size_mb = max(32, size_mb)
+        out_abs = out.resolve()
+        if dry_run:
+            print(f"  [dry-run] diskpart create vdisk file=\"{out_abs}\" maximum={size_mb} type=expandable -> NTFS -> robocopy -> detach")
+        else:
+            mnt_dir = Path(tempfile.mkdtemp(prefix="plyfs_vhdx_mnt_"))
+            dp_create = Path(tempfile.mkstemp(prefix="plyfs_dp_create_", suffix=".txt")[1])
+            dp_detach = Path(tempfile.mkstemp(prefix="plyfs_dp_detach_", suffix=".txt")[1])
+            try:
+                dp_create.write_text(
+                    f'create vdisk file="{out_abs}" maximum={size_mb} type=expandable\n'
+                    f'select vdisk file="{out_abs}"\n'
+                    f'attach vdisk\n'
+                    f'convert gpt\n'
+                    f'create partition primary\n'
+                    f'format fs=ntfs quick label="PLYFS_VHDX"\n'
+                    f'assign mount="{mnt_dir}"\n',
+                    encoding="utf-8",
+                )
+                dp_detach.write_text(
+                    f'select vdisk file="{out_abs}"\n'
+                    f'detach vdisk\n',
+                    encoding="utf-8",
+                )
+                run_checked([tool_path, "/s", str(dp_create)], env=win_env, dry_run=False)
+                # robocopy returns 0..7 for success
+                rproc = run_capture(
+                    ["robocopy", str(src), str(mnt_dir), "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NC", "/NS", "/NP"],
+                    env=win_env,
+                )
+                if rproc.returncode >= 8:
+                    raise RuntimeError(f"robocopy into VHDX failed (rc={rproc.returncode}): {rproc.stdout} {rproc.stderr}")
+            finally:
+                run_capture([tool_path, "/s", str(dp_detach)], env=win_env)
+                dp_create.unlink(missing_ok=True)
+                dp_detach.unlink(missing_ok=True)
+                shutil.rmtree(mnt_dir, ignore_errors=True)
+
     elif spec.name in ("7z", "zip"):
         fmt = "7z" if spec.name == "7z" else "zip"
         if mode == "builtin":
@@ -750,6 +831,43 @@ def cmd_matrix(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def cmd_diff_vhdx(args: argparse.Namespace) -> int:
+    """Create a Differencing VHDX backed by a read-only parent VHDX (Windows diskpart)."""
+    parent = Path(args.parent).resolve()
+    child = Path(args.output).resolve()
+    if not parent.is_file():
+        print(f"error: parent VHDX not found: {parent}", file=sys.stderr)
+        return 2
+    if child.exists():
+        if not args.force:
+            print(f"error: output already exists (pass -f to overwrite): {child}", file=sys.stderr)
+            return 2
+        if not args.dry_run:
+            child.unlink()
+    child.parent.mkdir(parents=True, exist_ok=True)
+
+    win_env = augmented_win_env()
+    diskpart = find_win_tool("diskpart.exe", win_env)
+    if not diskpart:
+        print("error: diskpart.exe not found (Windows host required for native Differencing VHDX)", file=sys.stderr)
+        return 2
+
+    script_body = f'create vdisk file="{child}" parent="{parent}"\n'
+    if args.dry_run:
+        print(f"[dry-run] diskpart /s <script>:\n{script_body.strip()}")
+        return 0
+
+    import tempfile
+    dp_script = Path(tempfile.mkstemp(prefix="plyfs_dp_diff_", suffix=".txt")[1])
+    try:
+        dp_script.write_text(script_body, encoding="utf-8")
+        run_checked([diskpart, "/s", str(dp_script)], env=win_env, dry_run=False)
+    finally:
+        dp_script.unlink(missing_ok=True)
+    print(f"[OK] differencing VHDX created: {child} -> parent: {parent}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mkfs-tool", description="Unified image builder scaffold for plyfs")
     p.add_argument("--wsl-distro", default=DEFAULT_WSL_DISTRO, help=f"WSL distro name (default: {DEFAULT_WSL_DISTRO})")
@@ -794,6 +912,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mat.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     sp_mat.add_argument("--json", action="store_true")
     sp_mat.set_defaults(func=cmd_matrix)
+
+    sp_diff = sub.add_parser("diff-vhdx", help="Create a Windows native Differencing VHDX backed by a parent VHDX (requires Admin)")
+    sp_diff.add_argument("parent", help="Parent base .vhdx file path")
+    sp_diff.add_argument("output", help="Child differencing .vhdx/.avhdx file path")
+    sp_diff.add_argument("-f", "--force", "--overwrite", action="store_true", help="Overwrite existing output file")
+    sp_diff.add_argument("--dry-run", action="store_true", help="Print diskpart command without executing")
+    sp_diff.set_defaults(func=cmd_diff_vhdx)
 
     return p
 
