@@ -25,7 +25,7 @@
 #ifdef PLYFS_VERSION_STRING
 #define COWGIT_VERSION_STRING PLYFS_VERSION_STRING
 #else
-#define COWGIT_VERSION_STRING "0.3.1-dev"
+#define COWGIT_VERSION_STRING "0.3.2-dev"
 #endif
 #endif
 

@@ -3,12 +3,12 @@
 # Usage:
 #   curl -fsSL https://plyfs.github.io/install.sh | sh
 # Options / environment:
-#   PLYFS_VERSION=0.3.1   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
-#   sh install.sh [--version 0.3.1] [--uninstall] [--help]
+#   PLYFS_VERSION=0.3.2   PLYFS_INSTALL_DIR=$HOME/.local/share/plyfs   PLYFS_BIN_DIR=$HOME/.local/bin
+#   sh install.sh [--version 0.3.2] [--uninstall] [--help]
 
 set -eu
 
-VERSION="${PLYFS_VERSION:-0.3.1}"
+VERSION="${PLYFS_VERSION:-0.3.2}"
 REPO_OWNER="${PLYFS_REPO_OWNER:-plyfs}"
 REPO_NAME="${PLYFS_REPO_NAME:-plyfs}"
 INSTALL_DIR="${PLYFS_INSTALL_DIR:-${HOME}/.local/share/plyfs}"
@@ -25,7 +25,7 @@ Usage:
   sh install.sh [--version <ver>] [--uninstall] [--help]
 
 Environment variables:
-  PLYFS_VERSION       Release version to install (default: 0.3.1)
+  PLYFS_VERSION       Release version to install (default: 0.3.2)
   PLYFS_FLAVOR        Linux bundle flavor: auto (default), static, or glibc
   PLYFS_INSTALL_DIR   Target root directory (default: $HOME/.local/share/plyfs)
   PLYFS_BIN_DIR       Symlink bin directory (default: $HOME/.local/bin)

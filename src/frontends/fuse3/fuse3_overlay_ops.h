@@ -20,7 +20,7 @@
 namespace plyfs_fuse {
 
 inline constexpr const char *kPlyfsFuseOverlayImplName = "plyfs-fuse-overlay";
-inline constexpr const char *kPlyfsFuseOverlayImplVersion = "0.3.1";
+inline constexpr const char *kPlyfsFuseOverlayImplVersion = "0.3.2";
 
 struct FuseOverlayContext {
     OverlayStore *store = nullptr;

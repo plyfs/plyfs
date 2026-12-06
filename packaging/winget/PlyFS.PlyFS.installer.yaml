@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: PlyFS.PlyFS
-PackageVersion: 0.3.1
+PackageVersion: 0.3.2
 InstallerLocale: en-US
 Platform:
   - Windows.Desktop
@@ -13,7 +13,7 @@ NestedInstallerFiles:
 ReleaseDate: 2026-12-06
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/plyfs/plyfs/releases/download/v0.3.1/plyfs-windows-x64-mit-0.3.1.zip
+    InstallerUrl: https://github.com/plyfs/plyfs/releases/download/v0.3.2/plyfs-windows-x64-mit-0.3.2.zip
     InstallerSha256: 41E03CBB460A9F9980C89A23C7AF611F466C2347D459CD04D000F0967C613999
 ManifestType: installer
 ManifestVersion: 1.6.0

@@ -4,14 +4,19 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-07 (Performance Wave, Seekable Zstd, VHDX Tooling & Dual-OS Live Image Matrix CI)
+
 ### Added
+- **Seekable Zstd Block Container (`SeekableZstdBlockImagePort`) & Wave-2 Engineering Spec**:
+  - Implemented `SeekableZstdBlockImagePort` in `plyfs-backends` (`virtual_disk_container.{h,cpp}`, `partition_container.cpp`, `posix_image_factory.cpp`) and integrated it into Stage-2 container probing ([`src/runtime/mount_plan/container_probe_stage2.cpp`](src/runtime/mount_plan/container_probe_stage2.cpp)) for zero-extraction random-access mounting of multi-frame `.zst` seekable images (with lock-free 64 MiB frame LRU caching, checksum-flag support, hardening guards, and container chaining such as `.vhdx.zst#part=1` / `.ext2.zst`), covered by [`tests/test_fa14_10.cpp`](tests/test_fa14_10.cpp).
+  - Added Wave-2 architecture & FSKit engineering spec at [`docs/wave2/FSKIT_AND_SEEKABLE_ZSTD.md`](docs/wave2/FSKIT_AND_SEEKABLE_ZSTD.md) detailing `SeekableZstdBlockImagePort` and macOS 15.4+ kext-less Apple `FSKit` (`FSUnaryFileSystem`/`FSVolume`) integration over `libplyfs.dylib`.
 - **Shared Bounded LRU Cache & FUSE3 Caching Controls**:
   - Added generic `plyfs::BoundedLruCache` ([`src/vfsbridge/bounded_lru_cache.h`](src/vfsbridge/bounded_lru_cache.h)) and refactored `CachedPosixFsOps` onto it (shared across POSIX/Windows VFS backends and Linux FUSE3 image lower layers via `PosixImageLowerSource`).
   - Added FUSE3 kernel dentry/attr/negative cache TTL configuration (`--cache-timeout <sec>` on `plyfs-fuse-ro` and `PLYFS_FUSE_CACHE_TIMEOUT_SEC`, defaulting to `0.0`) plus configurable image data cache size (`PLYFS_FUSE_IMAGE_DATA_CACHE_MB`).
   - Added unit/concurrency test [`tests/test_overlay_meta_cache.cpp`](tests/test_overlay_meta_cache.cpp) covering the shared WinFsp/Dokany `OverlayMetaCache` in `plyfs-plugins-gpl` (capacity eviction, directory prefetch, subtree prefix invalidation, negative caching, idle trim, and multi-threaded stress).
-- **Unified Multi-Format Image Packaging & Automated Regression Suite (`tools/mkfs-tool`, `tools/verify_image_matrix`)**:
-  - Added [`tools/mkfs-tool.py`](tools/mkfs-tool.py) with `.bat` and `.ps1` wrappers supporting 13 target formats across Windows native tools, MSYS2, and WSL (`doctor`, `formats`, `pack`, `matrix`) with automatic `plyfs inspect --json` verification.
-  - Added [`tools/verify_image_matrix.py`](tools/verify_image_matrix.py) (with `.ps1`/`.bat` wrappers, `--pack-only` native Linux packing, and `--images-dir` zero-WSL artifact consumption) plus weekly/manual GitHub Actions workflow [`.github/workflows/image-matrix.yml`](.github/workflows/image-matrix.yml) (`ubuntu-24.04` pack -> `windows-latest` WinFsp RO + COW live mount verification).
+- **Unified Multi-Format Image Packaging (`tools/mkfs-tool`) & Dual-OS Live Mount CI (`tools/verify_image_matrix`)**:
+  - Added [`tools/mkfs-tool.py`](tools/mkfs-tool.py) with `.bat` and `.ps1` wrappers supporting 15 target formats across Windows native tools, MSYS2, and WSL — including `vhdx-ext4` (zero-admin WSL `mkfs.ext4` + `qemu-img` dynamic VHDX), `vhdx-ntfs`, and native differencing VHDX creation (`diff-vhdx <parent> <output>`) — with automatic `plyfs inspect --json` verification.
+  - Added [`tools/verify_image_matrix.py`](tools/verify_image_matrix.py) (with `.ps1`/`.bat` wrappers, `--pack-only` native Linux packing, `--images-dir` zero-WSL artifact consumption, and Linux FUSE3 `-f fuse3` live verification) plus weekly/manual GitHub Actions workflow [`.github/workflows/image-matrix.yml`](.github/workflows/image-matrix.yml) (`pack-linux` -> `verify-linux-fuse3` + `verify-windows-winfsp`).
 
 ### Performance
 - **Chunked Large-File Cache & Core Hot-Path Optimizations**:
@@ -19,11 +24,15 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
   - Removed temporary `std::vector` heap allocation in `sanitize_relative_vfs_path()` (`src/vfsbridge/plyfs_path.cpp`).
   - Added `OverlayFs` empty-RO-upper fast path, single-stat `find_lower()` + `LookupResult::lower_index`, lock-free `sparse_handle_count_` bypass in `read()`/`write()`/`close_at()`, and zero-`std::set` single-lower `readdir()` fast path (`src/unionfs/overlayfs.cpp`).
   - Tuned Windows frontends (`plyfs-plugins-gpl`): cached `is_sparse_cow` on WinFsp handles, raised default RO WinFsp `FileInfoTimeout`/`DirInfoTimeout` to `30s` (`PLYFS_WINFSP_META_TIMEOUT_MS`), persisted lazily opened Dokany read handles across `cb_read`, and moved `OverlayMetaCache::put_dir_entries` normalization outside `mu_`.
-  - Optimized high-traffic image backends (`plyfs-backends`): added 16 MiB WIM chunk-offset-table LRU cache, `O(1)` SquashFS `dir_children_` index + per-handle `sqfs_inode` + 16-block `DATA_CACHED_BLKS`, Ext2/exFAT contiguous block/cluster coalesced direct `pread` + read-only inode/FAT-chain caching, and lock-free POSIX `FileBlockImagePort::pread`.
+  - Optimized high-traffic image backends (`plyfs-backends`):
+    - **WIM / EROFS / ISO9660**: added 16 MiB WIM chunk-offset-table LRU cache and decoupled coarse read locks from `read()` paths (with thread-safe `shared_ptr` extent caching in `ErofsFs`).
+    - **SquashFS / Ext2 / exFAT**: added `O(1)` SquashFS `dir_children_` index + per-handle `sqfs_inode` + 16-block `DATA_CACHED_BLKS`, Ext2/exFAT contiguous block/cluster coalesced direct `pread` + read-only inode/FAT-chain caching, and lock-free POSIX `FileBlockImagePort::pread`.
+    - **ArchiveBasic / Btrfs / DynamicVHD**: added 4-slot LRU cursor pools for ZIP/TAR/libarchive (`7z`/`RAR`) concurrent reads, cached `Btrfs` `OpenFile::extents` with `O(log N)` binary search, and 128-entry `DynamicVhdBlockImagePort` bitmap LRU cache with contiguous sector coalescing.
 
 ### Fixed
 - **Writable COW Overlay on Read-Only Lower Images (`WIM`/`ISO`/`ZIP`)**: Stripped `FILE_ATTRIBUTE_READONLY` from non-protected `Layer::Lower` entries in `OverlayFs::lookup()` and `readdir()` when mounted with a writable upper layer (matching `copy_up()`), fixing Windows `ACCESS_DENIED` failures on overwrite/delete before copy-up or whiteout could run.
 - **WinFsp Empty Subdirectory Enumeration (`plyfs-plugins-gpl`)**: Cleared `readdir_cache` on enumeration restart and synthesized `.` and `..` entries for non-root directories in `CbReadDirectory`, fixing `ERROR_FILE_NOT_FOUND` when listing empty lower subdirectories on WinFsp.
+- **Windows Full-Build Hygiene**: Gated stale `carrier_bootstrap_fixture.h`-dependent CTest targets in [`cmake/modules/ctest_registration.cmake`](cmake/modules/ctest_registration.cmake) when the removed fixture header is absent so full `cmake --build build` succeeds cleanly with exit 0.
 - **OverlayFS Directory Whiteout & Opaque Semantics**: Updated `OverlayFs::mkdir()`, `delete_path()`, and `rename()` in [`src/unionfs/overlayfs.cpp`](src/unionfs/overlayfs.cpp) to mark recreated directories over lower layers with `.opaque`, write `.wh` whiteouts on lower directory deletion/rename so removed directories disappear cleanly from the merged view, and clean internal `.wh`/`.opaque`/`.cowtmp` markers before `rmdir`.
 - **CowGit Shim, Frontend Detection & Sandbox Gitdir Fixes**:
   - Added `COWGIT_SHIM_BYPASS=1` recursion guard on internal `git` invocations, explicit `--cowgit-cli` dispatch for Windows file-copy shims, automatic `.cowgit/` exclusion in `.git/info/exclude`, `--frontend` override for `cowgit clone`/`import`, automatic Dokany/WinFsp fallback detection on Windows, and sandbox `git_dir_abs` lower mounting.
