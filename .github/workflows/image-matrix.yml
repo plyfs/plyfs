@@ -92,13 +92,16 @@ jobs:
           cmake --build bld-matrix --parallel --target \
             winfsp-frontend squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
           cmake --build bld-matrix --parallel --target plyfs dwarfs-union
+          for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll zlib1.dll libzstd.dll; do
+            [ -f "/mingw64/bin/$dll" ] && cp -f "/mingw64/bin/$dll" bld-matrix/
+          done
+          cygpath -w /mingw64/bin >> "$GITHUB_PATH"
       - name: Run zero-WSL multi-format RO + COW live mount matrix on WinFsp
         shell: pwsh
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
-          MSYS_MINGW_BIN: ${{ steps.msys.outputs.msystem-location }}\bin
         run: |
-          $env:PATH = "$PWD\bld-matrix;$env:MSYS_MINGW_BIN;$env:PATH"
+          $env:PATH = "$PWD\bld-matrix;$env:PATH"
           python plyfs\tools\verify_image_matrix.py `
             --images-dir "$PWD\matrix-images" `
             --plyfs-exe "$PWD\bld-matrix\plyfs.exe" `
