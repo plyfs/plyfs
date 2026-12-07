@@ -4,8 +4,8 @@
 class Plyfs < Formula
   desc "Cross-platform VFS mounter and CowGit CoW Git sandboxes"
   homepage "https://plyfs.github.io/"
-  url "https://github.com/plyfs/plyfs/releases/download/v0.3.2/plyfs-macos-mit-0.3.2-universal.tar.gz"
-  version "0.3.2"
+  url "https://github.com/plyfs/plyfs/releases/download/v0.3.3/plyfs-macos-mit-0.3.3-universal.tar.gz"
+  version "0.3.3"
   sha256 "72b30fa26b1936e98cc15938e95adece4ec9d55172aa935dffe120d5761ce125"
   license "MIT"
 
@@ -16,12 +16,12 @@ class Plyfs < Formula
 
   on_linux do
     on_intel do
-      url "https://github.com/plyfs/plyfs/releases/download/v0.3.2/plyfs-linux-mit-0.3.2-x86_64-static.tar.gz"
+      url "https://github.com/plyfs/plyfs/releases/download/v0.3.3/plyfs-linux-mit-0.3.3-x86_64-static.tar.gz"
       sha256 "22b5059760c5fc70d1d54f2c5d3c649406d0f486b0052ea1f1b42d65ecce8dda"
     end
 
     on_arm do
-      url "https://github.com/plyfs/plyfs/releases/download/v0.3.2/plyfs-linux-mit-0.3.2-aarch64-static.tar.gz"
+      url "https://github.com/plyfs/plyfs/releases/download/v0.3.3/plyfs-linux-mit-0.3.3-aarch64-static.tar.gz"
       sha256 "2fb0da9b07d27eeca6034e39f958f356ed7e68c4497a17a4c0c3f566afc3a00c"
     end
   end
@@ -43,7 +43,7 @@ class Plyfs < Formula
   end
 
   test do
-    assert_match "plyfs 0.3.2", shell_output("#{bin}/plyfs --version")
+    assert_match "plyfs 0.3.3", shell_output("#{bin}/plyfs --version")
     assert_match "cowgit", shell_output("#{bin}/cowgit --version")
     assert_match "cowgit", shell_output("#{bin}/git-cow --version")
 

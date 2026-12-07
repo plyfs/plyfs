@@ -4,6 +4,24 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07 (CowGit Dogfooding Polish: WinFsp Git Compatibility, MSYS2 Path Normalization & CLI/MCP UX)
+
+### Added
+- **Cross-Platform `cowgit doctor` Command**: Added `cowgit doctor [--json]` checking Git availability/version, platform COW mount engine readiness (`Dokany 2` / `WinFsp` / `FUSE3` / `macOS APFS`), and enclosing Git repository detection ([`src/cowgit/cowgit_main.cpp`](src/cowgit/cowgit_main.cpp), [`src/cowgit/cowgit_engine.h`](src/cowgit/cowgit_engine.h)).
+- **Wave-2 `plyfs env` / `plyfs dev` Design Spec**: Documented composite single-mountpoint dependency layering, `PlyPack` CAS store evolution, pre-implementation feasibility spikes, and L0–L3 dogfooding methodology in [`docs/wave2/PLYFS_ENV_AND_DEV.md`](docs/wave2/PLYFS_ENV_AND_DEV.md).
+
+### Fixed
+- **WinFsp `git diff` Work-Tree Failure & Exact Filename Casing (`plyfs-plugins-gpl` + `plyfs`)**:
+  - Updated WinFsp `CbGetDirInfoByName` (`plyfs-plugins-gpl`) to resolve exact on-disk filename casing via `FindFirstFileExW` on NTFS upper/lower layers (preventing WinFsp uppercased query names such as `BLD-L3` from leaking into CMake/Ninja/Git).
+  - Automatically wrote `core.symlinks = false` into private WinFsp sandbox/clone `.git/config` on Windows (preventing Git for Windows from misclassifying WinFsp's `\Device\Volume{...}` directory mountpoint as a symlink during `git diff`) and pre-loaded `winfsp-x64.dll` from `%ProgramFiles(x86)%\WinFsp\bin` so `--frontend winfsp` works without adding WinFsp to `PATH`.
+- **MSYS2 / Cygwin POSIX Drive Path Normalization on Windows**: Translated `/d/...` and `/cygdrive/d/...` paths returned by MSYS2 `usr\bin\git.exe` into `D:/...` inside `normalize_abs_path()` and `detect_base_repo()` ([`src/cowgit/cowgit_store.cpp`](src/cowgit/cowgit_store.cpp), [`src/cowgit/cowgit_git.cpp`](src/cowgit/cowgit_git.cpp)), preventing bogus `D:/d/...` store creation when MSYS2 precedes Git for Windows on `PATH`.
+- **CowGit CLI, MCP & Shim Ergonomics**:
+  - Handled `--help` / `-h` cleanly in `cowgit run`, `sandbox`, `worktree`, and `status` (no longer launching a sandbox when running `cowgit run --help`).
+  - Defaulted `cowgit status` (without arguments) to listing all entries in the nearest `.cowgit/` store.
+  - Added `pid`, `mountpoint`, and `active` fields to MCP `sandbox_create` / `sandbox_list` / `worktree_add` / `worktree_list` responses, and added an `uncommitted_changes` count + warning in `sandbox_promote` when promoting a sandbox with uncommitted COW edits whose `HEAD` has not moved.
+  - Extended `cowgit shim` (`run_git_shim_dispatch`) to parse leading `-C <dir>` options for `git -C <repo> worktree add/remove` and `clone`.
+  - Passed `COWGIT_VERSION_STRING="${PROJECT_VERSION}"` in [`cmake/plyfs-fuse-only/CMakeLists.txt`](cmake/plyfs-fuse-only/CMakeLists.txt) so Linux `cowgit --version` no longer prints `-dev`.
+
 ## [0.3.2] - 2026-12-07 (Performance Wave, Seekable Zstd, VHDX Tooling & Dual-OS Live Image Matrix CI)
 
 ### Added

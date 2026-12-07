@@ -1,7 +1,7 @@
 {
   "name": "plyfs-cowgit",
   "displayName": "PlyFS CowGit",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Instant Copy-on-Write Git sandboxes and worktrees for AI coding agents via PlyFS & CowGit MCP (Windows Dokany/WinFsp, Linux FUSE3, macOS APFS).",
   "logo": "assets/logo.svg",
   "author": {

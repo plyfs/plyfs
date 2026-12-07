@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.3.2 or 0.3.2-rc1)
+        description: Release version (e.g. 0.3.3 or 0.3.3-rc1)
         required: true
-        default: '0.3.2'
+        default: '0.3.3'
       rebuild_dwarfs_reader:
         description: Rebuild dwarfs.dll from mhx/dwarfs source instead of using pinned release asset
         type: boolean
@@ -37,7 +37,7 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.2' }}"
+          VER="${{ inputs.version || '0.3.3' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
@@ -91,7 +91,7 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.2' }}"
+          VER="${{ inputs.version || '0.3.3' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
@@ -131,7 +131,7 @@ jobs:
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.2' }}"
+          VER="${{ inputs.version || '0.3.3' }}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
           PKG_NAME="plyfs-macos-mit-${VER}-universal"
@@ -216,7 +216,7 @@ jobs:
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.2' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.3' }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
@@ -379,7 +379,7 @@ jobs:
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.2' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.3' }
           $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -PluginsGplRoot plyfs-plugins-gpl -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

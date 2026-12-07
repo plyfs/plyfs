@@ -11,7 +11,7 @@ else
 fi
 BIN_DIR=$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)
 
-PLYFS_VERSION="0.3.2"
+PLYFS_VERSION="0.3.3"
 HOST_OS=$(uname -s 2>/dev/null || echo "unknown")
 
 print_help() {
