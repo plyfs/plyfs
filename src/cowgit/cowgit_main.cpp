@@ -62,10 +62,11 @@ void print_usage() {
         "  convert --in-place <repo> [--yes] Convert existing repo in-place (opt-in, transactional)\n"
         "  mount <id|path>                   Mount a managed repo/worktree/sandbox\n"
         "  unmount <id|path>                 Unmount and write zero-panic sentinel\n"
-        "  status <id|path>                  Inspect status & COW change count\n"
+        "  status [id|path]                  Inspect entry status (or list all entries if omitted)\n"
         "  restore <id|path>                 Convert managed repo back to standard standalone Git\n"
         "  list [dir]                        List all entries in nearest .cowgit/ store\n"
-        "  prune [dir] [--dry-run]           Clean orphaned store entries\n\n"
+        "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
+        "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
         "  mcp                               Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)\n"
         "  mcp install [--agy|--claude|--codex|--cursor]  Register CowGit MCP in agent configs\n"
@@ -138,7 +139,16 @@ bool create_sandbox_impl(const fs::path &base_path,
         return false;
     }
 
-    if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty, err_out)) {
+    const std::string resolved_frontend =
+        (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+    const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+    const bool disable_symlinks = false;
+#endif
+
+    if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty,
+                              err_out, disable_symlinks)) {
         fs::remove_all(sb_dir, ec);
         return false;
     }
@@ -158,7 +168,7 @@ bool create_sandbox_impl(const fs::path &base_path,
     e.meta_dir_abs = to_generic_string(meta_dir);
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
-    e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+    e.frontend = resolved_frontend;
     e.include_dirty = include_dirty;
 
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
@@ -276,9 +286,19 @@ int cmd_workspace(const std::vector<std::string> &args,
 int cmd_sandbox(const std::vector<std::string> &args,
                 const std::string &explicit_store_dir,
                 bool as_json) {
-    if (args.empty()) {
-        print_error(as_json, "usage: cowgit sandbox <create|list|snapshot|reset|diff|apply|promote|destroy> ...");
-        return 2;
+    if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+        std::printf(
+            "Usage: cowgit sandbox <subcommand> [args...]\n\n"
+            "Subcommands:\n"
+            "  create [base] [--name <n>] [--no-dirty] [--frontend <f>]\n"
+            "  list [base]\n"
+            "  snapshot <id> [--label <text>]\n"
+            "  reset <id> [--snapshot <snap_id>]\n"
+            "  diff <id> [--stat]\n"
+            "  apply <id> [--dry-run]\n"
+            "  promote <id> --branch <name>\n"
+            "  destroy <id> [--force]\n");
+        return args.empty() ? 2 : 0;
     }
     const std::string &sub = args[0];
     std::string err;
@@ -561,6 +581,13 @@ int cmd_run(const std::vector<std::string> &args,
             for (std::size_t j = i + 1; j < args.size(); ++j) cmd_argv.push_back(args[j]);
             break;
         }
+        if (args[i] == "-h" || args[i] == "--help") {
+            std::printf(
+                "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] "
+                "[--on-exit ask|apply|discard|keep] [--] <cmd...>\n\n"
+                "Runs <cmd...> inside an isolated Copy-on-Write sandbox of the current Git repository.\n");
+            return 0;
+        }
         if (args[i] == "--name" && i + 1 < args.size()) {
             name = args[++i];
         } else if (args[i] == "--keep") {
@@ -667,9 +694,16 @@ int cmd_run(const std::vector<std::string> &args,
 int cmd_worktree(const std::vector<std::string> &args,
                  const std::string &explicit_store_dir,
                  bool as_json) {
-    if (args.empty()) {
-        print_error(as_json, "usage: cowgit worktree <add|list|remove|mount|unmount> ...");
-        return 2;
+    if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+        std::printf(
+            "Usage: cowgit worktree <subcommand> [args...]\n\n"
+            "Subcommands:\n"
+            "  add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>]\n"
+            "  list [base]\n"
+            "  remove <id|path> [--force]\n"
+            "  mount <id|path>\n"
+            "  unmount <id|path>\n");
+        return args.empty() ? 2 : 0;
     }
     const std::string &sub = args[0];
     std::string err;
@@ -751,9 +785,18 @@ int cmd_worktree(const std::vector<std::string> &args,
         const std::vector<std::string> share_ignored =
             normalize_share_ignored(raw_ignored, base.repo_root);
 
+        const std::string resolved_frontend =
+            (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+        const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+        const bool disable_symlinks = false;
+#endif
+
         fs::path wt_git_dir;
         if (!create_worktree_metadata(base, entry_id, branch, create_branch,
-                                      start_ref, mount_point, &wt_git_dir, &err)) {
+                                      start_ref, mount_point, &wt_git_dir, &err,
+                                      disable_symlinks)) {
             fs::remove_all(wt_store, ec);
             print_error(as_json, err);
             return 1;
@@ -774,7 +817,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.meta_dir_abs = to_generic_string(meta_dir);
         e.branch = branch;
         e.base_commit = base.head_commit;
-        e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+        e.frontend = resolved_frontend;
         e.include_dirty = false;
         e.share_ignored = share_ignored;
 
@@ -944,8 +987,15 @@ int cmd_clone_or_import(bool is_import,
     fs::create_directories(snaps_dir, ec);
     fs::create_directories(meta_dir, ec);
 
+    const std::string resolved_frontend =
+        (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+    const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+    const bool disable_symlinks = false;
+#endif
     const std::string clone_src = is_import ? normalize_abs_path(src).string() : src;
-    if (!git_partial_clone_gitdir(clone_src, git_dir, full_clone, &err)) {
+    if (!git_partial_clone_gitdir(clone_src, git_dir, full_clone, &err, disable_symlinks)) {
         fs::remove_all(repo_store, ec);
         print_error(as_json, err);
         return 1;
@@ -964,7 +1014,7 @@ int cmd_clone_or_import(bool is_import,
     e.cow_dir_abs = to_generic_string(cow_dir);
     e.snapshots_dir_abs = to_generic_string(snaps_dir);
     e.meta_dir_abs = to_generic_string(meta_dir);
-    e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+    e.frontend = resolved_frontend;
 
     if (!write_entry_state(e, &err)) {
         fs::remove_all(repo_store, ec);
@@ -1212,6 +1262,58 @@ int cmd_prune(const std::vector<std::string> &args,
     return 0;
 }
 
+int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
+    auto git_res = run_process({"git", "--version"});
+    const bool git_ok = (git_res.exit_code == 0);
+    std::string git_ver = git_ok ? git_res.stdout_str : "not found";
+    while (!git_ver.empty() &&
+           (git_ver.back() == '\n' || git_ver.back() == '\r' || git_ver.back() == ' ' || git_ver.back() == '\t')) {
+        git_ver.pop_back();
+    }
+
+    const EngineDoctorInfo eng = engine_doctor();
+
+    std::error_code ec;
+    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    BaseRepoInfo repo_info;
+    const bool in_repo = detect_base_repo(cwd, explicit_store_dir, &repo_info);
+
+    const bool ready = git_ok && eng.ready;
+    if (as_json) {
+        std::printf("{\"ok\": %s, \"version\": %s, \"platform\": %s, "
+                    "\"git_ok\": %s, \"git_version\": %s, "
+                    "\"engine_ready\": %s, \"default_frontend\": %s, "
+                    "\"available_frontends\": %s, \"engine_detail\": %s, "
+                    "\"in_git_repo\": %s, \"repo_root\": %s}\n",
+                    ready ? "true" : "false",
+                    json::quote(COWGIT_VERSION_STRING).c_str(),
+                    json::quote(eng.platform).c_str(),
+                    git_ok ? "true" : "false",
+                    json::quote(git_ver).c_str(),
+                    eng.ready ? "true" : "false",
+                    json::quote(eng.default_frontend).c_str(),
+                    json::string_array(eng.available_frontends).c_str(),
+                    json::quote(eng.detail).c_str(),
+                    in_repo ? "true" : "false",
+                    json::quote(in_repo ? to_generic_string(repo_info.repo_root) : "").c_str());
+    } else {
+        std::printf("cowgit %s doctor (%s)\n", COWGIT_VERSION_STRING, eng.platform.c_str());
+        std::printf("  git       : %s (%s)\n", git_ok ? "OK" : "MISSING", git_ver.c_str());
+        std::printf("  engine    : %s (default=%s) — %s\n",
+                    eng.ready ? "OK" : "NOT READY",
+                    eng.default_frontend.c_str(),
+                    eng.detail.c_str());
+        if (in_repo) {
+            std::printf("  workspace : git repo detected (%s)\n",
+                        to_generic_string(repo_info.repo_root).c_str());
+        } else {
+            std::printf("  workspace : not inside a git repo (cwd=%s)\n",
+                        to_generic_string(cwd).c_str());
+        }
+    }
+    return ready ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1266,9 +1368,19 @@ int main(int argc, char **argv) {
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
     if (cmd == "list") return cmd_list(sub, explicit_store_dir, as_json);
     if (cmd == "prune") return cmd_prune(sub, explicit_store_dir, as_json);
+    if (cmd == "doctor") return cmd_doctor(explicit_store_dir, as_json);
 
     if (cmd == "mount" || cmd == "unmount" || cmd == "status") {
+        if (!sub.empty() && (sub[0] == "-h" || sub[0] == "--help")) {
+            std::printf("Usage: cowgit %s %s\n",
+                        cmd.c_str(),
+                        cmd == "status" ? "[id|path]" : "<id|path>");
+            return 0;
+        }
         if (sub.empty()) {
+            if (cmd == "status") {
+                return cmd_list({}, explicit_store_dir, as_json);
+            }
             print_error(as_json, "usage: cowgit " + cmd + " <id|path>");
             return 2;
         }

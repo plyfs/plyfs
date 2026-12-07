@@ -30,8 +30,19 @@ struct MountStatus {
     std::string detail;
 };
 
+struct EngineDoctorInfo {
+    std::string platform;
+    std::string default_frontend;
+    bool ready = false;
+    std::string detail;
+    std::vector<std::string> available_frontends;
+};
+
 /// Return default engine name for current OS ("fuse3", "dokan", "apfs").
 const char *default_platform_frontend() noexcept;
+
+/// Probe platform mount engine readiness for `cowgit doctor`.
+EngineDoctorInfo engine_doctor();
 
 /// Mount a StoreEntry (Sandbox, Worktree, or ManagedRepo) according to its mode.
 bool engine_mount(const StoreEntry &entry,

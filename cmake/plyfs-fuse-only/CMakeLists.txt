@@ -261,6 +261,9 @@ foreach(_s IN LISTS PLYFS_COWGIT_SOURCES)
 endforeach()
 
 add_executable(cowgit ${PLYFS_COWGIT_SOURCES})
+target_compile_definitions(cowgit PRIVATE
+    COWGIT_VERSION_STRING="${PROJECT_VERSION}"
+)
 target_include_directories(cowgit PRIVATE
     "${UNIONFS_ROOT}/src/cowgit"
 )

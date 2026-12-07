@@ -386,20 +386,18 @@ void update_posix_rc_file(const fs::path &rc_path, const fs::path &shim_dir, boo
 }
 #endif
 
-bool current_dir_is_workspace_root() {
-    std::error_code ec;
-    const fs::path cg_root = fs::current_path(ec) / kCowgitDirName;
+bool current_dir_is_workspace_root(const fs::path &dir) {
+    const fs::path cg_root = dir / kCowgitDirName;
     WorkspaceConfig wcfg;
     return load_workspace_config(cg_root, &wcfg) && wcfg.is_workspace;
 }
 
-bool repo_has_cowgit_opt_in() {
+bool repo_has_cowgit_opt_in(const fs::path &dir) {
     std::error_code ec;
-    const fs::path cwd = fs::current_path(ec);
-    if (fs::is_regular_file(cwd / ".cowgit.toml", ec)) return true;
-    if (fs::is_regular_file(cwd / ".cursor" / "worktrees.json", ec)) return true;
+    if (fs::is_regular_file(dir / ".cowgit.toml", ec)) return true;
+    if (fs::is_regular_file(dir / ".cursor" / "worktrees.json", ec)) return true;
     bool found_store = false;
-    resolve_cowgit_root(cwd, "", &found_store, false);
+    resolve_cowgit_root(dir, "", &found_store, false);
     return found_store;
 }
 
@@ -411,18 +409,18 @@ bool is_tty_interactive() {
 #endif
 }
 
-bool is_inside_native_work_tree(const fs::path &real_git) {
+bool is_inside_native_work_tree(const fs::path &real_git, const fs::path &dir) {
     if (real_git.empty()) return false;
-    auto r = run_process({real_git.string(), "rev-parse", "--is-inside-work-tree"}, fs::current_path());
+    auto r = run_process({real_git.string(), "rev-parse", "--is-inside-work-tree"}, dir);
     if (r.exit_code != 0) return false;
     std::string out = r.stdout_str;
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
     return out == "true";
 }
 
-bool is_compatible_cowgit_worktree_add(int argc, char **argv) {
+bool is_compatible_cowgit_worktree_add(int argc, char **argv, int start_idx) {
     int positional = 0;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = start_idx; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-b" || a == "--base" || a == "--frontend" || a == "--share-ignored") {
             if (i + 1 >= argc) return false;
@@ -438,10 +436,10 @@ bool is_compatible_cowgit_worktree_add(int argc, char **argv) {
     return positional >= 1 && positional <= 2;
 }
 
-bool should_intercept_clone(int argc, char **argv) {
-    if (!current_dir_is_workspace_root()) return false;
+bool should_intercept_clone(int argc, char **argv, int start_idx, const fs::path &dir) {
+    if (!current_dir_is_workspace_root(dir)) return false;
     int positional = 0;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = start_idx; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--full") continue;
         if (!a.empty() && a[0] == '-') {
@@ -453,10 +451,11 @@ bool should_intercept_clone(int argc, char **argv) {
     return positional >= 1 && positional <= 2;
 }
 
-bool parse_managed_worktree_remove(int argc, char **argv, std::string *target_out, bool *force_out) {
+bool parse_managed_worktree_remove(int argc, char **argv, int start_idx, const fs::path &dir,
+                                   std::string *target_out, bool *force_out) {
     bool force = false;
     std::string target;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = start_idx; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-f" || a == "--force") {
             force = true;
@@ -471,7 +470,7 @@ bool parse_managed_worktree_remove(int argc, char **argv, std::string *target_ou
     if (target.empty()) return false;
 
     std::error_code ec;
-    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    const fs::path cwd = normalize_abs_path(dir);
     std::vector<fs::path> candidates;
     candidates.push_back(resolve_cowgit_root(target, ""));
     candidates.push_back(resolve_cowgit_root(cwd, ""));
@@ -585,17 +584,28 @@ int run_git_shim_dispatch(int argc, char **argv) {
         return exec_passthrough(real_git, argc, argv, hop + 1);
     }
 
-    // 1. Intercept compatible `git worktree add ...`:
+    // Parse leading `-C <dir>` options so `git -C <repo> worktree add/remove` and `clone` work too.
+    std::error_code cwd_ec;
+    fs::path target_cwd = normalize_abs_path(fs::current_path(cwd_ec));
+    int cmd_idx = 1;
+    while (cmd_idx + 1 < argc && std::string(argv[cmd_idx]) == "-C") {
+        const fs::path next_dir(argv[cmd_idx + 1]);
+        target_cwd = normalize_abs_path(next_dir.is_absolute() ? next_dir : (target_cwd / next_dir));
+        cmd_idx += 2;
+    }
+
+    // 1. Intercept compatible `git [-C <dir>] worktree add ...`:
     //    - Active in opt-in repos (.cowgit.toml, .cursor/worktrees.json, enclosing .cowgit/)
     //    - AND for ordinary native work trees when shim is enabled (using base repo read-only without convert)
     //    - Unsupported flags (-B, --detach, --orphan, --no-checkout, etc.) cleanly pass through to real git.
-    if (argc >= 3 && std::string(argv[1]) == "worktree" && std::string(argv[2]) == "add" &&
-        is_compatible_cowgit_worktree_add(argc, argv)) {
-        const bool opt_in = repo_has_cowgit_opt_in();
-        if (opt_in || is_inside_native_work_tree(real_git)) {
+    if (cmd_idx + 1 < argc && std::string(argv[cmd_idx]) == "worktree" &&
+        std::string(argv[cmd_idx + 1]) == "add" &&
+        is_compatible_cowgit_worktree_add(argc, argv, cmd_idx + 2)) {
+        const bool opt_in = repo_has_cowgit_opt_in(target_cwd);
+        if (opt_in || is_inside_native_work_tree(real_git, target_cwd)) {
             std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "worktree", "add"};
-            for (int i = 3; i < argc; ++i) args.push_back(argv[i]);
-            auto r = run_process(args, fs::current_path());
+            for (int i = cmd_idx + 2; i < argc; ++i) args.push_back(argv[i]);
+            auto r = run_process(args, target_cwd);
             if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
             if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
             if (r.exit_code == 0 && !opt_in && is_tty_interactive() && !std::getenv("COWGIT_QUIET")) {
@@ -606,26 +616,28 @@ int run_git_shim_dispatch(int argc, char **argv) {
         }
     }
 
-    // 2. Symmetric cleanup: `git worktree remove <target>` routes CowGit worktrees through `cowgit worktree remove`
+    // 2. Symmetric cleanup: `git [-C <dir>] worktree remove <target>` routes CowGit worktrees through `cowgit worktree remove`
     //    so active mounts are unmounted before removal; native git worktrees pass straight through.
-    if (argc >= 4 && std::string(argv[1]) == "worktree" && std::string(argv[2]) == "remove") {
+    if (cmd_idx + 2 < argc && std::string(argv[cmd_idx]) == "worktree" &&
+        std::string(argv[cmd_idx + 1]) == "remove") {
         std::string wt_id;
         bool force = false;
-        if (parse_managed_worktree_remove(argc, argv, &wt_id, &force)) {
+        if (parse_managed_worktree_remove(argc, argv, cmd_idx + 2, target_cwd, &wt_id, &force)) {
             std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "worktree", "remove", wt_id};
             if (force) args.push_back("--force");
-            auto r = run_process(args, fs::current_path());
+            auto r = run_process(args, target_cwd);
             if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
             if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
             return r.exit_code;
         }
     }
 
-    // 3. Intercept `git clone ...` ONLY inside a `cowgit workspace init` managed root (passthrough --bare/--mirror/etc.)
-    if (argc >= 3 && std::string(argv[1]) == "clone" && should_intercept_clone(argc, argv)) {
+    // 3. Intercept `git [-C <dir>] clone ...` ONLY inside a `cowgit workspace init` managed root (passthrough --bare/--mirror/etc.)
+    if (cmd_idx + 1 < argc && std::string(argv[cmd_idx]) == "clone" &&
+        should_intercept_clone(argc, argv, cmd_idx + 1, target_cwd)) {
         std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "clone"};
-        for (int i = 2; i < argc; ++i) args.push_back(argv[i]);
-        auto r = run_process(args, fs::current_path());
+        for (int i = cmd_idx + 1; i < argc; ++i) args.push_back(argv[i]);
+        auto r = run_process(args, target_cwd);
         if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
         if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
         return r.exit_code;

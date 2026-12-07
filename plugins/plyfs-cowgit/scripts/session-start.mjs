@@ -103,7 +103,7 @@ function main() {
   if (!version) {
     lines.push(
       `[plyfs-cowgit] Plugin active, but 'cowgit' CLI was not found on PATH (repo: ${repoRoot}). ` +
-      `Install PlyFS v0.3.1+ (Windows: 'scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs'; ` +
+      `Install PlyFS v0.3.2+ (Windows: 'scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs'; ` +
       `Linux/macOS: 'curl -fsSL https://plyfs.github.io/install.sh | sh') to enable COW sandboxes and worktrees.`
     );
   } else {

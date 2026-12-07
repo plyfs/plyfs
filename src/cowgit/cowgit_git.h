@@ -69,7 +69,8 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
                           const fs::path &sandbox_git_dir,
                           const fs::path &cache_dir,
                           bool include_dirty,
-                          std::string *err_out = nullptr);
+                          std::string *err_out = nullptr,
+                          bool disable_symlinks = false);
 
 /// Create standard `git worktree` metadata (without checking out files!)
 /// and return the created worktree gitdir path (`<common_git_dir>/worktrees/<wt_name>`).
@@ -80,7 +81,8 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
                               const std::string &start_ref,
                               const fs::path &mount_point,
                               fs::path *wt_git_dir_out,
-                              std::string *err_out = nullptr);
+                              std::string *err_out = nullptr,
+                              bool disable_symlinks = false);
 
 /// Remove standard `git worktree` metadata from base repo (`<common_git_dir>/worktrees/<wt_name>`).
 bool remove_worktree_metadata(const fs::path &base_repo,
@@ -97,6 +99,7 @@ bool promote_sandbox_to_branch(const fs::path &base_repo,
 bool git_partial_clone_gitdir(const std::string &url,
                               const fs::path &dest_git_dir,
                               bool full_clone,
-                              std::string *err_out = nullptr);
+                              std::string *err_out = nullptr,
+                              bool disable_symlinks = false);
 
 } // namespace cowgit

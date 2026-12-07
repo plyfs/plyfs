@@ -144,6 +144,16 @@ const char *default_platform_frontend() noexcept {
     return "apfs";
 }
 
+EngineDoctorInfo engine_doctor() {
+    EngineDoctorInfo info;
+    info.platform = "macos";
+    info.default_frontend = "apfs";
+    info.available_frontends.push_back("apfs");
+    info.ready = true;
+    info.detail = "Native zero-kext macOS APFS clonefile(2) engine ready";
+    return info;
+}
+
 bool engine_mount(const StoreEntry &entry,
                   const MountOptions &opts,
                   std::string *err_out) {

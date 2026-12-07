@@ -80,6 +80,29 @@ const char *default_platform_frontend() noexcept {
     return "fuse3";
 }
 
+EngineDoctorInfo engine_doctor() {
+    EngineDoctorInfo info;
+    info.platform = "linux";
+    info.default_frontend = "fuse3";
+    const bool fuse_dev = (::access("/dev/fuse", R_OK | W_OK) == 0);
+    const std::string ovl_bin = find_overlay_binary();
+    bool bin_ok = (ovl_bin.find('/') != std::string::npos) ? (::access(ovl_bin.c_str(), X_OK) == 0) : false;
+    if (!bin_ok) {
+        auto r = run_process({ovl_bin, "--version"});
+        bin_ok = (r.exit_code == 0);
+    }
+    if (fuse_dev && bin_ok) {
+        info.available_frontends.push_back("fuse3");
+        info.ready = true;
+        info.detail = "FUSE3 (/dev/fuse) and " + ovl_bin + " ready";
+    } else if (!fuse_dev) {
+        info.detail = "/dev/fuse is not accessible (install fuse3 or add user to fuse group)";
+    } else {
+        info.detail = "plyfs-fuse-overlay binary not found alongside cowgit or on PATH";
+    }
+    return info;
+}
+
 MountStatus engine_status(const StoreEntry &entry) {
     MountStatus st;
     st.frontend = "fuse3";

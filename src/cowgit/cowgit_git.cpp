@@ -458,13 +458,24 @@ bool detect_base_repo(const fs::path &path,
     BaseRepoInfo info;
     info.kind = BaseRepoKind::NativeGit;
     info.repo_root = normalize_abs_path(top);
-    fs::path gd_p(gd);
-    if (gd_p.is_relative()) gd_p = info.repo_root / gd_p;
-    info.git_dir = normalize_abs_path(gd_p);
-
-    fs::path cgd_p(cgd);
-    if (cgd_p.is_relative()) cgd_p = info.repo_root / cgd_p;
-    info.common_git_dir = normalize_abs_path(cgd_p);
+    auto resolve_git_rel_or_abs = [&](const std::string &raw_p) -> fs::path {
+#ifdef _WIN32
+        // MSYS2/Cygwin git outputs `/d/...` or `/cygdrive/d/...` which std::filesystem treats as relative on Win32.
+        if ((raw_p.size() >= 11 && raw_p.compare(0, 10, "/cygdrive/") == 0 &&
+             std::isalpha(static_cast<unsigned char>(raw_p[10])) &&
+             (raw_p.size() == 11 || raw_p[11] == '/')) ||
+            (raw_p.size() >= 2 && raw_p[0] == '/' &&
+             std::isalpha(static_cast<unsigned char>(raw_p[1])) &&
+             (raw_p.size() == 2 || raw_p[2] == '/'))) {
+            return normalize_abs_path(fs::path(raw_p));
+        }
+#endif
+        fs::path fp(raw_p);
+        if (fp.is_relative()) fp = info.repo_root / fp;
+        return normalize_abs_path(fp);
+    };
+    info.git_dir = resolve_git_rel_or_abs(gd);
+    info.common_git_dir = resolve_git_rel_or_abs(cgd);
     info.objects_dir = info.common_git_dir / "objects";
     if (fs::is_directory(info.common_git_dir / "lfs", ec)) {
         info.lfs_dir = info.common_git_dir / "lfs";
@@ -515,7 +526,8 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
                           const fs::path &sandbox_git_dir,
                           const fs::path &cache_dir,
                           bool include_dirty,
-                          std::string *err_out) {
+                          std::string *err_out,
+                          bool disable_symlinks) {
     std::error_code ec;
     fs::create_directories(sandbox_git_dir / "objects" / "info", ec);
     fs::create_directories(sandbox_git_dir / "objects" / "pack", ec);
@@ -578,8 +590,13 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
         << "\tfilemode = true\n"
 #endif
         << "\tbare = false\n"
-        << "\tlogallrefupdates = true\n"
-        << "[gc]\n"
+        << "\tlogallrefupdates = true\n";
+    if (disable_symlinks) {
+        // WinFsp directory mount points use `\Device\Volume{...}` reparse targets, which
+        // Git for Windows misclassifies as symlinks when core.symlinks=true (`git diff` fails).
+        cfg << "\tsymlinks = false\n";
+    }
+    cfg << "[gc]\n"
         << "\tauto = 0\n";
     if (!base.lfs_dir.empty()) {
         cfg << "[lfs]\n"
@@ -620,7 +637,8 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
                               const std::string &start_ref,
                               const fs::path &mount_point,
                               fs::path *wt_git_dir_out,
-                              std::string *err_out) {
+                              std::string *err_out,
+                              bool disable_symlinks) {
     if (!wt_git_dir_out) return false;
     // Create standard git worktree in a tiny temporary staging path with --no-checkout,
     // then update its gitdir pointer to the final mount_point and remove the staging stub.
@@ -694,6 +712,15 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
         return false;
     }
 
+    if (disable_symlinks) {
+        // If base repo already uses per-worktree config, disable symlinks for this WinFsp worktree
+        auto wc = run_process({"git", "--git-dir", base.common_git_dir.string(),
+                               "config", "--bool", "extensions.worktreeConfig"});
+        if (wc.exit_code == 0 && trim_ws(wc.stdout_str) == "true") {
+            write_text_file_atomic(wt_git_dir / "config.worktree", "[core]\n\tsymlinks = false\n");
+        }
+    }
+
     *wt_git_dir_out = wt_git_dir;
     return true;
 }
@@ -735,7 +762,8 @@ bool promote_sandbox_to_branch(const fs::path &base_repo,
 bool git_partial_clone_gitdir(const std::string &url,
                               const fs::path &dest_git_dir,
                               bool full_clone,
-                              std::string *err_out) {
+                              std::string *err_out,
+                              bool disable_symlinks) {
     std::vector<std::string> args = {"git", "clone", "--bare"};
     if (!full_clone) {
         args.push_back("--filter=blob:none");
@@ -756,6 +784,9 @@ bool git_partial_clone_gitdir(const std::string &url,
     // Convert bare config to non-bare working repo metadata + populate index
     run_process({"git", "--git-dir", dest_git_dir.string(), "config", "core.bare", "false"});
     run_process({"git", "--git-dir", dest_git_dir.string(), "config", "gc.auto", "0"});
+    if (disable_symlinks) {
+        run_process({"git", "--git-dir", dest_git_dir.string(), "config", "core.symlinks", "false"});
+    }
     run_process({"git", "--git-dir", dest_git_dir.string(), "read-tree", "HEAD"});
     return true;
 }

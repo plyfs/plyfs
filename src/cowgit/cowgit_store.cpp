@@ -164,9 +164,28 @@ std::string to_generic_string(const fs::path &p) {
 }
 
 fs::path normalize_abs_path(const fs::path &p) {
+    fs::path input = p;
+#ifdef _WIN32
+    // Translate MSYS2 / Git-Bash (`/d/foo`) and Cygwin (`/cygdrive/d/foo`) drive paths
+    // so `msys64/usr/bin/git.exe` output doesn't become `D:/d/foo`.
+    std::string raw = p.generic_string();
+    if (raw.size() >= 11 && raw.compare(0, 10, "/cygdrive/") == 0 &&
+        std::isalpha(static_cast<unsigned char>(raw[10])) &&
+        (raw.size() == 11 || raw[11] == '/')) {
+        const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[10])));
+        raw = std::string(1, drive) + ":" + (raw.size() == 11 ? "/" : raw.substr(11));
+        input = fs::path(raw);
+    } else if (raw.size() >= 2 && raw[0] == '/' &&
+               std::isalpha(static_cast<unsigned char>(raw[1])) &&
+               (raw.size() == 2 || raw[2] == '/')) {
+        const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[1])));
+        raw = std::string(1, drive) + ":" + (raw.size() == 2 ? "/" : raw.substr(2));
+        input = fs::path(raw);
+    }
+#endif
     std::error_code ec;
-    fs::path abs = fs::absolute(p, ec);
-    if (ec) abs = p;
+    fs::path abs = fs::absolute(input, ec);
+    if (ec) abs = input;
     fs::path wk = fs::weakly_canonical(abs, ec);
     if (!ec && !wk.empty()) return wk;
     return abs.lexically_normal();

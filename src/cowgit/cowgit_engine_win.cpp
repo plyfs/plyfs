@@ -212,6 +212,23 @@ bool load_worker_plugins(const std::string &frontend,
     if (frontend == "dokan") {
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"dokany-frontend.dll");
     } else if (frontend == "winfsp") {
+        // Pre-load winfsp-x64.dll from WinFsp install dir so winfsp-frontend.dll resolves
+        // its import even when `C:\Program Files (x86)\WinFsp\bin` is not on PATH.
+        if (!GetModuleHandleW(L"winfsp-x64.dll")) {
+            HMODULE hm = LoadLibraryW(L"winfsp-x64.dll");
+            if (!hm) {
+                wchar_t pf86[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86, MAX_PATH) > 0) {
+                    hm = LoadLibraryW((std::wstring(pf86) + L"\\WinFsp\\bin\\winfsp-x64.dll").c_str());
+                }
+            }
+            if (!hm) {
+                wchar_t pf[MAX_PATH]{};
+                if (GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH) > 0) {
+                    LoadLibraryW((std::wstring(pf) + L"\\WinFsp\\bin\\winfsp-x64.dll").c_str());
+                }
+            }
+        }
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"winfsp-frontend.dll");
     } else {
         if (err_out) *err_out = "unsupported Windows cowgit frontend: " + frontend;
@@ -281,6 +298,27 @@ const char *default_platform_frontend() noexcept {
     if (is_dokany_runtime_available()) return "dokan";
     if (is_winfsp_runtime_available()) return "winfsp";
     return "dokan";
+}
+
+EngineDoctorInfo engine_doctor() {
+    EngineDoctorInfo info;
+    info.platform = "windows";
+    const bool dokan_ok = is_dokany_runtime_available();
+    const bool winfsp_ok = is_winfsp_runtime_available();
+    if (dokan_ok) info.available_frontends.push_back("dokan");
+    if (winfsp_ok) info.available_frontends.push_back("winfsp");
+    info.default_frontend = default_platform_frontend();
+    info.ready = dokan_ok || winfsp_ok;
+    if (dokan_ok && winfsp_ok) {
+        info.detail = "Dokany 2 (primary) and WinFsp (secondary) runtimes ready";
+    } else if (dokan_ok) {
+        info.detail = "Dokany 2 runtime ready";
+    } else if (winfsp_ok) {
+        info.detail = "WinFsp runtime ready";
+    } else {
+        info.detail = "No writable FUSE runtime detected (install Dokany 2 or WinFsp + GPL frontend plugins)";
+    }
+    return info;
 }
 
 int engine_run_worker(const std::vector<std::string> &args) {

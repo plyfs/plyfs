@@ -311,7 +311,15 @@ std::string handle_tool_call(const std::string &tool_name,
         fs::create_directories(snaps_dir, ec);
         fs::create_directories(meta_dir, ec);
 
-        if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty, &err)) {
+        const std::string resolved_frontend =
+            (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+        const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+        const bool disable_symlinks = false;
+#endif
+        if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty,
+                                  &err, disable_symlinks)) {
             fs::remove_all(sb_store, ec);
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
@@ -331,7 +339,7 @@ std::string handle_tool_call(const std::string &tool_name,
         e.meta_dir_abs = to_generic_string(meta_dir);
         e.branch = base.head_branch;
         e.base_commit = base.head_commit;
-        e.frontend = (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+        e.frontend = resolved_frontend;
         e.include_dirty = include_dirty;
         write_entry_state(e);
 
@@ -347,10 +355,13 @@ std::string handle_tool_call(const std::string &tool_name,
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         upsert_registry_entry(base.cowgit_root, e);
+        const MountStatus st = engine_status(e);
         const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
                                 ",\"path\":" + json::quote(e.mount_point_abs) +
+                                ",\"mountpoint\":" + json::quote(e.mount_point_abs) +
                                 ",\"base_repo\":" + json::quote(e.base_repo) +
-                                ",\"frontend\":" + json::quote(e.frontend) + "}";
+                                ",\"frontend\":" + json::quote(e.frontend) +
+                                ",\"pid\":" + std::to_string(st.pid) + "}";
         return make_tool_result(res, false);
     }
 
@@ -372,10 +383,13 @@ std::string handle_tool_call(const std::string &tool_name,
             os << "{\"id\":" << json::quote(e.id)
                << ",\"name\":" << json::quote(e.name)
                << ",\"path\":" << json::quote(e.mount_point_abs)
+               << ",\"mountpoint\":" << json::quote(e.mount_point_abs)
                << ",\"base_repo\":" << json::quote(e.base_repo)
                << ",\"branch\":" << json::quote(e.branch)
                << ",\"frontend\":" << json::quote(e.frontend)
-               << ",\"mounted\":" << (st.mounted ? "true" : "false") << "}";
+               << ",\"mounted\":" << (st.mounted ? "true" : "false")
+               << ",\"active\":" << (st.mounted ? "true" : "false")
+               << ",\"pid\":" << st.pid << "}";
         }
         os << "]}";
         return make_tool_result(os.str(), false);
@@ -445,9 +459,17 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::vector<std::string> share_ignored =
             normalize_share_ignored(raw_ignored, base.repo_root);
 
+        const std::string resolved_frontend =
+            (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+        const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+        const bool disable_symlinks = false;
+#endif
         fs::path wt_git_dir;
         if (!create_worktree_metadata(base, entry_id, branch, create_branch,
-                                      start_ref, mount_point, &wt_git_dir, &err)) {
+                                      start_ref, mount_point, &wt_git_dir, &err,
+                                      disable_symlinks)) {
             fs::remove_all(wt_store, ec);
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
@@ -467,7 +489,7 @@ std::string handle_tool_call(const std::string &tool_name,
         e.meta_dir_abs = to_generic_string(meta_dir);
         e.branch = branch;
         e.base_commit = base.head_commit;
-        e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
+        e.frontend = resolved_frontend;
         e.include_dirty = false;
         e.share_ignored = share_ignored;
 
@@ -487,11 +509,14 @@ std::string handle_tool_call(const std::string &tool_name,
         }
 
         upsert_registry_entry(base.cowgit_root, e);
+        const MountStatus st = engine_status(e);
         const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
                                 ",\"path\":" + json::quote(e.mount_point_abs) +
+                                ",\"mountpoint\":" + json::quote(e.mount_point_abs) +
                                 ",\"base_repo\":" + json::quote(e.base_repo) +
                                 ",\"branch\":" + json::quote(e.branch) +
                                 ",\"frontend\":" + json::quote(e.frontend) +
+                                ",\"pid\":" + std::to_string(st.pid) +
                                 ",\"share_ignored\":" + json::string_array(e.share_ignored) + "}";
         return make_tool_result(res, false);
     }
@@ -514,10 +539,13 @@ std::string handle_tool_call(const std::string &tool_name,
             os << "{\"id\":" << json::quote(e.id)
                << ",\"name\":" << json::quote(e.name)
                << ",\"path\":" << json::quote(e.mount_point_abs)
+               << ",\"mountpoint\":" << json::quote(e.mount_point_abs)
                << ",\"base_repo\":" << json::quote(e.base_repo)
                << ",\"branch\":" << json::quote(e.branch)
                << ",\"frontend\":" << json::quote(e.frontend)
                << ",\"mounted\":" << (st.mounted ? "true" : "false")
+               << ",\"active\":" << (st.mounted ? "true" : "false")
+               << ",\"pid\":" << st.pid
                << ",\"share_ignored\":" << json::string_array(e.share_ignored) << "}";
         }
         os << "]}";
@@ -654,11 +682,29 @@ std::string handle_tool_call(const std::string &tool_name,
         if (branch.empty()) {
             return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: branch\"}", true);
         }
+        std::vector<CowChange> cow_changes;
+        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes);
+        auto sb_head_res = run_process({"git", "--git-dir", entry.git_dir_abs, "rev-parse", "HEAD"});
+        std::string sb_head = sb_head_res.exit_code == 0 ? sb_head_res.stdout_str : "";
+        while (!sb_head.empty() && (sb_head.back() == '\n' || sb_head.back() == '\r' || sb_head.back() == ' ')) {
+            sb_head.pop_back();
+        }
         if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
-        return make_tool_result("{\"ok\":true,\"branch\":" + json::quote(branch) +
-                                ",\"base_repo\":" + json::quote(entry.base_repo) + "}", false);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"branch\":" << json::quote(branch)
+           << ",\"base_repo\":" << json::quote(entry.base_repo)
+           << ",\"head_commit\":" << json::quote(sb_head)
+           << ",\"uncommitted_changes\":" << cow_changes.size();
+        if (!cow_changes.empty() && !entry.base_commit.empty() && sb_head == entry.base_commit) {
+            os << ",\"warning\":"
+               << json::quote("Sandbox has " + std::to_string(cow_changes.size()) +
+                              " uncommitted COW file change(s) and HEAD has not moved from base commit; "
+                              "commit inside the sandbox mount before sandbox_promote, or use sandbox_apply.");
+        }
+        os << "}";
+        return make_tool_result(os.str(), false);
     }
 
     if (tool_name == "sandbox_destroy") {
