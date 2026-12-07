@@ -131,6 +131,30 @@ Before building Wave-2 `plyfs env`, validate the newly released **`v0.3.2`** acr
 | **L3** | **Geek Mode (Daily Dogfooding)** | Install stable `v0.3.2` into an isolated system PATH (separate from repo `build/` to prevent Windows DLL/EXE locking during self-rebuilds). Use `cowgit workspace` + `cowgit sandbox` daily for `plyfs` C++/CMake/Ninja/CTest development and real IDE/LSP workflows, logging real friction points to drive `v0.3.3` / Wave-2 priorities. |
 
 ### Dogfooding Safety Rules (L3 Self-Hosting)
-- **Strict binary isolation**: Always run the active workspace mount daemon from the installed **previous stable release (`v0.3.2`)**, never from the in-tree `build/` directory being compiled.
-- **Canonical repo safety**: Keep the canonical base repository on native NTFS and run periodic `git fsck --full` after `sandbox apply` / `promote` during the first week of daily dogfooding.
+- **Strict binary isolation**: Always run the active workspace mount daemon from the installed **previous stable release (`v0.3.3`)**, never from the in-tree `build/` directory being compiled.
+- **Canonical repo safety**: Keep the canonical base repository on native NTFS (Non-invasive Geek Mode: use `cowgit sandbox` / `cowgit worktree` over native NTFS base) and run periodic `git fsck --full` after `sandbox apply` / `promote` during the first week of daily dogfooding.
 - **Build output separation**: Keep heavy transient build directories (`build/`) out of Git tracking and monitor upper-layer write amplification vs native scratch builds.
+
+---
+
+## 6. Windows Driver Independence, Crash Recovery & Frontend Performance
+
+### 6.1 Single-Driver Self-Sufficiency Principle
+PlyFS MUST NOT create a de-facto dual-driver dependency on Windows. A user who installs only **Dokany 2** OR only **WinFsp** must have a complete, fast, self-sufficient experience:
+- **Dokany 2 Optimization Path (Implemented & Verified)**:
+  - Enabled `DOKAN_OPTION_ALLOW_IPC_BATCHING` (`PLYFS_DOKANY_IPC_BATCHING`, default ON) to reduce kernel↔userspace IRP round-trips under bursty `stat`/`read` workloads.
+  - Enabled `OverlayMetaCache` directory prefill on untouched RW lower directories (`!upper_->exists(rel)`) and skipped `open_ex` on stat-only Lower opens (`!want_data_read`)—cutting `git status` from `1.997s` to `0.147s` (**13.6x**), `cmake -G Ninja` from `14.70s` to `5.34s` (**2.75x**, beating WinFsp `6.40s`), `cmake --build -j 8` from `17.66s` to `11.87s` (beating WinFsp `12.72s`), and `ctest` from `2.15s` to `0.75s` (**2.87x**), with verified COW write coherence.
+  - Implemented `GetFileSecurity` via static zero-allocation `CachedAllowAllSd`, avoiding per-call Dokan SDDL synthesis.
+- **WinFsp Optimization & Compatibility Path**:
+  - Preserve exact on-disk casing in `CbGetDirInfoByName` (`FindFirstFileExW`) and enable RW untouched lower directory prefill in `CbReadDirectory`.
+  - Provide optional drive-letter mounting (`--drive auto` / `M:`) for WinFsp-only users whose toolchains (e.g., Rust `std::fs::canonicalize` in Vite 8 `rolldown`) require a DOS volume name via `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`.
+
+### 6.2 Crash / Upgrade Failure Modes & Mountpoint Transition Safety
+- **Data Durability**: All saved edits reside in native NTFS `.cowgit/<id>/cow/` and `.git/`. If a mount daemon crashes or is terminated during an installer upgrade (`/CLOSEAPPLICATIONS`), open OS handles receive `ERROR_NO_SUCH_DEVICE` / `STATUS_VOLUME_DISMOUNTED`, preventing silent corruption of the underlying store.
+- **Mountpoint Lifecycle Across Driver Switches (Dokany ↔ WinFsp)**:
+  - Graceful unmount writes `_COWGIT_NOT_MOUNTED.txt` inside the empty mountpoint directory so users and scripts do not accidentally write into an unmounted host folder.
+  - Before any mount, `prepare_mountpoint_for_mount()` + `cleanup_dangling_mountpoint()` automatically clear dead Dokany volume junctions and sentinel-only directories, then either **remove** the empty directory (for WinFsp `FILE_CREATE` semantics) or **keep/create** it (for Dokany semantics). Non-empty directories containing real user files are strictly rejected to prevent hiding unmounted writes.
+- **Known Recovery Edge Cases (Planned Hardening)**:
+  - **Ghost CWD Lock on WinFsp Recovery**: If an idle shell or Explorer window holds `cwd` inside the empty mountpoint directory, WinFsp's `RemoveDirectoryW` fails with `ERROR_SHARING_VIOLATION (32)`. Planned mitigation: use Windows Restart Manager (`rstrtmgr.dll`) to report the exact blocking PID/process name.
+  - **Post-Upgrade Re-mount (`cowgit recover`)**: Planned one-command recovery to clear stale junctions and re-mount previously active entries after an installer upgrade or crash.
+
