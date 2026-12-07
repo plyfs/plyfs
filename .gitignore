@@ -41,6 +41,7 @@
 
 # AI 工具临时文件
 .zcode/
+.worktrees/
 
 # 操作系统
 Thumbs.db
