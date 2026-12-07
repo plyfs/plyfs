@@ -25,7 +25,7 @@
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
-#define COWGIT_VERSION_STRING "0.3.3"
+#define COWGIT_VERSION_STRING "0.3.4"
 #endif
 
 namespace cowgit {

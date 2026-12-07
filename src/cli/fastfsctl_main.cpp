@@ -3486,7 +3486,7 @@ int run_sshfs(int argc, wchar_t **argv)
 #ifdef PLYFS_VERSION_STRING
                     PLYFS_VERSION_STRING
 #else
-                    "0.3.3"
+                    "0.3.4"
 #endif
         );
         return static_cast<int>(ExitCode::Ok);
@@ -3774,7 +3774,7 @@ int wmain(int argc, wchar_t **argv)
 #ifdef PLYFS_VERSION_STRING
                     PLYFS_VERSION_STRING
 #else
-                    "0.3.3"
+                    "0.3.4"
 #endif
         );
         return static_cast<int>(ExitCode::Ok);

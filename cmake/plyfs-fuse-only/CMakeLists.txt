@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_fuse
-    VERSION 0.3.3
+    VERSION 0.3.4
     LANGUAGES C CXX
 )
 

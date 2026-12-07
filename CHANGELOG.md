@@ -4,6 +4,27 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-08 (Windows UX & Reliability: WinFsp Primary Engine, Native Settings UI, Mount Next to File & Installer Hardening)
+
+### Added
+- **Unified WinFsp Primary Engine & Trusted External Driver DLL Verification**:
+  - Standardized Windows default mount engine priority to `WinFsp > Dokany 2 > ProjFS` across CLI, `--direct`, CowGit, and Service-owned workers, configurable via `default_frontend` in `config.toml` or `PLYFS_DEFAULT_FRONTEND` ([`src/runtime/worker/service_owned_frontend_policy.h`](src/runtime/worker/service_owned_frontend_policy.h), [`src/runtime/worker/mount_worker.cpp`](src/runtime/worker/mount_worker.cpp)).
+  - Added [`src/runtime/security/trusted_driver_dll.h`](src/runtime/security/trusted_driver_dll.h) (`verify_and_load_trusted_driver_dll()`) enforcing non-reparse resolution, handle pinning, admin-only ACL checks, offline Authenticode signature validation (with opt-in system-config `allow_unsigned_driver_dll`), `LOAD_LIBRARY_SEARCH_SYSTEM32` isolation, and required export verification for both `winfsp-x64.dll` and `dokan2.dll`, covered by [`tests/test_trusted_driver_dll.cpp`](tests/test_trusted_driver_dll.cpp).
+  - Added Dokany crash-guard quarantine detection and safe dangling-mount cleanup ([`src/runtime/security/dokany_crash_guard.h`](src/runtime/security/dokany_crash_guard.h), [`src/cowgit/cowgit_engine_win.cpp`](src/cowgit/cowgit_engine_win.cpp)).
+- **Native Win32 Settings UI, `plyfs config`/`settings` CLI & Explorer "Mount Next to File"**:
+  - Added native Win32 **PlyFS Settings** dialog (`plyfs-shell-open.exe --settings`, Start Menu shortcut, Explorer context menu, and `plyfs settings`) supporting memory profiles, cache tuning, default mount engine selection, driver status/update badges, Dokany quarantine reset, user config save, and UAC-elevated system/service config application with sync prompt ([`src/shell/settings_dialog.cpp`](src/shell/settings_dialog.cpp), [`src/runtime/config/plyfs_config.cpp`](src/runtime/config/plyfs_config.cpp)).
+  - Added `plyfs config [show|get|set|reset|path] [--system] [--json]` CLI subcommands ([`src/cli/fastfsctl_main.cpp`](src/cli/fastfsctl_main.cpp)).
+  - Added Explorer right-click **Mount Next to File** (`plyfs-shell-open.exe --mount-adjacent`) to mount archives/images directly into a sibling folder and open it, covered by [`tests/test_settings_and_adjacent_mount.cpp`](tests/test_settings_and_adjacent_mount.cpp).
+- **Windows Installer (`plyfs-setup.iss`) Smart Detection & Verified Download Cache**:
+  - Added version-aware driver task states for WinFsp 2.2, Dokany 2.3.1, and Windows ProjFS (grayed & checked when up to date, explicit update prompts when outdated, friendly pending-reboot guidance when `Services\dokan2\DeleteFlag` is set, and automatic pre-uninstall of legacy `Dokan Library 2.*` before installing Dokany 2.3.1 to prevent MSI `1603` failures).
+  - Preserved enabled CowGit PATH shim across upgrades (auto pre-checks and refreshes `shim\git.exe`), detected already-installed GPL plugins for the current version, and added a SHA-256-verified download cache under `%LOCALAPPDATA%\PlyFS\installer-cache\`.
+
+### Fixed
+- **User-Session Explicit Mount Poll-Retry Hijack (`status=5 state=6 cap=2`)**: Fixed `ManagerHost::start_mount_worker()` and `path_inaccessible_to_local_service()` in [`src/runtime/manager/manager_host.cpp`](src/runtime/manager/manager_host.cpp) so idempotent readiness polls hit existing `mount_workers_` first and reparse-point mount targets walk up to parent ACLs instead of misrouting Poll #2 to `LocalService` (fixing Explorer "Mount Next to File" and desktop/temp temporary & persistent mounts).
+- **Service Pinned Carrier Leaf & `AUTO` Runtime Fallback**: Updated `MountWorkerHost::activate_mount()` in [`src/runtime/worker/mount_worker.cpp`](src/runtime/worker/mount_worker.cpp) to skip WinFsp in `AUTO` mode on open-handle pinned v2 carrier leaves (`bound_state_->active`) and cleanly fall back across remaining `AUTO` frontend candidates if `mount()` or `wait_ready()` fails.
+- **System Config Readability for Non-Admin Users**: Granted non-inheriting `FILE_TRAVERSE | FILE_READ_ATTRIBUTES` to `BUILTIN\Users` on top-level `C:\ProgramData\PlyFS` (keeping `logs/`, `service/`, and `recovery/` strictly protected) and read-only `Users`/`LocalService` ACLs on `C:\ProgramData\PlyFS\config.toml` so normal users and `PlyFS Settings` can read system settings ([`src/runtime/service/service_installation.cpp`](src/runtime/service/service_installation.cpp), [`src/runtime/config/plyfs_config.cpp`](src/runtime/config/plyfs_config.cpp)).
+- **Dokany 2 & WinFsp Frontend Hardening (`plyfs-plugins-gpl`)**: Disabled `DOKAN_OPTION_ALLOW_IPC_BATCHING` by default (avoiding `dokany#1340`), raised default Dokany timeout to 60s, serialized `DokanRemoveMountPoint` with a cross-process named mutex (`dokany#1335`), and replaced unsafe `LoadLibraryA("winfsp-x64.dll")` probing with preloaded-module / HKLM `InstallDir` checks.
+
 ## [0.3.3] - 2026-12-07 (CowGit Dogfooding Polish: WinFsp Git Compatibility, MSYS2 Path Normalization & CLI/MCP UX)
 
 ### Added

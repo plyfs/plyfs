@@ -1,11 +1,11 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string] $MitBuildDir = '',
     [string] $MitInstallPrefix = '',
     [string] $FullBuildDir = '',
     [string] $OutDir = '',
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$')]
-    [string] $Version = '0.3.3',
+    [string] $Version = '0.3.4',
     [string] $FullInstallPrefix = '',
     [string] $WinFspRoot = 'C:\Program Files (x86)\WinFsp',
     [switch] $WithArcfmt,
