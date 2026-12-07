@@ -3,7 +3,7 @@
  *
  * Thin platform engine abstraction for CowGit:
  *   - Linux:   FUSE3 (`plyfs-fuse-overlay`)
- *   - Windows: Dokany 2 (primary) + WinFsp (secondary) via `OverlayFs`
+ *   - Windows: WinFsp (primary) + Dokany 2 (secondary) via `OverlayFs`
  *   - macOS:   Native APFS `clonefile(2)`
  */
 
@@ -37,6 +37,25 @@ struct EngineDoctorInfo {
     std::string detail;
     std::vector<std::string> available_frontends;
 };
+
+struct DokanQuarantineInfo {
+    bool tripped = false;
+    std::string reason;
+    std::string entry_id;
+    std::string mount_point;
+};
+
+/// Inspect entries for unclean-reboot Dokany sessions and return quarantine state.
+DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &cg_root,
+                                                  const std::vector<StoreEntry> &entries);
+
+/// Clear Dokany BSOD/unclean-reboot quarantine for a `.cowgit/` store.
+void engine_clear_dokan_quarantine(const fs::path &cg_root);
+
+/// Clean dangling mountpoint reparse point without mounting any driver; optionally write sentinel.
+bool engine_cleanup_dangling_entry(const StoreEntry &entry,
+                                   bool write_sentinel,
+                                   std::string *err_out = nullptr);
 
 /// Return default engine name for current OS ("fuse3", "dokan", "apfs").
 const char *default_platform_frontend() noexcept;

@@ -364,6 +364,22 @@ int engine_run_worker(const std::vector<std::string> &) {
     return 2;
 }
 
+DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &,
+                                                  const std::vector<StoreEntry> &) {
+    return {};
+}
+
+void engine_clear_dokan_quarantine(const fs::path &) {}
+
+bool engine_cleanup_dangling_entry(const StoreEntry &entry,
+                                   bool write_sentinel,
+                                   std::string *err_out) {
+    if (write_sentinel) {
+        return write_unmounted_sentinel(entry, err_out);
+    }
+    return true;
+}
+
 } // namespace cowgit
 
 #endif // __linux__

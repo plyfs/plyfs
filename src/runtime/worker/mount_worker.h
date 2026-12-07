@@ -43,6 +43,8 @@ struct MountWorkerConfig final {
     /* 仅当启动方已经证明当前 token 是 Service SID provider 时设置；
      * 与 service_owned 分离，隔离 current-user Worker 仍使用固定 provider。 */
     bool service_owned_provider = false;
+    /* 仅可由管理员可写的系统级 config.toml [security] allow_unsigned_driver_dll 启用。 */
+    bool allow_unsigned_driver_dll = false;
     /* JobPinnedGateV1：仅由受信 Service supervisor 以继承句柄传入；
      * 两者必须成对出现。Worker 在 start() 读 plan/source/session 之前等待
      * start gate，并在整个生命周期保留 query-only Job pin。 */
@@ -219,6 +221,7 @@ private:
     std::atomic<bool> frontend_run_completed_{false};
     bool frontend_mounted_ = false;
     bool frontend_ready_ = false;
+    std::wstring dokan_active_session_file_;
     std::unique_ptr<fastfs::shared_content_store::ServiceStoreClient>
         shared_store_client_;
     fastfs::shared_content_store::ObjectDescriptor shared_object_descriptor_;

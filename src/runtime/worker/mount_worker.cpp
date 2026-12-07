@@ -1,5 +1,7 @@
 #include "mount_worker.h"
 
+#include "../security/dokany_crash_guard.h"
+#include "../security/trusted_driver_dll.h"
 #include "../security/mount_policy.h"
 #include "../security/volume_mount_reparse.h"
 #include "../contracts/mount_directory_identity.h"
@@ -1144,6 +1146,11 @@ bool MountWorkerHost::stop_mount()
         frontend_->unmount();
         frontend_.reset();
     }
+    if (!dokan_active_session_file_.empty()) {
+        fastfs::security::clear_dokan_active_session(
+            std::filesystem::path(dokan_active_session_file_));
+        dokan_active_session_file_.clear();
+    }
     release_source_read_lock();
     frontend_mounted_ = false;
     frontend_ready_ = false;
@@ -1579,12 +1586,62 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
         effective_frontend = FASTFS_FRONTEND_PROJFS;
     }
 
-    FrontendType selected_frontend_type = FrontendType::Auto;
-    if (effective_frontend != FASTFS_FRONTEND_AUTO) {
+    auto prepare_external_driver_dll = [&](uint32_t fe_id,
+                                           bool explicit_request,
+                                           fastfs_status_t *out_status) -> bool {
+        if (fe_id != FASTFS_FRONTEND_WINFSP && fe_id != FASTFS_FRONTEND_DOKAN) {
+            return true;
+        }
+        const auto kind = (fe_id == FASTFS_FRONTEND_WINFSP)
+            ? fastfs::security::DriverDllKind::WinFsp
+            : fastfs::security::DriverDllKind::Dokan;
+        fastfs::security::TrustedDriverDllOptions opts{};
+        opts.require_authenticode = config_.service_owned && !config_.allow_unsigned_driver_dll;
+        opts.require_admin_acl = config_.service_owned;
+        opts.load_into_process = true;
+        opts.check_required_export = true;
+        const auto tr =
+            fastfs::security::verify_and_load_trusted_driver_dll(kind, opts);
+        if (!tr.ok) {
+            if (config_.service_owned && !tr.file_missing) {
+                std::fprintf(
+                    stderr,
+                    "plyfs-worker: refused untrusted %s driver DLL (%s)\n",
+                    fe_id == FASTFS_FRONTEND_WINFSP ? "winfsp-x64.dll" : "dokan2.dll",
+                    tr.reason.c_str());
+            }
+            if (explicit_request && out_status != nullptr) {
+                *out_status = tr.file_missing
+                    ? FASTFS_STATUS_NOT_FOUND
+                    : FASTFS_STATUS_ACCESS_DENIED;
+            }
+            return false;
+        }
+        if (fe_id == FASTFS_FRONTEND_DOKAN &&
+            !fastfs::security::probe_dokany_runtime().ready()) {
+            if (explicit_request && out_status != nullptr) {
+                *out_status = FASTFS_STATUS_NOT_FOUND;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    struct FrontendCandidate final {
+        const wchar_t *plugin;
+        FrontendType type;
+        uint32_t id;
+    };
+    std::vector<FrontendCandidate> activation_candidates;
+    const bool explicit_frontend_mode = (effective_frontend != FASTFS_FRONTEND_AUTO);
+    if (explicit_frontend_mode) {
         const wchar_t *plugin = frontend_plugin_name(effective_frontend);
         if (plugin == nullptr ||
             !fastfs::runtime::PluginLoader::is_allowed_name(plugin)) {
             if (status != nullptr) *status = FASTFS_STATUS_UNSUPPORTED;
+            return false;
+        }
+        if (!prepare_external_driver_dll(effective_frontend, true, status)) {
             return false;
         }
         fastfs::runtime::PluginLoadResult result;
@@ -1593,68 +1650,40 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
             if (status != nullptr) *status = FASTFS_STATUS_NOT_FOUND;
             return false;
         }
-        selected_frontend_type =
+        const FrontendType explicit_type =
             effective_frontend == FASTFS_FRONTEND_PROJFS
                 ? FrontendType::ProjFs
                 : effective_frontend == FASTFS_FRONTEND_WINFSP
                     ? FrontendType::WinFsp
                     : FrontendType::Dokan;
+        activation_candidates.push_back({plugin, explicit_type, effective_frontend});
     } else {
-        /* 按 Auto 工厂相同的优先级逐个尝试（默认 Dokan > ProjFS > WinFsp；
+        /* 按统一优先级逐个尝试：默认 WinFsp > Dokan > ProjFS
+         * （CLI / CowGit / Service 三端一致；ProjFS 仅作为兜底/技术验证可选项；
          * 若显式设置了 PLYFS_DEFAULT_FRONTEND，则把指定前端排到首位）。
-         * 已经找到可用前端后，不再加载低优先级插件；对于依赖外部驱动 DLL 的
-         * Dokan，先探测 System32 dokan2.dll 与运行态驱动，避免未装 Dokan 的
-         * 机器触发 PluginLoader LoadLibrary 硬错误而阻断回退 ProjFS。 */
-        struct FrontendCandidate final {
-            const wchar_t *plugin;
-            FrontendType type;
-            uint32_t id;
-        };
-        std::vector<FrontendCandidate> candidates = {
+         * 对依赖外部驱动 DLL 的 WinFsp 与 Dokan，先经由统一的
+         * verify_and_load_trusted_driver_dll() 完成受控路径/ACL/离线签名校验与
+         * 隔离加载，避免未装驱动触发硬错误或被非受控 DLL 劫持。 */
+        activation_candidates = {
+            {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP},
             {L"dokany-frontend.dll", FrontendType::Dokan, FASTFS_FRONTEND_DOKAN},
             {L"projfs-frontend.dll", FrontendType::ProjFs, FASTFS_FRONTEND_PROJFS},
-            {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP},
         };
         const uint32_t env_preferred =
-            resolve_configured_default_frontend_id(!config_.service_owned);
+            resolve_configured_default_frontend_id(true);
         if (env_preferred == FASTFS_FRONTEND_PROJFS ||
             env_preferred == FASTFS_FRONTEND_WINFSP ||
             env_preferred == FASTFS_FRONTEND_DOKAN) {
-            for (size_t i = 0; i < candidates.size(); ++i) {
-                if (candidates[i].id == env_preferred && i > 0) {
-                    FrontendCandidate first = candidates[i];
-                    candidates.erase(candidates.begin() +
-                                     static_cast<std::ptrdiff_t>(i));
-                    candidates.insert(candidates.begin(), first);
+            for (size_t i = 0; i < activation_candidates.size(); ++i) {
+                if (activation_candidates[i].id == env_preferred && i > 0) {
+                    FrontendCandidate first = activation_candidates[i];
+                    activation_candidates.erase(
+                        activation_candidates.begin() +
+                        static_cast<std::ptrdiff_t>(i));
+                    activation_candidates.insert(
+                        activation_candidates.begin(), first);
                     break;
                 }
-            }
-        }
-        for (const FrontendCandidate &candidate : candidates) {
-            const uint32_t frontend = candidate.id;
-            if (config_.service_owned &&
-                !service_owned_auto_frontend_candidate_allowed(frontend)) {
-                continue;
-            }
-            if (candidate.type == FrontendType::Dokan &&
-                !fastfs::security::probe_dokany_runtime().ready()) {
-                continue;
-            }
-            if (!fastfs::runtime::PluginLoader::is_allowed_name(
-                    candidate.plugin)) {
-                continue;
-            }
-            fastfs::runtime::PluginLoadResult result;
-            std::string plugin_error;
-            if (!plugin_loader_->load_fixed(candidate.plugin, true, &result,
-                                            &plugin_error)) {
-                if (status != nullptr) *status = FASTFS_STATUS_IO;
-                return false;
-            }
-            if (result != fastfs::runtime::PluginLoadResult::Missing &&
-                vfsbridge_available(candidate.type)) {
-                selected_frontend_type = candidate.type;
-                break;
             }
         }
     }
@@ -1748,70 +1777,203 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
     config.preopened_readonly_lower = shared_lower_backend_;
     config.service_owned_provider = config_.service_owned_provider &&
         config_.service_owned && registration_.valid;
-    std::string frontend_error;
-    frontend_ = create_vfsbridge(
-        selected_frontend_type,
-        config,
-        &frontend_error);
-    if (frontend_ == nullptr) {
-        if (status != nullptr) *status = FASTFS_STATUS_UNSUPPORTED;
-        return false;
-    }
-
-    if (bound_state_ && bound_state_->active) {
-        BoundWorkerActivationFailure gate_fail{};
-        if (!bound_state_->gate ||
-            !bound_state_->gate->can_activate_frontend(&gate_fail)) {
-            if (status != nullptr) {
-                *status = gate_fail.status == FASTFS_STATUS_OK
-                              ? FASTFS_STATUS_ACCESS_DENIED
-                              : gate_fail.status;
-            }
-            return false;
-        }
-    }
-
-    if (frontend_->mount() != 0) {
-        /* mount() 的现有 C++ 前端接口只约定非零失败，没有稳定 errno。 */
-        if (status != nullptr) *status = FASTFS_STATUS_IO;
-        return false;
-    }
-    frontend_mounted_ = true;
-    frontend_run_result_ = 0;
-    frontend_run_completed_ = false;
-    try {
-        frontend_thread_ = std::thread([this] {
-            const int result = frontend_->run();
-            frontend_run_result_ = result;
-            frontend_run_completed_ = true;
-        });
-    } catch (...) {
-        if (status != nullptr) *status = FASTFS_STATUS_OUT_OF_MEMORY;
-        return false;
-    }
 
     const uint32_t ready_timeout = config_.frontend_ready_timeout_ms != 0
         ? std::max<uint32_t>(
               1000, std::min<uint32_t>(30000, config_.frontend_ready_timeout_ms))
         : std::max<uint32_t>(
               15000, std::min<uint32_t>(30000, config_.connect_timeout_ms));
-    const int ready_result = frontend_->wait_ready(ready_timeout);
-    if (ready_result != 0) {
-        if (status != nullptr) {
-            *status = ready_result == ETIMEDOUT
+
+    auto cleanup_failed_frontend = [&]() {
+        if (frontend_ != nullptr && frontend_mounted_) {
+            frontend_->stop();
+        }
+        if (frontend_thread_.joinable()) {
+            frontend_thread_.join();
+        }
+        if (frontend_ != nullptr) {
+            if (frontend_mounted_) {
+                frontend_->unmount();
+            }
+            frontend_.reset();
+        }
+        frontend_mounted_ = false;
+        frontend_ready_ = false;
+        frontend_run_completed_ = false;
+        frontend_run_result_ = 0;
+    };
+
+    const bool pinned_bound_carrier_leaf =
+        bound_state_ != nullptr && bound_state_->active;
+    FrontendType selected_frontend_type = FrontendType::Auto;
+    fastfs_status_t last_attempt_status = FASTFS_STATUS_UNSUPPORTED;
+    bool activated = false;
+
+    for (const FrontendCandidate &candidate : activation_candidates) {
+        if (!explicit_frontend_mode) {
+            if (pinned_bound_carrier_leaf &&
+                candidate.type == FrontendType::WinFsp) {
+                /*
+                 * Bound carrier leaf 由 Manager 持有打开的目录句柄并 Pin 了
+                 * 128-bit NTFS File ID；WinFsp 的目录挂载会 RemoveDirectoryW +
+                 * 重建 reparse point，在句柄打开期间必然触发 STATUS_DELETE_PENDING
+                 * 并污染该叶子目录。AUTO 模式下跳过 WinFsp，由原地挂载前端
+                 * （Dokan / ProjFS）承接。
+                 */
+                std::fprintf(
+                    stderr,
+                    "plyfs-worker: skipping WinFsp in AUTO mode for pinned "
+                    "bound carrier leaf (requires in-place mount frontend)\n");
+                continue;
+            }
+            if (config_.service_owned &&
+                !service_owned_auto_frontend_candidate_allowed(candidate.id)) {
+                continue;
+            }
+            if (!fastfs::runtime::PluginLoader::is_allowed_name(
+                    candidate.plugin)) {
+                continue;
+            }
+            if ((candidate.type == FrontendType::WinFsp ||
+                 candidate.type == FrontendType::Dokan) &&
+                !prepare_external_driver_dll(candidate.id, false, nullptr)) {
+                continue;
+            }
+            fastfs::runtime::PluginLoadResult result;
+            std::string plugin_error;
+            if (!plugin_loader_->load_fixed(candidate.plugin, true, &result,
+                                            &plugin_error)) {
+                if (status != nullptr) *status = FASTFS_STATUS_IO;
+                return false;
+            }
+            if (result == fastfs::runtime::PluginLoadResult::Missing ||
+                !vfsbridge_available(candidate.type)) {
+                continue;
+            }
+        }
+
+        std::string frontend_error;
+        frontend_ = create_vfsbridge(
+            candidate.type,
+            config,
+            &frontend_error);
+        if (frontend_ == nullptr) {
+            last_attempt_status = FASTFS_STATUS_UNSUPPORTED;
+            if (explicit_frontend_mode) break;
+            continue;
+        }
+
+        if (pinned_bound_carrier_leaf) {
+            BoundWorkerActivationFailure gate_fail{};
+            if (!bound_state_->gate ||
+                !bound_state_->gate->can_activate_frontend(&gate_fail)) {
+                cleanup_failed_frontend();
+                if (status != nullptr) {
+                    *status = gate_fail.status == FASTFS_STATUS_OK
+                                  ? FASTFS_STATUS_ACCESS_DENIED
+                                  : gate_fail.status;
+                }
+                return false;
+            }
+        }
+
+        if (frontend_->mount() != 0) {
+            /* mount() 的现有 C++ 前端接口只约定非零失败，没有稳定 errno。 */
+            cleanup_failed_frontend();
+            last_attempt_status = FASTFS_STATUS_IO;
+            if (explicit_frontend_mode) break;
+            std::fprintf(
+                stderr,
+                "plyfs-worker: AUTO frontend id=%u mount() failed; trying next candidate\n",
+                static_cast<unsigned>(candidate.id));
+            continue;
+        }
+        frontend_mounted_ = true;
+        frontend_run_result_ = 0;
+        frontend_run_completed_ = false;
+        try {
+            frontend_thread_ = std::thread([this] {
+                const int result = frontend_->run();
+                frontend_run_result_ = result;
+                frontend_run_completed_ = true;
+            });
+        } catch (...) {
+            cleanup_failed_frontend();
+            if (status != nullptr) *status = FASTFS_STATUS_OUT_OF_MEMORY;
+            return false;
+        }
+
+        const int ready_result = frontend_->wait_ready(ready_timeout);
+        if (ready_result != 0) {
+            cleanup_failed_frontend();
+            last_attempt_status = ready_result == ETIMEDOUT
                 ? FASTFS_STATUS_BUSY
                 : status_from_errno(ready_result);
+            if (explicit_frontend_mode) break;
+            std::fprintf(
+                stderr,
+                "plyfs-worker: AUTO frontend id=%u wait_ready() failed (%d); trying next candidate\n",
+                static_cast<unsigned>(candidate.id),
+                ready_result);
+            continue;
         }
-        return false;
+        if (frontend_run_completed_) {
+            cleanup_failed_frontend();
+            last_attempt_status = FASTFS_STATUS_IO;
+            if (explicit_frontend_mode) break;
+            std::fprintf(
+                stderr,
+                "plyfs-worker: AUTO frontend id=%u exited prematurely; trying next candidate\n",
+                static_cast<unsigned>(candidate.id));
+            continue;
+        }
+
+        selected_frontend_type = candidate.type;
+        activated = true;
+        break;
     }
-    if (frontend_run_completed_) {
-        if (status != nullptr) *status = FASTFS_STATUS_IO;
+
+    if (!activated) {
+        if (status != nullptr) *status = last_attempt_status;
         return false;
     }
     if (!prepare_view_generation(status)) {
         return false;
     }
     frontend_ready_ = true;
+    if (selected_frontend_type == FrontendType::Dokan &&
+        !config_.runtime_root.empty()) {
+        static constexpr wchar_t kHexW[] = L"0123456789abcdef";
+        std::wstring id_hex;
+        id_hex.reserve(32);
+        for (uint8_t b : plan_.mount_id.bytes) {
+            id_hex.push_back(kHexW[(b >> 4) & 0xF]);
+            id_hex.push_back(kHexW[b & 0xF]);
+        }
+        dokan_active_session_file_ =
+            config_.runtime_root + L"\\dokan-sessions\\" + id_hex + L".session";
+        std::string id_ascii(id_hex.begin(), id_hex.end());
+        std::string mp_utf8;
+        int need = WideCharToMultiByte(CP_UTF8, 0, mount_point.data(),
+                                       static_cast<int>(mount_point.size()),
+                                       nullptr, 0, nullptr, nullptr);
+        if (need > 0) {
+            mp_utf8.resize(static_cast<size_t>(need));
+            WideCharToMultiByte(CP_UTF8, 0, mount_point.data(),
+                                static_cast<int>(mount_point.size()),
+                                &mp_utf8[0], need, nullptr, nullptr);
+        }
+        const auto snap = fastfs::security::capture_dokan_boot_snapshot();
+        fastfs::security::DokanActiveSessionRecord rec{};
+        rec.pid = static_cast<uint64_t>(GetCurrentProcessId());
+        rec.boot_wall_sec = snap.boot_wall_sec;
+        rec.uptime_ms = snap.uptime_ms;
+        rec.started_unix_sec = snap.now_unix_sec;
+        rec.entry_id = id_ascii;
+        rec.mount_point = mp_utf8;
+        (void)fastfs::security::write_dokan_active_session(
+            std::filesystem::path(dokan_active_session_file_), rec);
+    }
     if (status != nullptr) *status = FASTFS_STATUS_OK;
     return true;
 }

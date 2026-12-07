@@ -318,8 +318,21 @@ int main()
 
     PersistentMountOperationRecord winfsp = operation;
     winfsp.target_definition.frontend = FASTFS_FRONTEND_WINFSP;
-    check("Service-owned bundle 未纳入 WinFsp 运行库时拒绝显式请求",
-          rejected_with(winfsp, FASTFS_STATUS_UNSUPPORTED));
+    {
+        fastfs::worker::MountWorkerPlan winfsp_plan;
+        fastfs_status_t winfsp_status = FASTFS_STATUS_INTERNAL;
+        std::string winfsp_error;
+        check("Service-owned 持久挂载支持显式 WinFsp（Worker 启动时执行受控 DLL + 签名校验）",
+              build_persistent_mount_worker_plan(
+                  winfsp, &winfsp_plan, &winfsp_status, &winfsp_error) &&
+              winfsp_status == FASTFS_STATUS_OK &&
+              winfsp_plan.frontend == FASTFS_FRONTEND_WINFSP);
+    }
+
+    PersistentMountOperationRecord unknown_fe = operation;
+    unknown_fe.target_definition.frontend = 99u;
+    check("Service-owned 持久挂载拒绝未知前端 ID",
+          rejected_with(unknown_fe, FASTFS_STATUS_INVALID_DATA));
 
     PersistentMountOperationRecord bad_source = operation;
     bad_source.target_definition.source =

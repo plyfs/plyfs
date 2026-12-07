@@ -15,9 +15,11 @@
  */
 
 #include "frontends/dokany/dokany_unmount_guard.h"
+#include "runtime/security/dokany_crash_guard.h"
 
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -190,7 +192,146 @@ int main() {
               all_exactly_one && worst_count == 1);
     }
 
-    std::printf("==== DokanUnmountGuard: %d/%d passed ====\n",
+    // -------------------------------------------------------------------------
+    // Dokany 蓝屏/异常重启熔断守卫（dokany_crash_guard.h）确定性测试
+    // -------------------------------------------------------------------------
+    std::printf("==== Dokany crash-guard (BSOD escape) tests ====\n");
+    {
+        namespace fs = std::filesystem;
+        namespace sec = fastfs::security;
+        const fs::path tmp_root =
+            fs::temp_directory_path() / "plyfs_dokany_crash_guard_test";
+        std::error_code ec;
+        fs::remove_all(tmp_root, ec);
+        fs::create_directories(tmp_root, ec);
+
+        const fs::path session_file = tmp_root / "dokan.active_session";
+        const fs::path quarantine_file = tmp_root / "dokan.quarantine";
+
+        // 7. 正常卸载清除 active session -> 下次开机不触发熔断
+        {
+            sec::DokanActiveSessionRecord rec{};
+            rec.pid = 4242;
+            rec.boot_wall_sec = 1700000000;
+            rec.uptime_ms = 600000;
+            rec.started_unix_sec = 1700000600;
+            rec.entry_id = "sb-clean";
+            rec.mount_point = "C:/work/sb-clean";
+            const bool wrote = sec::write_dokan_active_session(session_file, rec);
+            sec::clear_dokan_active_session(session_file);
+
+            sec::DokanBootSnapshot next_boot{1700001000, 1700000950, 50000};
+            const auto r = sec::inspect_dokan_active_session_and_trip(
+                session_file, quarantine_file, next_boot, [](uint64_t) { return false; });
+            const auto q = sec::read_dokan_quarantine(quarantine_file);
+            CHECK("正常卸载清除会话后，下次重启不触发 Dokany 熔断",
+                  wrote && !r.session_found && !r.unclean_reboot_detected && !q.tripped);
+        }
+
+        // 8. 活跃期蓝屏后快速重启（uptime 倒退）-> 触发熔断并清理残留标记
+        {
+            sec::DokanActiveSessionRecord rec{};
+            rec.pid = 7777;
+            rec.boot_wall_sec = 1700000000;
+            rec.uptime_ms = 900000;
+            rec.started_unix_sec = 1700000900;
+            rec.entry_id = "sb-bsod-fast";
+            rec.mount_point = "C:/work/sb-bsod-fast";
+            sec::write_dokan_active_session(session_file, rec);
+
+            // 模拟刚重启 30s（即使系统时钟尚未同步，boot_wall_sec 接近，uptime 倒退必命中）
+            sec::DokanBootSnapshot after_bsod{1700000980, 1700000950, 30000};
+            const auto r = sec::inspect_dokan_active_session_and_trip(
+                session_file, quarantine_file, after_bsod, [](uint64_t) { return false; });
+            const auto q = sec::read_dokan_quarantine(quarantine_file);
+            CHECK("Dokany 活跃期蓝屏后快速重启（uptime 倒退）准确触发熔断",
+                  r.session_found && r.unclean_reboot_detected &&
+                  !fs::exists(session_file) && q.tripped &&
+                  q.reason == "unclean_reboot_while_dokan_mounted" &&
+                  q.entry_id == "sb-bsod-fast" && q.mount_point == "C:/work/sb-bsod-fast");
+            sec::clear_dokan_quarantine(quarantine_file);
+        }
+
+        // 9. 活跃期蓝屏后新系统已运行更久（boot_wall_sec 偏移 > 120s）-> 同样触发熔断
+        {
+            sec::DokanActiveSessionRecord rec{};
+            rec.pid = 8888;
+            rec.boot_wall_sec = 1700000000;
+            rec.uptime_ms = 120000;
+            rec.started_unix_sec = 1700000120;
+            rec.entry_id = "sb-bsod-long";
+            rec.mount_point = "C:/work/sb-bsod-long";
+            sec::write_dokan_active_session(session_file, rec);
+
+            sec::DokanBootSnapshot later_boot{1700010000, 1700005000, 5000000};
+            const auto r = sec::inspect_dokan_active_session_and_trip(
+                session_file, quarantine_file, later_boot, [](uint64_t) { return false; });
+            const auto q = sec::read_dokan_quarantine(quarantine_file);
+            CHECK("Dokany 活跃期蓝屏后长时间开机（boot_wall_sec 偏移）准确触发熔断",
+                  r.session_found && r.unclean_reboot_detected && q.tripped &&
+                  q.entry_id == "sb-bsod-long");
+            sec::clear_dokan_quarantine(quarantine_file);
+        }
+
+        // 10. 同一开机周期内 worker 仍存活 -> 保留会话，不误触发熔断
+        {
+            sec::DokanActiveSessionRecord rec{};
+            rec.pid = 9999;
+            rec.boot_wall_sec = 1700000000;
+            rec.uptime_ms = 500000;
+            rec.started_unix_sec = 1700000500;
+            rec.entry_id = "sb-live";
+            rec.mount_point = "C:/work/sb-live";
+            sec::write_dokan_active_session(session_file, rec);
+
+            // 允许轻微 NTP 漂移（<= 120s）
+            sec::DokanBootSnapshot same_boot{1700000805, 1700000005, 800000};
+            const auto r = sec::inspect_dokan_active_session_and_trip(
+                session_file, quarantine_file, same_boot, [](uint64_t p) { return p == 9999; });
+            const auto q = sec::read_dokan_quarantine(quarantine_file);
+            CHECK("同一开机周期存活 worker 保留会话且不触发熔断",
+                  r.session_found && r.session_live && !r.unclean_reboot_detected &&
+                  fs::exists(session_file) && !q.tripped);
+            sec::clear_dokan_active_session(session_file);
+        }
+
+        // 11. 同一开机周期内 worker 异常退出（未重启）-> 仅清理过期标记，不误判蓝屏
+        {
+            sec::DokanActiveSessionRecord rec{};
+            rec.pid = 10101;
+            rec.boot_wall_sec = 1700000000;
+            rec.uptime_ms = 500000;
+            rec.started_unix_sec = 1700000500;
+            rec.entry_id = "sb-proc-crash";
+            rec.mount_point = "C:/work/sb-proc-crash";
+            sec::write_dokan_active_session(session_file, rec);
+
+            sec::DokanBootSnapshot same_boot{1700000700, 1700000000, 700000};
+            const auto r = sec::inspect_dokan_active_session_and_trip(
+                session_file, quarantine_file, same_boot, [](uint64_t) { return false; });
+            const auto q = sec::read_dokan_quarantine(quarantine_file);
+            CHECK("同开机周期普通进程退出仅清理标记，不误报蓝屏熔断",
+                  r.session_found && !r.session_live && !r.unclean_reboot_detected &&
+                  r.stale_same_boot_cleaned && !fs::exists(session_file) && !q.tripped);
+        }
+
+        // 12. 显式 clear_dokan_quarantine 解除熔断
+        {
+            sec::DokanQuarantineState q{};
+            q.tripped = true;
+            q.reason = "unclean_reboot_while_dokan_mounted";
+            q.entry_id = "sb-clear";
+            sec::write_dokan_quarantine(quarantine_file, q);
+            const bool before = sec::read_dokan_quarantine(quarantine_file).tripped;
+            sec::clear_dokan_quarantine(quarantine_file);
+            const bool after = sec::read_dokan_quarantine(quarantine_file).tripped;
+            CHECK("clear_dokan_quarantine 正确解除熔断状态", before && !after);
+        }
+
+        fs::remove_all(tmp_root, ec);
+    }
+
+    std::printf("==== DokanUnmountGuard + CrashGuard: %d/%d passed ====\n",
                 g_tests - g_failures, g_tests);
     return g_failures == 0 ? 0 : 1;
 }

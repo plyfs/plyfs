@@ -14,11 +14,13 @@
 #include "cowgit_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
@@ -65,6 +67,8 @@ void print_usage() {
         "  status [id|path]                  Inspect entry status (or list all entries if omitted)\n"
         "  restore <id|path>                 Convert managed repo back to standard standalone Git\n"
         "  list [dir]                        List all entries in nearest .cowgit/ store\n"
+        "  recover [dir] [--frontend <f>] [--dry-run]\n"
+        "                                    Clean dangling mounts and re-mount disconnected entries\n"
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
         "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
@@ -1281,6 +1285,233 @@ int cmd_prune(const std::vector<std::string> &args,
     return 0;
 }
 
+int cmd_recover(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json) {
+    bool dry_run = false;
+    bool resume_dokan = false;
+    bool cleanup_only = false;
+    std::string frontend_override;
+    std::string target_dir;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto &a = args[i];
+        if (a == "-h" || a == "--help") {
+            std::printf(
+                "Usage: cowgit recover [dir] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
+                "Scans the nearest .cowgit/ registry, cleans dangling mount junctions,\n"
+                "and re-mounts any entries whose worker exited after a crash or upgrade.\n"
+                "  --cleanup-only   Clean dangling mountpoints and write sentinels without mounting any driver\n"
+                "  --resume-dokan   Clear Dokany unclean-reboot quarantine and resume Dokany mounts serially\n");
+            return 0;
+        } else if (a == "--dry-run") {
+            dry_run = true;
+        } else if (a == "--resume-dokan" || a == "--clear-quarantine") {
+            resume_dokan = true;
+        } else if (a == "--cleanup-only") {
+            cleanup_only = true;
+        } else if (a == "--frontend" && i + 1 < args.size()) {
+            frontend_override = args[++i];
+        } else if (!a.empty() && a[0] != '-') {
+            target_dir = a;
+        } else {
+            print_error(as_json, "unknown option: " + a);
+            return 2;
+        }
+    }
+
+    const fs::path base_p = target_dir.empty() ? fs::current_path() : fs::path(target_dir);
+    const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
+    std::vector<StoreEntry> entries;
+    load_registry(cg_root, &entries);
+
+    const EngineDoctorInfo doc = engine_doctor();
+    bool dokan_available = false;
+    bool winfsp_available = false;
+    for (const auto &fe : doc.available_frontends) {
+        if (fe == "dokan") dokan_available = true;
+        if (fe == "winfsp") winfsp_available = true;
+    }
+
+    DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cg_root, entries);
+    if (resume_dokan && quarantine.tripped && !dry_run) {
+        engine_clear_dokan_quarantine(cg_root);
+        quarantine.tripped = false;
+        if (!as_json) {
+            std::printf("  [recover]   Cleared Dokany unclean-reboot quarantine; mounting Dokany entries serially.\n");
+        }
+    }
+
+    std::size_t already_mounted = 0;
+    std::size_t recovered = 0;
+    std::size_t quarantined = 0;
+    std::size_t cleaned = 0;
+    std::size_t failed = 0;
+    std::size_t dokan_mounts_done = 0;
+    std::ostringstream items_json;
+    bool first = true;
+
+    for (auto &e : entries) {
+        const MountStatus st = engine_status(e);
+        if (st.mounted) {
+            ++already_mounted;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"already_mounted\""
+                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+            } else {
+                std::printf("  [ok]        %s (already mounted at %s)\n",
+                            e.id.c_str(), e.mount_point_abs.c_str());
+            }
+            continue;
+        }
+
+        if (cleanup_only) {
+            std::string cerr;
+            if (!dry_run) {
+                (void)engine_cleanup_dangling_entry(e, true, &cerr);
+            }
+            ++cleaned;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"" << (dry_run ? "would_clean" : "cleaned") << "\""
+                           << ",\"path\":" << json::quote(e.mount_point_abs)
+                           << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
+                           << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
+            } else {
+                std::printf("  [%s]   %s -> safe unmounted at %s (upper=%s)\n",
+                            dry_run ? "dry-run" : "cleaned",
+                            e.id.c_str(), e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
+            }
+            continue;
+        }
+
+        MountOptions mopts;
+        bool fell_back_from_dokan = false;
+        if (!frontend_override.empty()) {
+            mopts.frontend = frontend_override;
+        } else if ((e.frontend == "dokan" || e.frontend == "dokany") &&
+                   (!dokan_available || (quarantine.tripped && winfsp_available)) && doc.ready) {
+            mopts.frontend = "auto";
+            fell_back_from_dokan = true;
+            if (!as_json) {
+                std::printf("  [recover]   %s: switching from Dokany 2 to '%s'\n",
+                            e.id.c_str(), doc.default_frontend.c_str());
+            }
+        } else {
+            mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
+        }
+
+        const bool will_use_dokan =
+            (mopts.frontend == "dokan" || mopts.frontend == "dokany") ||
+            (mopts.frontend == "auto" && doc.default_frontend == "dokan");
+
+        if (quarantine.tripped && will_use_dokan) {
+            if (!dry_run) {
+                (void)engine_cleanup_dangling_entry(e, true, nullptr);
+            }
+            ++quarantined;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"quarantined\""
+                           << ",\"reason\":" << json::quote(quarantine.reason)
+                           << ",\"path\":" << json::quote(e.mount_point_abs)
+                           << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
+                           << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
+            } else {
+                std::printf("  [quarantine] %s: paused Dokany auto-remount after unclean reboot (%s)\n"
+                            "               cleaned dangling mountpoint at %s\n"
+                            "               your uncommitted data is intact at: %s\n"
+                            "               recommended: install WinFsp (https://winfsp.dev/rel/) or update Dokany 2 (https://github.com/dokan-dev/dokany/releases)\n"
+                            "               or resume Dokany once system is idle: `cowgit recover --resume-dokan`\n",
+                            e.id.c_str(), quarantine.reason.c_str(),
+                            e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
+            }
+            continue;
+        }
+
+        if (dry_run) {
+            ++recovered;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"would_recover\""
+                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+            } else {
+                std::printf("  [dry-run]   %s (%s) -> would re-mount at %s\n",
+                            e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
+            }
+            continue;
+        }
+
+        if (will_use_dokan && dokan_mounts_done > 0) {
+            // Pace consecutive Dokany mounts to avoid kernel/minifilter burst storms.
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+
+        std::string err;
+        if (engine_mount(e, mopts, &err)) {
+            if (will_use_dokan) ++dokan_mounts_done;
+            if (fell_back_from_dokan) {
+                e.frontend = doc.default_frontend;
+                write_entry_state(e, nullptr);
+                upsert_registry_entry(cg_root, e);
+            }
+            ++recovered;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"recovered\""
+                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+            } else {
+                std::printf("  [recovered] %s (%s) -> %s\n",
+                            e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
+            }
+        } else {
+            ++failed;
+            if (as_json) {
+                if (!first) items_json << ",";
+                first = false;
+                items_json << "{\"id\":" << json::quote(e.id)
+                           << ",\"status\":\"failed\""
+                           << ",\"path\":" << json::quote(e.mount_point_abs)
+                           << ",\"error\":" << json::quote(err) << "}";
+            } else {
+                std::fprintf(stderr, "  [failed]    %s (%s): %s\n",
+                             e.id.c_str(), e.mount_point_abs.c_str(), err.c_str());
+            }
+        }
+    }
+
+    if (as_json) {
+        std::printf("{\"ok\": %s, \"dry_run\": %s, \"cleanup_only\": %s, \"cowgit_root\": %s, "
+                    "\"dokan_quarantined\": %s, \"already_mounted\": %zu, \"recovered\": %zu, "
+                    "\"quarantined\": %zu, \"cleaned\": %zu, \"failed\": %zu, "
+                    "\"results\": [%s]}\n",
+                    (failed == 0) ? "true" : "false",
+                    dry_run ? "true" : "false",
+                    cleanup_only ? "true" : "false",
+                    json::quote(to_generic_string(cg_root)).c_str(),
+                    quarantine.tripped ? "true" : "false",
+                    already_mounted, recovered, quarantined, cleaned, failed,
+                    items_json.str().c_str());
+    } else if (entries.empty()) {
+        std::printf("No registered cowgit entries in %s\n", to_generic_string(cg_root).c_str());
+    } else {
+        std::printf("Recover summary: %zu already mounted, %zu %s, %zu quarantined, %zu cleaned, %zu failed.\n",
+                    already_mounted, recovered,
+                    dry_run ? "would recover" : "recovered", quarantined, cleaned, failed);
+    }
+    return failed == 0 ? 0 : 1;
+}
+
 int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
     auto git_res = run_process({"git", "--version"});
     const bool git_ok = (git_res.exit_code == 0);
@@ -1297,12 +1528,18 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
     BaseRepoInfo repo_info;
     const bool in_repo = detect_base_repo(cwd, explicit_store_dir, &repo_info);
 
+    const fs::path cg_root = resolve_cowgit_root(cwd, explicit_store_dir);
+    std::vector<StoreEntry> reg_entries;
+    load_registry(cg_root, &reg_entries);
+    const DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cg_root, reg_entries);
+
     const bool ready = git_ok && eng.ready;
     if (as_json) {
         std::printf("{\"ok\": %s, \"version\": %s, \"platform\": %s, "
                     "\"git_ok\": %s, \"git_version\": %s, "
                     "\"engine_ready\": %s, \"default_frontend\": %s, "
                     "\"available_frontends\": %s, \"engine_detail\": %s, "
+                    "\"dokan_quarantined\": %s, \"dokan_quarantine_reason\": %s, "
                     "\"in_git_repo\": %s, \"repo_root\": %s}\n",
                     ready ? "true" : "false",
                     json::quote(COWGIT_VERSION_STRING).c_str(),
@@ -1313,6 +1550,8 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     json::quote(eng.default_frontend).c_str(),
                     json::string_array(eng.available_frontends).c_str(),
                     json::quote(eng.detail).c_str(),
+                    quarantine.tripped ? "true" : "false",
+                    json::quote(quarantine.reason).c_str(),
                     in_repo ? "true" : "false",
                     json::quote(in_repo ? to_generic_string(repo_info.repo_root) : "").c_str());
     } else {
@@ -1322,6 +1561,10 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     eng.ready ? "OK" : "NOT READY",
                     eng.default_frontend.c_str(),
                     eng.detail.c_str());
+        if (quarantine.tripped) {
+            std::printf("  dokany    : QUARANTINED (%s; entry=%s) — run `cowgit recover --cleanup-only` or `cowgit recover --resume-dokan`\n",
+                        quarantine.reason.c_str(), quarantine.entry_id.c_str());
+        }
         if (in_repo) {
             std::printf("  workspace : git repo detected (%s)\n",
                         to_generic_string(repo_info.repo_root).c_str());
@@ -1386,6 +1629,7 @@ int main(int argc, char **argv) {
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
     if (cmd == "list") return cmd_list(sub, explicit_store_dir, as_json);
+    if (cmd == "recover") return cmd_recover(sub, explicit_store_dir, as_json);
     if (cmd == "prune") return cmd_prune(sub, explicit_store_dir, as_json);
     if (cmd == "doctor") return cmd_doctor(explicit_store_dir, as_json);
 

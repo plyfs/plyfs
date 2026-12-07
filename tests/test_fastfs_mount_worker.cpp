@@ -2084,19 +2084,19 @@ int main()
 
     CHECK("Service-owned Auto 保留候选策略入口",
           service_owned_frontend_request_allowed(FASTFS_FRONTEND_AUTO));
-    CHECK("Service-owned 可显式使用 ProjFS/Dokan",
-          service_owned_frontend_request_allowed(FASTFS_FRONTEND_PROJFS) &&
-          service_owned_frontend_request_allowed(FASTFS_FRONTEND_DOKAN));
-    CHECK("Service-owned 显式 WinFsp 在无外部 DLL pin 时拒绝",
-          !service_owned_frontend_request_allowed(FASTFS_FRONTEND_WINFSP));
-    CHECK("Service-owned Auto 不会加载 WinFsp 外部 runtime",
-          !service_owned_auto_frontend_candidate_allowed(
-              FASTFS_FRONTEND_WINFSP));
-    CHECK("Service-owned Auto 仍可检查 ProjFS/Dokan",
+    CHECK("Service-owned 可显式使用 WinFsp/Dokan/ProjFS",
+          service_owned_frontend_request_allowed(FASTFS_FRONTEND_WINFSP) &&
+          service_owned_frontend_request_allowed(FASTFS_FRONTEND_DOKAN) &&
+          service_owned_frontend_request_allowed(FASTFS_FRONTEND_PROJFS));
+    CHECK("Service-owned 拒绝未知前端 ID",
+          !service_owned_frontend_request_allowed(99u));
+    CHECK("Service-owned Auto 允许统一检查 WinFsp/Dokan/ProjFS",
           service_owned_auto_frontend_candidate_allowed(
-              FASTFS_FRONTEND_PROJFS) &&
+              FASTFS_FRONTEND_WINFSP) &&
           service_owned_auto_frontend_candidate_allowed(
-              FASTFS_FRONTEND_DOKAN));
+              FASTFS_FRONTEND_DOKAN) &&
+          service_owned_auto_frontend_candidate_allowed(
+              FASTFS_FRONTEND_PROJFS));
 
     const std::wstring module_dir = module_directory();
     /* 每轮使用唯一根；若前一轮被强制终止，不能触碰残留的 ProjFS reparse 根。 */

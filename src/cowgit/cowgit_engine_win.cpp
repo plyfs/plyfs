@@ -1,7 +1,7 @@
 /**
  * @file cowgit_engine_win.cpp
  *
- * Windows CowGit engine backed by Dokany 2 (primary) and WinFsp (secondary)
+ * Windows CowGit engine backed by WinFsp (primary) and Dokany 2 (secondary)
  * via PlyFS `vfsbridge` + `unionfs_shared` (`OverlayFs` + `overlay_filters`).
  *
  * Pure MIT. Loads `dokany-frontend.dll`, `winfsp-frontend.dll`, and
@@ -12,6 +12,8 @@
 #include "cowgit_engine.h"
 
 #include "runtime/plugin/plugin_loader.h"
+#include "runtime/security/dokany_crash_guard.h"
+#include "runtime/security/volume_mount_reparse.h"
 #include "vfsbridge/vfsbridge.h"
 
 #include <windows.h>
@@ -112,15 +114,7 @@ bool is_dokany_runtime_available() {
     if (plugin_dir.empty() || !file_exists_w(plugin_dir + L"\\dokany-frontend.dll")) {
         return false;
     }
-    HMODULE h = LoadLibraryExW(L"dokan2.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!h) {
-        h = LoadLibraryW(L"dokan2.dll");
-    }
-    if (h) {
-        FreeLibrary(h);
-        return true;
-    }
-    return false;
+    return fastfs::security::probe_dokany_runtime().ready();
 }
 
 bool is_winfsp_runtime_available() {
@@ -177,26 +171,93 @@ bool is_reparse_point_w(const std::wstring &p) {
 void cleanup_dangling_mountpoint(const fs::path &mp) {
     const std::wstring wp = to_win_path(mp.string());
     if (!is_reparse_point_w(wp)) return;
-    // Probe if target is alive; if unreachable, remove the stale junction/reparse point.
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((wp + L"\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        FindClose(h);
+
+    // Inspect the reparse point without enumerating directory entries (`\*`), which can
+    // re-enter a dying Dokan VCB during post-crash / post-BSOD recovery.
+    HANDLE rh = CreateFileW(
+        wp.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    bool is_dokan_mp = false;
+    if (rh != INVALID_HANDLE_VALUE) {
+        is_dokan_mp = fastfs::security::is_dokan_volume_mount_point_handle(rh);
+        CloseHandle(rh);
+    }
+
+    // Probe target availability with a metadata-only open (following the reparse point).
+    HANDLE target = CreateFileW(
+        wp.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (target != INVALID_HANDLE_VALUE) {
+        CloseHandle(target);
         return; // still live
     }
-    RemoveDirectoryW(wp.c_str());
+
+    const DWORD err = GetLastError();
+    if (is_dokan_mp ||
+        err == ERROR_NO_SUCH_DEVICE ||
+        err == ERROR_FILE_NOT_FOUND ||
+        err == ERROR_PATH_NOT_FOUND ||
+        err == ERROR_INVALID_FUNCTION ||
+        err == ERROR_BAD_NETPATH) {
+        RemoveDirectoryW(wp.c_str());
+    }
 }
 
 std::atomic<HANDLE> g_worker_stop_event{nullptr};
+std::atomic<HANDLE> g_worker_teardown_done_event{nullptr};
 
 BOOL WINAPI worker_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
-        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT ||
+        ctrl_type == CTRL_LOGOFF_EVENT) {
+        HANDLE ev = g_worker_stop_event.load();
+        if (ev) SetEvent(ev);
+        // Wait for clean Dokan/WinFsp unmount before returning on close/shutdown
+        // so Windows does not kill the worker mid-DokanEventRelease (#1335).
+        if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT ||
+            ctrl_type == CTRL_LOGOFF_EVENT) {
+            HANDLE done = g_worker_teardown_done_event.load();
+            if (done) WaitForSingleObject(done, 12000);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+LRESULT CALLBACK worker_shutdown_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_QUERYENDSESSION) {
         HANDLE ev = g_worker_stop_event.load();
         if (ev) SetEvent(ev);
         return TRUE;
     }
-    return FALSE;
+    if (msg == WM_ENDSESSION) {
+        if (wp != FALSE) {
+            HANDLE ev = g_worker_stop_event.load();
+            if (ev) SetEvent(ev);
+            HANDLE done = g_worker_teardown_done_event.load();
+            if (done) WaitForSingleObject(done, 12000);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool env_flag_enabled_w(const wchar_t *name) {
+    wchar_t buf[32]{};
+    DWORD n = GetEnvironmentVariableW(name, buf, 32);
+    if (n == 0 || n >= 32) return false;
+    return wcscmp(buf, L"1") == 0 || _wcsicmp(buf, L"true") == 0 || _wcsicmp(buf, L"yes") == 0;
+}
+
+fs::path dokan_session_file_for_entry(const StoreEntry &entry) {
+    return fs::path(entry.meta_dir_abs) / "dokan.active_session";
+}
+
+fs::path dokan_quarantine_file_for_root(const fs::path &cg_root) {
+    return cg_root / "dokan.quarantine";
 }
 
 std::wstring infer_backend_plugin_dll(const std::wstring &source_path) {
@@ -284,13 +345,13 @@ bool load_worker_plugins(const std::string &frontend,
 std::string resolve_windows_frontend(const std::string &requested, std::string *err_out) {
     std::string req = requested;
     if (req.empty() || req == "auto") {
-        if (is_dokany_runtime_available()) return "dokan";
         if (is_winfsp_runtime_available()) return "winfsp";
+        if (is_dokany_runtime_available()) return "dokan";
         if (err_out) {
             *err_out =
-                "CowGit writable workspaces on Windows require Dokany 2 (recommended) or WinFsp.\n"
-                "  Install Dokany 2: winget install Dokan-Dev.Dokan2\n"
-                "  Or re-run PlyFS Setup with Dokany 2 / WinFsp enabled.\n"
+                "CowGit writable workspaces on Windows require WinFsp (recommended) or Dokany 2.\n"
+                "  Install WinFsp: winget install WinFsp.WinFsp\n"
+                "  Or re-run PlyFS Setup with WinFsp / Dokany 2 enabled.\n"
                 "  (Note: Windows ProjFS is not used for writable CowGit mounts to avoid read-time hydration.)";
         }
         return {};
@@ -327,37 +388,84 @@ std::string make_stop_event_name(const StoreEntry &entry) {
 } // namespace
 
 const char *default_platform_frontend() noexcept {
-    if (is_dokany_runtime_available()) return "dokan";
     if (is_winfsp_runtime_available()) return "winfsp";
-    return "dokan";
+    if (is_dokany_runtime_available()) return "dokan";
+    return "winfsp";
 }
 
 EngineDoctorInfo engine_doctor() {
     EngineDoctorInfo info;
     info.platform = "windows";
-    const bool dokan_ok = is_dokany_runtime_available();
     const bool winfsp_ok = is_winfsp_runtime_available();
-    if (dokan_ok) info.available_frontends.push_back("dokan");
+    const bool dokan_ok = is_dokany_runtime_available();
     if (winfsp_ok) info.available_frontends.push_back("winfsp");
+    if (dokan_ok) info.available_frontends.push_back("dokan");
     info.default_frontend = default_platform_frontend();
-    info.ready = dokan_ok || winfsp_ok;
-    if (dokan_ok && winfsp_ok) {
-        info.detail = "Dokany 2 (primary) and WinFsp (secondary) runtimes ready";
-    } else if (dokan_ok) {
-        info.detail = "Dokany 2 runtime ready";
+    info.ready = winfsp_ok || dokan_ok;
+    if (winfsp_ok && dokan_ok) {
+        info.detail = "WinFsp (primary) and Dokany 2 (secondary) runtimes ready";
     } else if (winfsp_ok) {
         info.detail = "WinFsp runtime ready";
+    } else if (dokan_ok) {
+        const auto dp = fastfs::security::probe_dokany_runtime();
+        info.detail = "Dokany 2 runtime ready (secondary fallback; driver_ver=" +
+                      std::to_string(dp.driver_version) +
+                      (dp.driver_version > 0 && dp.driver_version < 230
+                           ? ", OUTDATED <2.3.0; upgrade Dokany or install WinFsp recommended)"
+                           : "; WinFsp recommended)");
     } else {
-        info.detail = "No writable FUSE runtime detected (install Dokany 2 or WinFsp + GPL frontend plugins)";
+        info.detail = "No writable FUSE runtime detected (install WinFsp or Dokany 2 + GPL frontend plugins)";
     }
     return info;
 }
 
+DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &cg_root,
+                                                  const std::vector<StoreEntry> &entries) {
+    const fs::path qfile = dokan_quarantine_file_for_root(cg_root);
+    const auto now = fastfs::security::capture_dokan_boot_snapshot();
+    for (const auto &e : entries) {
+        (void)fastfs::security::inspect_dokan_active_session_and_trip(
+            dokan_session_file_for_entry(e), qfile, now);
+    }
+    const auto st = fastfs::security::read_dokan_quarantine(qfile);
+    DokanQuarantineInfo out;
+    out.tripped = st.tripped;
+    out.reason = st.reason;
+    out.entry_id = st.entry_id;
+    out.mount_point = st.mount_point;
+    return out;
+}
+
+void engine_clear_dokan_quarantine(const fs::path &cg_root) {
+    fastfs::security::clear_dokan_quarantine(dokan_quarantine_file_for_root(cg_root));
+}
+
+bool engine_cleanup_dangling_entry(const StoreEntry &entry,
+                                   bool write_sentinel,
+                                   std::string *err_out) {
+    const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
+    const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
+    const long long pid = read_pid_file(pid_path);
+    if (!is_pid_alive(pid)) {
+        std::error_code ec;
+        fs::remove(pid_path, ec);
+        fs::remove(ready_path, ec);
+        fastfs::security::clear_dokan_active_session(dokan_session_file_for_entry(entry));
+        cleanup_dangling_mountpoint(fs::path(entry.mount_point_abs));
+    }
+    if (write_sentinel) {
+        return write_unmounted_sentinel(entry, err_out);
+    }
+    return true;
+}
+
 int engine_run_worker(const std::vector<std::string> &args) {
     FrontendConfig cfg;
-    std::string frontend_name = "dokan";
+    std::string frontend_name = "winfsp";
     std::string ready_file;
     std::string stop_event_name;
+    std::string dokan_session_file;
+    std::string entry_id_arg;
     bool need_git = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -396,6 +504,10 @@ int engine_run_worker(const std::vector<std::string> &args) {
             ready_file = next();
         } else if (a == "--stop-event") {
             stop_event_name = next();
+        } else if (a == "--dokan-session-file") {
+            dokan_session_file = next();
+        } else if (a == "--entry-id") {
+            entry_id_arg = next();
         } else if (a == "--need-git") {
             need_git = true;
         }
@@ -447,8 +559,43 @@ int engine_run_worker(const std::vector<std::string> &args) {
     } else {
         stop_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
+    HANDLE teardown_done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker_stop_event.store(stop_ev);
+    g_worker_teardown_done_event.store(teardown_done_ev);
     SetConsoleCtrlHandler(worker_ctrl_handler, TRUE);
+    // Tear down before late-stage OS shutdown kills detached workers abruptly.
+    SetProcessShutdownParameters(0x280, SHUTDOWN_NORETRY);
+
+    // Detached workers have no console, so SetConsoleCtrlHandler never receives
+    // logoff/shutdown events. Run a lightweight hidden window to catch
+    // WM_QUERYENDSESSION / WM_ENDSESSION and cleanly unmount Dokan before exit.
+    std::atomic<HWND> shutdown_hwnd{nullptr};
+    std::thread shutdown_watcher([&]() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = worker_shutdown_wnd_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"CowGitMountWorkerShutdownWatcher";
+        RegisterClassW(&wc);
+        HWND hwnd = CreateWindowExW(
+            0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        if (!hwnd) return;
+        shutdown_hwnd.store(hwnd);
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        DestroyWindow(hwnd);
+        shutdown_hwnd.store(nullptr);
+    });
+
+    auto stop_shutdown_watcher = [&]() {
+        if (teardown_done_ev) SetEvent(teardown_done_ev);
+        HWND hwnd = shutdown_hwnd.load();
+        if (hwnd) PostMessageW(hwnd, WM_QUIT, 0, 0);
+        if (shutdown_watcher.joinable()) shutdown_watcher.join();
+    };
 
     std::atomic<int> run_rc{0};
     std::atomic<bool> run_done{false};
@@ -467,9 +614,27 @@ int engine_run_worker(const std::vector<std::string> &args) {
         fe->stop();
         if (runner.joinable()) runner.join();
         fe->unmount();
+        if (!dokan_session_file.empty()) {
+            fastfs::security::clear_dokan_active_session(fs::path(dokan_session_file));
+        }
+        stop_shutdown_watcher();
         g_worker_stop_event.store(nullptr);
+        g_worker_teardown_done_event.store(nullptr);
         if (stop_ev) CloseHandle(stop_ev);
+        if (teardown_done_ev) CloseHandle(teardown_done_ev);
         return 1;
+    }
+
+    if (ft == FrontendType::Dokan && !dokan_session_file.empty()) {
+        const auto snap = fastfs::security::capture_dokan_boot_snapshot();
+        fastfs::security::DokanActiveSessionRecord rec{};
+        rec.pid = static_cast<uint64_t>(GetCurrentProcessId());
+        rec.boot_wall_sec = snap.boot_wall_sec;
+        rec.uptime_ms = snap.uptime_ms;
+        rec.started_unix_sec = snap.now_unix_sec;
+        rec.entry_id = entry_id_arg;
+        rec.mount_point = wide_to_utf8(cfg.mount_point);
+        (void)fastfs::security::write_dokan_active_session(fs::path(dokan_session_file), rec);
     }
 
     signal_ready_file("ok\n");
@@ -482,11 +647,76 @@ int engine_run_worker(const std::vector<std::string> &args) {
     if (runner.joinable()) runner.join();
     fe->unmount();
     fe.reset();
+    if (!dokan_session_file.empty()) {
+        fastfs::security::clear_dokan_active_session(fs::path(dokan_session_file));
+    }
 
+    stop_shutdown_watcher();
     g_worker_stop_event.store(nullptr);
+    g_worker_teardown_done_event.store(nullptr);
     if (stop_ev) CloseHandle(stop_ev);
+    if (teardown_done_ev) CloseHandle(teardown_done_ev);
     plugin_loader.reset();
     return run_rc.load();
+}
+
+std::string describe_mountpoint_lock_holders(const fs::path &mp) {
+    std::vector<std::wstring> probes;
+    std::error_code ec;
+    const fs::path sent = mp / kSentinelFileName;
+    if (fs::is_regular_file(sent, ec)) {
+        probes.push_back(to_win_path(sent.string()));
+    }
+    if (fs::is_directory(mp, ec)) {
+        for (const auto &it : fs::directory_iterator(mp, ec)) {
+            if (ec) break;
+            std::error_code fec;
+            if (it.is_regular_file(fec)) {
+                const std::wstring wp = to_win_path(it.path().string());
+                if (std::find(probes.begin(), probes.end(), wp) == probes.end()) {
+                    probes.push_back(wp);
+                    if (probes.size() >= 16) break;
+                }
+            }
+        }
+    }
+    if (probes.empty()) {
+        return {};
+    }
+
+    DWORD session = 0;
+    WCHAR session_key[CCH_RM_SESSION_KEY + 1]{};
+    if (RmStartSession(&session, 0, session_key) != ERROR_SUCCESS) {
+        return {};
+    }
+    std::vector<LPCWSTR> ptrs;
+    ptrs.reserve(probes.size());
+    for (const auto &s : probes) ptrs.push_back(s.c_str());
+
+    std::string detail;
+    if (RmRegisterResources(session, static_cast<UINT>(ptrs.size()), ptrs.data(),
+                            0, nullptr, 0, nullptr) == ERROR_SUCCESS) {
+        UINT needed = 0;
+        UINT count = 0;
+        DWORD reasons = RmRebootReasonNone;
+        if (RmGetList(session, &needed, &count, nullptr, &reasons) == ERROR_MORE_DATA && needed > 0) {
+            std::vector<RM_PROCESS_INFO> infos(needed);
+            count = needed;
+            if (RmGetList(session, &needed, &count, infos.data(), &reasons) == ERROR_SUCCESS && count > 0) {
+                std::ostringstream os;
+                os << " (locked by: ";
+                for (UINT i = 0; i < count; ++i) {
+                    if (i > 0) os << ", ";
+                    os << wide_to_utf8(infos[i].strAppName)
+                       << " [PID " << infos[i].Process.dwProcessId << "]";
+                }
+                os << "; close or cd out of the mountpoint and retry)";
+                detail = os.str();
+            }
+        }
+    }
+    RmEndSession(session);
+    return detail;
 }
 
 bool engine_mount(const StoreEntry &entry,
@@ -505,6 +735,10 @@ bool engine_mount(const StoreEntry &entry,
     // Dokany 2 requires an existing empty directory; WinFsp requires a non-existent path.
     const bool remove_dir = (frontend == "winfsp");
     if (!prepare_mountpoint_for_mount(mp, remove_dir, err_out)) {
+        if (err_out) {
+            const std::string holders = describe_mountpoint_lock_holders(mp);
+            if (!holders.empty()) *err_out += holders;
+        }
         return false;
     }
 
@@ -537,6 +771,12 @@ bool engine_mount(const StoreEntry &entry,
     wargs.push_back(to_generic_string(ready_path));
     wargs.push_back("--stop-event");
     wargs.push_back(stop_event_name);
+    if (frontend == "dokan") {
+        wargs.push_back("--dokan-session-file");
+        wargs.push_back(to_generic_string(dokan_session_file_for_entry(entry)));
+        wargs.push_back("--entry-id");
+        wargs.push_back(entry.id);
+    }
 
     if (entry.kind == EntryKind::Sandbox) {
         if (opts.base_is_managed_repo) {
@@ -691,8 +931,20 @@ bool engine_unmount(const StoreEntry &entry,
                     std::string *err_out) {
     const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
     const fs::path event_path = fs::path(entry.meta_dir_abs) / "mount.event";
+    const fs::path fe_path = fs::path(entry.meta_dir_abs) / "mount.frontend";
     const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
     const long long pid = read_pid_file(pid_path);
+
+    std::string active_fe = entry.frontend;
+    if (read_text_file(fe_path, &active_fe)) {
+        while (!active_fe.empty() && (active_fe.back() == '\n' || active_fe.back() == '\r')) {
+            active_fe.pop_back();
+        }
+    }
+    const bool is_dokan_fe = (active_fe == "dokan" || active_fe == "dokany");
+    // Give Dokan workers a longer graceful teardown window to avoid mid-unmount
+    // TerminateProcess triggering dokan2.sys DokanEventRelease races (#1335).
+    const DWORD unmount_wait_ms = is_dokan_fe ? 25000 : 5000;
 
     std::string ev_name;
     if (read_text_file(event_path, &ev_name)) {
@@ -709,8 +961,19 @@ bool engine_unmount(const StoreEntry &entry,
         HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
                                 FALSE, static_cast<DWORD>(pid));
         if (hp) {
-            DWORD w = WaitForSingleObject(hp, 5000);
+            DWORD w = WaitForSingleObject(hp, unmount_wait_ms);
             if (w == WAIT_TIMEOUT) {
+                if (is_dokan_fe && !env_flag_enabled_w(L"PLYFS_DOKANY_ALLOW_FORCE_KILL")) {
+                    CloseHandle(hp);
+                    if (err_out) {
+                        *err_out = "Dokany worker PID " + std::to_string(pid) +
+                                   " did not exit within " + std::to_string(unmount_wait_ms / 1000) +
+                                   "s; refusing TerminateProcess to avoid dokan2.sys BSOD (#1335)" +
+                                   describe_mountpoint_lock_holders(fs::path(entry.mount_point_abs)) +
+                                   " (set PLYFS_DOKANY_ALLOW_FORCE_KILL=1 to override)";
+                    }
+                    return false;
+                }
                 TerminateProcess(hp, 1);
                 WaitForSingleObject(hp, 2000);
             }
@@ -721,6 +984,7 @@ bool engine_unmount(const StoreEntry &entry,
     std::error_code ec;
     fs::remove(pid_path, ec);
     fs::remove(ready_path, ec);
+    fastfs::security::clear_dokan_active_session(dokan_session_file_for_entry(entry));
 
     const fs::path mp(entry.mount_point_abs);
     cleanup_dangling_mountpoint(mp);

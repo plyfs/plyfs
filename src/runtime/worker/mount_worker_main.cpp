@@ -268,7 +268,9 @@ int wmain(int argc, wchar_t **argv)
     }
 #endif
 
-    plyfs::config::load_and_apply_runtime_config(config.service_owned);
+    const auto loaded_cfg =
+        plyfs::config::load_and_apply_runtime_config(config.service_owned);
+    config.allow_unsigned_driver_dll = loaded_cfg.config.allow_unsigned_driver_dll;
 
     // 默认将挂载 worker 设为 BELOW_NORMAL 优先级，确保后台解压绝不抢占前台游戏主线程算力；
     // 如需恢复普通优先级可通过 PLYFS_WORKER_PRIORITY=normal 覆盖。

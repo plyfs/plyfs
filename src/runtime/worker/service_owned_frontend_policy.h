@@ -20,32 +20,36 @@
 namespace fastfs::worker {
 
 /*
- * WinFsp frontend 依赖安装在 Program Files 的 winfsp-x64.dll；它不在
- * Service Worker bundle 的固定目录/句柄 pin 范围内。SHARE-42 的
- * Service-owned Worker 只允许从可信 bundle 或 System32 解析代码，因此
- * 在外部 DLL 纳入相同信任/pin 合同前必须拒绝显式 WinFsp，并让 Auto 跳过它。
+ * Service-owned Worker 外部驱动运行库统一准入策略：
+ * WinFsp (winfsp-x64.dll) 与 Dokany 2 (dokan2.dll) 均由 Worker 在加载插件前
+ * 通过 fastfs::security::verify_and_load_trusted_driver_dll() 完成统一校验
+ * （受控路径 + 无 reparse + 管理员只读 ACL + 句柄 Pin + 离线 Authenticode +
+ *  LOAD_LIBRARY_SEARCH_SYSTEM32 加载 + 导出符号校验），因此三端（CLI / CowGit /
+ * Service）统一支持 WinFsp > Dokan > ProjFS 优先级与配置覆盖。
  */
 constexpr bool service_owned_frontend_request_allowed(
     uint32_t frontend) noexcept
 {
     return frontend == FASTFS_FRONTEND_AUTO ||
-           frontend == FASTFS_FRONTEND_PROJFS ||
-           frontend == FASTFS_FRONTEND_DOKAN;
+           frontend == FASTFS_FRONTEND_WINFSP ||
+           frontend == FASTFS_FRONTEND_DOKAN ||
+           frontend == FASTFS_FRONTEND_PROJFS;
 }
 
 constexpr bool service_owned_auto_frontend_candidate_allowed(
     uint32_t frontend) noexcept
 {
-    return frontend == FASTFS_FRONTEND_PROJFS ||
-           frontend == FASTFS_FRONTEND_DOKAN;
+    return frontend == FASTFS_FRONTEND_WINFSP ||
+           frontend == FASTFS_FRONTEND_DOKAN ||
+           frontend == FASTFS_FRONTEND_PROJFS;
 }
 
 /*
  * 解析 PLYFS_DEFAULT_FRONTEND（可由 config.toml [mount] default_frontend 注入），
- * 默认返回 FASTFS_FRONTEND_AUTO（按 Dokan > ProjFS > WinFsp 自动选择）。
+ * 默认返回 FASTFS_FRONTEND_AUTO（统一按 WinFsp > Dokan > ProjFS 自动选择）。
  */
 inline uint32_t resolve_configured_default_frontend_id(
-    bool allow_winfsp = false)
+    bool allow_winfsp = true)
 {
     std::string raw;
 #ifdef _WIN32
