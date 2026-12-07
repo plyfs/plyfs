@@ -11,6 +11,8 @@
 #include "worker_reconnect_server.h"
 #include "../worker/mount_plan_codec.h"
 #include "../contracts/mount_directory_identity.h"
+#include "../security/dokany_crash_guard.h"
+#include "../security/trusted_driver_dll.h"
 #include "../security/volume_mount_reparse.h"
 #include "../worker/service_owned_frontend_policy.h"
 #include "../service/persistent_mount_catalog.h"
@@ -919,7 +921,22 @@ bool path_inaccessible_to_local_service(const std::wstring &target_path)
     while (!current.empty()) {
         const DWORD attrs = GetFileAttributesW(current.c_str());
         if (attrs != INVALID_FILE_ATTRIBUTES) {
-            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return false;
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                // 目标目录本身可能是已就绪的 WinFsp/ProjFS 挂载点（reparse point），
+                // 不能直接返回 false 误判为 LocalService 可访问；继续向上检查父目录 ACL。
+                const size_t slash = current.find_last_of(L"\\/");
+                if (slash == std::wstring::npos || slash < 2) break;
+                if (slash == 2 && current[1] == L':') {
+                    current.resize(3);
+                    if (!dacl_allows_local_service(
+                            current, FILE_READ_ATTRIBUTES | READ_CONTROL)) {
+                        return true;
+                    }
+                    break;
+                }
+                current.resize(slash);
+                continue;
+            }
             if (!dacl_allows_local_service(
                     current, FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
                              FILE_READ_ATTRIBUTES | READ_CONTROL)) {
@@ -3068,7 +3085,10 @@ ManagerMountRequestAuthorityDecision ManagerHost::decide_mount_request_authority
     const auto has_active_user_open_mount = [&](const fastfs_request_key &k) -> bool {
         std::lock_guard<std::mutex> mlock(mount_mutex_);
         for (const auto &candidate : mount_workers_) {
-            if (!candidate || candidate->user_mount_dir.empty() ||
+            if (!candidate ||
+                (candidate->user_mount_dir.empty() &&
+                 !candidate->temporary_session &&
+                 !candidate->user_persistent) ||
                 !fastfs_request_key_equal(&candidate->request_key, &k)) {
                 continue;
             }
@@ -3311,7 +3331,7 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
     fastfs_manager_mount_request operation;
     fastfs_manager_mount_request_init(&operation);
     operation.request_key = open_request.key;
-    operation.frontend = fastfs::worker::resolve_configured_default_frontend_id(false);
+    operation.frontend = fastfs::worker::resolve_configured_default_frontend_id(true);
     operation.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
     operation.flags = FASTFS_MOUNT_FLAG_READ_ONLY;
     operation.required_capabilities = 0;
@@ -3463,7 +3483,7 @@ void ManagerHost::publish_open_mount(const OpenMountRequest &open_request,
                     fastfs_manager_mount_request user_op;
                     fastfs_manager_mount_request_init(&user_op);
                     user_op.request_key = open_request.key;
-                    user_op.frontend = fastfs::worker::resolve_configured_default_frontend_id(false);
+                    user_op.frontend = fastfs::worker::resolve_configured_default_frontend_id(true);
                     user_op.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
                     user_op.flags = FASTFS_MOUNT_FLAG_READ_ONLY;
                     user_op.required_capabilities = 0;
@@ -6073,6 +6093,31 @@ bool ManagerHost::start_mount_worker(
         reply->status = FASTFS_STATUS_UNSUPPORTED;
         return true;
     }
+    /*
+     * 幂等轮询优先：client 的 wait_until_ready 会携带同一 request_key 周期性重发
+     * MOUNT。若该 request_key 已由 Manager 本地 Worker（含 user-session 临时/持久
+     * 挂载）接管，必须在重新探测目录属性/重路由到 Service 之前直接返回当前快照——
+     * 否则 WinFsp/ProjFS 挂载一旦就绪就会把挂载点变成 reparse point，导致第二次轮询
+     * 误判路径权限或触发本地 reparse 校验拒绝 (status=5)。
+     */
+    {
+        std::lock_guard<std::mutex> lock(mount_mutex_);
+        for (const auto &existing : mount_workers_) {
+            if (!existing ||
+                !fastfs_request_key_equal(&existing->request_key,
+                                          &request.request_key)) {
+                continue;
+            }
+            if (existing->request_payload == payload) {
+                *reply = snapshot_mount_reply(existing);
+            } else {
+                *reply = snapshot_mount_reply(existing);
+                reply->request_key = request.request_key;
+                reply->status = FASTFS_STATUS_ALREADY_EXISTS;
+            }
+            return true;
+        }
+    }
     bool service_temporary =
         request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_TEMPORARY &&
         (request.flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0 &&
@@ -6166,6 +6211,7 @@ bool ManagerHost::start_mount_worker(
             }
             definition.directory_identity = selected;
         }
+        std::wstring service_temp_plan_path;
         if (service_temporary) {
             fastfs_service_reply capabilities;
             fastfs_status_t capability_status = FASTFS_STATUS_INTERNAL;
@@ -6191,12 +6237,12 @@ bool ManagerHost::start_mount_worker(
             plan.mount_point = definition.mount_point;
             fastfs_status_t plan_status = FASTFS_STATUS_INTERNAL;
             std::string plan_error;
-            const std::wstring plan_path = runtime_paths_.sessions_root +
+            service_temp_plan_path = runtime_paths_.sessions_root +
                 L"\\.plan-v1-" + runtime_id_hex(definition.mount_id) + L".fplan";
             if (!fastfs::service::persistent_mount_worker_id(
                     definition.mount_id, &plan.worker_id) ||
                 !fastfs::worker::write_mount_worker_plan(
-                    plan_path, plan, &plan_status, &plan_error)) {
+                    service_temp_plan_path, plan, &plan_status, &plan_error)) {
                 reply->status = plan_status;
                 return true;
             }
@@ -6248,20 +6294,42 @@ bool ManagerHost::start_mount_worker(
                          static_cast<unsigned>(service_reply.operation_state),
                          static_cast<unsigned long long>(service_reply.journal_revision));
             if (service_pipe_name_ == FASTFS_SERVICE_PIPE_NAME &&
-                request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT &&
                 (request.flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0 &&
                 (request.flags & FASTFS_MOUNT_FLAG_SHARED_BASE_SECTION) == 0 &&
                 effective_status == FASTFS_STATUS_ACCESS_DENIED) {
-                std::fprintf(stderr,
-                             "fastfs-manager: Service denied persistent MOUNT (status=5); "
-                             "falling back to user-session persistent worker\n");
-                persistent_user_fallback = true;
+                if (request.lifetime_mode == FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT) {
+                    std::fprintf(stderr,
+                                 "fastfs-manager: Service denied persistent MOUNT (status=5); "
+                                 "falling back to user-session persistent worker\n");
+                    persistent_user_fallback = true;
+                } else if (service_temporary) {
+                    std::fprintf(stderr,
+                                 "fastfs-manager: Service denied temporary MOUNT (status=5); "
+                                 "falling back to user-session temporary worker\n");
+                    service_temporary = false;
+                    temporary_user_fallback = true;
+                    service_temporary_operations_.erase(
+                        std::remove_if(
+                            service_temporary_operations_.begin(),
+                            service_temporary_operations_.end(),
+                            [&request](const auto &key) {
+                                return fastfs_request_key_equal(
+                                    &key, &request.request_key);
+                            }),
+                        service_temporary_operations_.end());
+                    if (!service_temp_plan_path.empty()) {
+                        (void)DeleteFileW(service_temp_plan_path.c_str());
+                    }
+                } else {
+                    reply->status = effective_status;
+                    return true;
+                }
             } else {
                 reply->status = effective_status;
                 return true;
             }
         }
-        if (!persistent_user_fallback) {
+        if (!persistent_user_fallback && !temporary_user_fallback) {
             if (!fastfs_request_key_equal(&service_reply.request_key,
                                           &request.request_key) ||
                 !fastfs_runtime_id_equal(&service_reply.mount_id,
@@ -8259,6 +8327,96 @@ void ManagerHost::ensure_manager_autostart_registered()
 void ManagerHost::restore_user_persistent_mounts()
 {
     if (runtime_paths_.root.empty()) return;
+
+    // 蓝屏/异常重启熔断检查：扫描 dokan-sessions/*.session，若上次开机活跃的 Dokany 挂载
+    // 跨越系统重启仍残留，则触发熔断，避免登录后自动恢复立即再次引发蓝屏循环。
+    const std::filesystem::path dokan_sessions_dir =
+        std::filesystem::path(runtime_paths_.root) / L"dokan-sessions";
+    const std::filesystem::path dokan_quarantine_file =
+        std::filesystem::path(runtime_paths_.root) / L"dokan-quarantine.v1.txt";
+    const auto boot_now = fastfs::security::capture_dokan_boot_snapshot();
+    {
+        std::error_code ec;
+        if (std::filesystem::is_directory(dokan_sessions_dir, ec)) {
+            for (const auto &it : std::filesystem::directory_iterator(dokan_sessions_dir, ec)) {
+                if (ec) break;
+                if (!it.is_regular_file(ec)) continue;
+                (void)fastfs::security::inspect_dokan_active_session_and_trip(
+                    it.path(), dokan_quarantine_file, boot_now);
+            }
+        }
+    }
+    const auto dokan_quarantine =
+        fastfs::security::read_dokan_quarantine(dokan_quarantine_file);
+
+    auto probe_winfsp_present_local = []() -> bool {
+        return fastfs::security::probe_trusted_winfsp_runtime();
+    };
+
+    auto cleanup_dangling_dokan_mp_local = [](const std::wstring &mp) {
+        if (mp.empty() || ((mp.size() == 2 || mp.size() == 3) && mp[1] == L':')) return;
+        HANDLE rh = CreateFileW(
+            mp.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (rh == INVALID_HANDLE_VALUE) return;
+        const bool is_dokan = fastfs::security::is_dokan_volume_mount_point_handle(rh);
+        CloseHandle(rh);
+        if (!is_dokan) return;
+        HANDLE live = CreateFileW(
+            mp.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr);
+        if (live != INVALID_HANDLE_VALUE) {
+            CloseHandle(live);
+            return;
+        }
+        if (RemoveDirectoryW(mp.c_str()) != FALSE) {
+            (void)CreateDirectoryW(mp.c_str(), nullptr);
+        }
+    };
+
+    auto probe_projfs_present_local = []() -> bool {
+        wchar_t sys_dir[MAX_PATH + 1]{};
+        const UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return false;
+        const std::wstring dll = std::wstring(sys_dir) + L"\\ProjectedFSLib.dll";
+        const std::wstring drv = std::wstring(sys_dir) + L"\\drivers\\prjflt.sys";
+        const DWORD da = GetFileAttributesW(dll.c_str());
+        const DWORD sa = GetFileAttributesW(drv.c_str());
+        if (da == INVALID_FILE_ATTRIBUTES || (da & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+        if (sa == INVALID_FILE_ATTRIBUTES || (sa & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!scm) return true;
+        SC_HANDLE svc = OpenServiceW(scm, L"prjflt", SERVICE_QUERY_CONFIG);
+        bool ok = false;
+        if (svc) {
+            DWORD needed = 0;
+            (void)QueryServiceConfigW(svc, nullptr, 0, &needed);
+            if (needed > 0) {
+                std::vector<BYTE> buf(needed);
+                auto *cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buf.data());
+                if (QueryServiceConfigW(svc, cfg, needed, &needed) != FALSE) {
+                    ok = (cfg->dwStartType != SERVICE_DISABLED);
+                }
+            }
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        return ok;
+    };
+
+    const bool winfsp_ready = probe_winfsp_present_local();
+    const bool projfs_ready = probe_projfs_present_local();
+
     const std::wstring store_path = runtime_paths_.root + L"\\user-persistent-mounts.v1.tsv";
     std::string content;
     if (!read_text_file_utf8(store_path, &content)) return;
@@ -8274,6 +8432,7 @@ void ManagerHost::restore_user_persistent_mounts()
     }
     if (!running_.load() || !registration_snapshot().valid) return;
 
+    size_t dokan_restored_count = 0;
     size_t pos = 0;
     while (pos < content.size() && running_.load()) {
         size_t end = content.find('\n', pos);
@@ -8317,6 +8476,54 @@ void ManagerHost::restore_user_persistent_mounts()
         }
         if (already_active) continue;
 
+        const uint64_t effective_flags = flags == 0 ? FASTFS_MOUNT_FLAG_READ_ONLY : flags;
+        const bool is_read_only = (effective_flags & FASTFS_MOUNT_FLAG_READ_ONLY) != 0;
+        uint32_t effective_frontend = frontend == 0
+            ? fastfs::worker::resolve_configured_default_frontend_id(true)
+            : frontend;
+        const bool targets_dokan =
+            effective_frontend == FASTFS_FRONTEND_DOKAN ||
+            (effective_frontend == FASTFS_FRONTEND_AUTO && !winfsp_ready);
+
+        if (dokan_quarantine.tripped && targets_dokan) {
+            cleanup_dangling_dokan_mp_local(wide_mnt);
+            if (winfsp_ready) {
+                effective_frontend = FASTFS_FRONTEND_WINFSP;
+            } else if (is_read_only && projfs_ready) {
+                effective_frontend = FASTFS_FRONTEND_PROJFS;
+                std::fprintf(
+                    stderr,
+                    "fastfs-manager: Dokany unclean-reboot quarantine active (%s); "
+                    "temporarily falling back read-only mount '%s' to built-in ProjFS.\n"
+                    "  Recommended: install WinFsp (https://winfsp.dev/rel/ or `winget install WinFsp.WinFsp`) "
+                    "or update Dokany 2 (https://github.com/dokan-dev/dokany/releases).\n",
+                    dokan_quarantine.reason.c_str(), mnt_utf8.c_str());
+            } else {
+                const std::string notice =
+                    "PlyFS skipped auto-restoring Dokany persistent mount '" + mnt_utf8 + "' at login.\n"
+                    "Reason: detected an unclean OS reboot / BSOD while a Dokany mount was active (" +
+                    dokan_quarantine.reason + "). Skipping auto-mount prevents a reboot BSOD loop.\n"
+                    "Any dangling Dokany mountpoint junction was safely cleaned.\n\n"
+                    "Recommended next steps:\n"
+                    "  1. Install WinFsp (recommended primary engine): https://winfsp.dev/rel/  (or: winget install WinFsp.WinFsp)\n"
+                    "  2. Or update Dokany 2 to the latest release:    https://github.com/dokan-dev/dokany/releases  (or: winget install Dokan-dev.Dokany)\n"
+                    "  3. To manually clear quarantine and retry Dokany after boot settles, remove:\n"
+                    "     " + dokan_quarantine_file.string() + "\n";
+                const std::filesystem::path notice_file =
+                    std::filesystem::path(runtime_paths_.root) / L"dokan-quarantine-notice.txt";
+                (void)fastfs::security::write_kv_file_atomic(notice_file, notice);
+                std::fprintf(stderr, "fastfs-manager: %s", notice.c_str());
+                continue;
+            }
+        }
+
+        if (effective_frontend == FASTFS_FRONTEND_DOKAN && dokan_restored_count > 0) {
+            if (stop_event_ != nullptr &&
+                WaitForSingleObject(stop_event_, 500) == WAIT_OBJECT_0) {
+                return;
+            }
+        }
+
         fastfs_mount_directory_identity_v1 dir_id{};
         fastfs_mount_directory_identity_v1_init(&dir_id);
         const fastfs_mount_directory_identity_v1 *dir_id_ptr = nullptr;
@@ -8341,11 +8548,9 @@ void ManagerHost::restore_user_persistent_mounts()
         fastfs_manager_mount_request req{};
         fastfs_manager_mount_request_init(&req);
         req.request_key = key;
-        req.frontend = frontend == 0
-            ? fastfs::worker::resolve_configured_default_frontend_id(false)
-            : frontend;
+        req.frontend = effective_frontend;
         req.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
-        req.flags = flags == 0 ? FASTFS_MOUNT_FLAG_READ_ONLY : flags;
+        req.flags = effective_flags;
         req.lifetime_mode = FASTFS_MANAGER_MOUNT_LIFETIME_PERSISTENT;
         const size_t base = sizeof(req);
         const size_t src_off = base;
@@ -8362,6 +8567,9 @@ void ManagerHost::restore_user_persistent_mounts()
         if (start_local_mount_worker(nullptr, req, payload, &mid, dir_id_ptr,
                                      std::wstring(), false, &reply, true) &&
             reply.status == FASTFS_STATUS_OK) {
+            if (effective_frontend == FASTFS_FRONTEND_DOKAN) {
+                ++dokan_restored_count;
+            }
             record_mount_metadata(mid, key, src_utf8, mnt_utf8, true, reply.mount_state);
             write_active_mounts_snapshot(nullptr);
         }

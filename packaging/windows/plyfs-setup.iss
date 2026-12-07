@@ -23,6 +23,21 @@
     #define MyBundledGplPlugins "0"
   #endif
 #endif
+#ifndef MyWinFspMsiPath
+  #if FileExists(AddBackslash(MyStageDir) + "prereq\winfsp-2.2.26323.msi")
+    #define MyWinFspMsiPath AddBackslash(MyStageDir) + "prereq\winfsp-2.2.26323.msi"
+  #else
+    #define MyWinFspMsiPath ""
+  #endif
+#endif
+#ifndef MyBundledWinFspMsi
+  ; WinFsp MSI may only be bundled in open-source Full-GPL installers (WinFsp GPLv3 FLOSS Exception).
+  #if MyBundledGplPlugins == "1" && MyWinFspMsiPath != "" && FileExists(MyWinFspMsiPath)
+    #define MyBundledWinFspMsi "1"
+  #else
+    #define MyBundledWinFspMsi "0"
+  #endif
+#endif
 #ifndef MyDokanyMsiPath
   #if FileExists(AddBackslash(MyStageDir) + "prereq\Dokan_x64.msi")
     #define MyDokanyMsiPath AddBackslash(MyStageDir) + "prereq\Dokan_x64.msi"
@@ -82,48 +97,78 @@ english.TaskAddPath=Add plyfs CLI (bin\) to PATH
 chinesesimplified.TaskAddPath=将 plyfs 命令行工具 (bin\) 添加到 PATH 环境变量
 english.TaskCowgitShim=Optional: Enable reversible CowGit PATH git shim (auto-accelerates git worktree; revert anytime via `cowgit shim disable`)
 chinesesimplified.TaskCowgitShim=可选：启用可逆 CowGit PATH 透明代理（自动加速 git worktree；随时可用 cowgit shim disable 一键还原）
-english.TaskEnableProjFs=Enable built-in Windows ProjFS (zero-driver fallback, pure MIT, supports Process Plan)
-chinesesimplified.TaskEnableProjFs=启用 Windows 内置 ProjFS（免驱动兜底，纯 MIT，支持受控进程计划）
+english.TaskCowgitShimEnabled=CowGit PATH git shim (already enabled; will refresh on upgrade)
+chinesesimplified.TaskCowgitShimEnabled=CowGit PATH 透明代理（已启用，本次安装将同步更新）
+english.TaskEnableProjFs=Optional: Enable built-in Windows ProjFS (zero-driver fallback / technical validation, pure MIT)
+chinesesimplified.TaskEnableProjFs=可选：启用 Windows 内置 ProjFS（免驱兜底 / 技术验证可选项，纯 MIT）
+english.TaskProjFsReady=Built-in Windows ProjFS (already enabled)
+chinesesimplified.TaskProjFsReady=Windows 内置 ProjFS（已开启）
+english.TaskProjFsNeedAdmin=Optional: Enable built-in Windows ProjFS (requires Administrator privileges)
+chinesesimplified.TaskProjFsNeedAdmin=可选：启用 Windows 内置 ProjFS（需要管理员权限）
 english.TaskInstallService=Install and start PlyFS Windows Service (enables Explorer context menu & background mounts)
 chinesesimplified.TaskInstallService=安装并启动 PlyFS Windows 服务（启用资源管理器右键菜单与后台挂载）
 english.TaskRegisterShell=Add Explorer context menu (PlyFS cascading menu & folder unmount; requires PlyFS Windows Service)
 chinesesimplified.TaskRegisterShell=添加资源管理器右键菜单（PlyFS 级联菜单与目录卸载，依赖 PlyFS Windows 服务）
-english.TaskGplPlugins=Optional: Online download & install GPL/LGPL plugins (Dokany 2 / WinFsp frontends, DwarFS, ntfs-3g, fuse2fs)
-chinesesimplified.TaskGplPlugins=可选：在线下载并安装 GPL/LGPL 扩展插件（Dokany 2 / WinFsp 前端、DwarFS、ntfs-3g、fuse2fs）
-english.TaskInstallWinFsp=Optional: Online download & install WinFsp driver (GPL fallback; select GPL/LGPL plugins above)
-chinesesimplified.TaskInstallWinFsp=可选：在线下载并安装 WinFsp 驱动（GPL 备选前端，需勾选上方 GPL/LGPL 插件）
-english.TaskInstallDokany=Recommended (LGPL-3.0): Online download & install Dokany 2 driver (primary zero-disk-write engine; select or bundle GPL/LGPL plugins)
-chinesesimplified.TaskInstallDokany=推荐（LGPL-3.0）：在线下载并安装 Dokany 2 驱动（首选零盘写入主引擎，局部读取不落盘；需勾选或已内置 GPL/LGPL 插件）
-english.TaskInstallDokanyBundled=Recommended (LGPL-3.0): Install built-in official Dokany 2 driver (offline, primary zero-disk-write engine)
-chinesesimplified.TaskInstallDokanyBundled=推荐（LGPL-3.0）：安装内置官方 Dokany 2 驱动（离线免下载，首选零盘写入主引擎，局部读取不落盘）
-english.DriverRebootHint=The driver installation succeeded, and Windows requested a reboot (code 3010) to activate the new driver.%nBefore rebooting, PlyFS will automatically use built-in Windows ProjFS seamlessly.
-chinesesimplified.DriverRebootHint=驱动已安装成功，Windows 需要重启一次（退出码 3010）以激活新版驱动。%n重启前 PlyFS 将自动无缝使用 Windows 内置 ProjFS，不影响正常使用。
+english.TaskGplPlugins=Optional: Online download & install GPL/LGPL plugins (WinFsp / Dokany 2 frontends, DwarFS, ntfs-3g, fuse2fs)
+chinesesimplified.TaskGplPlugins=可选：在线下载并安装 GPL/LGPL 扩展插件（WinFsp / Dokany 2 前端、DwarFS、ntfs-3g、fuse2fs）
+english.TaskGplPluginsInstalled=Optional GPL/LGPL plugins (already installed for v%1)
+chinesesimplified.TaskGplPluginsInstalled=可选 GPL/LGPL 扩展插件（已安装当前版本 v%1）
+english.TaskGplPluginsUpdate=Update optional GPL/LGPL plugins to v%1 (previously installed)
+chinesesimplified.TaskGplPluginsUpdate=更新可选 GPL/LGPL 扩展插件至 v%1（检测到已安装旧版）
+english.DownloadUsingCache=Using verified local cache for %1...
+chinesesimplified.DownloadUsingCache=正在使用已校验的本地缓存：%1...
+english.TaskInstallWinFsp=Recommended (GPLv3+FLOSS): Online download & install WinFsp 2.2 driver (primary zero-disk-write engine; select GPL/LGPL plugins above)
+chinesesimplified.TaskInstallWinFsp=推荐（GPLv3+FLOSS）：在线下载并安装 WinFsp 2.2 驱动（首选零盘写入主引擎；需勾选上方 GPL/LGPL 插件）
+english.TaskInstallWinFspBundled=Recommended (GPLv3+FLOSS): Install built-in official WinFsp 2.2 driver (offline, primary zero-disk-write engine)
+chinesesimplified.TaskInstallWinFspBundled=推荐（GPLv3+FLOSS）：安装内置官方 WinFsp 2.2 驱动（离线免下载，首选零盘写入主引擎）
+english.TaskWinFspLatest=WinFsp driver (already up to date: %1)
+chinesesimplified.TaskWinFspLatest=WinFsp 驱动（已安装最新版 %1）
+english.TaskWinFspUpdate=Recommended: Update WinFsp driver (%1 -> %2)
+chinesesimplified.TaskWinFspUpdate=推荐：更新 WinFsp 驱动（%1 -> %2）
+english.TaskInstallDokany=Optional (LGPL-3.0): Online download & install Dokany 2.3.1 driver (secondary fallback engine)
+chinesesimplified.TaskInstallDokany=可选（LGPL-3.0）：在线下载并安装 Dokany 2.3.1 驱动（备选引擎）
+english.TaskInstallDokanyBundled=Optional (LGPL-3.0): Install built-in official Dokany 2.3.1 driver (offline, secondary fallback engine)
+chinesesimplified.TaskInstallDokanyBundled=可选（LGPL-3.0）：安装内置官方 Dokany 2.3.1 驱动（离线免下载，备选引擎）
+english.TaskDokanyLatest=Dokany 2 driver (already up to date: %1)
+chinesesimplified.TaskDokanyLatest=Dokany 2 驱动（已安装最新版 %1）
+english.TaskDokanyUpdate=Optional: Update Dokany 2 driver (%1 -> %2)
+chinesesimplified.TaskDokanyUpdate=可选：更新 Dokany 2 驱动（%1 -> %2）
+english.DriverRebootHint=The driver installation succeeded, and Windows requested a reboot (code 3010) to activate the new driver.%nPlease reboot when convenient to finalize driver activation.
+chinesesimplified.DriverRebootHint=驱动已安装成功，Windows 需要重启一次（退出码 3010）以激活新版驱动。%n请在方便时重启计算机以完成驱动激活。
+english.BundledWinFspHashMismatch=Built-in winfsp-2.2.26323.msi SHA-256 verification failed; skipped driver installation for safety.
+chinesesimplified.BundledWinFspHashMismatch=内置 winfsp-2.2.26323.msi 的 SHA-256 校验未通过，已出于安全原因跳过驱动安装。
 english.BundledDokanyHashMismatch=Built-in Dokan_x64.msi SHA-256 verification failed; skipped driver installation for safety.
 chinesesimplified.BundledDokanyHashMismatch=内置 Dokan_x64.msi 的 SHA-256 校验未通过，已出于安全原因跳过驱动安装。
 english.RunRestartExplorer=Restart Windows Explorer to activate the updated context menu immediately (closes open folder windows)
 chinesesimplified.RunRestartExplorer=重新启动 Windows 资源管理器以立即启用新版右键菜单（将关闭当前打开的文件夹窗口）
 english.RunDoctor=Run plyfs doctor to verify environment readiness
 chinesesimplified.RunDoctor=运行 plyfs doctor 检查运行环境状态
+english.ShortcutSettings=PlyFS Settings
+chinesesimplified.ShortcutSettings=PlyFS 设置
 english.ExistingInstallPrefix=Existing installation detected: PlyFS
 chinesesimplified.ExistingInstallPrefix=检测到已安装版本：PlyFS
 english.ExistingInstallSuffix=. Continuing will upgrade or repair this installation.
 chinesesimplified.ExistingInstallSuffix=。继续安装将直接覆盖升级或修复当前安装。
 english.DetectedDriversTitle=Detected mount drivers on this PC:
 chinesesimplified.DetectedDriversTitle=当前计算机已检测到的挂载驱动：
-english.DriverProjFs=  - Windows ProjFS (built-in, zero-driver fallback):
-chinesesimplified.DriverProjFs=  - Windows ProjFS（系统内置，免驱动兜底）：
-english.DriverWinFsp=  - WinFsp (optional fallback):
-chinesesimplified.DriverWinFsp=  - WinFsp（可选备选）：
-english.DriverDokany=  - Dokany 2 (recommended, zero-write primary, LGPL):
-chinesesimplified.DriverDokany=  - Dokany 2（推荐，零写入主引擎，LGPL）：
-english.StatusReady=Ready
-chinesesimplified.StatusReady=已就绪
-english.StatusNotEnabledAuto=Not enabled (will offer to enable automatically)
-chinesesimplified.StatusNotEnabledAuto=未启用（安装步骤将提供自动启用选项）
-english.StatusNotEnabledAdmin=Not enabled (run installer as Admin or `plyfs doctor --fix`)
-chinesesimplified.StatusNotEnabledAdmin=未启用（请以管理员运行安装程序，或执行 `plyfs doctor --fix`）
+english.DriverWinFsp=  - WinFsp (recommended primary engine, GPLv3+FLOSS):
+chinesesimplified.DriverWinFsp=  - WinFsp（推荐主引擎，GPLv3+FLOSS）：
+english.DriverDokany=  - Dokany 2 (optional secondary engine, LGPL):
+chinesesimplified.DriverDokany=  - Dokany 2（可选备选引擎，LGPL）：
+english.DriverProjFs=  - Windows ProjFS (built-in fallback / validation):
+chinesesimplified.DriverProjFs=  - Windows ProjFS（系统内置，兜底/技术验证）：
+english.StatusReady=Enabled
+chinesesimplified.StatusReady=已开启
+english.StatusNotEnabledAuto=Not enabled (optional)
+chinesesimplified.StatusNotEnabledAuto=未开启（可选）
+english.StatusNotEnabledAdmin=Not enabled (requires Admin)
+chinesesimplified.StatusNotEnabledAdmin=未开启（需要管理员权限）
 english.StatusInstalled=Installed
 chinesesimplified.StatusInstalled=已安装
+english.StatusLatest=Up to date (%1)
+chinesesimplified.StatusLatest=已安装最新版 (%1)
+english.StatusOutdated=Installed %1 (update to %2 available)
+chinesesimplified.StatusOutdated=已安装旧版 %1（可更新至 %2）
 english.StatusNotInstalled=Not installed
 chinesesimplified.StatusNotInstalled=未安装
 english.ReparseDirError1=The selected installation path passes through a symbolic link or directory junction:
@@ -152,10 +197,16 @@ english.StepStartSvc=Starting PlyFS Windows Service...
 chinesesimplified.StepStartSvc=正在启动 PlyFS Windows 服务...
 english.StepRegisterShell=Registering Explorer context menu (migrating legacy entries if present)...
 chinesesimplified.StepRegisterShell=正在注册资源管理器右键菜单（如有旧版注册将自动迁移）...
-english.StepInstallWinFsp=Installing optional WinFsp fallback driver...
-chinesesimplified.StepInstallWinFsp=正在安装可选 WinFsp 备选驱动...
-english.StepInstallDokany=Installing Dokany 2 driver (primary zero-write engine)...
-chinesesimplified.StepInstallDokany=正在安装 Dokany 2 驱动（首选零写入主引擎）...
+english.StepInstallWinFsp=Installing/updating WinFsp 2.2 driver (primary zero-write engine)...
+chinesesimplified.StepInstallWinFsp=正在安装/更新 WinFsp 2.2 驱动（首选零写入主引擎）...
+english.StepInstallDokany=Installing/updating optional Dokany 2.3.1 driver...
+chinesesimplified.StepInstallDokany=正在安装/更新可选 Dokany 2.3.1 驱动...
+english.StepRemoveOldDokany=Removing legacy Dokany 2.x driver before upgrading to 2.3.1...
+chinesesimplified.StepRemoveOldDokany=正在卸载旧版 Dokany 2.x 驱动以准备升级至 2.3.1...
+english.DokanyOldUninstallRebootHint=Legacy Dokany 2.x driver was uninstalled, but Windows requires a reboot to release the old kernel driver before Dokany 2.3.1 can be installed.%n%nPlease reboot Windows and run the installer (or `winget install Dokan-dev.Dokany`) again to install Dokany 2.3.1. PlyFS already works immediately with WinFsp.
+chinesesimplified.DokanyOldUninstallRebootHint=已卸载旧版 Dokany 2.x 驱动，但 Windows 需要重启以释放旧内核驱动后才能安装 Dokany 2.3.1。%n%n请重启电脑后再次运行安装程序（或运行 `winget install Dokan-dev.Dokany`）完成 Dokany 2.3.1 安装。重启前 PlyFS 已可直接通过 WinFsp 正常工作。
+english.DokanyUpgradeConflictHint=Dokany 2.3.1 MSI returned exit code 1603 because an existing Dokany driver installed by another installer is still present or pending reboot.%n%nPlease uninstall the older "Dokan Library" entry in Windows Settings > Apps, reboot if prompted, and retry. PlyFS core and WinFsp are unaffected.
+chinesesimplified.DokanyUpgradeConflictHint=Dokany 2.3.1 安装包返回退出码 1603：检测到旧版 Dokany 驱动仍由其他安装程序保留或等待重启释放。%n%n请在「Windows 设置 → 应用」中卸载旧版 “Dokan Library”，按提示重启后再重试安装。PlyFS 核心与 WinFsp 主引擎不受影响。
 english.StepApplyGpl=Applying verified GPL/LGPL plugins...
 chinesesimplified.StepApplyGpl=正在应用已校验的 GPL/LGPL 扩展插件...
 english.DownloadPageTitle=Downloading Optional Components
@@ -200,26 +251,39 @@ chinesesimplified.WineUnsupportedError=检测到当前运行在 Wine 兼容层�
 [Tasks]
 Name: "addpath"; Description: "{cm:TaskAddPath}"
 Name: "cowgitshim"; Description: "{cm:TaskCowgitShim}"; Flags: unchecked
-Name: "enableprojfs"; Description: "{cm:TaskEnableProjFs}"; Check: ShouldOfferEnableProjFs
 Name: "installservice"; Description: "{cm:TaskInstallService}"; Check: IsAdminInstallMode
 Name: "registershell"; Description: "{cm:TaskRegisterShell}"; Check: IsAdminInstallMode
 Name: "gplplugins"; Description: "{cm:TaskGplPlugins}"; Check: ShouldOfferGplDownload; Flags: unchecked
-Name: "installwinfsp"; Description: "{cm:TaskInstallWinFsp}"; Check: NeedWinFspDriver; Flags: unchecked
-#if MyBundledDokanyMsi == "1"
-Name: "installdokany"; Description: "{cm:TaskInstallDokanyBundled}"; Check: NeedDokanyDriver
+#if MyBundledWinFspMsi == "1"
+Name: "installwinfsp"; Description: "{cm:TaskInstallWinFspBundled}"
 #else
-Name: "installdokany"; Description: "{cm:TaskInstallDokany}"; Check: NeedDokanyDriver; Flags: unchecked
+Name: "installwinfsp"; Description: "{cm:TaskInstallWinFsp}"; Flags: unchecked
 #endif
+#if MyBundledDokanyMsi == "1"
+Name: "installdokany"; Description: "{cm:TaskInstallDokanyBundled}"; Flags: unchecked
+#else
+Name: "installdokany"; Description: "{cm:TaskInstallDokany}"; Flags: unchecked
+#endif
+Name: "enableprojfs"; Description: "{cm:TaskEnableProjFs}"; Flags: unchecked
 
 [Files]
-Source: "{#MyStageDir}\*"; DestDir: "{app}"; Excludes: "prereq\Dokan_x64.msi"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace uninsrestartdelete
+Source: "{#MyStageDir}\*"; DestDir: "{app}"; Excludes: "prereq\Dokan_x64.msi,prereq\winfsp-2.2.26323.msi"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace uninsrestartdelete
 Source: "download-gpl-plugins.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "install-driver-prereq.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "restart-explorer.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+#if MyBundledWinFspMsi == "1"
+; Official unmodified signed winfsp-2.2.26323.msi (GPLv3 with FLOSS Exception;
+; WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp).
+; Bundled only in open-source Full-GPL installers and extracted on demand when install/upgrade is selected.
+Source: "{#MyWinFspMsiPath}"; DestName: "winfsp-2.2.26323.msi"; Flags: dontcopy
+#endif
 #if MyBundledDokanyMsi == "1"
-; Official unmodified WHQL-signed Dokan_x64.msi (LGPL-3.0); extracted on demand only when selected and not yet installed.
+; Official unmodified WHQL-signed Dokan_x64.msi (LGPL-3.0); extracted on demand only when selected.
 Source: "{#MyDokanyMsiPath}"; DestName: "Dokan_x64.msi"; Flags: dontcopy
 #endif
+
+[Icons]
+Name: "{autoprograms}\PlyFS\{cm:ShortcutSettings}"; Filename: "{app}\bin\plyfs-shell-open.exe"; Parameters: "--settings"; WorkingDir: "{app}\bin"
 
 [Run]
 ; Detach Explorer restart from Inno Setup's RedirectionGuard process tree via Task Scheduler
@@ -252,13 +316,24 @@ const
   WINFSP_MSI_URL = 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi';
   WINFSP_MSI_SHA256 = '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19';
   WINFSP_MSI_FILE = 'winfsp-2.2.26323.msi';
+  WINFSP_TARGET_MAJ = 2;
+  WINFSP_TARGET_MIN = 2;
+  WINFSP_TARGET_BLD = 26323;
+  WINFSP_TARGET_REV = 0;
+  WINFSP_TARGET_VER_STR = '2.2.26323';
   DOKANY_MSI_URL = 'https://github.com/dokan-dev/dokany/releases/download/v2.3.1.1000/Dokan_x64.msi';
   DOKANY_MSI_SHA256 = '69ff8cb37bfec3a75921c85ffd1c6370b50a9ec4ecef2cf3a009d488dcbf5465';
   DOKANY_MSI_FILE = 'Dokan_x64.msi';
+  DOKANY_TARGET_MAJ = 2;
+  DOKANY_TARGET_MIN = 3;
+  DOKANY_TARGET_BLD = 1;
+  DOKANY_TARGET_REV = 1000;
+  DOKANY_TARGET_VER_STR = '2.3.1.1000';
   GPL_RELEASE_BASE_URL = 'https://github.com/plyfs/plyfs/releases/download/v{#MyAppVersion}';
   GPL_TARXZ_PINNED_SHA256 = '{#MyGplTarXzSha256}';
   GPL_ZIP_PINNED_SHA256 = '{#MyGplZipSha256}';
   BUNDLED_GPL_PLUGINS = {#MyBundledGplPlugins} = 1;
+  BUNDLED_WINFSP_MSI = {#MyBundledWinFspMsi} = 1;
   BUNDLED_DOKANY_MSI = {#MyBundledDokanyMsi} = 1;
   DEFAULT_MIRRORS_JSON_URL = 'https://plyfs.github.io/mirrors.json';
 
@@ -271,6 +346,12 @@ var
   GPreDownloadedGplSha: string;
   GPreDownloadedWinFspPath: string;
   GPreDownloadedDokanyPath: string;
+  GTaskIdxWinFsp: Integer;
+  GTaskIdxDokany: Integer;
+  GTaskIdxProjFs: Integer;
+  GTaskIdxCowgitShim: Integer;
+  GTaskIdxGplPlugins: Integer;
+  GTaskShimInitialized: Boolean;
 
 function GetFileAttributesW(lpFileName: string): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -340,17 +421,124 @@ begin
   Result := True;
 end;
 
+function CompareVer4(A1, A2, A3, A4, B1, B2, B3, B4: Word): Integer;
+begin
+  if A1 <> B1 then begin if A1 < B1 then Result := -1 else Result := 1; Exit; end;
+  if A2 <> B2 then begin if A2 < B2 then Result := -1 else Result := 1; Exit; end;
+  if A3 <> B3 then begin if A3 < B3 then Result := -1 else Result := 1; Exit; end;
+  if A4 <> B4 then begin if A4 < B4 then Result := -1 else Result := 1; Exit; end;
+  Result := 0;
+end;
+
+function FindWinFspDllPath(): string;
+var
+  P: string;
+begin
+  Result := '';
+  P := ExpandConstant('{commonpf64}\WinFsp\bin\winfsp-x64.dll');
+  if FileExists(P) then begin Result := P; Exit; end;
+  P := ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll');
+  if FileExists(P) then begin Result := P; Exit; end;
+  P := ExpandConstant('{sys}\winfsp-x64.dll');
+  if FileExists(P) then begin Result := P; Exit; end;
+end;
+
+function GetWinFspInstalledVersion(var VerStr: string; var Maj, Min, Bld, Rev: Word): Boolean;
+var
+  P: string;
+  MS, LS: Cardinal;
+begin
+  Result := False;
+  VerStr := '';
+  Maj := 0; Min := 0; Bld := 0; Rev := 0;
+  P := FindWinFspDllPath();
+  if P = '' then
+    Exit;
+  if GetVersionNumbers(P, MS, LS) then begin
+    Maj := MS shr 16;
+    Min := MS and $FFFF;
+    Bld := LS shr 16;
+    Rev := LS and $FFFF;
+    VerStr := Format('%d.%d.%d', [Maj, Min, Bld]);
+    Result := True;
+  end;
+end;
+
 function IsWinFspInstalled(): Boolean;
 begin
-  Result :=
-    FileExists(ExpandConstant('{commonpf64}\WinFsp\bin\winfsp-x64.dll')) or
-    FileExists(ExpandConstant('{commonpf32}\WinFsp\bin\winfsp-x64.dll')) or
-    FileExists(ExpandConstant('{sys}\winfsp-x64.dll'));
+  Result := FindWinFspDllPath() <> '';
+end;
+
+function IsWinFspUpToDate(): Boolean;
+var
+  VerStr: string;
+  Maj, Min, Bld, Rev: Word;
+begin
+  Result := False;
+  if not GetWinFspInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Exit;
+  Result := CompareVer4(Maj, Min, Bld, Rev,
+    WINFSP_TARGET_MAJ, WINFSP_TARGET_MIN, WINFSP_TARGET_BLD, WINFSP_TARGET_REV) >= 0;
+end;
+
+function IsWinFspUpgradable(): Boolean;
+begin
+  Result := IsWinFspInstalled() and (not IsWinFspUpToDate());
+end;
+
+function FindDokanyVersionFilePath(): string;
+var
+  P: string;
+begin
+  Result := '';
+  P := ExpandConstant('{sys}\drivers\dokan2.sys');
+  if FileExists(P) then begin Result := P; Exit; end;
+  P := ExpandConstant('{sys}\dokan2.dll');
+  if FileExists(P) then begin Result := P; Exit; end;
+end;
+
+function GetDokanyInstalledVersion(var VerStr: string; var Maj, Min, Bld, Rev: Word): Boolean;
+var
+  P: string;
+  MS, LS: Cardinal;
+begin
+  Result := False;
+  VerStr := '';
+  Maj := 0; Min := 0; Bld := 0; Rev := 0;
+  P := FindDokanyVersionFilePath();
+  if P = '' then
+    Exit;
+  if GetVersionNumbers(P, MS, LS) then begin
+    Maj := MS shr 16;
+    Min := MS and $FFFF;
+    Bld := LS shr 16;
+    Rev := LS and $FFFF;
+    VerStr := Format('%d.%d.%d.%d', [Maj, Min, Bld, Rev]);
+    Result := True;
+  end;
 end;
 
 function IsDokanyInstalled(): Boolean;
 begin
-  Result := FileExists(ExpandConstant('{sys}\dokan2.dll'));
+  Result := FileExists(ExpandConstant('{sys}\dokan2.dll')) or
+            FileExists(ExpandConstant('{sys}\drivers\dokan2.sys'));
+end;
+
+function IsDokanyUpToDate(): Boolean;
+var
+  VerStr: string;
+  Maj, Min, Bld, Rev: Word;
+begin
+  Result := False;
+  if not GetDokanyInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Exit;
+  Result := CompareVer4(Maj, Min, Bld, Rev,
+    DOKANY_TARGET_MAJ, DOKANY_TARGET_MIN, DOKANY_TARGET_BLD, DOKANY_TARGET_REV) >= 0;
+end;
+
+function IsDokanyUpgradable(): Boolean;
+begin
+  Result := IsDokanyInstalled() and (not IsDokanyUpToDate());
 end;
 
 function ShouldOfferEnableProjFs(): Boolean;
@@ -360,12 +548,12 @@ end;
 
 function NeedWinFspDriver(): Boolean;
 begin
-  Result := not IsWinFspInstalled();
+  Result := (not IsWinFspInstalled()) or IsWinFspUpgradable();
 end;
 
 function NeedDokanyDriver(): Boolean;
 begin
-  Result := not IsDokanyInstalled();
+  Result := (not IsDokanyInstalled()) or IsDokanyUpgradable();
 end;
 
 function ShouldOfferRestartExplorer(): Boolean;
@@ -605,13 +793,32 @@ function DownloadWithFallback(
   var Aborted: Boolean): Boolean;
 var
   I: Integer;
-  Prefix, CandidateUrl, SourceLabel, TargetPath: string;
+  Prefix, CandidateUrl, SourceLabel, TargetPath, CacheDir, CachePath: string;
 begin
   Result := False;
   OutPath := '';
   OutError := '';
   Aborted := False;
   TargetPath := ExpandConstant('{tmp}\') + DestBaseName;
+  CacheDir := ExpandConstant('{localappdata}\PlyFS\installer-cache');
+  CachePath := CacheDir + '\' + DestBaseName;
+
+  // Reuse verified local cache across retries / reinstalls when SHA-256 matches exactly.
+  if IsHexSha256(ExpectedSha256) and FileExists(CachePath) then begin
+    if Lowercase(GetSHA256OfFile(CachePath)) = Lowercase(ExpectedSha256) then begin
+      GDownloadPage.Description := FmtMessage(CustomMessage('DownloadUsingCache'), [DisplayName]);
+      if FileExists(TargetPath) then
+        DeleteFile(TargetPath);
+      if FileCopy(CachePath, TargetPath, False) then begin
+        Log('Reused verified cached download: ' + CachePath);
+        OutPath := TargetPath;
+        Result := True;
+        Exit;
+      end;
+    end else begin
+      DeleteFile(CachePath);
+    end;
+  end;
 
   for I := 0 to Prefixes.Count - 1 do begin
     Prefix := Prefixes.Strings[I];
@@ -627,6 +834,8 @@ begin
     try
       GDownloadPage.Download;
       if FileExists(TargetPath) then begin
+        if IsHexSha256(ExpectedSha256) and ForceDirectories(CacheDir) then
+          FileCopy(TargetPath, CachePath, False);
         OutPath := TargetPath;
         Result := True;
         Exit;
@@ -642,6 +851,45 @@ begin
         DeleteFile(TargetPath);
     end;
   end;
+end;
+
+function IsCowgitShimEnabled(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{localappdata}\CowGit\shim\git.exe'));
+end;
+
+function HasAnyGplPluginsInstalled(const TargetDir: string): Boolean;
+var
+  PlugDir: string;
+begin
+  Result := False;
+  if Trim(TargetDir) = '' then
+    Exit;
+  PlugDir := RemoveBackslashUnlessRoot(TargetDir) + '\bin\plugins';
+  Result := FileExists(PlugDir + '\winfsp-frontend.dll') and
+            FileExists(PlugDir + '\dwarfs-backend.dll');
+end;
+
+function IsGplPluginsInstalledForCurrentVersion(const TargetDir: string): Boolean;
+var
+  Dir, ManifestPath: string;
+  Raw: AnsiString;
+  Text: string;
+begin
+  Result := False;
+  if not HasAnyGplPluginsInstalled(TargetDir) then
+    Exit;
+  Dir := RemoveBackslashUnlessRoot(TargetDir);
+  ManifestPath := Dir + '\release-manifest.json';
+  if not FileExists(ManifestPath) then
+    ManifestPath := Dir + '\RELEASE-MANIFEST.json';
+  if not FileExists(ManifestPath) then
+    Exit;
+  if not LoadStringFromFile(ManifestPath, Raw) then
+    Exit;
+  Text := Lowercase(string(Raw));
+  Result := (Pos(Lowercase('{#MyAppVersion}'), Text) > 0) and
+            ((Pos('full-gpl', Text) > 0) or (Pos('winfsp-frontend', Text) > 0));
 end;
 
 function ShouldOfferGplDownload(): Boolean;
@@ -729,8 +977,10 @@ begin
   if WizardSilent then
     Exit;
 
-  WantGpl := ShouldOfferGplDownload() and WizardIsTaskSelected('gplplugins');
-  WantWinFsp := NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp');
+  WantGpl := ShouldOfferGplDownload() and
+             (not IsGplPluginsInstalledForCurrentVersion(WizardDirValue)) and
+             WizardIsTaskSelected('gplplugins');
+  WantWinFsp := (not BUNDLED_WINFSP_MSI) and NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp');
   WantDokany := (not BUNDLED_DOKANY_MSI) and NeedDokanyDriver() and WizardIsTaskSelected('installdokany');
   if (not WantGpl) and (not WantWinFsp) and (not WantDokany) then
     Exit;
@@ -846,8 +1096,16 @@ end;
 
 procedure InitializeWizard();
 var
-  OldVer, OldLoc, Summary: string;
+  OldVer, OldLoc, Summary, VerStr: string;
+  Maj, Min, Bld, Rev: Word;
 begin
+  GTaskIdxWinFsp := -1;
+  GTaskIdxDokany := -1;
+  GTaskIdxProjFs := -1;
+  GTaskIdxCowgitShim := -1;
+  GTaskIdxGplPlugins := -1;
+  GTaskShimInitialized := False;
+
   Summary := '';
   if QueryExistingInstall(OldVer, OldLoc) then begin
     Summary := Summary + #13#10 + #13#10 +
@@ -858,7 +1116,27 @@ begin
   end;
 
   Summary := Summary + #13#10 + #13#10 + CustomMessage('DetectedDriversTitle') + #13#10 +
-    CustomMessage('DriverProjFs') + ' ';
+    CustomMessage('DriverWinFsp') + ' ';
+  if IsWinFspUpToDate() and GetWinFspInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Summary := Summary + FmtMessage(CustomMessage('StatusLatest'), [VerStr])
+  else if IsWinFspUpgradable() and GetWinFspInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Summary := Summary + FmtMessage(CustomMessage('StatusOutdated'), [VerStr, WINFSP_TARGET_VER_STR])
+  else if IsWinFspInstalled() then
+    Summary := Summary + CustomMessage('StatusInstalled')
+  else
+    Summary := Summary + CustomMessage('StatusNotInstalled');
+
+  Summary := Summary + #13#10 + CustomMessage('DriverDokany') + ' ';
+  if IsDokanyUpToDate() and GetDokanyInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Summary := Summary + FmtMessage(CustomMessage('StatusLatest'), [VerStr])
+  else if IsDokanyUpgradable() and GetDokanyInstalledVersion(VerStr, Maj, Min, Bld, Rev) then
+    Summary := Summary + FmtMessage(CustomMessage('StatusOutdated'), [VerStr, DOKANY_TARGET_VER_STR])
+  else if IsDokanyInstalled() then
+    Summary := Summary + CustomMessage('StatusInstalled')
+  else
+    Summary := Summary + CustomMessage('StatusNotInstalled');
+
+  Summary := Summary + #13#10 + CustomMessage('DriverProjFs') + ' ';
   if IsProjFsReady() then
     Summary := Summary + CustomMessage('StatusReady')
   else if IsAdminInstallMode then
@@ -866,24 +1144,124 @@ begin
   else
     Summary := Summary + CustomMessage('StatusNotEnabledAdmin');
 
-  Summary := Summary + #13#10 + CustomMessage('DriverWinFsp') + ' ';
-  if IsWinFspInstalled() then
-    Summary := Summary + CustomMessage('StatusInstalled')
-  else
-    Summary := Summary + CustomMessage('StatusNotInstalled');
-
-  Summary := Summary + #13#10 + CustomMessage('DriverDokany') + ' ';
-  if IsDokanyInstalled() then
-    Summary := Summary + CustomMessage('StatusInstalled')
-  else
-    Summary := Summary + CustomMessage('StatusNotInstalled');
-
   WizardForm.WelcomeLabel2.Caption := WizardForm.WelcomeLabel2.Caption + Summary;
   GDownloadPage := CreateDownloadPage(
     CustomMessage('DownloadPageTitle'),
     CustomMessage('DownloadPageDesc'),
     @OnNativeDownloadProgress);
   GDownloadPage.ShowBaseNameInsteadOfUrl := True;
+end;
+
+procedure LocateDriverTaskIndices();
+var
+  I: Integer;
+  Cap, WinFspBase, DokanyBase, ProjFsBase, ShimBase, GplBase: string;
+begin
+  if BUNDLED_WINFSP_MSI then
+    WinFspBase := CustomMessage('TaskInstallWinFspBundled')
+  else
+    WinFspBase := CustomMessage('TaskInstallWinFsp');
+  if BUNDLED_DOKANY_MSI then
+    DokanyBase := CustomMessage('TaskInstallDokanyBundled')
+  else
+    DokanyBase := CustomMessage('TaskInstallDokany');
+  ProjFsBase := CustomMessage('TaskEnableProjFs');
+  ShimBase := CustomMessage('TaskCowgitShim');
+  GplBase := CustomMessage('TaskGplPlugins');
+
+  for I := 0 to WizardForm.TasksList.Items.Count - 1 do begin
+    Cap := WizardForm.TasksList.ItemCaption[I];
+    if (GTaskIdxWinFsp < 0) and (Cap = WinFspBase) then
+      GTaskIdxWinFsp := I
+    else if (GTaskIdxDokany < 0) and (Cap = DokanyBase) then
+      GTaskIdxDokany := I
+    else if (GTaskIdxProjFs < 0) and (Cap = ProjFsBase) then
+      GTaskIdxProjFs := I
+    else if (GTaskIdxCowgitShim < 0) and (Cap = ShimBase) then
+      GTaskIdxCowgitShim := I
+    else if (GTaskIdxGplPlugins < 0) and (Cap = GplBase) then
+      GTaskIdxGplPlugins := I;
+  end;
+end;
+
+procedure RefreshDriverTaskItems();
+var
+  VerStr: string;
+  Maj, Min, Bld, Rev: Word;
+begin
+  LocateDriverTaskIndices();
+
+  if (not GTaskShimInitialized) and (GTaskIdxCowgitShim >= 0) and (GTaskIdxCowgitShim < WizardForm.TasksList.Items.Count) then begin
+    GTaskShimInitialized := True;
+    if IsCowgitShimEnabled() then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxCowgitShim] :=
+        CustomMessage('TaskCowgitShimEnabled');
+      WizardForm.TasksList.Checked[GTaskIdxCowgitShim] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxCowgitShim] := True;
+    end;
+  end;
+
+  if (GTaskIdxGplPlugins >= 0) and (GTaskIdxGplPlugins < WizardForm.TasksList.Items.Count) then begin
+    if IsGplPluginsInstalledForCurrentVersion(WizardDirValue) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxGplPlugins] :=
+        FmtMessage(CustomMessage('TaskGplPluginsInstalled'), ['{#MyAppVersion}']);
+      WizardForm.TasksList.Checked[GTaskIdxGplPlugins] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxGplPlugins] := False;
+    end else if HasAnyGplPluginsInstalled(WizardDirValue) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxGplPlugins] :=
+        FmtMessage(CustomMessage('TaskGplPluginsUpdate'), ['{#MyAppVersion}']);
+      WizardForm.TasksList.Checked[GTaskIdxGplPlugins] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxGplPlugins] := True;
+    end else begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxGplPlugins] :=
+        CustomMessage('TaskGplPlugins');
+      WizardForm.TasksList.ItemEnabled[GTaskIdxGplPlugins] := True;
+    end;
+  end;
+
+  if (GTaskIdxWinFsp >= 0) and (GTaskIdxWinFsp < WizardForm.TasksList.Items.Count) then begin
+    if IsWinFspUpToDate() and GetWinFspInstalledVersion(VerStr, Maj, Min, Bld, Rev) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxWinFsp] :=
+        FmtMessage(CustomMessage('TaskWinFspLatest'), [VerStr]);
+      WizardForm.TasksList.Checked[GTaskIdxWinFsp] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxWinFsp] := False;
+    end else if IsWinFspUpgradable() and GetWinFspInstalledVersion(VerStr, Maj, Min, Bld, Rev) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxWinFsp] :=
+        FmtMessage(CustomMessage('TaskWinFspUpdate'), [VerStr, WINFSP_TARGET_VER_STR]);
+      WizardForm.TasksList.ItemEnabled[GTaskIdxWinFsp] := True;
+    end;
+  end;
+
+  if (GTaskIdxDokany >= 0) and (GTaskIdxDokany < WizardForm.TasksList.Items.Count) then begin
+    if IsDokanyUpToDate() and GetDokanyInstalledVersion(VerStr, Maj, Min, Bld, Rev) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxDokany] :=
+        FmtMessage(CustomMessage('TaskDokanyLatest'), [VerStr]);
+      WizardForm.TasksList.Checked[GTaskIdxDokany] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxDokany] := False;
+    end else if IsDokanyUpgradable() and GetDokanyInstalledVersion(VerStr, Maj, Min, Bld, Rev) then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxDokany] :=
+        FmtMessage(CustomMessage('TaskDokanyUpdate'), [VerStr, DOKANY_TARGET_VER_STR]);
+      WizardForm.TasksList.ItemEnabled[GTaskIdxDokany] := True;
+    end;
+  end;
+
+  if (GTaskIdxProjFs >= 0) and (GTaskIdxProjFs < WizardForm.TasksList.Items.Count) then begin
+    if IsProjFsReady() then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxProjFs] := CustomMessage('TaskProjFsReady');
+      WizardForm.TasksList.Checked[GTaskIdxProjFs] := True;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxProjFs] := False;
+    end else if not IsAdminInstallMode then begin
+      WizardForm.TasksList.ItemCaption[GTaskIdxProjFs] := CustomMessage('TaskProjFsNeedAdmin');
+      WizardForm.TasksList.Checked[GTaskIdxProjFs] := False;
+      WizardForm.TasksList.ItemEnabled[GTaskIdxProjFs] := False;
+    end;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectTasks then
+    RefreshDriverTaskItems();
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -986,6 +1364,164 @@ begin
   if AllowRebootCode and (ResultCode = 3010) then
     GDriverRebootRequired := True;
   Result := True;
+end;
+
+function ExtractGuidFromString(const S: string): string;
+var
+  P1, P2: Integer;
+begin
+  Result := '';
+  P1 := Pos('{', S);
+  if P1 <= 0 then
+    Exit;
+  P2 := Pos('}', Copy(S, P1, Length(S) - P1 + 1));
+  if P2 <= 0 then
+    Exit;
+  if P2 >= 36 then
+    Result := Copy(S, P1, P2);
+end;
+
+function UninstallLegacyDokanyInRoot(const RootKey: Integer; const SysDir: string; var RebootNeeded: Boolean; var AnyAttempted: Boolean): Boolean;
+var
+  SubKeys: TArrayOfString;
+  I, ResultCode, ShowCmd: Integer;
+  BaseKey, FullKey, DispName, DispVer, UninstStr, Guid, UiFlag: string;
+  Ok: Boolean;
+begin
+  Result := True;
+  BaseKey := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall';
+  if not RegGetSubkeyNames(RootKey, BaseKey, SubKeys) then
+    Exit;
+  if WizardSilent then begin
+    UiFlag := '/qn';
+    ShowCmd := SW_HIDE;
+  end else begin
+    UiFlag := '/passive';
+    ShowCmd := SW_SHOWNORMAL;
+  end;
+  for I := 0 to GetArrayLength(SubKeys) - 1 do begin
+    FullKey := BaseKey + '\' + SubKeys[I];
+    DispName := '';
+    if not RegQueryStringValue(RootKey, FullKey, 'DisplayName', DispName) then
+      Continue;
+    if Pos('dokan library 2.', Lowercase(DispName)) <> 1 then
+      Continue;
+    DispVer := '';
+    RegQueryStringValue(RootKey, FullKey, 'DisplayVersion', DispVer);
+    if Trim(DispVer) = '2.3.1.1000' then
+      Continue;
+    Guid := ExtractGuidFromString(SubKeys[I]);
+    if Guid = '' then begin
+      UninstStr := '';
+      if RegQueryStringValue(RootKey, FullKey, 'UninstallString', UninstStr) then
+        Guid := ExtractGuidFromString(UninstStr);
+    end;
+    if Guid = '' then
+      Continue;
+    AnyAttempted := True;
+    WizardForm.StatusLabel.Caption := CustomMessage('StepRemoveOldDokany');
+    Ok := Exec(SysDir + '\msiexec.exe', '/x ' + Guid + ' ' + UiFlag + ' /norestart', '', ShowCmd, ewWaitUntilTerminated, ResultCode);
+    if Ok and (ResultCode = 3010) then begin
+      RebootNeeded := True;
+      GDriverRebootRequired := True;
+      Result := False;
+      Exit;
+    end;
+    if (not Ok) or (ResultCode <> 0) then begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+function IsDokanyPendingReboot(): Boolean;
+var
+  DelFlag: Cardinal;
+begin
+  Result := False;
+  if RegQueryDWordValue(HKLM, 'SYSTEM\CurrentControlSet\Services\dokan2', 'DeleteFlag', DelFlag) then
+    Result := (DelFlag <> 0);
+end;
+
+function PrepareLegacyDokanyUpgrade(const SysDir: string; var RebootNeeded: Boolean): Boolean;
+var
+  AnyAttempted: Boolean;
+begin
+  RebootNeeded := False;
+  AnyAttempted := False;
+  if IsDokanyPendingReboot() then begin
+    RebootNeeded := True;
+    GDriverRebootRequired := True;
+    Result := False;
+    Exit;
+  end;
+  Result := UninstallLegacyDokanyInRoot(HKLM64, SysDir, RebootNeeded, AnyAttempted);
+  if Result and (not RebootNeeded) then
+    Result := UninstallLegacyDokanyInRoot(HKLM32, SysDir, RebootNeeded, AnyAttempted);
+  // Dokany 2.x MSI uninstall often returns exit code 0 even when SCM marks
+  // Services\dokan2\DeleteFlag=1, which causes Dokan_x64.msi 2.3.1 to abort with 1603.
+  if Result and IsDokanyPendingReboot() then begin
+    RebootNeeded := True;
+    GDriverRebootRequired := True;
+    Result := False;
+  end;
+end;
+
+function InstallDokanyMsiWithUpgrade(const SysDir, MsiPath: string): Boolean;
+var
+  RebootNeeded, ReadyToInstall, Ok: Boolean;
+  ResultCode, ShowCmd: Integer;
+  UiFlag, Params: string;
+begin
+  Result := False;
+  RebootNeeded := False;
+  ReadyToInstall := True;
+  if IsDokanyPendingReboot() then begin
+    GDriverRebootRequired := True;
+    if not WizardSilent then
+      MsgBox(CustomMessage('DokanyOldUninstallRebootHint'), mbInformation, MB_OK);
+    Exit;
+  end;
+  if IsDokanyUpgradable() then begin
+    ReadyToInstall := PrepareLegacyDokanyUpgrade(SysDir, RebootNeeded);
+    if RebootNeeded then begin
+      if not WizardSilent then
+        MsgBox(CustomMessage('DokanyOldUninstallRebootHint'), mbInformation, MB_OK);
+      Exit;
+    end;
+  end;
+  if not ReadyToInstall then begin
+    if not WizardSilent then
+      MsgBox(CustomMessage('DokanyUpgradeConflictHint'), mbError, MB_OK);
+    Exit;
+  end;
+  if WizardSilent then begin
+    UiFlag := '/qn';
+    ShowCmd := SW_HIDE;
+  end else begin
+    UiFlag := '/passive';
+    ShowCmd := SW_SHOWNORMAL;
+  end;
+  Params := '/i "' + MsiPath + '" ' + UiFlag + ' /norestart';
+  WizardForm.StatusLabel.Caption := CustomMessage('StepInstallDokany');
+  Ok := Exec(SysDir + '\msiexec.exe', Params, '', ShowCmd, ewWaitUntilTerminated, ResultCode);
+  if Ok and ((ResultCode = 0) or (ResultCode = 3010)) then begin
+    if ResultCode = 3010 then
+      GDriverRebootRequired := True;
+    Result := True;
+    Exit;
+  end;
+  if not WizardSilent then begin
+    if Ok and (ResultCode = 1603) then begin
+      MsgBox(CustomMessage('DokanyUpgradeConflictHint'), mbError, MB_OK);
+    end else begin
+      MsgBox(
+        CustomMessage('StepInstallDokany') + ' ' + CustomMessage('StepFailedSuffix') + ' ' + IntToStr(ResultCode) + ').' + #13#10 + #13#10 +
+        CustomMessage('StepFailedCmd') + ' ' + SysDir + '\msiexec.exe ' + Params + #13#10 + #13#10 +
+        CustomMessage('StepFailedHint'),
+        mbError, MB_OK);
+    end;
+  end;
 end;
 
 function ApplyProtectedAcl(const TargetDir: string): Boolean;
@@ -1434,7 +1970,9 @@ begin
       '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\download-gpl-plugins.ps1" -InstallDir "' + AppDir + '" -Version "{#MyAppVersion}" -LocalArchivePath "' + GPreDownloadedGplPath + '" -ExpectedSha256 "' + GPreDownloadedGplSha + '"',
       SW_HIDE,
       False);
-  end else if WizardSilent and ShouldOfferGplDownload() and WizardIsTaskSelected('gplplugins') then begin
+  end else if WizardSilent and ShouldOfferGplDownload() and
+              (not IsGplPluginsInstalledForCurrentVersion(AppDir)) and
+              WizardIsTaskSelected('gplplugins') then begin
     RunCheckedStep(
       CustomMessage('StepDownloadGpl'),
       PsExe,
@@ -1505,18 +2043,37 @@ begin
       False);
   end;
 
+  if BUNDLED_WINFSP_MSI and NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp') then begin
+    ExtractTemporaryFile(WINFSP_MSI_FILE);
+    GPreDownloadedWinFspPath := ExpandConstant('{tmp}\' + WINFSP_MSI_FILE);
+    if Lowercase(GetSHA256OfFile(GPreDownloadedWinFspPath)) <> Lowercase(WINFSP_MSI_SHA256) then begin
+      GPreDownloadedWinFspPath := '';
+      if not WizardSilent then
+        MsgBox(CustomMessage('BundledWinFspHashMismatch'), mbError, MB_OK);
+    end;
+  end;
+
   if GPreDownloadedWinFspPath <> '' then begin
-    RunCheckedStep(
-      CustomMessage('StepInstallWinFsp'),
-      SysDir + '\msiexec.exe',
-      '/i "' + GPreDownloadedWinFspPath + '" /passive /norestart',
-      SW_SHOWNORMAL,
-      True);
-  end else if WizardSilent and NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp') then begin
+    if WizardSilent then begin
+      RunCheckedStep(
+        CustomMessage('StepInstallWinFsp'),
+        SysDir + '\msiexec.exe',
+        '/i "' + GPreDownloadedWinFspPath + '" /qn /norestart',
+        SW_HIDE,
+        True);
+    end else begin
+      RunCheckedStep(
+        CustomMessage('StepInstallWinFsp'),
+        SysDir + '\msiexec.exe',
+        '/i "' + GPreDownloadedWinFspPath + '" /passive /norestart',
+        SW_SHOWNORMAL,
+        True);
+    end;
+  end else if WizardSilent and (not BUNDLED_WINFSP_MSI) and NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp') then begin
     RunCheckedStep(
       CustomMessage('StepInstallWinFsp'),
       PsExe,
-      '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\install-driver-prereq.ps1" -Driver winfsp' + BuildPsMirrorArgs(),
+      '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\install-driver-prereq.ps1" -Driver winfsp -Silent' + BuildPsMirrorArgs(),
       SW_HIDE,
       True);
   end;
@@ -1532,21 +2089,7 @@ begin
   end;
 
   if GPreDownloadedDokanyPath <> '' then begin
-    if WizardSilent then begin
-      RunCheckedStep(
-        CustomMessage('StepInstallDokany'),
-        SysDir + '\msiexec.exe',
-        '/i "' + GPreDownloadedDokanyPath + '" /qn /norestart',
-        SW_HIDE,
-        True);
-    end else begin
-      RunCheckedStep(
-        CustomMessage('StepInstallDokany'),
-        SysDir + '\msiexec.exe',
-        '/i "' + GPreDownloadedDokanyPath + '" /passive /norestart',
-        SW_SHOWNORMAL,
-        True);
-    end;
+    InstallDokanyMsiWithUpgrade(SysDir, GPreDownloadedDokanyPath);
   end else if WizardSilent and (not BUNDLED_DOKANY_MSI) and NeedDokanyDriver() and WizardIsTaskSelected('installdokany') then begin
     RunCheckedStep(
       CustomMessage('StepInstallDokany'),

@@ -1090,7 +1090,7 @@ private:
             return false;
         }
         request.frontend = executable_path_.empty()
-            ? fastfs::worker::resolve_configured_default_frontend_id(false)
+            ? fastfs::worker::resolve_configured_default_frontend_id(true)
             : FASTFS_FRONTEND_PROJFS;
         request.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
         // FA10 第 2 票：产品固定 READ_ONLY；调用方只能追加 per-mount

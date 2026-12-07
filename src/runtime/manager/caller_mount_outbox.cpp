@@ -1167,7 +1167,7 @@ CallerMountOutboxPrepareStatus prepare_caller_persistent_mount_outbox(
     request.frontend =
         (required_capabilities & FASTFS_RUNTIME_CAP_PROCESS_PLAN) != 0
             ? FASTFS_FRONTEND_PROJFS
-            : fastfs::worker::resolve_configured_default_frontend_id(false);
+            : fastfs::worker::resolve_configured_default_frontend_id(true);
     request.exposure_mode = FASTFS_EXPOSURE_NORMAL_MOUNT;
     // FA10 第 2 票：产品固定 READ_ONLY；调用方只能追加 per-mount 策略位。
     request.flags = FASTFS_MOUNT_FLAG_READ_ONLY |

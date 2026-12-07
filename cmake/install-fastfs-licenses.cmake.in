@@ -271,10 +271,11 @@ set(_rel4_plugin_section "")
 if(_rel4_build_winfsp)
     string(APPEND _rel4_plugin_section
 "  - plugins/winfsp-frontend.dll
-      License : GPL-3.0-only WITH WinFsp-FLOSS-exception OR Commercial License
-      Notice  : licenses/plugins/winfsp-NOTICE.txt
-      Text    : licenses/plugins/winfsp-License.txt
-      Source  : https://github.com/winfsp/winfsp (WinFsp runtime is NOT bundled)
+      License   : GPL-3.0-only WITH WinFsp-FLOSS-exception OR Commercial License
+      Copyright : WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+      Notice    : licenses/plugins/winfsp-NOTICE.txt
+      Text      : licenses/plugins/winfsp-License.txt
+      Source    : https://github.com/winfsp/winfsp (open-source Full-GPL installers may optionally bundle the unmodified official WinFsp MSI under the WinFsp FLOSS Exception)
 ")
 endif()
 if(_rel4_build_dokan)

@@ -16,6 +16,7 @@
 #include "runtime/mount_plan/container_inspect.h"
 #include "runtime/mount_plan/format_probe.h"
 #include "runtime/security/mount_policy.h"
+#include "runtime/security/trusted_driver_dll.h"
 #include "runtime/security/volume_mount_reparse.h"
 #include "runtime/worker/mount_worker_protocol.h"
 #include "runtime/worker/service_owned_frontend_policy.h"
@@ -631,9 +632,11 @@ fastfs_ctrl_status_t fastfs_ctrl_mount(fastfs_ctrl_client *client,
         popts.is_projfs = true;
 #else
         const uint32_t cfg_fe =
-            fastfs::worker::resolve_configured_default_frontend_id(false);
+            fastfs::worker::resolve_configured_default_frontend_id(true);
         popts.is_projfs = (cfg_fe == FASTFS_FRONTEND_PROJFS) ||
-                          (cfg_fe != FASTFS_FRONTEND_DOKAN &&
+                          (cfg_fe != FASTFS_FRONTEND_WINFSP &&
+                           cfg_fe != FASTFS_FRONTEND_DOKAN &&
+                           !fastfs::security::probe_trusted_winfsp_runtime() &&
                            !fastfs::security::probe_dokany_runtime().ready());
 #endif
         popts.allow_remote_http = ((request->flags & FASTFS_CTRL_MOUNT_FLAG_ALLOW_REMOTE) != 0u);

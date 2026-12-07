@@ -174,7 +174,7 @@ function Fetch-TextFast {
 function Resolve-ExpectedSha256 {
     param(
         [Parameter(Mandatory = $true)][string] $CanonicalShaUrl,
-        [Parameter(Mandatory = $true)][string[]] $Prefixes,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]] $Prefixes,
         [string] $PinnedHex = ''
     )
     if ($PinnedHex -match '^[0-9a-fA-F]{64}$') {
@@ -375,7 +375,7 @@ function Download-AndVerifyAsset {
         [Parameter(Mandatory = $true)][string] $BaseUrl,
         [Parameter(Mandatory = $true)][string] $AssetName,
         [Parameter(Mandatory = $true)][string] $TempWorkDir,
-        [Parameter(Mandatory = $true)][string[]] $Prefixes,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]] $Prefixes,
         [string] $PinnedHex = ''
     )
     $canonicalUrl = "$BaseUrl/$AssetName"

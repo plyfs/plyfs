@@ -7,6 +7,8 @@ param(
     [string] $LocalSetupExe = $(if (-not [string]::IsNullOrWhiteSpace($env:PLYFS_LOCAL_SETUP)) { $env:PLYFS_LOCAL_SETUP } else { '' }),
     [string] $Sha256 = '',
     [switch] $Silent,
+    [switch] $NoWinFsp,
+    [switch] $WithDokany,
     [switch] $NoDokany,
     [switch] $WithWinFsp
 )
@@ -15,8 +17,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($env:PLYFS_SILENT -eq '1') { $Silent = $true }
+if ($env:PLYFS_NO_WINFSP -eq '1') { $NoWinFsp = $true }
+if ($env:PLYFS_WITH_DOKANY -eq '1') { $WithDokany = $true }
 if ($env:PLYFS_NO_DOKANY -eq '1') { $NoDokany = $true }
 if ($env:PLYFS_WITH_WINFSP -eq '1') { $WithWinFsp = $true }
+if ($WithWinFsp) { $NoWinFsp = $false }
 
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$') {
     throw "Invalid Version format: $Version"
@@ -41,9 +46,12 @@ function Assert-Sha256([string]$FilePath, [string]$ExpectedHex) {
 
 Write-Host "PlyFS v$Version Full Desktop Installer (Windows x64)"
 Write-Host "  - Launches official setup wizard (UAC global install -> Program Files, Service, Explorer menu)"
-Write-Host "  - Pre-selects optional GPLv3/LGPLv3 plugins (DwarFS, Dokany 2, WinFsp, ntfs-3g, fuse2fs)"
-if (-not $NoDokany) {
-    Write-Host "  - Pre-selects Dokany 2 driver (LGPL-3.0, primary zero-disk-write engine)"
+Write-Host "  - Pre-selects optional GPLv3/LGPLv3 plugins (WinFsp, Dokany 2, DwarFS, ntfs-3g, fuse2fs)"
+if (-not $NoWinFsp) {
+    Write-Host "  - Pre-selects WinFsp 2.2 driver (GPLv3+FLOSS Exception, primary zero-disk-write engine)"
+}
+if ($WithDokany -and -not $NoDokany) {
+    Write-Host "  - Pre-selects Dokany 2 driver (LGPL-3.0, optional secondary engine)"
 }
 Write-Host "  - For pure-MIT user-space CLI without UAC, use: irm https://plyfs.github.io/install.ps1 | iex"
 Write-Host ""
@@ -80,8 +88,8 @@ try {
     }
 
     $mergeTasks = @('gplplugins')
-    if (-not $NoDokany) { $mergeTasks += 'installdokany' }
-    if ($WithWinFsp) { $mergeTasks += 'installwinfsp' }
+    if (-not $NoWinFsp) { $mergeTasks += 'installwinfsp' }
+    if ($WithDokany -and -not $NoDokany) { $mergeTasks += 'installdokany' }
 
     $argList = @("/MERGETASKS=`"$($mergeTasks -join ',')`"")
     if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
