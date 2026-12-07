@@ -45,6 +45,7 @@ struct StoreEntry {
     std::string frontend;
     bool include_dirty = true;
     std::vector<std::string> share_ignored;
+    std::vector<std::string> env_submounts; // "<rel_prefix>=<abs_source_path>"
     std::string created_at;
 };
 

@@ -59,6 +59,12 @@ enum class FrontendType {
 // ------------------------------------------------------------------
 // 挂载配置（与具体 Frontend 技术无关）
 // ------------------------------------------------------------------
+struct SubmountSpec {
+    std::wstring mount_prefix;   // 相对挂载前缀（如 L"node_modules", L"apps\\web\\node_modules"）
+    std::wstring source_path;    // 源目录或镜像文件路径（.dwarfs / .erofs / .sqsh / .ext4 / 目录等）
+    std::string  backend_name;   // 后端名（空时按路径自动推断，如 "dwarfs" / "erofs" / "ntfs"）
+};
+
 struct FrontendConfig {
     std::wstring upper_path;     // 可写上层（NTFS 目录）
     std::wstring lower_path;     // 只读下层（目录、镜像或 Archive，兼容单层）
@@ -95,6 +101,8 @@ struct FrontendConfig {
     std::vector<std::wstring> extra_include_prefixes;
     // 虚拟只读顶层 `/.git` gitfile 指向（非空时生成 "gitdir: <target>\n"，并阻止写/删/重命名）
     std::wstring virtual_gitfile_target;
+    // 复合子挂载列表（单挂载点内将独立镜像/目录叠挂到指定子路径，如 node_modules -> env.dwarfs）
+    std::vector<SubmountSpec> submounts;
 };
 
 // ------------------------------------------------------------------

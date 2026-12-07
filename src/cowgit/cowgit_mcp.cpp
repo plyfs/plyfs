@@ -341,6 +341,7 @@ std::string handle_tool_call(const std::string &tool_name,
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
         e.include_dirty = include_dirty;
+        e.env_submounts = rcfg.env_submounts;
         write_entry_state(e);
 
         MountOptions mopts;
@@ -492,6 +493,7 @@ std::string handle_tool_call(const std::string &tool_name,
         e.frontend = resolved_frontend;
         e.include_dirty = false;
         e.share_ignored = share_ignored;
+        e.env_submounts = rcfg.env_submounts;
 
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);

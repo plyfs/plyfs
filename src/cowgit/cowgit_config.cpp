@@ -163,6 +163,88 @@ bool is_same_or_subpath(const fs::path &cand, const fs::path &root) {
     return cl.rfind(prefix, 0) == 0;
 }
 
+std::string expand_home_prefix(const std::string &raw) {
+    if (raw.empty() || raw[0] != '~') return raw;
+    if (raw.size() > 1 && raw[1] != '/' && raw[1] != '\\') return raw;
+    const char *home = std::getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home) home = std::getenv("USERPROFILE");
+#endif
+    if (!home || !*home) return raw;
+    return std::string(home) + raw.substr(1);
+}
+
+std::string unquote_toml_value(std::string rhs) {
+    rhs = trim(rhs);
+    if (rhs.size() >= 2 && rhs.front() == '\'' && rhs.back() == '\'') {
+        return rhs.substr(1, rhs.size() - 2);
+    }
+    if (rhs.size() >= 2 && rhs.front() == '"' && rhs.back() == '"') {
+        std::string parsed;
+        if (json::get_string("{\"k\":" + rhs + "}", "k", &parsed)) {
+            return parsed;
+        }
+        return rhs.substr(1, rhs.size() - 2);
+    }
+    return rhs;
+}
+
+void parse_toml_env_sections(const std::string &content,
+                             std::vector<std::string> *raw_specs_out) {
+    if (!raw_specs_out) return;
+    std::istringstream iss(content);
+    std::string line;
+    std::string cur_env_name;
+    std::string cur_mount;
+    std::string cur_source;
+
+    auto flush_section = [&]() {
+        if (cur_env_name.empty()) return;
+        const std::string mnt = cur_mount.empty() ? cur_env_name : cur_mount;
+        if (!mnt.empty() && !cur_source.empty()) {
+            raw_specs_out->push_back(mnt + "=" + cur_source);
+        }
+        cur_env_name.clear();
+        cur_mount.clear();
+        cur_source.clear();
+    };
+
+    while (std::getline(iss, line)) {
+        bool in_q = false;
+        char q_char = '\0';
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (!in_q && (c == '"' || c == '\'')) {
+                in_q = true;
+                q_char = c;
+            } else if (in_q && c == q_char && (i == 0 || line[i - 1] != '\\')) {
+                in_q = false;
+            } else if (!in_q && c == '#') {
+                line.resize(i);
+                break;
+            }
+        }
+        const std::string t = trim(line);
+        if (t.empty()) continue;
+        if (t.front() == '[' && t.back() == ']') {
+            flush_section();
+            const std::string sec = trim(t.substr(1, t.size() - 2));
+            if (sec.rfind("env.", 0) == 0 && sec.size() > 4) {
+                cur_env_name = trim(sec.substr(4));
+            }
+            continue;
+        }
+        if (cur_env_name.empty()) continue;
+        const std::size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = trim(t.substr(0, eq));
+        const std::string v = unquote_toml_value(t.substr(eq + 1));
+        if (k == "mount" || k == "path") cur_mount = v;
+        else if (k == "image" || k == "source") cur_source = v;
+    }
+    flush_section();
+}
+
 } // namespace
 
 RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
@@ -173,6 +255,9 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
         cfg.source_file = to_generic_string(toml_path);
         parse_toml_string_array(txt, "share_ignored", &cfg.share_ignored);
         parse_toml_string(txt, "mount_base", &cfg.mount_base);
+        std::vector<std::string> raw_envs;
+        parse_toml_env_sections(txt, &raw_envs);
+        cfg.env_submounts = normalize_env_submounts(raw_envs, repo_root);
         return cfg;
     }
     const fs::path cursor_path = repo_root / ".cursor" / "worktrees.json";
@@ -238,6 +323,38 @@ std::vector<std::string> normalize_share_ignored(const std::vector<std::string> 
         if (!base_repo.empty() && !fs::exists(base_repo / p, ec)) continue;
         if (seen.insert(p).second) {
             out.push_back(std::move(p));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> normalize_env_submounts(const std::vector<std::string> &raw_specs,
+                                                 const fs::path &base_repo) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen_prefixes;
+    for (const auto &raw : raw_specs) {
+        const std::size_t eq = raw.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= raw.size()) continue;
+        std::string prefix = trim(raw.substr(0, eq));
+        std::string src_raw = trim(raw.substr(eq + 1));
+        for (char &c : prefix) {
+            if (c == '\\') c = '/';
+        }
+        while (!prefix.empty() && prefix.front() == '/') prefix.erase(prefix.begin());
+        while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+        if (prefix.empty() || prefix == "." || prefix == ".git" || prefix.rfind(".git/", 0) == 0) continue;
+        if (prefix.find("..") != std::string::npos) continue;
+
+        src_raw = expand_home_prefix(src_raw);
+        if (src_raw.empty()) continue;
+        const fs::path sp(src_raw);
+        const fs::path abs_src = (sp.is_absolute() || base_repo.empty())
+                                     ? normalize_abs_path(sp)
+                                     : normalize_abs_path(base_repo / sp);
+        std::error_code ec;
+        if (!fs::exists(abs_src, ec)) continue;
+        if (seen_prefixes.insert(prefix).second) {
+            out.push_back(prefix + "=" + to_generic_string(abs_src));
         }
     }
     return out;

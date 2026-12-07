@@ -21,9 +21,17 @@ std::unique_ptr<Backend> make_exclude_top_backend(
     std::unique_ptr<Backend> inner,
     std::vector<std::wstring> exclude_top_names);
 
+std::unique_ptr<Backend> make_exclude_prefix_backend(
+    std::unique_ptr<Backend> inner,
+    std::vector<std::wstring> exclude_prefixes);
+
 std::unique_ptr<Backend> make_include_prefix_backend(
     std::unique_ptr<Backend> inner,
     std::vector<std::wstring> include_prefixes);
+
+std::unique_ptr<Backend> make_submount_backend(
+    std::unique_ptr<Backend> inner,
+    const std::wstring &mount_prefix);
 
 std::unique_ptr<Backend> make_virtual_gitfile_backend(
     const std::wstring &gitdir_target);

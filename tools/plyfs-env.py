@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""
+plyfs-env: Wave-2 v1 Dependency Environment Store CLI (powered by PlyFS).
+
+Packs lockfile-keyed dependency directories (node_modules, .venv, vendor, etc.)
+into immutable deduplicated read-only images (.dwarfs / .erofs / .sqsh) under
+~/.plyfs/store/env/ and binds them into .cowgit.toml [env.<name>] for single-
+mountpoint composite COW mounting with zero NTFS loose-file fragmentation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+
+FORMAT_EXT = {
+    "dwarfs": ".dwarfs",
+    "erofs": ".erofs",
+    "erofs-lz4": ".erofs",
+    "erofs-lz4hc": ".erofs",
+    "squashfs-lz4": ".sqsh",
+    "squashfs-zstd": ".sqsh",
+}
+
+
+def default_store_root() -> Path:
+    env_dir = os.environ.get("PLYFS_ENV_STORE")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".plyfs" / "store" / "env").resolve()
+
+
+def dir_stats(root: Path) -> tuple[int, int, int]:
+    files = 0
+    dirs = 0
+    total_bytes = 0
+    for dp, dnames, fnames in os.walk(root):
+        dirs += len(dnames)
+        for fn in fnames:
+            fp = Path(dp) / fn
+            try:
+                total_bytes += fp.stat().st_size
+                files += 1
+            except OSError:
+                pass
+    return files, dirs, total_bytes
+
+
+def compute_env_key(source_dir: Path, lockfile: Path | None, fmt: str) -> str:
+    h = hashlib.sha256()
+    h.update(f"os={platform.system().lower()};arch={platform.machine().lower()};fmt={fmt}\n".encode())
+    if lockfile and lockfile.is_file():
+        h.update(b"lockfile:")
+        h.update(lockfile.read_bytes())
+    else:
+        # Deterministic metadata fingerprint over relative file paths + sizes
+        entries: list[str] = []
+        for dp, _, fnames in os.walk(source_dir):
+            for fn in fnames:
+                fp = Path(dp) / fn
+                try:
+                    rel = fp.relative_to(source_dir).as_posix()
+                    entries.append(f"{rel}:{fp.stat().st_size}")
+                except OSError:
+                    pass
+        entries.sort()
+        h.update("\n".join(entries).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def find_mkfs_tool() -> Path:
+    here = Path(__file__).resolve().parent
+    cand = here / "mkfs-tool.py"
+    if cand.is_file():
+        return cand
+    raise FileNotFoundError(f"mkfs-tool.py not found next to {__file__}")
+
+
+def bind_cowgit_toml(repo_root: Path, env_name: str, mount_rel: str, image_path: Path) -> Path:
+    toml_path = repo_root / ".cowgit.toml"
+    existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
+    sec_header = f"[env.{env_name}]"
+    img_str = image_path.resolve().as_posix()
+    new_block = (
+        f"{sec_header}\n"
+        f'mount = "{mount_rel}"\n'
+        f'image = "{img_str}"\n'
+    )
+    pattern = re.compile(
+        rf"(?ms)^\[env\.{re.escape(env_name)}\]\r?\n(?:(?!^\[).*\r?\n?)*"
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(new_block + "\n", existing, count=1)
+    else:
+        sep = "\n" if existing and not existing.endswith("\n\n") else ""
+        if existing and not existing.endswith("\n"):
+            sep = "\n\n"
+        updated = existing + sep + new_block
+    toml_path.write_text(updated, encoding="utf-8")
+    return toml_path
+
+
+def cmd_capture(args: argparse.Namespace) -> int:
+    src = Path(args.source).resolve()
+    if not src.is_dir():
+        print(f"error: source directory does not exist: {src}", file=sys.stderr)
+        return 2
+    fmt = args.format
+    if fmt not in FORMAT_EXT:
+        print(f"error: unsupported format '{fmt}' (choose from: {', '.join(FORMAT_EXT)})", file=sys.stderr)
+        return 2
+
+    lockfile = Path(args.lockfile).resolve() if args.lockfile else None
+    if lockfile and not lockfile.is_file():
+        print(f"error: lockfile not found: {lockfile}", file=sys.stderr)
+        return 2
+
+    store = default_store_root()
+    store.mkdir(parents=True, exist_ok=True)
+    key = compute_env_key(src, lockfile, fmt)
+    ext = FORMAT_EXT[fmt]
+    out_img = store / f"{key}{ext}"
+    meta_path = store / f"{key}.json"
+
+    n_files, n_dirs, src_bytes = dir_stats(src)
+    if out_img.is_file() and not args.force:
+        print(f"[cache hit] {out_img} (already captured for key {key})")
+    else:
+        mkfs = find_mkfs_tool()
+        cmd = [
+            sys.executable,
+            str(mkfs),
+            "pack",
+            str(src),
+            "-t",
+            fmt,
+            "-o",
+            str(out_img),
+        ]
+        if args.no_inspect:
+            cmd.append("--no-inspect")
+        rc = subprocess.call(cmd)
+        if rc != 0 or not out_img.is_file():
+            print(f"error: packing failed (rc={rc})", file=sys.stderr)
+            return rc if rc != 0 else 1
+
+    img_bytes = out_img.stat().st_size
+    ratio = (img_bytes / src_bytes) if src_bytes > 0 else 0.0
+    meta = {
+        "key": key,
+        "name": args.name or src.name,
+        "format": fmt,
+        "image_path": out_img.resolve().as_posix(),
+        "source_dir": src.as_posix(),
+        "lockfile": lockfile.as_posix() if lockfile else "",
+        "files": n_files,
+        "dirs": n_dirs,
+        "source_bytes": src_bytes,
+        "image_bytes": img_bytes,
+        "ratio": round(ratio, 4),
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+    print(
+        f"Captured env '{meta['name']}' -> {out_img}\n"
+        f"  key   : {key} ({fmt})\n"
+        f"  files : {n_files} files, {n_dirs} dirs\n"
+        f"  size  : {src_bytes / (1024*1024):.2f} MiB -> {img_bytes / (1024*1024):.2f} MiB "
+        f"({ratio * 100:.1f}%, saved {(src_bytes - img_bytes) / (1024*1024):.2f} MiB)"
+    )
+
+    if args.bind:
+        repo = Path(args.bind).resolve()
+        mount_rel = (args.mount or src.name).replace("\\", "/").strip("/")
+        env_name = re.sub(r"[^A-Za-z0-9_-]", "_", args.name or src.name)
+        toml_path = bind_cowgit_toml(repo, env_name, mount_rel, out_img)
+        print(f"  bound : {toml_path} ([env.{env_name}] mount='{mount_rel}')")
+    return 0
+
+
+def load_all_envs(store: Path) -> list[dict]:
+    if not store.is_dir():
+        return []
+    items: list[dict] = []
+    for mp in sorted(store.glob("*.json")):
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            img = Path(data.get("image_path", ""))
+            data["exists"] = img.is_file()
+            data["meta_path"] = mp.as_posix()
+            items.append(data)
+        except Exception:
+            pass
+    return items
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    store = default_store_root()
+    items = load_all_envs(store)
+    if args.json:
+        print(json.dumps({"store": store.as_posix(), "envs": items}, indent=2))
+        return 0
+    if not items:
+        print(f"No captured environments in {store}")
+        return 0
+    print(f"{'KEY':16s}  {'NAME':16s}  {'FORMAT':12s}  {'FILES':>7s}  {'ORIG MiB':>9s}  {'IMG MiB':>8s}  {'RATIO':>6s}")
+    for d in items:
+        src_mb = d.get("source_bytes", 0) / (1024 * 1024)
+        img_mb = d.get("image_bytes", 0) / (1024 * 1024)
+        ratio = d.get("ratio", 0.0) * 100.0
+        print(
+            f"{d.get('key',''):16s}  {d.get('name','')[:16]:16s}  {d.get('format',''):12s}  "
+            f"{d.get('files',0):7d}  {src_mb:9.2f}  {img_mb:8.2f}  {ratio:5.1f}%"
+        )
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    store = default_store_root()
+    items = load_all_envs(store)
+    tot_src = sum(d.get("source_bytes", 0) for d in items if d.get("exists"))
+    tot_img = sum(d.get("image_bytes", 0) for d in items if d.get("exists"))
+    tot_files = sum(d.get("files", 0) for d in items if d.get("exists"))
+    saved = max(0, tot_src - tot_img)
+    out = {
+        "store": store.as_posix(),
+        "env_count": len(items),
+        "total_files_collapsed": tot_files,
+        "source_bytes": tot_src,
+        "image_bytes": tot_img,
+        "saved_bytes": saved,
+        "ratio": round(tot_img / tot_src, 4) if tot_src > 0 else 0.0,
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"PlyFS Env Store: {store}")
+        print(f"  environments : {out['env_count']}")
+        print(f"  loose files  : {tot_files} collapsed into {out['env_count']} image file(s)")
+        print(f"  original     : {tot_src / (1024*1024):.2f} MiB")
+        print(f"  packed       : {tot_img / (1024*1024):.2f} MiB ({out['ratio']*100:.1f}%)")
+        print(f"  disk saved   : {saved / (1024*1024):.2f} MiB")
+    return 0
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    store = default_store_root()
+    if not store.is_dir():
+        print("Env store does not exist; nothing to clean.")
+        return 0
+    items = load_all_envs(store)
+    removed = 0
+    for d in items:
+        if args.all or not d.get("exists"):
+            mp = Path(d["meta_path"])
+            ip = Path(d.get("image_path", ""))
+            if args.dry_run:
+                print(f"[dry-run] would remove {d.get('key')} ({ip})")
+            else:
+                if ip.is_file():
+                    ip.unlink()
+                if mp.is_file():
+                    mp.unlink()
+                print(f"Removed {d.get('key')} ({ip.name})")
+            removed += 1
+    print(f"GC complete: {removed} item(s) {'matched' if args.dry_run else 'removed'}.")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="plyfs-env", description="PlyFS dependency environment store (Wave-2 v1)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("capture", help="Pack a dependency directory into the global ~/.plyfs/store/env store")
+    pc.add_argument("source", help="Dependency directory to capture (e.g. ./node_modules, ./.venv)")
+    pc.add_argument("-t", "--format", default="dwarfs", help="Image format: dwarfs (default), erofs-lz4, squashfs-lz4")
+    pc.add_argument("--lockfile", help="Lockfile path used to compute deterministic env key")
+    pc.add_argument("--name", help="Friendly environment name (default: source dir basename)")
+    pc.add_argument("--mount", help="Relative mount path inside repo (default: source dir basename)")
+    pc.add_argument("--bind", help="Target repo root to update .cowgit.toml [env.<name>]")
+    pc.add_argument("--force", action="store_true", help="Repack even if key already exists in store")
+    pc.add_argument("--no-inspect", action="store_true", help="Skip plyfs inspect validation during pack")
+    pc.set_defaults(func=cmd_capture)
+
+    pl = sub.add_parser("list", help="List captured dependency environments")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_list)
+
+    ps = sub.add_parser("stats", help="Show total deduplication & disk savings stats")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_stats)
+
+    pg = sub.add_parser("gc", help="Garbage-collect dangling (or --all) environments")
+    pg.add_argument("--all", action="store_true", help="Remove all stored environments")
+    pg.add_argument("--dry-run", action="store_true")
+    pg.set_defaults(func=cmd_gc)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

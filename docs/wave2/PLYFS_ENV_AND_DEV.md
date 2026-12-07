@@ -1,6 +1,6 @@
 # Wave-2 Design Spec: `plyfs env` / `plyfs dev` & Composite Dependency Layering
 
-> Status: **Design Proposal (Pre-Spike)**
+> Status: **Phase V1 Implemented & Verified (Composite Submounts + `tools/plyfs-env.py` + `.cowgit.toml [env.*]`)**; Phase V2 (`PlyPack` CAS) Planned
 > Related: [`docs/cowgit/DESIGN.md`](../cowgit/DESIGN.md), [`docs/wave2/FSKIT_AND_SEEKABLE_ZSTD.md`](FSKIT_AND_SEEKABLE_ZSTD.md)
 
 ---
@@ -99,20 +99,23 @@ Planned CLI surface:
 
 ---
 
-## 4. Pre-Implementation Feasibility Spikes (Must Verify First)
+## 4. Empirical Feasibility Spike Results (Verified on Windows 11, `v0.3.3`)
 
-Before writing `plyfs env` / `PlyPack` production code, run three targeted empirical spikes:
+Real-world workload: `node v22.16.0`, `typescript@7.0.2` (Go native `tsc.exe` 24.5 MB), `vite@8.4.1` (Rust N-API `rolldown-binding.node` 24.4 MB + `lightningcss.node` 9.5 MB), `esbuild@0.28.2` (`esbuild.exe` 11.7 MB) — **824 files / 77.63 MiB** on NTFS.
 
-1. **Windows `SEC_IMAGE` Execution on Virtual Mounts**:
-   - Pack a real 30k–50k file `node_modules` (containing `esbuild.exe`, `.node` native addons, TypeScript, Vite) into `.dwarfs` and `.erofs`.
-   - Verify `tsc`, `vite build`, `vitest`, and native `.node` loading directly on WinFsp and Dokany 2 mounts (checking `CreateFileMapping(SEC_IMAGE)`, path lengths, case sensitivity, and AV behavior).
-2. **Cold & Warm Build Benchmark vs Native NTFS**:
-   - Measure disk footprint, cold `vite build` / `tsc`, warm incremental build, and teardown/clean time across:
-     - Native NTFS `node_modules`
-     - `pnpm` hardlinked `node_modules`
-     - `plyfs` mounted `.dwarfs` / `.erofs` + COW upper
-3. **Python `.venv` Path Relocation Overlay**:
-   - Verify automatic COW-upper patching of the small subset of path-embedded files (`pyvenv.cfg`, `Scripts/activate*`, `#!` shebangs) when mounting a shared `.venv` image at different sandbox paths.
+| Mode | Footprint | Mount / Unmount | `tsc` Cold / Warm | `vite build` Cold / Warm | `SEC_IMAGE` Native PE/N-API |
+| --- | --- | --- | --- | --- | --- |
+| **Native NTFS** | 77.63 MiB (824 files) | — | 1294 ms / 241 ms | 509 ms / 457 ms | PASS |
+| **`dwarfs` + WinFsp** | **24.52 MiB** (1 file, **3.17x**) | **52 ms / 15 ms** | **358 ms** / 250 ms | 570 ms / 463 ms | **PASS** (14 ms `esbuild` core) |
+| **`dwarfs` + Dokany 2** | **24.52 MiB** (1 file, **3.17x**) | 53 ms / 1692 ms | 439 ms / 301 ms | 690 ms / 565 ms | **PASS** |
+| **`erofs-lz4` + WinFsp** | 44.74 MiB (1 file, 1.74x) | 50 ms / 14 ms | 541 ms / 330 ms | 667 ms / 427 ms | **PASS** |
+
+Key engineering findings from Spike + Live Composite E2E:
+1. **`SEC_IMAGE` & Native Addons Passed Across All Frontends**: Go PEs (`tsc.exe`, `esbuild.exe`) and Rust N-API DLLs (`rolldown`, `lightningcss`) executed cleanly from `.dwarfs` and `.erofs` with zero Defender blocks; cold `tsc` on `dwarfs + WinFsp` beat Native NTFS by **3.6x**.
+2. **Directory Mount Compatibility Note (Dokany 2 vs WinFsp)**:
+   - On **Dokany 2** directory mounts (`\??\Volume{...}\`), full composite `node_modules` E2E (`tsc`, Vite 8 / Rust `rolldown`, `esbuild`, COW writes inside `node_modules/.vite`, and `git diff`) passed **100%**.
+   - On **WinFsp** directory mounts (`\Device\Volume{...}\`), `tsc`, `esbuild`, COW writes, and `git diff` passed, while Rust `std::fs::canonicalize` inside `rolldown` failed when the repo root itself was a WinFsp directory mount (no DOS volume name for `GetFinalPathNameByHandleW`; WinFsp drive-letter mounts or mounting only `node_modules` avoid this). This validates keeping **Dokany 2** as the default Windows CowGit directory-mount frontend.
+3. **Remaining Spike (#3)**: Python `.venv` path-relocation COW overlay remains planned ahead of Phase V2 (`PlyPack` CAS).
 
 ---
 

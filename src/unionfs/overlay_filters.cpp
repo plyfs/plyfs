@@ -138,6 +138,206 @@ private:
     std::vector<std::wstring> excludes_lower_;
 };
 
+std::wstring norm_rel_preserve_case(const std::wstring &raw) {
+    std::wstring s = raw;
+    for (wchar_t &c : s) {
+        if (c == L'/') c = L'\\';
+    }
+    while (!s.empty() && s.front() == L'\\') s.erase(s.begin());
+    while (!s.empty() && s.back() == L'\\') s.pop_back();
+    return s;
+}
+
+std::string infer_submount_backend_name(const std::wstring &source_path) {
+    DWORD attr = GetFileAttributesW(source_path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return "ntfs";
+    }
+    std::wstring low = norm_rel_lower(source_path);
+    auto ends_with = [&](const wchar_t *suffix) {
+        const size_t slen = std::wcslen(suffix);
+        return low.size() >= slen && low.compare(low.size() - slen, slen, suffix) == 0;
+    };
+    if (ends_with(L".dwarfs")) return "dwarfs";
+    if (ends_with(L".erofs")) return "erofs";
+    if (ends_with(L".sqsh") || ends_with(L".squashfs") || ends_with(L".sfs")) return "squashfs";
+    if (ends_with(L".wim") || ends_with(L".esd") || ends_with(L".swm")) return "wim";
+    if (ends_with(L".iso")) return "iso";
+    if (ends_with(L".ext2") || ends_with(L".ext3") || ends_with(L".ext4") ||
+        ends_with(L".img") || ends_with(L".zst")) return "ext2";
+    if (ends_with(L".zip") || ends_with(L".tar") || ends_with(L".7z")) return "archive";
+    return "ntfs";
+}
+
+class ExcludePrefixBackend final : public ReadOnlyDecoratorBackend {
+public:
+    ExcludePrefixBackend(std::unique_ptr<Backend> inner, std::vector<std::wstring> prefixes)
+        : ReadOnlyDecoratorBackend(std::move(inner)) {
+        for (const auto &p : prefixes) {
+            std::wstring n = norm_rel_lower(p);
+            if (!n.empty()) prefixes_lower_.push_back(std::move(n));
+        }
+    }
+
+    int stat(const std::wstring &path, FileStat *out) override {
+        if (!inner_) return ENOENT;
+        if (is_excluded(path)) return ENOENT;
+        return inner_->stat(path, out);
+    }
+
+    int open(const std::wstring &path, FileHandle *out, bool writeable) override {
+        if (writeable) return EROFS;
+        if (!inner_ || is_excluded(path)) return ENOENT;
+        return inner_->open(path, out, false);
+    }
+
+    int readdir(const std::wstring &path, std::vector<DirEntry> *out) override {
+        if (!inner_ || !out) return ENOENT;
+        if (is_excluded(path)) return ENOENT;
+        std::vector<DirEntry> raw;
+        int rc = inner_->readdir(path, &raw);
+        if (rc != 0) return rc;
+        const std::wstring base = norm_rel_lower(path);
+        out->clear();
+        out->reserve(raw.size());
+        for (auto &e : raw) {
+            const std::wstring child = base.empty() ? norm_rel_lower(e.name)
+                                                    : (base + L"\\" + norm_rel_lower(e.name));
+            if (is_excluded_norm(child)) continue;
+            out->push_back(std::move(e));
+        }
+        return 0;
+    }
+
+private:
+    bool is_excluded_norm(const std::wstring &norm) const {
+        if (norm.empty()) return false;
+        for (const auto &p : prefixes_lower_) {
+            if (norm == p) return true;
+            if (norm.size() > p.size() &&
+                norm.compare(0, p.size(), p) == 0 &&
+                norm[p.size()] == L'\\') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_excluded(const std::wstring &path) const {
+        return is_excluded_norm(norm_rel_lower(path));
+    }
+
+    std::vector<std::wstring> prefixes_lower_;
+};
+
+class SubmountBackend final : public ReadOnlyDecoratorBackend {
+public:
+    SubmountBackend(std::unique_ptr<Backend> inner, const std::wstring &mount_prefix)
+        : ReadOnlyDecoratorBackend(std::move(inner)),
+          prefix_orig_(norm_rel_preserve_case(mount_prefix)),
+          prefix_lower_(norm_rel_lower(mount_prefix)),
+          ts_(current_filetime_u64()) {
+        size_t start = 0;
+        while (start < prefix_orig_.size()) {
+            const size_t sep = prefix_orig_.find(L'\\', start);
+            const size_t len = (sep == std::wstring::npos) ? (prefix_orig_.size() - start) : (sep - start);
+            if (len > 0) segments_.push_back(prefix_orig_.substr(start, len));
+            if (sep == std::wstring::npos) break;
+            start = sep + 1;
+        }
+        // Build ancestor_lower -> immediate child original-case segment map
+        std::wstring cur_lower;
+        for (size_t i = 0; i < segments_.size(); ++i) {
+            ancestor_child_[cur_lower] = segments_[i];
+            std::wstring seg_low = norm_rel_lower(segments_[i]);
+            cur_lower = cur_lower.empty() ? seg_low : (cur_lower + L"\\" + seg_low);
+        }
+    }
+
+    int stat(const std::wstring &path, FileStat *out) override {
+        if (!inner_ || !out || prefix_lower_.empty()) return ENOENT;
+        const std::wstring norm_orig = norm_rel_preserve_case(path);
+        const std::wstring norm_low = norm_rel_lower(norm_orig);
+        if (norm_low == prefix_lower_) {
+            if (inner_->stat(L"", out) == 0) {
+                out->is_directory = true;
+                out->attributes |= FILE_ATTRIBUTE_DIRECTORY;
+                return 0;
+            }
+            fill_synth_dir_stat(out);
+            return 0;
+        }
+        if (is_under_prefix(norm_low)) {
+            const std::wstring sub = norm_orig.substr(prefix_lower_.size() + 1);
+            return inner_->stat(sub, out);
+        }
+        if (ancestor_child_.find(norm_low) != ancestor_child_.end()) {
+            fill_synth_dir_stat(out);
+            return 0;
+        }
+        return ENOENT;
+    }
+
+    int open(const std::wstring &path, FileHandle *out, bool writeable) override {
+        if (writeable) return EROFS;
+        if (!inner_ || prefix_lower_.empty()) return ENOENT;
+        const std::wstring norm_orig = norm_rel_preserve_case(path);
+        const std::wstring norm_low = norm_rel_lower(norm_orig);
+        if (!is_under_prefix(norm_low)) return ENOENT;
+        const std::wstring sub = norm_orig.substr(prefix_lower_.size() + 1);
+        return inner_->open(sub, out, false);
+    }
+
+    int readdir(const std::wstring &path, std::vector<DirEntry> *out) override {
+        if (!inner_ || !out || prefix_lower_.empty()) return ENOENT;
+        const std::wstring norm_orig = norm_rel_preserve_case(path);
+        const std::wstring norm_low = norm_rel_lower(norm_orig);
+        if (norm_low == prefix_lower_) {
+            return inner_->readdir(L"", out);
+        }
+        if (is_under_prefix(norm_low)) {
+            const std::wstring sub = norm_orig.substr(prefix_lower_.size() + 1);
+            return inner_->readdir(sub, out);
+        }
+        auto it = ancestor_child_.find(norm_low);
+        if (it != ancestor_child_.end()) {
+            out->clear();
+            DirEntry e{};
+            e.name = it->second;
+            e.attributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
+            e.file_size = 0;
+            e.creation_time = ts_;
+            e.last_access_time = ts_;
+            e.last_write_time = ts_;
+            out->push_back(std::move(e));
+            return 0;
+        }
+        return ENOENT;
+    }
+
+private:
+    bool is_under_prefix(const std::wstring &norm_low) const {
+        return norm_low.size() > prefix_lower_.size() &&
+               norm_low.compare(0, prefix_lower_.size(), prefix_lower_) == 0 &&
+               norm_low[prefix_lower_.size()] == L'\\';
+    }
+
+    void fill_synth_dir_stat(FileStat *out) const {
+        *out = FileStat{};
+        out->is_directory = true;
+        out->attributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
+        out->creation_time = ts_;
+        out->last_access_time = ts_;
+        out->last_write_time = ts_;
+    }
+
+    std::wstring prefix_orig_;
+    std::wstring prefix_lower_;
+    std::vector<std::wstring> segments_;
+    std::map<std::wstring, std::wstring> ancestor_child_;
+    uint64_t ts_ = 0;
+};
+
 class IncludePrefixBackend final : public ReadOnlyDecoratorBackend {
 public:
     IncludePrefixBackend(std::unique_ptr<Backend> inner, std::vector<std::wstring> prefixes)
@@ -318,11 +518,25 @@ std::unique_ptr<Backend> make_exclude_top_backend(
     return std::make_unique<ExcludeTopBackend>(std::move(inner), std::move(exclude_top_names));
 }
 
+std::unique_ptr<Backend> make_exclude_prefix_backend(
+    std::unique_ptr<Backend> inner,
+    std::vector<std::wstring> exclude_prefixes) {
+    if (!inner || exclude_prefixes.empty()) return inner;
+    return std::make_unique<ExcludePrefixBackend>(std::move(inner), std::move(exclude_prefixes));
+}
+
 std::unique_ptr<Backend> make_include_prefix_backend(
     std::unique_ptr<Backend> inner,
     std::vector<std::wstring> include_prefixes) {
     if (!inner || include_prefixes.empty()) return inner;
     return std::make_unique<IncludePrefixBackend>(std::move(inner), std::move(include_prefixes));
+}
+
+std::unique_ptr<Backend> make_submount_backend(
+    std::unique_ptr<Backend> inner,
+    const std::wstring &mount_prefix) {
+    if (!inner || norm_rel_lower(mount_prefix).empty()) return inner;
+    return std::make_unique<SubmountBackend>(std::move(inner), mount_prefix);
 }
 
 std::unique_ptr<Backend> make_virtual_gitfile_backend(
@@ -339,10 +553,32 @@ std::unique_ptr<OverlayFs> create_filtered_overlay(
             l = make_exclude_top_backend(std::move(l), config.exclude_top_names);
         }
     }
+    if (!config.submounts.empty()) {
+        std::vector<std::wstring> sm_excludes;
+        sm_excludes.reserve(config.submounts.size());
+        for (const auto &sm : config.submounts) {
+            if (!sm.mount_prefix.empty()) sm_excludes.push_back(sm.mount_prefix);
+        }
+        if (!sm_excludes.empty()) {
+            for (auto &l : lowers) {
+                l = make_exclude_prefix_backend(std::move(l), sm_excludes);
+            }
+        }
+    }
     if (!config.extra_lower_path.empty() && !config.extra_include_prefixes.empty()) {
         auto extra = vfsbridge_create_backend_by_name("ntfs", config.extra_lower_path);
         if (extra) {
             lowers.push_back(make_include_prefix_backend(std::move(extra), config.extra_include_prefixes));
+        }
+    }
+    for (const auto &sm : config.submounts) {
+        if (sm.mount_prefix.empty() || sm.source_path.empty()) continue;
+        const std::string bk_name = !sm.backend_name.empty()
+            ? sm.backend_name
+            : infer_submount_backend_name(sm.source_path);
+        auto sm_bk = vfsbridge_create_backend_by_name(bk_name, sm.source_path);
+        if (sm_bk) {
+            lowers.push_back(make_submount_backend(std::move(sm_bk), sm.mount_prefix));
         }
     }
     if (!config.virtual_gitfile_target.empty()) {

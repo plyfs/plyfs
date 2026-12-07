@@ -11,6 +11,7 @@
  */
 
 #include "frontends/common/overlay_meta_cache.h"
+#include "unionfs/overlay_filters.h"
 #include "unionfs/overlayfs.h"
 
 #include <atomic>
@@ -318,6 +319,73 @@ int main() {
                      r0.stat.file_size == 111 &&
                      upper_ptr->stat_calls() == upper_after_ctor &&
                      l1_ptr->stat_calls() == 2 && l0_ptr->stat_calls() == 1);
+    }
+
+    // 7. Composite SubmountBackend + ExcludePrefixBackend + OverlayFs
+    {
+        auto upper = std::make_unique<MockBackend>(L"rw-upper", /*readonly_flag=*/false);
+        auto base = std::make_unique<MockBackend>(L"base-repo", /*readonly_flag=*/true);
+        auto nm_env = std::make_unique<MockBackend>(L"nm-env", /*readonly_flag=*/true);
+        auto nested_env = std::make_unique<MockBackend>(L"nested-env", /*readonly_flag=*/true);
+
+        FileStat dir_st{};
+        dir_st.is_directory = true;
+        dir_st.attributes = FILE_ATTRIBUTE_DIRECTORY;
+        FileStat base_file{};
+        base_file.file_size = 42;
+        base_file.attributes = FILE_ATTRIBUTE_NORMAL;
+        FileStat stale_nm{};
+        stale_nm.file_size = 999;
+        stale_nm.attributes = FILE_ATTRIBUTE_NORMAL;
+        FileStat fresh_nm{};
+        fresh_nm.file_size = 777;
+        fresh_nm.attributes = FILE_ATTRIBUTE_NORMAL;
+        FileStat nested_pkg{};
+        nested_pkg.file_size = 555;
+        nested_pkg.attributes = FILE_ATTRIBUTE_NORMAL;
+
+        base->add_entry(L"src\\main.ts", base_file);
+        base->add_entry(L"node_modules", dir_st);
+        base->add_entry(L"node_modules\\stale.js", stale_nm);
+
+        nm_env->add_entry(L"", dir_st);
+        nm_env->add_entry(L"vite", dir_st);
+        nm_env->add_entry(L"vite\\index.js", fresh_nm);
+
+        nested_env->add_entry(L"", dir_st);
+        nested_env->add_entry(L"pkg.json", nested_pkg);
+
+        std::vector<std::unique_ptr<Backend>> lowers;
+        lowers.push_back(make_exclude_prefix_backend(
+            std::move(base), {L"node_modules", L"apps\\web\\node_modules"}));
+        lowers.push_back(make_submount_backend(std::move(nm_env), L"node_modules"));
+        lowers.push_back(make_submount_backend(std::move(nested_env), L"apps\\web\\node_modules"));
+
+        OverlayFs ovl(std::move(upper), std::move(lowers));
+
+        // Base repo file still visible
+        LookupResult r_src = ovl.lookup(L"src\\main.ts");
+        st.check("复合子挂载保留主仓文件 src\\main.ts",
+                 r_src.layer == Layer::Lower && r_src.stat.file_size == 42);
+
+        // Stale base node_modules file is completely shadowed (opaque)
+        LookupResult r_stale = ovl.lookup(L"node_modules\\stale.js");
+        st.check("复合子挂载完全遮蔽主仓旧 node_modules\\stale.js",
+                 r_stale.layer == Layer::NotFound);
+
+        // Submount file resolved via node_modules prefix
+        LookupResult r_vite = ovl.lookup(L"node_modules\\vite\\index.js");
+        st.check("复合子挂载命中 node_modules\\vite\\index.js",
+                 r_vite.layer == Layer::Lower && r_vite.stat.file_size == 777);
+
+        // Nested submount synthesizes intermediate ancestor directories (apps, apps\web)
+        LookupResult r_apps = ovl.lookup(L"apps");
+        LookupResult r_web = ovl.lookup(L"apps\\web");
+        LookupResult r_nested = ovl.lookup(L"apps\\web\\node_modules\\pkg.json");
+        st.check("嵌套复合子挂载自动合成祖先目录并命中 apps\\web\\node_modules\\pkg.json",
+                 r_apps.layer == Layer::Lower && r_apps.stat.is_directory &&
+                     r_web.layer == Layer::Lower && r_web.stat.is_directory &&
+                     r_nested.layer == Layer::Lower && r_nested.stat.file_size == 555);
     }
 
     std::printf("test_overlay_meta_cache: %d checks, %d failures\n", st.checks, st.failures);

@@ -6,6 +6,7 @@
 
 #include "fuse3_readonly_ops.h"
 #include "readonly_lower.h"
+#include "stacked_lower.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -329,6 +330,47 @@ int main() {
         st.check("stat_fs 返回 ST_RDONLY 且空闲块为 0",
                  lower.stat_fs(&vfs) == 0 && (vfs.f_flag & ST_RDONLY) != 0 &&
                      vfs.f_bfree == 0 && vfs.f_bavail == 0);
+    }
+
+    // SubmountLowerSource + ExcludePrefixLowerSource + StackedLowerSource
+    {
+        auto base_dir = std::make_shared<plyfs_fuse::ReadonlyLower>();
+        auto sub_dir = std::make_shared<plyfs_fuse::ReadonlyLower>();
+        std::string sm_err;
+        if (base_dir->open_root(root, &sm_err) && sub_dir->open_root(root + "/sub", &sm_err)) {
+            std::shared_ptr<plyfs_fuse::LowerSource> base_src =
+                std::make_shared<plyfs_fuse::DirLowerSource>(base_dir);
+            base_src = std::make_shared<plyfs_fuse::ExcludePrefixLowerSource>(
+                std::move(base_src), std::vector<std::string>{"sub"});
+            std::shared_ptr<plyfs_fuse::LowerSource> sm_src =
+                std::make_shared<plyfs_fuse::SubmountLowerSource>(
+                    std::make_shared<plyfs_fuse::DirLowerSource>(sub_dir),
+                    "deps/node_modules");
+            std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+            layers.push_back(std::move(sm_src));
+            layers.push_back(std::move(base_src));
+            plyfs_fuse::StackedLowerSource stacked(std::move(layers));
+
+            struct stat st_excl{};
+            struct stat st_anc{};
+            struct stat st_sub_file{};
+            std::vector<plyfs::ViewEntry> root_entries;
+            bool has_deps = false;
+            bool has_excluded_sub = false;
+            if (stacked.list_dir("/", &root_entries) == 0) {
+                for (const auto &e : root_entries) {
+                    if (e.name == "deps") has_deps = true;
+                    if (e.name == "sub") has_excluded_sub = true;
+                }
+            }
+            st.check("SubmountLowerSource + ExcludePrefixLowerSource 合成祖先目录并遮蔽旧前缀",
+                     stacked.stat_path("/sub", &st_excl) == -ENOENT &&
+                         stacked.stat_path("/deps", &st_anc) == 0 && S_ISDIR(st_anc.st_mode) &&
+                         stacked.stat_path("/deps/node_modules/nested.txt", &st_sub_file) == 0 &&
+                         S_ISREG(st_sub_file.st_mode) && has_deps && !has_excluded_sub);
+        } else {
+            st.check("SubmountLowerSource fixture open", false);
+        }
     }
 
     lower.close();

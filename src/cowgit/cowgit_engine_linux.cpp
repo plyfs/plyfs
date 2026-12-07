@@ -211,6 +211,10 @@ bool engine_mount(const StoreEntry &entry,
         });
     }
 
+    for (const auto &sm : entry.env_submounts) {
+        argv.insert(argv.end(), {"--submount", sm});
+    }
+
     argv.insert(argv.end(), {
         "--upper", entry.cow_dir_abs,
         "--snapshots", entry.snapshots_dir_abs,

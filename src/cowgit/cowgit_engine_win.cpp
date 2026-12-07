@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <restartmanager.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -198,8 +199,33 @@ BOOL WINAPI worker_ctrl_handler(DWORD ctrl_type) {
     return FALSE;
 }
 
+std::wstring infer_backend_plugin_dll(const std::wstring &source_path) {
+    DWORD attr = GetFileAttributesW(source_path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return {};
+    }
+    std::wstring low = source_path;
+    for (wchar_t &c : low) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    auto ends_with = [&](const wchar_t *suffix) {
+        const size_t slen = std::wcslen(suffix);
+        return low.size() >= slen && low.compare(low.size() - slen, slen, suffix) == 0;
+    };
+    if (ends_with(L".dwarfs")) return L"dwarfs-backend.dll";
+    if (ends_with(L".erofs")) return L"erofs-backend.dll";
+    if (ends_with(L".sqsh") || ends_with(L".squashfs") || ends_with(L".sfs")) return L"squashfs-backend.dll";
+    if (ends_with(L".wim") || ends_with(L".esd") || ends_with(L".swm")) return L"wim-backend.dll";
+    if (ends_with(L".iso")) return L"iso-backend.dll";
+    if (ends_with(L".ext2") || ends_with(L".ext3") || ends_with(L".ext4") ||
+        ends_with(L".img") || ends_with(L".zst")) return L"ext2-backend.dll";
+    if (ends_with(L".zip") || ends_with(L".tar") || ends_with(L".7z")) return L"archive-backend.dll";
+    return {};
+}
+
 bool load_worker_plugins(const std::string &frontend,
                          bool need_git_backend,
+                         const std::vector<SubmountSpec> &submounts,
                          std::unique_ptr<fastfs::runtime::PluginLoader> *loader_out,
                          std::string *err_out) {
     const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
@@ -236,6 +262,12 @@ bool load_worker_plugins(const std::string &frontend,
     }
     if (need_git_backend) {
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"git-backend.dll");
+    }
+    for (const auto &sm : submounts) {
+        const std::wstring dll = infer_backend_plugin_dll(sm.source_path);
+        if (!dll.empty() && std::find(names.begin(), names.end(), dll) == names.end()) {
+            fastfs::runtime::PluginLoader::append_allowed_name(&names, dll.c_str());
+        }
     }
     for (const auto &n : names) {
         fastfs::runtime::PluginLoadResult res;
@@ -349,6 +381,15 @@ int engine_run_worker(const std::vector<std::string> &args) {
             cfg.extra_lower_path = to_win_path(next());
         } else if (a == "--extra-include") {
             cfg.extra_include_prefixes.push_back(to_win_path(next()));
+        } else if (a == "--submount") {
+            const std::string spec = next();
+            const size_t eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < spec.size()) {
+                SubmountSpec sm;
+                sm.mount_prefix = to_win_path(spec.substr(0, eq));
+                sm.source_path = to_win_path(spec.substr(eq + 1));
+                cfg.submounts.push_back(std::move(sm));
+            }
         } else if (a == "--gitfile-target") {
             cfg.virtual_gitfile_target = to_win_path(next());
         } else if (a == "--ready-file") {
@@ -376,7 +417,7 @@ int engine_run_worker(const std::vector<std::string> &args) {
 
     std::string err;
     std::unique_ptr<fastfs::runtime::PluginLoader> plugin_loader;
-    if (!load_worker_plugins(frontend_name, need_git, &plugin_loader, &err)) {
+    if (!load_worker_plugins(frontend_name, need_git, cfg.submounts, &plugin_loader, &err)) {
         signal_ready_file("err:" + err + "\n");
         return 1;
     }
@@ -547,6 +588,11 @@ bool engine_mount(const StoreEntry &entry,
         wargs.push_back(entry.git_dir_abs);
         wargs.push_back("--gitfile-target");
         wargs.push_back(entry.git_dir_abs);
+    }
+
+    for (const auto &sm : entry.env_submounts) {
+        wargs.push_back("--submount");
+        wargs.push_back(sm);
     }
 
     std::wstring cmdline = quote_win_arg(exe);

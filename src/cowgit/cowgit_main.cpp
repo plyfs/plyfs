@@ -104,7 +104,8 @@ bool create_sandbox_impl(const fs::path &base_path,
                          bool include_dirty,
                          const std::string &frontend,
                          StoreEntry *entry_out,
-                         std::string *err_out) {
+                         std::string *err_out,
+                         const std::vector<std::string> &cli_submounts = {}) {
     BaseRepoInfo base;
     if (!detect_base_repo(base_path, explicit_store_dir, &base, err_out)) {
         return false;
@@ -174,6 +175,12 @@ bool create_sandbox_impl(const fs::path &base_path,
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
     if (!include_dirty || base.kind == BaseRepoKind::ManagedCowgit) {
         e.share_ignored = normalize_share_ignored(rcfg.share_ignored, base.repo_root);
+    }
+    // Composite env submounts (CLI --submount overrides/extends .cowgit.toml [env.*])
+    {
+        std::vector<std::string> raw_sm = cli_submounts;
+        raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
+        e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
     }
 
     if (!write_entry_state(e, err_out)) {
@@ -308,11 +315,14 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::string name;
         std::string frontend = "auto";
         bool include_dirty = true;
+        std::vector<std::string> cli_submounts;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--name" && i + 1 < args.size()) {
                 name = args[++i];
             } else if (args[i] == "--frontend" && i + 1 < args.size()) {
                 frontend = args[++i];
+            } else if (args[i] == "--submount" && i + 1 < args.size()) {
+                cli_submounts.push_back(args[++i]);
             } else if (args[i] == "--no-dirty") {
                 include_dirty = false;
             } else if (!args[i].empty() && args[i][0] != '-') {
@@ -323,7 +333,8 @@ int cmd_sandbox(const std::vector<std::string> &args,
             }
         }
         StoreEntry e;
-        if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty, frontend, &e, &err)) {
+        if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty,
+                                 frontend, &e, &err, cli_submounts)) {
             print_error(as_json, err);
             return 1;
         }
@@ -716,6 +727,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::string base_opt = ".";
         std::string frontend = "auto";
         std::vector<std::string> cli_share;
+        std::vector<std::string> cli_submounts;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-b" && i + 1 < args.size()) {
@@ -727,6 +739,8 @@ int cmd_worktree(const std::vector<std::string> &args,
                 frontend = args[++i];
             } else if (args[i] == "--share-ignored" && i + 1 < args.size()) {
                 cli_share.push_back(args[++i]);
+            } else if (args[i] == "--submount" && i + 1 < args.size()) {
+                cli_submounts.push_back(args[++i]);
             } else if (!args[i].empty() && args[i][0] != '-') {
                 if (explicit_path.empty()) explicit_path = args[i];
                 else start_ref = args[i];
@@ -820,6 +834,11 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.frontend = resolved_frontend;
         e.include_dirty = false;
         e.share_ignored = share_ignored;
+        {
+            std::vector<std::string> raw_sm = cli_submounts;
+            raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
+            e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
+        }
 
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);

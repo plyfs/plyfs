@@ -290,6 +290,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> exclude_top;
     std::vector<std::string> extra_lowers;
     std::vector<std::string> extra_includes;
+    std::vector<std::string> submount_specs;
     std::vector<std::string> cow_lowers;
     std::string gitfile_target;
     plyfs_fuse::SymlinkPolicy symlink_policy =
@@ -323,6 +324,8 @@ int main(int argc, char **argv) {
             extra_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--extra-include") == 0 && i + 1 < argc) {
             extra_includes.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--submount") == 0 && i + 1 < argc) {
+            submount_specs.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--cow-lower") == 0 && i + 1 < argc) {
             cow_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
@@ -537,6 +540,72 @@ int main(int argc, char **argv) {
     if (!exclude_top.empty()) {
         lower = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
             std::move(lower), exclude_top);
+    }
+    if (!submount_specs.empty()) {
+        std::vector<std::string> sm_prefixes;
+        std::vector<std::pair<std::string, std::string>> sm_pairs;
+        for (const auto &spec : submount_specs) {
+            const std::size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                std::fprintf(stderr, "invalid --submount spec (expected prefix=source): %s\n",
+                             spec.c_str());
+                plyfs_instance_close(inst);
+                plyfs_instance_release(inst);
+                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                return 2;
+            }
+            const std::string prefix = spec.substr(0, eq);
+            const std::string src = spec.substr(eq + 1);
+            sm_prefixes.push_back(prefix);
+            sm_pairs.emplace_back(prefix, src);
+        }
+        lower = std::make_shared<plyfs_fuse::ExcludePrefixLowerSource>(
+            std::move(lower), sm_prefixes);
+
+        std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+        // Higher priority submounts first in StackedLowerSource (index 0 = highest)
+        for (const auto &kv : sm_pairs) {
+            struct stat st{};
+            std::shared_ptr<plyfs_fuse::LowerSource> sm_src;
+            if (::stat(kv.second.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+                if (!dir_low->open_root(kv.second, &lower_err)) {
+                    std::fprintf(stderr, "open submount dir failed (%s): %s\n",
+                                 kv.second.c_str(), lower_err.c_str());
+                    plyfs_instance_close(inst);
+                    plyfs_instance_release(inst);
+                    plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                    return 1;
+                }
+                dir_low->set_symlink_policy(symlink_policy);
+                sm_src = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+            } else {
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+                auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
+                img_low->set_symlink_policy(symlink_policy);
+                if (!img_low->open(kv.second, "image", &lower_err)) {
+                    std::fprintf(stderr, "open submount image failed (%s): %s\n",
+                                 kv.second.c_str(), lower_err.c_str());
+                    plyfs_instance_close(inst);
+                    plyfs_instance_release(inst);
+                    plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                    return 1;
+                }
+                sm_src = std::move(img_low);
+#else
+                std::fprintf(stderr, "submount image requires plyfs-backends (%s)\n",
+                             kv.second.c_str());
+                plyfs_instance_close(inst);
+                plyfs_instance_release(inst);
+                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                return 2;
+#endif
+            }
+            layers.push_back(std::make_shared<plyfs_fuse::SubmountLowerSource>(
+                std::move(sm_src), kv.first));
+        }
+        layers.push_back(std::move(lower));
+        lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
     }
     if (!extra_lowers.empty()) {
         std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;

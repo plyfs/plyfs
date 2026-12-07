@@ -18,9 +18,14 @@ namespace fs = std::filesystem;
 
 struct RepoCowgitConfig {
     std::vector<std::string> share_ignored;
+    std::vector<std::string> env_submounts; // Normalized "<rel_prefix>=<abs_source_path>" from [env.*]
     std::string mount_base; // Optional non-dot mount root (relative to repo_root or absolute)
     std::string source_file;
 };
+
+/// Normalize & validate "<rel_prefix>=<source_path>" specs (expanding `~` and resolving relative paths).
+std::vector<std::string> normalize_env_submounts(const std::vector<std::string> &raw_specs,
+                                                 const fs::path &base_repo);
 
 /// Load `.cowgit.toml` (preferred) or `.cursor/worktrees.json` (fallback) from `repo_root`.
 RepoCowgitConfig load_repo_config(const fs::path &repo_root);
