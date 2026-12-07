@@ -18,6 +18,10 @@ inline constexpr GUID kSubPinClsid =
     {0x3a64c802, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x02}};
 inline constexpr GUID kSubUnmountClsid =
     {0x3a64c803, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x03}};
+inline constexpr GUID kSubMountAdjacentClsid =
+    {0x3a64c804, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x04}};
+inline constexpr GUID kSubSettingsClsid =
+    {0x3a64c805, 0x2f18, 0x4b77, {0x9c, 0x11, 0x52, 0x8d, 0x10, 0x3b, 0x71, 0x05}};
 
 HRESULT text(const wchar_t *value, PWSTR *out) {
     if (!out) return E_POINTER;
@@ -70,7 +74,7 @@ HRESULT invoke_open_as_folder(IShellItemArray *items) {
     } catch (...) { return E_OUTOFMEMORY; }
 }
 
-enum class SubAction { OpenAsFolder, PinMount, UnmountSource };
+enum class SubAction { OpenAsFolder, MountAdjacent, PinMount, UnmountSource, Settings };
 
 class SubCommand final : public IExplorerCommand {
     std::atomic<ULONG> refs_{1};
@@ -93,10 +97,14 @@ public:
         switch (action_) {
         case SubAction::OpenAsFolder:
             return text(zh ? L"\u6253\u5f00\u4e3a\u6587\u4ef6\u5939" : L"Open as Folder", out);
+        case SubAction::MountAdjacent:
+            return text(zh ? L"\u6302\u8f7d\u5230\u65c1\u8fb9" : L"Mount Next to File", out);
         case SubAction::PinMount:
             return text(zh ? L"\u56fa\u5b9a\u6302\u8f7d\u5230..." : L"Pin Mount to...", out);
         case SubAction::UnmountSource:
             return text(zh ? L"\u5378\u8f7d\u6302\u8f7d" : L"Unmount", out);
+        case SubAction::Settings:
+            return text(zh ? L"\u8bbe\u7f6e..." : L"Settings...", out);
         }
         return E_UNEXPECTED;
     }
@@ -109,12 +117,18 @@ public:
         case SubAction::OpenAsFolder:
             return text(zh ? L"\u4ee5\u53ea\u8bfb\u4e34\u65f6\u6302\u8f7d\u65b9\u5f0f\u6253\u5f00\u4e3a\u6587\u4ef6\u5939"
                            : L"Open as a temporary read-only folder", out);
+        case SubAction::MountAdjacent:
+            return text(zh ? L"\u5728\u540c\u76ee\u5f55\u81ea\u52a8\u521b\u5efa\u540c\u540d\u6587\u4ef6\u5939\u5e76\u4e34\u65f6\u6302\u8f7d\uff08\u5378\u8f7d\u540e\u4e0d\u4fdd\u7559\u81ea\u6302\u8bb0\u5f55\uff09"
+                           : L"Create a sibling folder next to the file and temporarily mount it", out);
         case SubAction::PinMount:
             return text(zh ? L"\u9009\u62e9\u76ee\u6807\u6587\u4ef6\u5939\u5e76\u6301\u4e45\u6302\u8f7d\uff08\u91cd\u542f\u81ea\u52a8\u6062\u590d\uff09"
                            : L"Choose a folder for a persistent mount (auto-restored on logon)", out);
         case SubAction::UnmountSource:
             return text(zh ? L"\u5378\u8f7d\u6b64\u6587\u4ef6\u7684\u5f53\u524d PlyFS \u6302\u8f7d"
                            : L"Unmount the active PlyFS mount for this file", out);
+        case SubAction::Settings:
+            return text(zh ? L"\u6253\u5f00 PlyFS \u8bbe\u7f6e\uff08\u9a71\u52a8\u72b6\u6001\u3001\u9ed8\u8ba4\u5f15\u64ce\u3001\u5185\u5b58\u4e0e\u7f13\u5b58\uff09"
+                           : L"Open PlyFS Settings (drivers, default engine, memory & cache)", out);
         }
         return E_UNEXPECTED;
     }
@@ -122,8 +136,10 @@ public:
         if (!out) return E_POINTER;
         switch (action_) {
         case SubAction::OpenAsFolder: *out = kSubOpenClsid; return S_OK;
+        case SubAction::MountAdjacent: *out = kSubMountAdjacentClsid; return S_OK;
         case SubAction::PinMount: *out = kSubPinClsid; return S_OK;
         case SubAction::UnmountSource: *out = kSubUnmountClsid; return S_OK;
+        case SubAction::Settings: *out = kSubSettingsClsid; return S_OK;
         }
         return E_UNEXPECTED;
     }
@@ -132,6 +148,10 @@ public:
         *out = ECS_HIDDEN;
         const ULONGLONG start = GetTickCount64();
         try {
+            if (action_ == SubAction::Settings) {
+                *out = ECS_ENABLED;
+                return S_OK;
+            }
             std::wstring path;
             if (!fastfs::shell::selection_path(items, &path)) return S_OK;
             if (action_ == SubAction::UnmountSource) {
@@ -148,11 +168,17 @@ public:
             return invoke_open_as_folder(items);
         }
         try {
+            const std::wstring prod = fastfs::shell::module_directory(g_module);
+            if (action_ == SubAction::Settings) {
+                return fastfs::shell::launch_settings_helper(prod)
+                    ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+            }
             std::wstring path;
             if (!fastfs::shell::selection_path(items, &path)) return E_INVALIDARG;
             path = fastfs::shell::canonicalize_local_path(path);
-            const std::wstring prod = fastfs::shell::module_directory(g_module);
-            const wchar_t *flag = (action_ == SubAction::PinMount) ? L"--pin" : L"--unmount-source";
+            const wchar_t *flag =
+                (action_ == SubAction::MountAdjacent) ? L"--mount-adjacent" :
+                (action_ == SubAction::PinMount) ? L"--pin" : L"--unmount-source";
             return fastfs::shell::launch_action_helper(prod, flag, path)
                 ? S_OK : HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
         } catch (...) { return E_OUTOFMEMORY; }
@@ -173,8 +199,10 @@ public:
     SubCommandEnum() {
         ++g_objects;
         if (auto *a = new (std::nothrow) SubCommand(SubAction::OpenAsFolder)) items_.push_back(a);
+        if (auto *m = new (std::nothrow) SubCommand(SubAction::MountAdjacent)) items_.push_back(m);
         if (auto *b = new (std::nothrow) SubCommand(SubAction::PinMount)) items_.push_back(b);
         if (auto *c = new (std::nothrow) SubCommand(SubAction::UnmountSource)) items_.push_back(c);
+        if (auto *s = new (std::nothrow) SubCommand(SubAction::Settings)) items_.push_back(s);
     }
     SubCommandEnum(const std::vector<IExplorerCommand *> &src, size_t idx) : items_(src), index_(idx) {
         ++g_objects;

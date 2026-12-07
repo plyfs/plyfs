@@ -143,9 +143,16 @@ foreach(_shell_variant IN ITEMS product test)
         target_link_options(fastfs-shell-command${_shell_suffix} PRIVATE -static-libgcc -static-libstdc++)
         target_link_libraries(fastfs-shell-command${_shell_suffix} PRIVATE -Wl,-Bstatic stdc++ winpthread -Wl,-Bdynamic)
     endif()
-    add_executable(fastfs-shell-open${_shell_suffix} src/shell/shell_open_main.cpp)
+    add_executable(fastfs-shell-open${_shell_suffix}
+        src/shell/shell_open_main.cpp
+        src/shell/settings_dialog.cpp
+    )
     target_link_options(fastfs-shell-open${_shell_suffix} PRIVATE -municode)
-    target_link_libraries(fastfs-shell-open${_shell_suffix} PRIVATE fastfs-shell-runtime${_shell_suffix} user32)
+    target_link_libraries(fastfs-shell-open${_shell_suffix} PRIVATE
+        fastfs-shell-runtime${_shell_suffix}
+        plyfs-runtime-config
+        user32 gdi32 comctl32 advapi32 version shell32 ole32
+    )
     if(_shell_variant STREQUAL "product")
         set_target_properties(fastfs-shell-command PROPERTIES OUTPUT_NAME "plyfs-shell-command")
         set_target_properties(fastfs-shell-open PROPERTIES OUTPUT_NAME "plyfs-shell-open")

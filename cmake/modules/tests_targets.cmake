@@ -3758,7 +3758,39 @@ add_executable(test_dokany_unmount_guard
 )
 target_include_directories(test_dokany_unmount_guard PRIVATE
     ${PLYFS_PLUGINS_GPL_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
+endif()
+
+# 统一外部驱动 DLL 准入校验器与 service_owned 前端策略测试
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_trusted_driver_dll.cpp")
+add_executable(test_trusted_driver_dll
+    tests/test_trusted_driver_dll.cpp
+)
+target_include_directories(test_trusted_driver_dll PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_trusted_driver_dll PRIVATE
+    plyfs-runtime-config
+    advapi32
+)
+add_test(NAME test_trusted_driver_dll COMMAND test_trusted_driver_dll)
+endif()
+
+# 原生设置对话框、config CLI 与右键「挂载到旁边」单元测试
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_settings_and_adjacent_mount.cpp")
+add_executable(test_settings_and_adjacent_mount
+    tests/test_settings_and_adjacent_mount.cpp
+    src/shell/settings_dialog.cpp
+)
+target_include_directories(test_settings_and_adjacent_mount PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_settings_and_adjacent_mount PRIVATE
+    plyfs-runtime-config
+    user32 gdi32 comctl32 advapi32 version shell32 ole32
+)
+add_test(NAME test_settings_and_adjacent_mount COMMAND test_settings_and_adjacent_mount)
 endif()
 
 # 共享 OverlayMetaCache 边界与并发测试（WinFsp + Dokany 公共元数据缓存）

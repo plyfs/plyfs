@@ -109,7 +109,9 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  run <source> ... -- <exe> 在只读挂载视图中运行指定程序\n"
             "\n"
             "环境诊断与清理:\n"
-            "  doctor [--fix] [-j]       检查 Dokany 2 / ProjFS / WinFsp 就绪状态（--fix 以管理员启用 ProjFS）\n"
+            "  doctor [--fix] [-j]       检查 WinFsp / Dokany 2 / ProjFS 就绪状态（--fix 以管理员启用 ProjFS）\n"
+            "  config [show|get|set|reset|path]  查看或修改 config.toml（默认前端、内存档位、缓存与系统安全策略）\n"
+            "  settings                  打开原生 PlyFS 图形设置窗口\n"
             "  cleanup-shadow <dir> [-n] 清理异常退出残留的未水合 ProjFS 占位符与重解析标记\n"
             "  backends / stats / system-dirs  查看已安装后端插件、I/O 统计与系统目录\n"
             "\n"
@@ -143,7 +145,9 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  run <source> ... -- <exe> Run an executable against a read-only mounted view\n"
             "\n"
             "Diagnostics & Maintenance:\n"
-            "  doctor [--fix] [-j]       Check Dokany 2 / ProjFS / WinFsp readiness (--fix enables ProjFS as Admin)\n"
+            "  doctor [--fix] [-j]       Check WinFsp / Dokany 2 / ProjFS readiness (--fix enables ProjFS as Admin)\n"
+            "  config [show|get|set|reset|path]  Inspect or modify config.toml (default frontend, memory profile, cache)\n"
+            "  settings                  Open the native PlyFS Settings window\n"
             "  cleanup-shadow <dir> [-n] Clean stale unhydrated ProjFS placeholders after abnormal exit\n"
             "  backends / stats / system-dirs  Show installed backend plugins, I/O stats, and runtime dirs\n"
             "\n"
@@ -542,6 +546,59 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  -h, --help              Show this help\n",
                 stream);
         }
+        return true;
+    }
+
+    if (cmd == L"config") {
+        if (zh) {
+            std::fputs(
+                "用法: plyfs config [show|get|set|reset|path] [options]\n\n"
+                "子命令:\n"
+                "  show [-j|--json]                  显示当前生效配置与用户/系统 config.toml 路径\n"
+                "  path [--system]                   输出用户（或系统）config.toml 路径\n"
+                "  get <key> [-j|--json]             读取单个生效配置项\n"
+                "  set [--system] <key> <value>      修改并写入配置项（默认写入用户 config.toml）\n"
+                "  reset [--system]                  恢复为推荐均衡默认值\n\n"
+                "常用配置项:\n"
+                "  default_frontend                  auto | winfsp | dokan | projfs\n"
+                "  memory_profile                    low | balanced | performance\n"
+                "  idle_ttl_sec                      0..86400\n"
+                "  dwarfs_block_cache_mb             16..4096\n"
+                "  disk_cache_dir / disk_cache_budget_mb\n"
+                "  allow_unsigned_driver_dll         仅 --system（管理员）可设为 true|false\n\n"
+                "示例:\n"
+                "  plyfs config show\n"
+                "  plyfs config set default_frontend winfsp\n"
+                "  plyfs config set memory_profile performance\n",
+                stream);
+        } else {
+            std::fputs(
+                "usage: plyfs config [show|get|set|reset|path] [options]\n\n"
+                "Subcommands:\n"
+                "  show [-j|--json]                  Show effective config and user/system config.toml paths\n"
+                "  path [--system]                   Print user (or system) config.toml path\n"
+                "  get <key> [-j|--json]             Read a single effective config key\n"
+                "  set [--system] <key> <value>      Update and save a key (user config.toml by default)\n"
+                "  reset [--system]                  Reset target config.toml to balanced defaults\n\n"
+                "Common keys:\n"
+                "  default_frontend                  auto | winfsp | dokan | projfs\n"
+                "  memory_profile                    low | balanced | performance\n"
+                "  idle_ttl_sec                      0..86400\n"
+                "  dwarfs_block_cache_mb             16..4096\n"
+                "  disk_cache_dir / disk_cache_budget_mb\n"
+                "  allow_unsigned_driver_dll         --system (Admin) only: true | false\n",
+                stream);
+        }
+        return true;
+    }
+
+    if (cmd == L"settings") {
+        std::fputs(zh
+            ? "用法: plyfs settings\n\n"
+              "打开原生 PlyFS 图形设置窗口（查看驱动版本与签名状态、切换默认引擎、解除 Dokany 熔断、调整内存与缓存配置）。\n"
+            : "usage: plyfs settings\n\n"
+              "Open the native PlyFS Settings window (driver readiness, default frontend, Dokany quarantine, memory & cache).\n",
+            stream);
         return true;
     }
 

@@ -1,4 +1,5 @@
 #include "shell_runtime.h"
+#include "settings_dialog.h"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <cerrno>
@@ -131,6 +132,46 @@ bool pick_folder_dialog(bool zh, std::wstring *selected_folder) {
 
 int wmain(int argc, wchar_t **argv) {
 #ifndef FASTFS_SHELL_TEST_HOOKS
+    if (argc == 2 && wcscmp(argv[1], L"--settings") == 0) {
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        return fastfs::shell::run_settings_dialog(prod, ui_is_zh());
+    }
+    if (argc == 3 && wcscmp(argv[1], L"--apply-system-config") == 0 && argv[2] && *argv[2]) {
+        std::string err;
+        return fastfs::shell::apply_system_config_from_temp_file(argv[2], &err) ? 0 : 1;
+    }
+    if (argc == 3 && wcscmp(argv[1], L"--mount-adjacent") == 0 && argv[2] && *argv[2]) {
+        const bool zh = ui_is_zh();
+        const std::wstring prod = fastfs::shell::module_directory(nullptr);
+        const std::wstring source = fastfs::shell::canonicalize_local_path(argv[2]);
+        const std::wstring target_dir = fastfs::shell::compute_adjacent_mount_path(source);
+        if (target_dir.empty() || !CreateDirectoryW(target_dir.c_str(), nullptr)) {
+            const wchar_t *msg = zh
+                ? L"PlyFS \u65e0\u6cd5\u5728\u6e90\u6587\u4ef6\u65c1\u8fb9\u521b\u5efa\u6302\u8f7d\u76ee\u5f55\uff08\u8bf7\u68c0\u67e5\u76ee\u5f55\u5199\u6743\u9650\uff09\u3002"
+                : L"PlyFS could not create an adjacent mount folder next to the source file (check folder write permissions).";
+            MessageBoxW(nullptr, msg, L"PlyFS",
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+            return 1;
+        }
+        std::wstring output;
+        const DWORD rc = run_plyfs_cli_hidden(
+            prod,
+            L"mount --open " + quote_cli_arg(source) + L" " + quote_cli_arg(target_dir),
+            &output);
+        if (rc != 0) {
+            RemoveDirectoryW(target_dir.c_str());
+            std::wstring msg = zh
+                ? L"PlyFS \u6302\u8f7d\u5230\u65c1\u8fb9\u5931\u8d25\u3002\n\n"
+                : L"PlyFS mount next to file failed.\n\n";
+            if (!output.empty()) {
+                msg += output.size() > 600 ? output.substr(0, 600) : output;
+            }
+            MessageBoxW(nullptr, msg.c_str(), L"PlyFS",
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+            return static_cast<int>(rc);
+        }
+        return 0;
+    }
     if (argc == 3 && wcscmp(argv[1], L"--pin") == 0 && argv[2] && *argv[2]) {
         const bool zh = ui_is_zh();
         std::wstring target_dir;

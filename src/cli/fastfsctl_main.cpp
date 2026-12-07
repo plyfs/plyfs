@@ -15,6 +15,7 @@
 #include "runtime/manager/manager_client.h"
 #include "runtime/manager/caller_mount_outbox.h"
 #include "runtime/security/mount_policy.h"
+#include "runtime/security/trusted_driver_dll.h"
 #include "runtime/security/volume_mount_reparse.h"
 #include "runtime/security/projfs_preflight.h"
 #include "runtime/manager/manager_instance.h"
@@ -268,6 +269,8 @@ BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
     return FALSE;
 }
 
+bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs);
+
 int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &mount_point,
                                FormatProbeOptions probe_options,
@@ -304,7 +307,9 @@ int run_direct_mount_inprocess(const std::wstring &source,
 #if defined(UNIONFS_PACKAGE_MIT_ONLY)
         probe_options.is_projfs = true;
 #else
-        probe_options.is_projfs = !fastfs::security::probe_dokany_runtime().ready();
+        const bool winfsp_ok = probe_optional_driver_dll(L"winfsp-x64.dll", true);
+        probe_options.is_projfs = !winfsp_ok &&
+            !fastfs::security::probe_dokany_runtime().ready();
 #endif
     }
     BackendPlan plan;
@@ -362,42 +367,42 @@ int run_direct_mount_inprocess(const std::wstring &source,
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (!readonly_mode) {
-        // 可写挂载（--rw）：仅允许 Dokan > WinFsp（禁止回退到 ProjFS）
+        // 可写挂载（--rw）：优先 WinFsp > Dokan（禁止回退到 ProjFS）
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (fastfs::security::probe_dokany_runtime().ready() &&
+        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
+            frontend_ready = true;
+        }
+        if (!frontend_ready &&
+            fastfs::security::probe_dokany_runtime().ready() &&
             load_frontend_plugin(L"dokany-frontend.dll", true) &&
             vfsbridge_available(FrontendType::Dokan)) {
             requested_type = FrontendType::Dokan;
             frontend_ready = true;
         }
-        if (!frontend_ready &&
-            load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
-            frontend_ready = true;
-        }
 #endif
         if (!frontend_ready) {
             std::fprintf(stderr,
-                         "%s: --rw 可写挂载需要 Dokany 2 或 WinFsp 驱动（ProjFS 不支持单层可写）\n",
+                         "%s: --rw 可写挂载需要 WinFsp 或 Dokany 2 驱动（ProjFS 不支持单层可写）\n",
                          kCliName);
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (is_drive_mp) {
-        // 盘符挂载（如 X:）：优先 Dokan > WinFsp，无驱动时自动回退 ProjFS（内置 DefineDosDeviceW 盘符映射）
+        // 盘符挂载（如 X:）：按 WinFsp > Dokan > ProjFS 顺序探测（ProjFS 仅作兜底可选项）
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (fastfs::security::probe_dokany_runtime().ready() &&
-            load_frontend_plugin(L"dokany-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::Dokan)) {
-            requested_type = FrontendType::Dokan;
+        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
             frontend_ready = true;
         }
         if (!frontend_ready &&
-            load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
+            fastfs::security::probe_dokany_runtime().ready() &&
+            load_frontend_plugin(L"dokany-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::Dokan)) {
+            requested_type = FrontendType::Dokan;
             frontend_ready = true;
         }
 #endif
@@ -409,16 +414,22 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         if (!frontend_ready) {
             std::fprintf(stderr,
-                         "%s: 盘符挂载 (%ls) 未找到可用前端（Dokany 2 / WinFsp / Windows ProjFS 均不可用）\n",
+                         "%s: 盘符挂载 (%ls) 未找到可用前端（WinFsp / Dokany 2 / Windows ProjFS 均不可用）\n",
                          kCliName, mount_point.c_str());
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else {
-        // Auto：按 Dokan（零盘写入优先）> ProjFS（免驱备选）> WinFsp 顺序探测，
-        // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发 LoadLibrary 报错。
+        // Auto：按 WinFsp > Dokan > ProjFS 顺序探测（ProjFS 仅作兜底可选项），
+        // 一旦某个可用前端加载就绪即停止，避免无关驱动缺失触发加载失败。
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (fastfs::security::probe_dokany_runtime().ready() &&
+        if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
+            vfsbridge_available(FrontendType::WinFsp)) {
+            requested_type = FrontendType::WinFsp;
+            frontend_ready = true;
+        }
+        if (!frontend_ready &&
+            fastfs::security::probe_dokany_runtime().ready() &&
             load_frontend_plugin(L"dokany-frontend.dll", true) &&
             vfsbridge_available(FrontendType::Dokan)) {
             requested_type = FrontendType::Dokan;
@@ -431,14 +442,6 @@ int run_direct_mount_inprocess(const std::wstring &source,
             requested_type = FrontendType::ProjFs;
             frontend_ready = true;
         }
-#if !defined(UNIONFS_PACKAGE_MIT_ONLY)
-        if (!frontend_ready &&
-            load_frontend_plugin(L"winfsp-frontend.dll", true) &&
-            vfsbridge_available(FrontendType::WinFsp)) {
-            requested_type = FrontendType::WinFsp;
-            frontend_ready = true;
-        }
-#endif
         (void)frontend_ready;
     }
 
@@ -1069,6 +1072,7 @@ int run_probe(int argc, wchar_t **argv)
 #else
                 probe_options.is_projfs = (cfg_fe == FASTFS_FRONTEND_PROJFS) ||
                     (cfg_fe == FASTFS_FRONTEND_AUTO &&
+                     !probe_optional_driver_dll(L"winfsp-x64.dll", true) &&
                      !fastfs::security::probe_dokany_runtime().ready());
 #endif
             } else {
@@ -1508,10 +1512,13 @@ const char *effective_managed_mount_frontend_name()
     return "projfs";
 #else
     const uint32_t cfg_fe =
-        fastfs::worker::resolve_configured_default_frontend_id(false);
+        fastfs::worker::resolve_configured_default_frontend_id(true);
+    if (cfg_fe == FASTFS_FRONTEND_WINFSP) return "winfsp";
     if (cfg_fe == FASTFS_FRONTEND_DOKAN) return "dokan";
     if (cfg_fe == FASTFS_FRONTEND_PROJFS) return "projfs";
-    return fastfs::security::probe_dokany_runtime().ready() ? "dokan" : "projfs";
+    if (fastfs::security::probe_trusted_winfsp_runtime()) return "winfsp";
+    if (fastfs::security::probe_dokany_runtime().ready()) return "dokan";
+    return "projfs";
 #endif
 }
 
@@ -3249,9 +3256,9 @@ int run_doctor(int argc, wchar_t **argv)
     const bool dokany_present = dokan_probe.dll_present ||
                                 probe_optional_driver_dll(L"dokan2.dll", false);
     const bool dokany_ready = dokan_probe.ready();
-    const bool any_frontend_ready = dokany_ready || rep.ready();
+    const bool any_frontend_ready = winfsp_present || dokany_ready || rep.ready();
     const char *effective_frontend =
-        dokany_ready ? "dokan" : (rep.ready() ? "projfs" : (winfsp_present ? "winfsp" : "none"));
+        winfsp_present ? "winfsp" : (dokany_ready ? "dokan" : (rep.ready() ? "projfs" : "none"));
     const PlyfsServiceProbe plyfs_svc = probe_plyfs_windows_service();
     std::wstring service_plugins_dir;
     if (plyfs_svc.registered && !plyfs_svc.binary_path.empty()) {
@@ -3285,10 +3292,18 @@ int run_doctor(int argc, wchar_t **argv)
         if (i > 0) mismatch_summary += ", ";
         mismatch_summary += plugins_integrity.mismatch_names[i];
     }
-    const std::string hint = dokany_ready
-        ? (zh ? "Dokany 2 运行时已就绪（首选零盘写入挂载引擎，支持按需部分读与空目录挂载）。"
-              : "Dokany 2 runtime is ready (primary zero-write engine with partial reads and empty-directory mounts).")
-        : fastfs::security::format_projfs_remediation_hint(rep, zh);
+    const bool dokany_outdated = dokany_ready && dokan_probe.driver_version > 0 &&
+                                 dokan_probe.driver_version < 230;
+    const std::string hint = winfsp_present
+        ? (zh ? "WinFsp 运行时已就绪（首选零盘写入挂载引擎）。"
+              : "WinFsp runtime is ready (primary zero-write engine).")
+        : (dokany_ready
+               ? (dokany_outdated
+                      ? (zh ? "Dokany 2 运行时已就绪但版本偏旧（<2.3.0）；建议安装 WinFsp（https://winfsp.dev/rel/）或更新 Dokany 2（https://github.com/dokan-dev/dokany/releases）。"
+                            : "Dokany 2 runtime is ready but outdated (<2.3.0); install WinFsp (https://winfsp.dev/rel/) or update Dokany 2 (https://github.com/dokan-dev/dokany/releases).")
+                      : (zh ? "Dokany 2 运行时已就绪（备选零盘写入引擎；推荐安装 WinFsp：https://winfsp.dev/rel/）。"
+                            : "Dokany 2 runtime is ready (secondary zero-write engine; WinFsp is recommended: https://winfsp.dev/rel/)."))
+               : fastfs::security::format_projfs_remediation_hint(rep, zh));
     if (json) {
         std::printf(
             "{\"ok\":%s,\"command\":\"doctor\",\"dokany_ready\":%s,"
@@ -3357,22 +3372,26 @@ int run_doctor(int argc, wchar_t **argv)
                        ? "Note: PlyFS Windows Service is registered but not running. Start it as Administrator (`plyfs-service --start`), or use `plyfs mount --direct <source> <dir>`."
                        : "Note: PlyFS Windows Service is not installed (required for Explorer menu and `plyfs list/status/unmount`). Re-run the installer as Administrator, or use `plyfs mount --direct <source> <dir>`."));
         }
-        if (dokany_ready) {
+        if (winfsp_present) {
             std::printf("%s\n", zh
-                ? "提示: 当前默认使用 Dokany 2 零盘写入引擎（读取不触发物理盘水合）；如需切换可在 config.toml 设置 default_frontend = \"projfs\"。"
-                : "Tip: Dokany 2 zero-write engine is active by default (reads do not hydrate to SSD). Set default_frontend = \"projfs\" in config.toml to switch.");
+                ? "提示: WinFsp 零盘写入引擎已就绪，服务挂载、--direct 与 CowGit 均默认首选 WinFsp（回退顺序: WinFsp > Dokany 2 > ProjFS）。"
+                : "Tip: WinFsp zero-write engine is ready and preferred by default for service mounts, --direct, and CowGit (fallback order: WinFsp > Dokany 2 > ProjFS).");
+        } else if (dokany_ready) {
+            std::printf("%s\n", zh
+                ? "提示: 当前回退使用 Dokany 2 引擎；建议安装 WinFsp：winget install WinFsp.WinFsp"
+                : "Tip: Dokany 2 fallback is active; WinFsp is recommended: winget install WinFsp.WinFsp");
         } else if (rep.ready()) {
             std::printf("%s\n", zh
-                ? "提示: 当前使用 Windows 内置 ProjFS 免驱动模式（大文件读取会触发磁盘水合）。推荐安装 Dokany 2 获得零盘写入体验：winget install Dokan-dev.Dokany"
-                : "Tip: Windows built-in ProjFS fallback is ready (reads hydrate files to disk). Install Dokany 2 for zero-write mounts: winget install Dokan-dev.Dokany");
-        } else if (!winfsp_present && !dokany_present) {
+                ? "提示: 当前使用 Windows 内置 ProjFS 免驱动模式（大文件读取会触发磁盘水合）。推荐安装 WinFsp 获得稳定零盘写入体验：winget install WinFsp.WinFsp"
+                : "Tip: Windows built-in ProjFS fallback is ready (reads hydrate files to disk). Install WinFsp for zero-write mounts: winget install WinFsp.WinFsp");
+        } else {
             std::printf("%s\n", zh
-                ? "推荐驱动（首选 Dokany 2 零盘写入；亦可用 ProjFS 或 WinFsp）:\n"
-                  "  Dokany 2 : winget install Dokan-dev.Dokany\n"
-                  "  WinFsp   : winget install WinFsp.WinFsp"
-                : "Recommended drivers (Dokany 2 for zero-write mounts; ProjFS or WinFsp as fallback):\n"
-                  "  Dokany 2 : winget install Dokan-dev.Dokany\n"
-                  "  WinFsp   : winget install WinFsp.WinFsp");
+                ? "推荐驱动（首选 WinFsp 零盘写入；亦可用内置 ProjFS 或 Dokany 2）:\n"
+                  "  WinFsp   : winget install WinFsp.WinFsp\n"
+                  "  Dokany 2 : winget install Dokan-dev.Dokan2"
+                : "Recommended drivers (WinFsp preferred for zero-write mounts; ProjFS or Dokany 2 as fallback):\n"
+                  "  WinFsp   : winget install WinFsp.WinFsp\n"
+                  "  Dokany 2 : winget install Dokan-dev.Dokan2");
         }
     }
     return any_frontend_ready ? static_cast<int>(ExitCode::Ok) : 1;
@@ -3502,6 +3521,239 @@ int run_sshfs(int argc, wchar_t **argv)
 }
 #endif
 
+int run_config_cli(int argc, wchar_t **argv)
+{
+    const bool zh = plyfs_cli::is_zh();
+    bool json_mode = false;
+    bool system_scope = false;
+    std::vector<std::wstring> pos;
+    for (int i = 0; i < argc; ++i) {
+        const std::wstring a = argv[i];
+        if (plyfs_cli::is_help_flag(argv[i])) {
+            plyfs_cli::print_command_or_topic_help(stdout, L"config", L"", kIsPlyfs, zh);
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (plyfs_cli::is_json_flag(argv[i])) {
+            json_mode = true;
+        } else if (a == L"--system") {
+            system_scope = true;
+        } else {
+            pos.push_back(a);
+        }
+    }
+
+    const std::wstring sub = pos.empty() ? L"show" : pos[0];
+    if (sub == L"path") {
+        const std::string p = system_scope
+            ? plyfs::config::resolve_system_config_path()
+            : plyfs::config::resolve_user_config_path();
+        if (json_mode) {
+            std::printf("{\"ok\":true,\"scope\":\"%s\",\"path\":\"%s\"}\n",
+                        system_scope ? "system" : "user",
+                        json_escape(p).c_str());
+        } else {
+            std::printf("%s\n", p.c_str());
+        }
+        return static_cast<int>(ExitCode::Ok);
+    }
+
+    if (sub == L"show") {
+        const auto res = plyfs::config::load_effective_config(system_scope);
+        const auto &c = res.config;
+        if (json_mode) {
+            std::printf(
+                "{\"ok\":true,\"scope\":\"%s\","
+                "\"system_config_path\":\"%s\",\"loaded_system_file\":%s,"
+                "\"user_config_path\":\"%s\",\"loaded_user_file\":%s,"
+                "\"default_frontend\":\"%s\","
+                "\"memory_profile\":\"%s\","
+                "\"idle_ttl_sec\":%llu,"
+                "\"dwarfs_block_cache_mb\":%zu,"
+                "\"dwarfs_data_cache_mb\":%zu,"
+                "\"dwarfs_small_file_max_kb\":%zu,"
+                "\"dwarfs_workers\":%u,"
+                "\"dwarfs_alloc_mode\":\"%s\","
+                "\"dir_cache_max_entries\":%zu,"
+                "\"neg_cache_max_entries\":%zu,"
+                "\"disk_cache_dir\":\"%s\","
+                "\"has_disk_cache_budget_mb\":%s,"
+                "\"disk_cache_budget_mb\":%llu,"
+                "\"allow_unsigned_driver_dll\":%s}\n",
+                system_scope ? "system" : "effective",
+                json_escape(res.system_config_path).c_str(),
+                res.loaded_system_file ? "true" : "false",
+                json_escape(res.user_config_path).c_str(),
+                res.loaded_user_file ? "true" : "false",
+                json_escape(c.default_frontend).c_str(),
+                plyfs::config::memory_profile_name(c.memory_profile),
+                static_cast<unsigned long long>(c.idle_ttl_sec),
+                c.dwarfs_block_cache_mb,
+                c.has_explicit_dwarfs_data_cache_mb
+                    ? c.dwarfs_data_cache_mb
+                    : c.dwarfs_winfsp_default_data_cache_mb,
+                c.dwarfs_small_file_max_kb,
+                c.dwarfs_workers,
+                plyfs::config::dwarfs_alloc_mode_name(c.dwarfs_alloc_mode),
+                c.dir_cache_max_entries,
+                c.neg_cache_max_entries,
+                json_escape(c.disk_cache_dir).c_str(),
+                c.has_disk_cache_budget_mb ? "true" : "false",
+                static_cast<unsigned long long>(c.disk_cache_budget_mb),
+                c.allow_unsigned_driver_dll ? "true" : "false");
+        } else {
+            std::printf("%s: %s (%s)\n",
+                        zh ? "系统配置" : "system_config",
+                        res.system_config_path.c_str(),
+                        res.loaded_system_file ? (zh ? "已加载" : "loaded")
+                                               : (zh ? "未创建" : "absent"));
+            if (!system_scope) {
+                std::printf("%s: %s (%s)\n",
+                            zh ? "用户配置" : "user_config",
+                            res.user_config_path.c_str(),
+                            res.loaded_user_file ? (zh ? "已加载" : "loaded")
+                                                 : (zh ? "未创建" : "absent"));
+            }
+            std::printf("\n%s", plyfs::config::serialize_config_toml(c).c_str());
+        }
+        return static_cast<int>(ExitCode::Ok);
+    }
+
+    if (sub == L"get") {
+        if (pos.size() != 2) {
+            std::fprintf(stderr, zh ? "%s config get: 需要 <key>\n" : "%s config get: requires <key>\n", kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        std::string key;
+        to_utf8(pos[1], &key);
+        const auto res = plyfs::config::load_effective_config(system_scope);
+        std::string val;
+        if (!plyfs::config::get_config_key_string(res.config, key, &val)) {
+            std::fprintf(stderr, zh ? "%s config get: 未知配置项 '%s'\n" : "%s config get: unknown key '%s'\n",
+                         kCliName, key.c_str());
+            return static_cast<int>(ExitCode::Usage);
+        }
+        if (json_mode) {
+            std::printf("{\"ok\":true,\"key\":\"%s\",\"value\":\"%s\"}\n",
+                        json_escape(key).c_str(), json_escape(val).c_str());
+        } else {
+            std::printf("%s\n", val.c_str());
+        }
+        return static_cast<int>(ExitCode::Ok);
+    }
+
+    if (sub == L"set") {
+        if (pos.size() != 3) {
+            std::fprintf(stderr, zh ? "%s config set: 需要 <key> <value>\n" : "%s config set: requires <key> <value>\n", kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        std::string key, val;
+        to_utf8(pos[1], &key);
+        to_utf8(pos[2], &val);
+
+        const std::string target_path = system_scope
+            ? plyfs::config::resolve_system_config_path()
+            : plyfs::config::resolve_user_config_path();
+        plyfs::config::PlyfsConfig cfg;
+        plyfs::config::apply_memory_profile_defaults(plyfs::config::MemoryProfile::Balanced, &cfg);
+        {
+            const auto existing = plyfs::config::load_effective_config(system_scope);
+            cfg = existing.config;
+            if (!system_scope) {
+                cfg.allow_unsigned_driver_dll = false;
+            }
+        }
+        std::string err;
+        if (!plyfs::config::set_config_key_value(key, val, &cfg, system_scope, &err)) {
+            std::fprintf(stderr, "%s config set: %s\n", kCliName, err.c_str());
+            return static_cast<int>(ExitCode::Usage);
+        }
+        if (!plyfs::config::save_config_file(target_path, cfg, &err)) {
+            std::fprintf(stderr, "%s config set: %s\n", kCliName, err.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+        if (json_mode) {
+            std::printf("{\"ok\":true,\"scope\":\"%s\",\"path\":\"%s\",\"key\":\"%s\",\"value\":\"%s\"}\n",
+                        system_scope ? "system" : "user",
+                        json_escape(target_path).c_str(),
+                        json_escape(key).c_str(),
+                        json_escape(val).c_str());
+        } else {
+            std::printf("%s: %s = %s (%s)\n",
+                        zh ? "已保存" : "Saved",
+                        key.c_str(), val.c_str(), target_path.c_str());
+        }
+        return static_cast<int>(ExitCode::Ok);
+    }
+
+    if (sub == L"reset") {
+        const std::string target_path = system_scope
+            ? plyfs::config::resolve_system_config_path()
+            : plyfs::config::resolve_user_config_path();
+        plyfs::config::PlyfsConfig cfg;
+        plyfs::config::apply_memory_profile_defaults(plyfs::config::MemoryProfile::Balanced, &cfg);
+        std::string err;
+        if (!plyfs::config::save_config_file(target_path, cfg, &err)) {
+            std::fprintf(stderr, "%s config reset: %s\n", kCliName, err.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+        if (json_mode) {
+            std::printf("{\"ok\":true,\"scope\":\"%s\",\"path\":\"%s\",\"reset\":true}\n",
+                        system_scope ? "system" : "user",
+                        json_escape(target_path).c_str());
+        } else {
+            std::printf("%s: %s\n",
+                        zh ? "已恢复默认配置" : "Reset config to defaults",
+                        target_path.c_str());
+        }
+        return static_cast<int>(ExitCode::Ok);
+    }
+
+    std::fprintf(stderr, zh ? "%s config: 未知子命令，运行 `%s help config`\n"
+                            : "%s config: unknown subcommand; run `%s help config`\n",
+                 kCliName, kCliName);
+    return static_cast<int>(ExitCode::Usage);
+}
+
+int run_settings_cli(int argc, wchar_t **argv)
+{
+    const bool zh = plyfs_cli::is_zh();
+    for (int i = 0; i < argc; ++i) {
+        if (plyfs_cli::is_help_flag(argv[i])) {
+            plyfs_cli::print_command_or_topic_help(stdout, L"settings", L"", kIsPlyfs, zh);
+            return static_cast<int>(ExitCode::Ok);
+        }
+    }
+    wchar_t self_path[32768]{};
+    const DWORD n = GetModuleFileNameW(nullptr, self_path, static_cast<DWORD>(std::size(self_path)));
+    if (n == 0 || n >= std::size(self_path)) {
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+    std::wstring dir(self_path, n);
+    const size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir.resize(slash);
+    const std::wstring helper = dir + L"\\plyfs-shell-open.exe";
+    const DWORD attr = GetFileAttributesW(helper.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        std::fprintf(stderr,
+                     zh ? "%s settings: 未找到 %ls；可使用 `%s config show` 查看/修改配置。\n"
+                        : "%s settings: %ls not found; use `%s config show` to manage settings.\n",
+                     kCliName, helper.c_str(), kCliName);
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+    std::wstring cmd = L"\"" + helper + L"\" --settings";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(helper.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+        std::fprintf(stderr, zh ? "%s settings: 无法启动设置窗口。\n" : "%s settings: failed to launch settings window.\n", kCliName);
+        return static_cast<int>(ExitCode::ManagerRejected);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(ExitCode::Ok);
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t **argv)
@@ -3545,6 +3797,12 @@ int wmain(int argc, wchar_t **argv)
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"doctor") == 0) {
         return run_doctor(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"config") == 0) {
+        return run_config_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"settings") == 0) {
+        return run_settings_cli(argc - 2, argv + 2);
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"cleanup-shadow") == 0) {
         return run_cleanup_shadow(argc - 2, argv + 2);

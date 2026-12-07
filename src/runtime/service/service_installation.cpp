@@ -73,7 +73,9 @@ bool make_well_known_sid(WELL_KNOWN_SID_TYPE type,
     return true;
 }
 
-bool secure_directory(const std::wstring &path, DWORD *error)
+bool secure_directory(const std::wstring &path,
+                      bool allow_user_traverse,
+                      DWORD *error)
 {
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
@@ -96,14 +98,17 @@ bool secure_directory(const std::wstring &path, DWORD *error)
     }
     std::vector<uint8_t> system_sid;
     std::vector<uint8_t> administrators_sid;
+    std::vector<uint8_t> users_sid;
     if (!make_well_known_sid(WinLocalSystemSid, &system_sid, error) ||
         !make_well_known_sid(WinBuiltinAdministratorsSid,
                              &administrators_sid,
-                             error)) {
+                             error) ||
+        (allow_user_traverse &&
+         !make_well_known_sid(WinBuiltinUsersSid, &users_sid, error))) {
         return false;
     }
 
-    EXPLICIT_ACCESSW entries[3]{};
+    EXPLICIT_ACCESSW entries[4]{};
     const std::vector<uint8_t> *sids[] = {
         &system_sid, &administrators_sid, &pipe_security.service_sid()};
     for (size_t index = 0; index != 3; ++index) {
@@ -116,9 +121,21 @@ bool secure_directory(const std::wstring &path, DWORD *error)
         entries[index].Trustee.ptstrName = reinterpret_cast<LPWSTR>(
             const_cast<uint8_t *>(sids[index]->data()));
     }
+    ULONG entry_count = 3;
+    if (allow_user_traverse) {
+        /* 顶层 C:\ProgramData\PlyFS 允许普通用户非继承穿透以只读打开
+         * config.toml；子目录 logs/service/recovery 仍由 PROTECTED_DACL 隔离。 */
+        entries[3].grfAccessPermissions = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+        entries[3].grfAccessMode = SET_ACCESS;
+        entries[3].grfInheritance = NO_INHERITANCE;
+        entries[3].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entries[3].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        entries[3].Trustee.ptstrName = reinterpret_cast<LPWSTR>(users_sid.data());
+        entry_count = 4;
+    }
 
     PACL dacl = nullptr;
-    DWORD result = SetEntriesInAclW(3, entries, nullptr, &dacl);
+    DWORD result = SetEntriesInAclW(entry_count, entries, nullptr, &dacl);
     if (result != ERROR_SUCCESS || dacl == nullptr) {
         set_error(result, error);
         return false;
@@ -179,7 +196,8 @@ bool prepare_runtime_directories(DWORD *error)
             set_error(ERROR_INVALID_REPARSE_DATA, error);
             return false;
         }
-        if (!secure_directory(path, error)) return false;
+        const bool is_top_root = (path == fastfs);
+        if (!secure_directory(path, is_top_root, error)) return false;
     }
     return true;
 }

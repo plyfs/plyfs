@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <aclapi.h>
 #include <shlobj.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -144,6 +145,9 @@ std::string normalize_key(const std::string &section, const std::string &key) {
         if (k == "neg_cache_max_entries") return "neg_cache_max_entries";
     } else if (sec == "mount") {
         if (k == "default_frontend" || k == "frontend") return "default_frontend";
+        if (k == "allow_unsigned_driver_dll") return "allow_unsigned_driver_dll";
+    } else if (sec == "security") {
+        if (k == "allow_unsigned_driver_dll") return "allow_unsigned_driver_dll";
     } else if (sec == "cache") {
         if (k == "disk_cache_dir" || k == "dir") return "disk_cache_dir";
         if (k == "disk_cache_budget_mb" || k == "budget_mb") return "disk_cache_budget_mb";
@@ -549,6 +553,16 @@ void parse_config_toml_into(const std::string &toml_text,
                 push_warning(warnings, "line " + std::to_string(e.line_no) +
                                            ": invalid default_frontend '" + val + "'");
             }
+        } else if (e.key == "allow_unsigned_driver_dll") {
+            const std::string val = to_lower_ascii(trim(e.raw_val));
+            if (val == "true" || val == "1" || val == "yes") {
+                cfg->allow_unsigned_driver_dll = true;
+            } else if (val == "false" || val == "0" || val == "no") {
+                cfg->allow_unsigned_driver_dll = false;
+            } else {
+                push_warning(warnings, "line " + std::to_string(e.line_no) +
+                                           ": invalid allow_unsigned_driver_dll '" + val + "'");
+            }
         } else if (e.key == "disk_cache_dir") {
             std::string val;
             parse_toml_string(e.raw_val, &val);
@@ -595,7 +609,369 @@ std::string serialize_config_toml(const PlyfsConfig &cfg) {
     if (cfg.has_disk_cache_budget_mb) {
         oss << "disk_cache_budget_mb = " << cfg.disk_cache_budget_mb << "\n";
     }
+    if (cfg.allow_unsigned_driver_dll) {
+        oss << "\n[security]\n"
+            << "allow_unsigned_driver_dll = true\n";
+    }
     return oss.str();
+}
+
+bool get_config_key_string(const PlyfsConfig &cfg,
+                           const std::string &key,
+                           std::string *out) {
+    if (!out) return false;
+    std::string k = to_lower_ascii(trim(key));
+    const size_t dot = k.find('.');
+    if (dot != std::string::npos) {
+        k = normalize_key(k.substr(0, dot), k.substr(dot + 1));
+    }
+    if (k == "profile" || k == "memory_profile") {
+        *out = memory_profile_name(cfg.memory_profile);
+        return true;
+    }
+    if (k == "idle_ttl_sec") {
+        *out = std::to_string(cfg.idle_ttl_sec);
+        return true;
+    }
+    if (k == "dwarfs_block_cache_mb" || k == "block_cache_mb") {
+        *out = std::to_string(cfg.dwarfs_block_cache_mb);
+        return true;
+    }
+    if (k == "dwarfs_data_cache_mb" || k == "data_cache_mb") {
+        *out = cfg.has_explicit_dwarfs_data_cache_mb
+                   ? std::to_string(cfg.dwarfs_data_cache_mb)
+                   : std::to_string(cfg.dwarfs_winfsp_default_data_cache_mb);
+        return true;
+    }
+    if (k == "dwarfs_small_file_max_kb" || k == "small_file_max_kb") {
+        *out = std::to_string(cfg.dwarfs_small_file_max_kb);
+        return true;
+    }
+    if (k == "dwarfs_workers" || k == "workers") {
+        *out = std::to_string(cfg.dwarfs_workers);
+        return true;
+    }
+    if (k == "dwarfs_alloc_mode" || k == "alloc_mode") {
+        *out = dwarfs_alloc_mode_name(cfg.dwarfs_alloc_mode);
+        return true;
+    }
+    if (k == "dir_cache_max_entries") {
+        *out = std::to_string(cfg.dir_cache_max_entries);
+        return true;
+    }
+    if (k == "neg_cache_max_entries") {
+        *out = std::to_string(cfg.neg_cache_max_entries);
+        return true;
+    }
+    if (k == "default_frontend" || k == "frontend") {
+        *out = cfg.default_frontend;
+        return true;
+    }
+    if (k == "disk_cache_dir" || k == "dir") {
+        *out = cfg.disk_cache_dir;
+        return true;
+    }
+    if (k == "disk_cache_budget_mb" || k == "budget_mb") {
+        *out = cfg.has_disk_cache_budget_mb ? std::to_string(cfg.disk_cache_budget_mb) : "";
+        return true;
+    }
+    if (k == "allow_unsigned_driver_dll") {
+        *out = cfg.allow_unsigned_driver_dll ? "true" : "false";
+        return true;
+    }
+    return false;
+}
+
+bool set_config_key_value(const std::string &key,
+                          const std::string &value,
+                          PlyfsConfig *cfg,
+                          bool allow_system_only_keys,
+                          std::string *error) {
+    if (!cfg) return false;
+    if (error) error->clear();
+    std::string k = to_lower_ascii(trim(key));
+    const size_t dot = k.find('.');
+    if (dot != std::string::npos) {
+        k = normalize_key(k.substr(0, dot), k.substr(dot + 1));
+    }
+    const std::string v = trim(value);
+    const std::string vlow = to_lower_ascii(v);
+
+    if (k == "profile" || k == "memory_profile") {
+        MemoryProfile prof{};
+        if (!parse_memory_profile(vlow, &prof)) {
+            if (error) *error = "invalid memory_profile (expected: low | balanced | performance)";
+            return false;
+        }
+        apply_memory_profile_defaults(prof, cfg);
+        return true;
+    }
+    if (k == "idle_ttl_sec") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n > 86400ULL) {
+            if (error) *error = "idle_ttl_sec out of range [0, 86400]";
+            return false;
+        }
+        cfg->idle_ttl_sec = n;
+        return true;
+    }
+    if (k == "dwarfs_block_cache_mb" || k == "block_cache_mb") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n < 16ULL || n > 4096ULL) {
+            if (error) *error = "dwarfs_block_cache_mb out of range [16, 4096]";
+            return false;
+        }
+        cfg->dwarfs_block_cache_mb = static_cast<size_t>(n);
+        return true;
+    }
+    if (k == "dwarfs_data_cache_mb" || k == "data_cache_mb") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n > 2048ULL) {
+            if (error) *error = "dwarfs_data_cache_mb out of range [0, 2048]";
+            return false;
+        }
+        cfg->has_explicit_dwarfs_data_cache_mb = true;
+        cfg->dwarfs_data_cache_mb = static_cast<size_t>(n);
+        return true;
+    }
+    if (k == "dwarfs_small_file_max_kb" || k == "small_file_max_kb") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n > 32768ULL) {
+            if (error) *error = "dwarfs_small_file_max_kb out of range [0, 32768]";
+            return false;
+        }
+        cfg->dwarfs_small_file_max_kb = static_cast<size_t>(n);
+        return true;
+    }
+    if (k == "dwarfs_workers" || k == "workers") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n > 16ULL) {
+            if (error) *error = "dwarfs_workers out of range [0, 16]";
+            return false;
+        }
+        cfg->dwarfs_workers = static_cast<uint32_t>(n);
+        return true;
+    }
+    if (k == "dwarfs_alloc_mode" || k == "alloc_mode") {
+        DwarfsAllocMode mode{};
+        if (!parse_dwarfs_alloc_mode(vlow, &mode)) {
+            if (error) *error = "invalid dwarfs_alloc_mode (expected: mmap | malloc)";
+            return false;
+        }
+        cfg->dwarfs_alloc_mode = mode;
+        return true;
+    }
+    if (k == "dir_cache_max_entries") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n < 1024ULL || n > 2000000ULL) {
+            if (error) *error = "dir_cache_max_entries out of range [1024, 2000000]";
+            return false;
+        }
+        cfg->dir_cache_max_entries = static_cast<size_t>(n);
+        return true;
+    }
+    if (k == "neg_cache_max_entries") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n < 256ULL || n > 500000ULL) {
+            if (error) *error = "neg_cache_max_entries out of range [256, 500000]";
+            return false;
+        }
+        cfg->neg_cache_max_entries = static_cast<size_t>(n);
+        return true;
+    }
+    if (k == "default_frontend" || k == "frontend") {
+        if (!is_valid_frontend(vlow)) {
+            if (error) *error = "invalid default_frontend (expected: auto | winfsp | dokan | projfs)";
+            return false;
+        }
+        cfg->default_frontend = vlow;
+        return true;
+    }
+    if (k == "disk_cache_dir" || k == "dir") {
+        cfg->disk_cache_dir = v;
+        return true;
+    }
+    if (k == "disk_cache_budget_mb" || k == "budget_mb") {
+        if (v.empty() || vlow == "default" || vlow == "unset") {
+            cfg->has_disk_cache_budget_mb = false;
+            return true;
+        }
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n > 1048576ULL) {
+            if (error) *error = "disk_cache_budget_mb out of range [0, 1048576]";
+            return false;
+        }
+        cfg->has_disk_cache_budget_mb = true;
+        cfg->disk_cache_budget_mb = n;
+        return true;
+    }
+    if (k == "allow_unsigned_driver_dll") {
+        if (!allow_system_only_keys) {
+            if (error) {
+                *error = "allow_unsigned_driver_dll is system-config only; pass --system as Administrator";
+            }
+            return false;
+        }
+        if (vlow == "true" || vlow == "1" || vlow == "yes") {
+            cfg->allow_unsigned_driver_dll = true;
+            return true;
+        }
+        if (vlow == "false" || vlow == "0" || vlow == "no") {
+            cfg->allow_unsigned_driver_dll = false;
+            return true;
+        }
+        if (error) *error = "invalid boolean for allow_unsigned_driver_dll (expected: true | false)";
+        return false;
+    }
+    if (error) *error = "unknown config key '" + key + "'";
+    return false;
+}
+
+bool save_config_file(const std::string &path,
+                      const PlyfsConfig &cfg,
+                      std::string *error) {
+    if (error) error->clear();
+    if (path.empty()) {
+        if (error) *error = "empty config path";
+        return false;
+    }
+    const std::string text = serialize_config_toml(cfg);
+#ifdef _WIN32
+    const std::wstring wpath = utf8_to_wide(path);
+    if (wpath.empty()) {
+        if (error) *error = "invalid utf-8 config path";
+        return false;
+    }
+    // Create parent directories
+    for (size_t pos = 0; pos < wpath.size(); ++pos) {
+        if (wpath[pos] == L'\\' || wpath[pos] == L'/') {
+            if (pos <= 2 && wpath.size() >= 2 && wpath[1] == L':') continue;
+            std::wstring sub = wpath.substr(0, pos);
+            if (!sub.empty()) {
+                CreateDirectoryW(sub.c_str(), nullptr);
+            }
+        }
+    }
+    const std::wstring tmp_path =
+        wpath + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    HANDLE h = CreateFileW(
+        tmp_path.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD gle = GetLastError();
+        if (error) *error = "cannot write config file (win32 error " + std::to_string(gle) + ")";
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL wok = WriteFile(
+        h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!wok || written != text.size()) {
+        DeleteFileW(tmp_path.c_str());
+        if (error) *error = "failed to write full config payload";
+        return false;
+    }
+    if (!MoveFileExW(tmp_path.c_str(), wpath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD gle = GetLastError();
+        DeleteFileW(tmp_path.c_str());
+        if (error) *error = "failed to replace config file (win32 error " + std::to_string(gle) + ")";
+        return false;
+    }
+    // 系统配置文件（如 C:\ProgramData\PlyFS\config.toml）需要确保普通用户与
+    // LocalService 可只读访问（父目录仅授予非继承穿透权限，子目录 logs/service 仍受保护）。
+    const std::string sys_path = resolve_system_config_path();
+    if (!sys_path.empty() && to_lower_ascii(path) == to_lower_ascii(sys_path)) {
+        BYTE sys_sid[SECURITY_MAX_SID_SIZE]{};
+        BYTE adm_sid[SECURITY_MAX_SID_SIZE]{};
+        BYTE ls_sid[SECURITY_MAX_SID_SIZE]{};
+        BYTE usr_sid[SECURITY_MAX_SID_SIZE]{};
+        DWORD sys_sz = sizeof(sys_sid), adm_sz = sizeof(adm_sid),
+              ls_sz = sizeof(ls_sid), usr_sz = sizeof(usr_sid);
+        if (CreateWellKnownSid(WinLocalSystemSid, nullptr, sys_sid, &sys_sz) &&
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm_sid, &adm_sz) &&
+            CreateWellKnownSid(WinLocalServiceSid, nullptr, ls_sid, &ls_sz) &&
+            CreateWellKnownSid(WinBuiltinUsersSid, nullptr, usr_sid, &usr_sz)) {
+            // 1) 父目录合并非继承穿透权限（保留既有 SYSTEM/Admin/Service ACE）
+            const size_t slash = wpath.find_last_of(L"\\/");
+            if (slash != std::wstring::npos && slash > 2) {
+                std::wstring parent_dir = wpath.substr(0, slash);
+                PACL old_dacl = nullptr;
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                if (GetNamedSecurityInfoW(parent_dir.c_str(), SE_FILE_OBJECT,
+                                          DACL_SECURITY_INFORMATION,
+                                          nullptr, nullptr, &old_dacl, nullptr, &sd) == ERROR_SUCCESS) {
+                    EXPLICIT_ACCESSW dir_ea[2]{};
+                    dir_ea[0].grfAccessPermissions = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+                    dir_ea[0].grfAccessMode = GRANT_ACCESS;
+                    dir_ea[0].grfInheritance = NO_INHERITANCE;
+                    dir_ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                    dir_ea[0].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                    dir_ea[0].Trustee.ptstrName = reinterpret_cast<LPWSTR>(usr_sid);
+
+                    dir_ea[1].grfAccessPermissions = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+                    dir_ea[1].grfAccessMode = GRANT_ACCESS;
+                    dir_ea[1].grfInheritance = NO_INHERITANCE;
+                    dir_ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                    dir_ea[1].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                    dir_ea[1].Trustee.ptstrName = reinterpret_cast<LPWSTR>(ls_sid);
+
+                    PACL new_dir_dacl = nullptr;
+                    if (SetEntriesInAclW(2, dir_ea, old_dacl, &new_dir_dacl) == ERROR_SUCCESS &&
+                        new_dir_dacl != nullptr) {
+                        (void)SetNamedSecurityInfoW(
+                            parent_dir.data(), SE_FILE_OBJECT,
+                            DACL_SECURITY_INFORMATION,
+                            nullptr, nullptr, new_dir_dacl, nullptr);
+                        LocalFree(new_dir_dacl);
+                    }
+                    if (sd) LocalFree(sd);
+                }
+            }
+            // 2) config.toml 本体设为 SYSTEM/Admin 读写，LocalService/Users 只读
+            EXPLICIT_ACCESSW file_ea[4]{};
+            const struct { void *sid; DWORD perm; } specs[4] = {
+                {sys_sid, GENERIC_ALL},
+                {adm_sid, GENERIC_ALL},
+                {ls_sid,  GENERIC_READ},
+                {usr_sid, GENERIC_READ},
+            };
+            for (int i = 0; i < 4; ++i) {
+                file_ea[i].grfAccessPermissions = specs[i].perm;
+                file_ea[i].grfAccessMode = SET_ACCESS;
+                file_ea[i].grfInheritance = NO_INHERITANCE;
+                file_ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                file_ea[i].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                file_ea[i].Trustee.ptstrName = reinterpret_cast<LPWSTR>(specs[i].sid);
+            }
+            PACL file_dacl = nullptr;
+            if (SetEntriesInAclW(4, file_ea, nullptr, &file_dacl) == ERROR_SUCCESS &&
+                file_dacl != nullptr) {
+                std::wstring mutable_wpath = wpath;
+                (void)SetNamedSecurityInfoW(
+                    mutable_wpath.data(), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    nullptr, nullptr, file_dacl, nullptr);
+                LocalFree(file_dacl);
+            }
+        }
+    }
+    return true;
+#else
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (error) *error = "cannot open config file for writing";
+        return false;
+    }
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(ofs);
+#endif
 }
 
 std::string resolve_user_config_path() {
@@ -661,6 +1037,8 @@ ConfigLoadResult load_effective_config(bool service_owned) {
         }
     }
 
+    const bool system_allow_unsigned_driver_dll = res.config.allow_unsigned_driver_dll;
+
     if (!service_owned) {
         res.user_config_path = resolve_user_config_path();
         if (!res.user_config_path.empty()) {
@@ -668,6 +1046,8 @@ ConfigLoadResult load_effective_config(bool service_owned) {
             if (read_file_utf8(res.user_config_path, &content)) {
                 res.loaded_user_file = true;
                 parse_config_toml_into(content, &res.config, &res.warnings);
+                // 安全边界：用户级配置绝不允许开启 allow_unsigned_driver_dll
+                res.config.allow_unsigned_driver_dll = system_allow_unsigned_driver_dll;
             }
         }
     }

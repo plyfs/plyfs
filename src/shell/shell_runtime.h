@@ -31,6 +31,8 @@ bool launch_action_helper(const std::wstring &product_directory,
                           const wchar_t *flag,
                           const std::wstring &target_path,
                           HANDLE *child_process = nullptr) noexcept;
+bool launch_settings_helper(const std::wstring &product_directory,
+                            HANDLE *child_process = nullptr) noexcept;
 bool read_handoff(HANDLE section, AcceptedMount *mount, ClientOptions *options,
                    uint32_t *ready_timeout_ms);
 

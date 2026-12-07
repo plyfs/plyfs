@@ -63,6 +63,11 @@ struct PlyfsConfig {
     // 默认挂载前端：auto / projfs / winfsp / dokan
     std::string default_frontend = "auto";
 
+    // 仅系统级 config.toml（管理员可写）可启用：允许 service_owned 加载管理员受控目录下
+    // 未签名的自编译 WinFsp/Dokan 用户态 DLL（默认 false，强制离线 Authenticode 校验）。
+    // 用户级 config.toml 与环境变量均不得提升该开关。
+    bool allow_unsigned_driver_dll = false;
+
     // 统一磁盘缓存（CacheStore）覆盖项；空串表示沿用宿主默认目录
     std::string disk_cache_dir;
     bool has_disk_cache_budget_mb = false;
@@ -98,6 +103,24 @@ void parse_config_toml_into(const std::string &toml_text,
 
 /// 序列化为标准 config.toml 文本（供未来配置对话框与 CLI 回写复用）。
 std::string serialize_config_toml(const PlyfsConfig &cfg);
+
+/// 按键名读取配置项的字符串表示（供 `plyfs config get` 复用）。
+bool get_config_key_string(const PlyfsConfig &cfg,
+                           const std::string &key,
+                           std::string *out);
+
+/// 按键名校验并修改配置项（供 `plyfs config set` 复用）。
+/// `allow_system_only_keys` 为 false 时拒绝修改仅系统级项（如 allow_unsigned_driver_dll）。
+bool set_config_key_value(const std::string &key,
+                          const std::string &value,
+                          PlyfsConfig *cfg,
+                          bool allow_system_only_keys,
+                          std::string *error = nullptr);
+
+/// 原子写入 config.toml（自动创建父目录、写临时文件并替换）。
+bool save_config_file(const std::string &path,
+                      const PlyfsConfig &cfg,
+                      std::string *error = nullptr);
 
 /// 解析默认用户/系统配置文件路径（尊重 PLYFS_CONFIG_FILE / PLYFS_SYSTEM_CONFIG_FILE 覆盖）。
 std::string resolve_user_config_path();
