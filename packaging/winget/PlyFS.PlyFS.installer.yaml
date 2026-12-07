@@ -10,10 +10,10 @@ NestedInstallerType: portable
 NestedInstallerFiles:
   - RelativeFilePath: bin\plyfs.exe
     PortableCommandAlias: plyfs
-ReleaseDate: 2026-12-06
+ReleaseDate: 2026-12-07
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/plyfs/plyfs/releases/download/v0.3.2/plyfs-windows-x64-mit-0.3.2.zip
-    InstallerSha256: 41E03CBB460A9F9980C89A23C7AF611F466C2347D459CD04D000F0967C613999
+    InstallerSha256: 60413B20754D080F4691A11D77316F844C40906B26D6DB1DCB233932A3B92597
 ManifestType: installer
 ManifestVersion: 1.6.0
