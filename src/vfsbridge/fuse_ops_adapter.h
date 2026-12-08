@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace plyfs {
 
@@ -20,6 +22,9 @@ struct FuseAdapterOptions {
     std::string root_utf8 = "/";
     bool read_only = true;
     bool serialize_calls = false;  // Serialize FUSE callbacks with a mutex for single-threaded C FUSE FSes
+    bool deferred_unlink_open_files = true; // Defer unlink until last open handle closes (Win32 delete-on-close compat)
+    bool enforce_windows_names = false;     // Enforce Windows reserved/illegal filename checks
+    bool case_insensitive_lookup = false;   // Fallback ASCII case-insensitive lookup on ENOENT
     void *user_data = nullptr;     // Initial private_data passed before init()
     uint32_t uid = 0;
     uint32_t gid = 0;
@@ -83,6 +88,9 @@ private:
     int call_getattr(const std::string &fuse_path,
                      plyfs_fuse_stat *st_out,
                      plyfs_fuse_file_info *fi = nullptr) const;
+    bool normalize_fuse_path(const char *rel_path, std::string *out) const;
+    bool resolve_existing_fuse_path(const char *rel_path, std::string *out) const;
+    bool is_pending_unlink(const std::string &fuse_path) const;
 
     plyfs_fuse_operations ops_{};
     FuseAdapterOptions options_{};
@@ -91,6 +99,9 @@ private:
     void *private_data_ = nullptr;
     uint32_t pid_ = 0;
     mutable std::recursive_mutex call_mu_;
+    mutable std::mutex handle_mu_;
+    std::unordered_map<std::string, uint32_t> open_path_counts_;
+    std::unordered_set<std::string> pending_unlinks_;
 };
 
 /// One-line helper to wrap a `plyfs_fuse_operations` table as a full PlyFS `Backend`.

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from ._native import (
+    PLYFS_SDK_CAP_BLOCK_SOURCE,
+    PLYFS_SDK_CAP_FUSE_MAIN,
     PLYFS_SDK_CAP_MOUNT_COW,
     PLYFS_SDK_CAP_MOUNT_DOKAN,
     PLYFS_SDK_CAP_MOUNT_FUSE3,
@@ -17,7 +19,9 @@ from ._native import (
     sdk_capabilities,
     sdk_version,
 )
-from . import fusepy
+from . import cowgit, fusepy
+from .block_source import BlockSource, BytesBlockSource
+from .middleware import MiddlewareFS
 from .mount import MountHandle, mount
 from .simplefs import SimpleFS
 from .vfs import DirEntry, StatResult, Vfs, VfsFile, open
@@ -26,8 +30,13 @@ __version__ = "0.3.5a0"
 
 __all__ = [
     "__version__",
+    "BlockSource",
+    "BytesBlockSource",
     "DirEntry",
+    "MiddlewareFS",
     "MountHandle",
+    "PLYFS_SDK_CAP_BLOCK_SOURCE",
+    "PLYFS_SDK_CAP_FUSE_MAIN",
     "PLYFS_SDK_CAP_MOUNT_COW",
     "PLYFS_SDK_CAP_MOUNT_DOKAN",
     "PLYFS_SDK_CAP_MOUNT_FUSE3",
@@ -43,6 +52,7 @@ __all__ = [
     "StatResult",
     "Vfs",
     "VfsFile",
+    "cowgit",
     "fusepy",
     "mount",
     "open",

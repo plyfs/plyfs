@@ -51,6 +51,8 @@ extern "C" {
 #define PLYFS_SDK_CAP_MOUNT_PROJFS (UINT64_C(1) << 3)
 #define PLYFS_SDK_CAP_MOUNT_FUSE3  (UINT64_C(1) << 4)
 #define PLYFS_SDK_CAP_MOUNT_COW    (UINT64_C(1) << 5)
+#define PLYFS_SDK_CAP_BLOCK_SOURCE (UINT64_C(1) << 6)
+#define PLYFS_SDK_CAP_FUSE_MAIN    (UINT64_C(1) << 7)
 
 /* ------------------------------------------------------------------ */
 /*  Opaque Handles                                                    */
@@ -209,6 +211,49 @@ static inline void plyfs_fuse_mount_opts_init(plyfs_fuse_mount_opts_t *opts) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Custom BlockSource Callback ABI (Python / Rust / Go -> C++ FS)    */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_block_source_ops_t {
+    uint32_t struct_size;
+    uint32_t version;
+    uint64_t size_bytes;
+    uint32_t block_size;       /* Optional alignment hint (0 = default 4096) */
+    uint32_t is_readonly;      /* Non-zero for read-only (default 1) */
+    void *user_data;
+    /* Return 0 on success or positive POSIX errno; fills *bytes_read_out. */
+    int (*read_at)(void *user_data,
+                   uint64_t offset,
+                   void *buf,
+                   size_t size,
+                   size_t *bytes_read_out);
+    /* Optional write callback (NULL if read-only). */
+    int (*write_at)(void *user_data,
+                    uint64_t offset,
+                    const void *buf,
+                    size_t size,
+                    size_t *bytes_written_out);
+    /* Optional flush callback. */
+    int (*flush)(void *user_data);
+    /* Optional destroy callback invoked when the underlying port is released. */
+    void (*destroy)(void *user_data);
+} plyfs_block_source_ops_t;
+
+static inline void plyfs_block_source_ops_init(plyfs_block_source_ops_t *ops) {
+    if (!ops) return;
+    ops->struct_size = (uint32_t)sizeof(*ops);
+    ops->version = PLYFS_VFS_ABI_VERSION;
+    ops->size_bytes = 0u;
+    ops->block_size = 4096u;
+    ops->is_readonly = 1u;
+    ops->user_data = NULL;
+    ops->read_at = NULL;
+    ops->write_at = NULL;
+    ops->flush = NULL;
+    ops->destroy = NULL;
+}
+
+/* ------------------------------------------------------------------ */
 /*  SDK Metadata & Diagnostics                                        */
 /* ------------------------------------------------------------------ */
 
@@ -224,6 +269,12 @@ PLYFS_SDK_API void plyfs_sdk_get_abi_layout(plyfs_sdk_abi_layout_t *out_layout);
 PLYFS_SDK_API plyfs_error_t plyfs_vfs_open(
     const char *source_utf8,
     const plyfs_vfs_open_opts_t *opts,
+    plyfs_vfs_t **out_vfs);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_open_block_source(
+    const plyfs_block_source_ops_t *source_ops,
+    const plyfs_vfs_open_opts_t *opts,
+    uint32_t part_index_1based,
     plyfs_vfs_t **out_vfs);
 
 PLYFS_SDK_API plyfs_error_t plyfs_vfs_close(plyfs_vfs_t *vfs);
@@ -280,10 +331,24 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
     const plyfs_mount_opts_t *opts,
     plyfs_mount_handle_t **out_handle);
 
+PLYFS_SDK_API plyfs_error_t plyfs_mount_block_source(
+    const plyfs_block_source_ops_t *source_ops,
+    const char *target_utf8,
+    const plyfs_mount_opts_t *opts,
+    uint32_t part_index_1based,
+    plyfs_mount_handle_t **out_handle);
+
 PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
     const struct plyfs_fuse_operations *ops,
     const plyfs_fuse_mount_opts_t *opts,
     plyfs_mount_handle_t **out_handle);
+
+PLYFS_SDK_API int plyfs_fuse_main_real(
+    int argc,
+    char *argv[],
+    const struct plyfs_fuse_operations *ops,
+    size_t ops_size,
+    void *user_data);
 
 PLYFS_SDK_API plyfs_error_t plyfs_unmount(plyfs_mount_handle_t *handle);
 

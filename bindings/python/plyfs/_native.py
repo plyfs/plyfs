@@ -38,6 +38,8 @@ PLYFS_SDK_CAP_MOUNT_DOKAN = 1 << 2
 PLYFS_SDK_CAP_MOUNT_PROJFS = 1 << 3
 PLYFS_SDK_CAP_MOUNT_FUSE3 = 1 << 4
 PLYFS_SDK_CAP_MOUNT_COW = 1 << 5
+PLYFS_SDK_CAP_BLOCK_SOURCE = 1 << 6
+PLYFS_SDK_CAP_FUSE_MAIN = 1 << 7
 
 PLYFS_FUSE_FILL_DIR_PLUS = 1 << 1
 PLYFS_FUSE_READDIR_PLUS = 1 << 0
@@ -482,6 +484,41 @@ class PlyfsFuseMountOpts(ctypes.Structure):
     ]
 
 
+BLOCK_READ_AT_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+)
+BLOCK_WRITE_AT_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+)
+BLOCK_FLUSH_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+BLOCK_DESTROY_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
+class PlyfsBlockSourceOps(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("version", ctypes.c_uint32),
+        ("size_bytes", ctypes.c_uint64),
+        ("block_size", ctypes.c_uint32),
+        ("is_readonly", ctypes.c_uint32),
+        ("user_data", ctypes.c_void_p),
+        ("read_at", BLOCK_READ_AT_CB),
+        ("write_at", BLOCK_WRITE_AT_CB),
+        ("flush", BLOCK_FLUSH_CB),
+        ("destroy", BLOCK_DESTROY_CB),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Library loading (strictly ctypes.CDLL so GIL is released during C calls)
 # ---------------------------------------------------------------------------
@@ -559,6 +596,15 @@ def _configure_sdk_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.plyfs_vfs_open.restype = ctypes.c_uint32
 
+    if hasattr(lib, "plyfs_vfs_open_block_source"):
+        lib.plyfs_vfs_open_block_source.argtypes = [
+            ctypes.POINTER(PlyfsBlockSourceOps),
+            ctypes.POINTER(PlyfsVfsOpenOpts),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.plyfs_vfs_open_block_source.restype = ctypes.c_uint32
+
     lib.plyfs_vfs_close.argtypes = [ctypes.c_void_p]
     lib.plyfs_vfs_close.restype = ctypes.c_uint32
 
@@ -625,6 +671,16 @@ def _configure_sdk_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.plyfs_mount_source.restype = ctypes.c_uint32
+
+    if hasattr(lib, "plyfs_mount_block_source"):
+        lib.plyfs_mount_block_source.argtypes = [
+            ctypes.POINTER(PlyfsBlockSourceOps),
+            ctypes.c_char_p,
+            ctypes.POINTER(PlyfsMountOpts),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.plyfs_mount_block_source.restype = ctypes.c_uint32
 
     lib.plyfs_mount_fuse_ops.argtypes = [
         ctypes.POINTER(PlyfsFuseOperations),

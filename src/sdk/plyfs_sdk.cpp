@@ -16,6 +16,7 @@
 #include "vfsbridge/vfsbridge.h"
 
 #ifdef PLYFS_SDK_HAS_BACKENDS
+#include <common/block_image_port.h>
 #include <common/http_range_port.h>
 #include <common/posix_image_factory.h>
 #endif
@@ -52,10 +53,14 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -937,9 +942,235 @@ private:
     std::string root_;
 };
 
+class PosixFsOpsLowerSource final : public plyfs_fuse::LowerSource {
+public:
+    explicit PosixFsOpsLowerSource(std::unique_ptr<plyfs::PosixFsOps> fs,
+                                   std::string kind = "posix")
+        : fs_(std::move(fs)), kind_(std::move(kind)) {}
+
+    ~PosixFsOpsLowerSource() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fs_) {
+            for (const auto &kv : handles_) {
+                if (kv.second) fs_->close(kv.second);
+            }
+        }
+        handles_.clear();
+    }
+
+    const char *kind_name() const noexcept override { return kind_.c_str(); }
+    void set_symlink_policy(plyfs_fuse::SymlinkPolicy policy) noexcept override {
+        symlink_policy_ = policy;
+    }
+    plyfs_fuse::SymlinkPolicy symlink_policy() const noexcept override {
+        return symlink_policy_;
+    }
+
+    int stat_path(const char *fuse_path, struct stat *st_out) const override {
+        if (!fs_) return -EBADF;
+        std::string rel;
+        if (!norm_rel(fuse_path, &rel)) return -EINVAL;
+        plyfs::PosixStat pst{};
+        const int rc = fs_->stat(rel.c_str(), &pst);
+        if (rc != 0) return rc > 0 ? -rc : rc;
+        const bool is_symlink = pst.is_symlink || ((pst.mode & S_IFMT) == S_IFLNK);
+        const bool is_dir = pst.is_dir || ((pst.mode & S_IFMT) == S_IFDIR);
+        if (st_out) {
+            std::memset(st_out, 0, sizeof(*st_out));
+            st_out->st_ino = pst.ino ? static_cast<ino_t>(pst.ino) : 1u;
+            if (is_symlink) {
+                st_out->st_mode = S_IFLNK | 0777u;
+            } else if (is_dir) {
+                st_out->st_mode = S_IFDIR | ((pst.mode & 0777u) ? (pst.mode & 0555u) : 0555u);
+            } else {
+                st_out->st_mode = S_IFREG | ((pst.mode & 0777u) ? (pst.mode & 0555u) : 0444u);
+            }
+            st_out->st_nlink = pst.nlink ? static_cast<nlink_t>(pst.nlink) : (is_dir ? 2u : 1u);
+            st_out->st_uid = ::geteuid();
+            st_out->st_gid = ::getegid();
+            st_out->st_size = static_cast<off_t>(pst.size);
+            st_out->st_blksize = 4096;
+            st_out->st_blocks = static_cast<blkcnt_t>((pst.size + 511ULL) / 512ULL);
+            st_out->st_mtim.tv_sec = static_cast<time_t>(pst.mtime_ns / 1000000000LL);
+            st_out->st_mtim.tv_nsec = static_cast<long>(pst.mtime_ns % 1000000000LL);
+            st_out->st_atim = st_out->st_mtim;
+            st_out->st_ctim = st_out->st_mtim;
+        }
+        return 0;
+    }
+
+    int list_dir(const char *fuse_path,
+                 std::vector<plyfs::ViewEntry> *entries_out) const override {
+        if (!fs_ || !entries_out) return -EINVAL;
+        entries_out->clear();
+        std::string rel;
+        if (!norm_rel(fuse_path, &rel)) return -EINVAL;
+        std::vector<plyfs::PosixDirEntry> p_entries;
+        const int rc = fs_->readdir(rel.c_str(), &p_entries);
+        if (rc != 0) return rc > 0 ? -rc : rc;
+        entries_out->reserve(p_entries.size());
+        for (const auto &pe : p_entries) {
+            if (!plyfs::is_safe_vfs_entry_name(pe.name, false)) continue;
+            plyfs::ViewEntry ve{};
+            ve.name = pe.name;
+            const mode_t pfmt = pe.mode & S_IFMT;
+            if (pfmt == S_IFLNK) ve.kind = plyfs::ViewEntryKind::Symlink;
+            else if (pe.is_dir || pfmt == S_IFDIR) ve.kind = plyfs::ViewEntryKind::Directory;
+            else if (pfmt == 0 || pfmt == S_IFREG) ve.kind = plyfs::ViewEntryKind::File;
+            else ve.kind = plyfs::ViewEntryKind::Other;
+            ve.size = pe.size;
+            ve.mtime_ns = pe.mtime_ns;
+            entries_out->push_back(std::move(ve));
+        }
+        return 0;
+    }
+
+    int read_symlink(const char *fuse_path, std::string *target_out) const override {
+        if (!fs_ || !target_out) return -EINVAL;
+        std::string rel;
+        if (!norm_rel(fuse_path, &rel)) return -EINVAL;
+        const int rc = fs_->readlink(rel.c_str(), target_out);
+        return rc > 0 ? -rc : rc;
+    }
+
+    int open_readonly_file(const char *fuse_path,
+                           uint64_t *handle_out,
+                           uint64_t *size_out = nullptr) const override {
+        if (!fs_ || !handle_out) return -EINVAL;
+        std::string rel;
+        if (!norm_rel(fuse_path, &rel)) return -EINVAL;
+        if (size_out) {
+            plyfs::PosixStat pst{};
+            if (fs_->stat(rel.c_str(), &pst) == 0) *size_out = pst.size;
+        }
+        void *fh = nullptr;
+        const int rc = fs_->open(rel.c_str(), false, &fh);
+        if (rc != 0) return rc > 0 ? -rc : rc;
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t id = next_id_++;
+        handles_[id] = fh;
+        *handle_out = id;
+        return 0;
+    }
+
+    ssize_t pread_handle(uint64_t handle,
+                         void *buf,
+                         size_t size,
+                         uint64_t offset) const override {
+        if (!fs_) return -EBADF;
+        void *fh = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = handles_.find(handle);
+            if (it == handles_.end()) return -EBADF;
+            fh = it->second;
+        }
+        size_t got = 0;
+        const int rc = fs_->read(fh, buf, size, offset, &got);
+        if (rc != 0) return rc > 0 ? -rc : rc;
+        return static_cast<ssize_t>(got);
+    }
+
+    void close_handle(uint64_t handle) const override {
+        if (!fs_) return;
+        void *fh = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = handles_.find(handle);
+            if (it == handles_.end()) return;
+            fh = it->second;
+            handles_.erase(it);
+        }
+        if (fh) fs_->close(fh);
+    }
+
+    int stat_fs(struct statvfs *st_out) const override {
+        if (!st_out) return -EINVAL;
+        std::memset(st_out, 0, sizeof(*st_out));
+        st_out->f_bsize = 4096;
+        st_out->f_frsize = 4096;
+        st_out->f_namemax = 255;
+        st_out->f_flag = ST_RDONLY;
+        return 0;
+    }
+
+private:
+    static bool norm_rel(const char *fuse_path, std::string *rel_out) {
+        if (!fuse_path) return false;
+        return plyfs::sanitize_relative_vfs_path(fuse_path, rel_out, false);
+    }
+
+    std::unique_ptr<plyfs::PosixFsOps> fs_;
+    std::string kind_;
+    plyfs_fuse::SymlinkPolicy symlink_policy_ = plyfs_fuse::SymlinkPolicy::RejectEscape;
+    mutable std::mutex mu_;
+    mutable uint64_t next_id_ = 1u;
+    mutable std::unordered_map<uint64_t, void *> handles_;
+};
+
 #endif // __linux__ && PLYFS_SDK_HAS_FUSE3
 
 #ifdef PLYFS_SDK_HAS_BACKENDS
+class CallbackBlockImagePort final : public unionfs_backends::BlockImagePort {
+public:
+    explicit CallbackBlockImagePort(const plyfs_block_source_ops_t &ops)
+        : ops_(ops), open_(ops.read_at != nullptr) {}
+
+    ~CallbackBlockImagePort() override {
+        if (ops_.destroy) {
+            ops_.destroy(ops_.user_data);
+        }
+    }
+
+    bool is_open() const noexcept override { return open_; }
+    bool is_readonly() const noexcept override {
+        return ops_.is_readonly != 0 || ops_.write_at == nullptr;
+    }
+    uint64_t size() const noexcept override { return ops_.size_bytes; }
+
+    bool pread(void *buf, size_t size, uint64_t offset) override {
+        if (!open_ || !ops_.read_at) return false;
+        if (size == 0) return true;
+        if (!buf || offset > ops_.size_bytes || size > ops_.size_bytes - offset) return false;
+        uint8_t *dst = static_cast<uint8_t *>(buf);
+        size_t done = 0;
+        while (done < size) {
+            size_t got = 0;
+            const int rc = ops_.read_at(
+                ops_.user_data, offset + done, dst + done, size - done, &got);
+            if (rc != 0 || got == 0 || got > size - done) return false;
+            done += got;
+        }
+        return true;
+    }
+
+    bool pwrite(const void *buf, size_t size, uint64_t offset) override {
+        if (!open_ || is_readonly() || !ops_.write_at) return false;
+        if (size == 0) return true;
+        if (!buf || offset > ops_.size_bytes || size > ops_.size_bytes - offset) return false;
+        const uint8_t *src = static_cast<const uint8_t *>(buf);
+        size_t done = 0;
+        while (done < size) {
+            size_t put = 0;
+            const int rc = ops_.write_at(
+                ops_.user_data, offset + done, src + done, size - done, &put);
+            if (rc != 0 || put == 0 || put > size - done) return false;
+            done += put;
+        }
+        return true;
+    }
+
+    bool flush() override {
+        if (!open_) return false;
+        if (!ops_.flush) return true;
+        return ops_.flush(ops_.user_data) == 0;
+    }
+
+private:
+    plyfs_block_source_ops_t ops_{};
+    bool open_ = false;
+};
+
 bool build_sdk_http_options(const char *cache_mode_cstr,
                             uint32_t enable_cache_flag,
                             unionfs_backends::HttpRangeOptions *out,
@@ -981,7 +1212,7 @@ PLYFS_SDK_API const char *plyfs_sdk_version(void) {
 PLYFS_SDK_API uint64_t plyfs_sdk_capabilities(void) {
     uint64_t caps = 0;
 #ifdef PLYFS_SDK_HAS_BACKENDS
-    caps |= PLYFS_SDK_CAP_VFS_OPEN;
+    caps |= PLYFS_SDK_CAP_VFS_OPEN | PLYFS_SDK_CAP_BLOCK_SOURCE;
 #endif
 #ifdef _WIN32
     caps |= PLYFS_SDK_CAP_VFS_OPEN;
@@ -991,10 +1222,10 @@ PLYFS_SDK_API uint64_t plyfs_sdk_capabilities(void) {
     if (vfsbridge_available(FrontendType::Dokan)) caps |= PLYFS_SDK_CAP_MOUNT_DOKAN;
     if (vfsbridge_available(FrontendType::ProjFs)) caps |= PLYFS_SDK_CAP_MOUNT_PROJFS;
     if (caps & (PLYFS_SDK_CAP_MOUNT_WINFSP | PLYFS_SDK_CAP_MOUNT_DOKAN | PLYFS_SDK_CAP_MOUNT_PROJFS)) {
-        caps |= PLYFS_SDK_CAP_MOUNT_COW;
+        caps |= PLYFS_SDK_CAP_MOUNT_COW | PLYFS_SDK_CAP_FUSE_MAIN;
     }
 #elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
-    caps |= PLYFS_SDK_CAP_MOUNT_FUSE3 | PLYFS_SDK_CAP_MOUNT_COW;
+    caps |= PLYFS_SDK_CAP_MOUNT_FUSE3 | PLYFS_SDK_CAP_MOUNT_COW | PLYFS_SDK_CAP_FUSE_MAIN;
 #endif
     return caps;
 }
@@ -1152,6 +1383,75 @@ PLYFS_SDK_API plyfs_error_t plyfs_vfs_open(
     handle->detected_format = std::move(detected_fmt);
     *out_vfs = handle;
     return clear_ok();
+}
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_open_block_source(
+    const plyfs_block_source_ops_t *source_ops,
+    const plyfs_vfs_open_opts_t *opts,
+    uint32_t part_index_1based,
+    plyfs_vfs_t **out_vfs) {
+    if (!source_ops || !out_vfs) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "source_ops and out_vfs are required");
+    }
+    *out_vfs = nullptr;
+    if (source_ops->struct_size < sizeof(plyfs_block_source_ops_t)) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid plyfs_block_source_ops_t struct_size");
+    }
+    if (source_ops->version != PLYFS_VFS_ABI_VERSION) {
+        return set_err(PLYFS_ERR_ABI_MISMATCH, "unsupported plyfs_block_source_ops_t version");
+    }
+    if (!source_ops->read_at) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "source_ops->read_at is required");
+    }
+    if (opts) {
+        if (opts->struct_size < sizeof(plyfs_vfs_open_opts_t)) {
+            return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid plyfs_vfs_open_opts_t struct_size");
+        }
+        if (opts->version != PLYFS_VFS_ABI_VERSION) {
+            return set_err(PLYFS_ERR_ABI_MISMATCH, "unsupported plyfs_vfs_open_opts_t version");
+        }
+    }
+
+#ifdef PLYFS_SDK_HAS_BACKENDS
+    const std::string fmt_hint = (opts && opts->format_hint) ? opts->format_hint : "";
+    const bool read_only = !opts || (opts->read_only != 0);
+    const bool enable_cache = !opts || (opts->enable_cache != 0u);
+    const uint64_t meta_ttl_ms = opts ? opts->meta_ttl_ms : 0u;
+
+    auto port = std::make_unique<CallbackBlockImagePort>(*source_ops);
+    std::string detected_fmt;
+    std::string err;
+    auto fs = unionfs_backends::open_posix_image_fs_from_port(
+        std::move(port), fmt_hint, read_only, part_index_1based, 1u, &detected_fmt, &err);
+    if (!fs) {
+        return set_err(PLYFS_ERR_UNSUPPORTED,
+                       err.empty() ? "failed to parse filesystem from block source" : err);
+    }
+    if (!enable_cache) {
+        BackendCacheHints h;
+        h.prefer_zero_data_cache = true;
+        h.has_data_cache_mb = true;
+        h.data_cache_mb = 0;
+        h.has_idle_ttl_sec = true;
+        h.idle_ttl_sec = 0;
+        fs->configure_cache(h);
+    } else if (meta_ttl_ms > 0) {
+        plyfs::PosixCacheConfig ccfg;
+        ccfg.meta_ttl_ms = meta_ttl_ms;
+        ccfg.data_max_bytes = 0;
+        fs = std::make_unique<plyfs::CachedPosixFsOps>(std::move(fs), ccfg);
+    }
+
+    auto *vfs = new plyfs_vfs_t();
+    vfs->fs = std::move(fs);
+    vfs->detected_format = std::move(detected_fmt);
+    *out_vfs = vfs;
+    return clear_ok();
+#else
+    (void)part_index_1based;
+    return set_err(PLYFS_ERR_UNSUPPORTED,
+                   "plyfs_backends not linked; custom BlockSource requires plyfs_backends");
+#endif
 }
 
 PLYFS_SDK_API plyfs_error_t plyfs_vfs_close(plyfs_vfs_t *vfs) {
@@ -1648,6 +1948,170 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
 #endif
 }
 
+PLYFS_SDK_API plyfs_error_t plyfs_mount_block_source(
+    const plyfs_block_source_ops_t *source_ops,
+    const char *target_utf8,
+    const plyfs_mount_opts_t *opts,
+    uint32_t part_index_1based,
+    plyfs_mount_handle_t **out_handle) {
+    if (!source_ops || !target_utf8 || target_utf8[0] == '\0' || !out_handle) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "source_ops, target_utf8, and out_handle are required");
+    }
+    *out_handle = nullptr;
+    if (source_ops->struct_size < sizeof(plyfs_block_source_ops_t)) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid plyfs_block_source_ops_t struct_size");
+    }
+    if (source_ops->version != PLYFS_VFS_ABI_VERSION) {
+        return set_err(PLYFS_ERR_ABI_MISMATCH, "unsupported plyfs_block_source_ops_t version");
+    }
+    if (!source_ops->read_at) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "source_ops->read_at is required");
+    }
+    if (opts) {
+        if (opts->struct_size < sizeof(plyfs_mount_opts_t)) {
+            return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid plyfs_mount_opts_t struct_size");
+        }
+        if (opts->version != PLYFS_VFS_ABI_VERSION) {
+            return set_err(PLYFS_ERR_ABI_MISMATCH, "unsupported plyfs_mount_opts_t version");
+        }
+    }
+
+#ifndef PLYFS_SDK_HAS_BACKENDS
+    (void)part_index_1based;
+    return set_err(PLYFS_ERR_UNSUPPORTED,
+                   "plyfs_backends not linked; custom BlockSource mount requires plyfs_backends");
+#else
+    const std::string fe_req = to_lower_ascii((opts && opts->frontend) ? opts->frontend : "auto");
+    const std::string fmt_hint = (opts && opts->format_hint) ? opts->format_hint : "";
+    const std::string cow_dir = (opts && opts->cow_dir_utf8) ? opts->cow_dir_utf8 : "";
+    const bool read_only = !opts || (opts->read_only != 0);
+    const uint32_t ready_timeout = (opts && opts->ready_timeout_ms > 0) ? opts->ready_timeout_ms : 15000u;
+
+    auto port = std::make_unique<CallbackBlockImagePort>(*source_ops);
+    std::string detected_fmt;
+    std::string open_err;
+    auto fs = unionfs_backends::open_posix_image_fs_from_port(
+        std::move(port), fmt_hint, /*readonly=*/true, part_index_1based, 1u, &detected_fmt, &open_err);
+    if (!fs) {
+        return set_err(PLYFS_ERR_UNSUPPORTED,
+                       open_err.empty() ? "failed to open filesystem from block source" : open_err);
+    }
+
+#ifdef _WIN32
+    std::wstring target_w, cow_w;
+    if (!utf8_to_wide(target_utf8, &target_w)) {
+        return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid UTF-8 target path");
+    }
+    target_w = absolutize_target_if_dir(target_w);
+    if (!cow_dir.empty()) {
+        if (!utf8_to_wide(cow_dir, &cow_w)) {
+            return set_err(PLYFS_ERR_INVALID_ARGUMENT, "invalid UTF-8 cow_dir path");
+        }
+        cow_w = absolutize_target_if_dir(cow_w);
+        if (!create_directories_wide(cow_w)) {
+            return set_err(PLYFS_ERR_IO_ERROR, "failed to create cow directory: " + cow_dir);
+        }
+    }
+
+    const bool has_cow = !cow_w.empty();
+    FrontendType fe_type = FrontendType::Auto;
+    std::string fe_name;
+    const plyfs_error_t fe_err = select_windows_frontend(
+        fe_req, /*single_layer_writable=*/false, has_cow, &fe_type, &fe_name);
+    if (fe_err != PLYFS_OK) return fe_err;
+
+    auto backend = std::make_unique<plyfs::PosixBackendAdapter>(std::move(fs));
+    std::unique_ptr<ScopedMemBackendToken> mem_guard;
+    FrontendConfig cfg;
+    cfg.mount_point = target_w;
+    if (fe_type == FrontendType::ProjFs) {
+        cfg.preopened_readonly_lower = std::shared_ptr<Backend>(std::move(backend));
+        cfg.mount_flags = FASTFS_MOUNT_FLAG_READ_ONLY;
+    } else {
+        mem_guard = std::make_unique<ScopedMemBackendToken>(std::move(backend));
+        cfg.lower_path = mem_guard->token;
+        cfg.lower_backend_name = "plyfs_mem";
+        if (has_cow) {
+            cfg.upper_path = cow_w;
+            cfg.mount_flags = FASTFS_MOUNT_FLAG_COPY_ON_WRITE;
+        } else {
+            cfg.mount_flags = FASTFS_MOUNT_FLAG_READ_ONLY;
+        }
+    }
+
+    std::string create_err;
+    auto fe = create_vfsbridge(fe_type, cfg, &create_err);
+    if (!fe) {
+        return set_err(PLYFS_ERR_INTERNAL, create_err.empty() ? "create_vfsbridge failed" : create_err);
+    }
+    auto pipeline = std::make_unique<FrontendPipeline>(std::move(fe));
+    const int start_rc = pipeline->start(nullptr, ready_timeout);
+    if (start_rc != 0) {
+        std::string msg = pipeline->last_error();
+        pipeline->stop();
+        return set_err(errno_to_plyfs_err(start_rc), msg.empty() ? "mount failed" : msg);
+    }
+    if (fe_type == FrontendType::Dokan) {
+        wait_dokan_mount_accessible(target_w, pipeline.get(), ready_timeout);
+    }
+
+    auto *handle = new plyfs_mount_handle_t();
+    handle->frontend = fe_name;
+    handle->target = wide_to_utf8(target_w);
+    handle->pipeline = std::move(pipeline);
+    *out_handle = handle;
+    return clear_ok();
+#elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "fuse3") {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported Linux frontend: " + fe_req);
+    }
+    if (!cow_dir.empty()) {
+        if (!create_dirs_posix(cow_dir)) {
+            return set_err(PLYFS_ERR_IO_ERROR, "failed to create cow directory: " + cow_dir);
+        }
+        auto lower = std::make_shared<PosixFsOpsLowerSource>(
+            std::move(fs), detected_fmt.empty() ? "block" : ("block:" + detected_fmt));
+        auto store = std::make_unique<plyfs_fuse::OverlayStore>();
+        std::string serr;
+        if (!store->open(std::move(lower), cow_dir, plyfs_fuse::SymlinkPolicy::RejectEscape, &serr)) {
+            return set_err(PLYFS_ERR_IO_ERROR, serr.empty() ? "OverlayStore::open failed" : serr);
+        }
+        fs = std::make_unique<OverlayStorePosixFsOps>(std::move(store), cow_dir);
+    }
+
+    plyfs_fuse::Fuse3PosixMountOptions mopts;
+    mopts.mount_point = target_utf8;
+    mopts.fs_name = "plyfs";
+    mopts.read_only = cow_dir.empty() && read_only;
+    mopts.allow_other = opts ? (opts->allow_other != 0) : false;
+    mopts.single_thread = opts ? (opts->single_thread != 0) : false;
+    mopts.kernel_cache_timeout_sec = opts ? opts->kernel_cache_timeout_sec : 0.0;
+    mopts.ready_timeout_ms = ready_timeout;
+
+    auto mnt = std::make_unique<plyfs_fuse::Fuse3PosixMount>(std::move(fs), mopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        return set_err(errno_to_plyfs_err(rc),
+                       mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+    }
+
+    auto *handle = new plyfs_mount_handle_t();
+    handle->frontend = "fuse3";
+    handle->target = target_utf8;
+    handle->fuse_mount = std::move(mnt);
+    *out_handle = handle;
+    return clear_ok();
+#else
+    (void)fe_req;
+    (void)cow_dir;
+    (void)read_only;
+    (void)ready_timeout;
+    return set_err(PLYFS_ERR_UNSUPPORTED,
+                   "filesystem mounting is not supported on this platform/build");
+#endif
+#endif // PLYFS_SDK_HAS_BACKENDS
+}
+
 PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
     const struct plyfs_fuse_operations *ops,
     const plyfs_fuse_mount_opts_t *opts,
@@ -1769,16 +2233,27 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
     if (!fe_req.empty() && fe_req != "auto" && fe_req != "fuse3") {
         return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported Linux frontend: " + fe_req);
     }
-    if (!cow_dir.empty()) {
-        return set_err(PLYFS_ERR_UNSUPPORTED,
-                       "cow_dir_utf8 with custom FUSE ops is not required on Linux; mount writable FUSE ops directly");
-    }
 
     auto fs = make_adapted_fs(static_cast<uint32_t>(::geteuid()), static_cast<uint32_t>(::getegid()));
+    bool effective_ro = read_only;
+    if (!cow_dir.empty()) {
+        if (!create_dirs_posix(cow_dir)) {
+            return set_err(PLYFS_ERR_IO_ERROR, "failed to create cow directory: " + cow_dir);
+        }
+        auto lower = std::make_shared<PosixFsOpsLowerSource>(std::move(fs), "fuse_ops");
+        auto store = std::make_unique<plyfs_fuse::OverlayStore>();
+        std::string serr;
+        if (!store->open(std::move(lower), cow_dir, plyfs_fuse::SymlinkPolicy::RejectEscape, &serr)) {
+            return set_err(PLYFS_ERR_IO_ERROR, serr.empty() ? "OverlayStore::open failed" : serr);
+        }
+        fs = std::make_unique<OverlayStorePosixFsOps>(std::move(store), cow_dir);
+        effective_ro = false;
+    }
+
     plyfs_fuse::Fuse3PosixMountOptions mopts;
     mopts.mount_point = opts->target_utf8;
     mopts.fs_name = (opts->fs_name && opts->fs_name[0] != '\0') ? opts->fs_name : "plyfs";
-    mopts.read_only = read_only;
+    mopts.read_only = effective_ro;
     mopts.allow_other = opts->allow_other != 0;
     mopts.single_thread = opts->single_thread != 0;
     mopts.kernel_cache_timeout_sec = opts->kernel_cache_timeout_sec;
@@ -1841,6 +2316,372 @@ PLYFS_SDK_API int plyfs_mount_is_running(const plyfs_mount_handle_t *handle) {
 #else
     return 0;
 #endif
+}
+
+} // extern "C"
+
+namespace {
+
+std::atomic<bool> g_fuse_main_stop{false};
+
+#ifdef _WIN32
+BOOL WINAPI fuse_main_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        g_fuse_main_stop.store(true, std::memory_order_release);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
+void fuse_main_signal_handler(int /*sig*/) {
+    g_fuse_main_stop.store(true, std::memory_order_release);
+}
+#endif
+
+void print_fuse_main_help(const char *prog) {
+    std::fprintf(
+        stderr,
+        "Usage: %s [options] <mountpoint>\n\n"
+        "PlyFS Drop-in FUSE3 Options:\n"
+        "  -h, --help                Print help and exit\n"
+        "  -V, --version             Print PlyFS FUSE3 version and exit\n"
+        "  -f                        Foreground operation (default on PlyFS)\n"
+        "  -s                        Single-threaded / serialized callback mode\n"
+        "  -d                        Enable verbose mount diagnostics\n"
+        "  -o opt[,opt...]           Mount options:\n"
+        "       ro | rw              Read-only or read-write mount\n"
+        "       allow_other          Allow other users (Linux FUSE3)\n"
+        "       single_thread        Single-threaded event loop\n"
+        "       serialize            Serialize FUSE callbacks with mutex (default)\n"
+        "       multithreaded        Disable callback serialization lock\n"
+        "       no_cache             Disable CachedPosixFsOps wrapper\n"
+        "       meta_ttl_ms=<ms>     Metadata TTL cache duration in ms\n"
+        "       fsname=<name>        Filesystem name\n"
+        "       frontend=<name>      auto|winfsp|dokan|projfs|fuse3\n"
+        "       cow=<dir>            Writable COW upper directory\n"
+        "       ready_file=<path>    Touch path once mounted and ready\n"
+        "       ignore_case          Case-insensitive lookup fallback\n"
+        "       win_names            Enforce Win32 legal filename checks\n"
+        "       no_defer_unlink      Disable deferred unlink of open files\n",
+        prog ? prog : "fuse3_app");
+}
+
+} // namespace
+
+extern "C" {
+
+PLYFS_SDK_API int plyfs_fuse_main_real(
+    int argc,
+    char *argv[],
+    const struct plyfs_fuse_operations *ops,
+    size_t ops_size,
+    void *user_data) {
+    const char *prog = (argc > 0 && argv && argv[0]) ? argv[0] : "fuse3_app";
+    std::string mountpoint;
+    std::string frontend = "auto";
+    std::string cow_dir;
+    std::string fs_name = "plyfs_fuse3";
+    std::string ready_file;
+    bool explicit_ro = false;
+    bool explicit_rw = false;
+    bool serialize_calls = true;
+    bool single_thread = false;
+    bool allow_other = false;
+    bool enable_cache = true;
+    bool debug_mode = false;
+    bool ignore_case = false;
+    bool win_names = false;
+    bool defer_unlink = true;
+    uint64_t meta_ttl_ms = 500u;
+
+    auto apply_o_list = [&](const std::string &list) {
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            const std::string item = (comma == std::string::npos)
+                ? list.substr(pos)
+                : list.substr(pos, comma - pos);
+            if (item == "ro") { explicit_ro = true; explicit_rw = false; }
+            else if (item == "rw") { explicit_rw = true; explicit_ro = false; }
+            else if (item == "allow_other") { allow_other = true; }
+            else if (item == "single_thread") { single_thread = true; serialize_calls = true; }
+            else if (item == "serialize") { serialize_calls = true; }
+            else if (item == "multithreaded") { serialize_calls = false; }
+            else if (item == "no_cache") { enable_cache = false; }
+            else if (item == "ignore_case") { ignore_case = true; }
+            else if (item == "win_names") { win_names = true; }
+            else if (item == "no_defer_unlink") { defer_unlink = false; }
+            else if (item.rfind("fsname=", 0) == 0) { fs_name = item.substr(7); }
+            else if (item.rfind("frontend=", 0) == 0) { frontend = item.substr(9); }
+            else if (item.rfind("cow=", 0) == 0) { cow_dir = item.substr(4); }
+            else if (item.rfind("ready_file=", 0) == 0) { ready_file = item.substr(11); }
+            else if (item.rfind("meta_ttl_ms=", 0) == 0) {
+                char *end = nullptr;
+                unsigned long long v = std::strtoull(item.c_str() + 12, &end, 10);
+                if (end && *end == '\0') meta_ttl_ms = static_cast<uint64_t>(v);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!arg) continue;
+        if (std::strcmp(arg, "-h") == 0 || std::strcmp(arg, "--help") == 0) {
+            print_fuse_main_help(prog);
+            return 0;
+        }
+        if (std::strcmp(arg, "-V") == 0 || std::strcmp(arg, "--version") == 0) {
+            std::fprintf(stdout, "PlyFS FUSE3 compatibility layer %s (ABI %u)\n",
+                         kSdkVersion, PLYFS_VFS_ABI_VERSION);
+            return 0;
+        }
+        if (std::strcmp(arg, "-f") == 0) {
+            continue;
+        }
+        if (std::strcmp(arg, "-s") == 0) {
+            single_thread = true;
+            serialize_calls = true;
+            continue;
+        }
+        if (std::strcmp(arg, "-d") == 0) {
+            debug_mode = true;
+            continue;
+        }
+        if (std::strcmp(arg, "-o") == 0 && i + 1 < argc) {
+            apply_o_list(argv[++i]);
+            continue;
+        }
+        if (std::strncmp(arg, "-o", 2) == 0 && arg[2] != '\0') {
+            apply_o_list(arg + 2);
+            continue;
+        }
+        if (arg[0] == '-') {
+            std::fprintf(stderr, "%s: unknown option '%s'\n", prog, arg);
+            print_fuse_main_help(prog);
+            return 2;
+        }
+        if (mountpoint.empty()) {
+            mountpoint = arg;
+        }
+    }
+
+    if (!ops || ops_size == 0) {
+        std::fprintf(stderr, "%s: fuse_operations table is NULL\n", prog);
+        return 1;
+    }
+    if (mountpoint.empty()) {
+        std::fprintf(stderr, "%s: missing mountpoint argument\n", prog);
+        print_fuse_main_help(prog);
+        return 2;
+    }
+
+    struct plyfs_fuse_operations safe_ops{};
+    const size_t copy_n = (std::min)(ops_size, sizeof(safe_ops));
+    std::memcpy(&safe_ops, ops, copy_n);
+
+    const bool has_write_ops =
+        safe_ops.write != nullptr || safe_ops.create != nullptr ||
+        safe_ops.mkdir != nullptr || safe_ops.unlink != nullptr ||
+        safe_ops.rmdir != nullptr || safe_ops.rename != nullptr ||
+        safe_ops.truncate != nullptr;
+    const bool read_only = explicit_ro ? true : (explicit_rw ? false : !has_write_ops);
+
+    auto make_adapted = [&](uint32_t uid, uint32_t gid) -> std::unique_ptr<plyfs::PosixFsOps> {
+        plyfs::FuseAdapterOptions aopts;
+        aopts.root_utf8 = "/";
+        aopts.read_only = read_only;
+        aopts.serialize_calls = serialize_calls;
+        aopts.deferred_unlink_open_files = defer_unlink;
+        aopts.enforce_windows_names = win_names;
+        aopts.case_insensitive_lookup = ignore_case;
+        aopts.user_data = user_data;
+        aopts.uid = uid;
+        aopts.gid = gid;
+        std::unique_ptr<plyfs::PosixFsOps> fs =
+            std::make_unique<plyfs::FuseOpsAdapter>(safe_ops, aopts);
+        if (enable_cache) {
+            plyfs::PosixCacheConfig ccfg;
+            ccfg.meta_ttl_ms = meta_ttl_ms;
+            ccfg.cache_meta_when_writable = !read_only;
+            ccfg.data_max_bytes = read_only ? (64ULL * 1024ULL * 1024ULL) : 0ULL;
+            fs = std::make_unique<plyfs::CachedPosixFsOps>(std::move(fs), ccfg);
+        }
+        return fs;
+    };
+
+    plyfs_mount_handle_t *handle = nullptr;
+    const std::string fe_req = to_lower_ascii(frontend);
+
+#ifdef _WIN32
+    std::wstring target_w, cow_w;
+    if (!utf8_to_wide(mountpoint, &target_w)) {
+        std::fprintf(stderr, "%s: invalid UTF-8 mountpoint\n", prog);
+        return 1;
+    }
+    target_w = absolutize_target_if_dir(target_w);
+    if (!cow_dir.empty()) {
+        if (!utf8_to_wide(cow_dir, &cow_w)) {
+            std::fprintf(stderr, "%s: invalid UTF-8 cow directory\n", prog);
+            return 1;
+        }
+        cow_w = absolutize_target_if_dir(cow_w);
+        if (!create_directories_wide(cow_w)) {
+            std::fprintf(stderr, "%s: failed to create cow directory: %s\n", prog, cow_dir.c_str());
+            return 1;
+        }
+    }
+
+    const bool single_layer_writable = !read_only && cow_w.empty();
+    const bool has_inmem_cow = !cow_w.empty();
+    FrontendType fe_type = FrontendType::Auto;
+    std::string fe_name;
+    if (select_windows_frontend(fe_req, single_layer_writable, has_inmem_cow, &fe_type, &fe_name) != PLYFS_OK) {
+        std::fprintf(stderr, "%s: %s\n", prog, plyfs_sdk_last_error());
+        return 1;
+    }
+
+    auto backend = std::make_unique<plyfs::PosixBackendAdapter>(make_adapted(0u, 0u));
+    std::unique_ptr<ScopedMemBackendToken> mem_guard;
+    FrontendConfig cfg;
+    cfg.mount_point = target_w;
+    if (fe_type == FrontendType::ProjFs) {
+        cfg.preopened_readonly_lower = std::shared_ptr<Backend>(std::move(backend));
+        cfg.mount_flags = FASTFS_MOUNT_FLAG_READ_ONLY;
+    } else {
+        mem_guard = std::make_unique<ScopedMemBackendToken>(std::move(backend));
+        if (single_layer_writable) {
+            cfg.single_layer_writable = true;
+            cfg.upper_backend_name = "plyfs_mem";
+            cfg.upper_path = mem_guard->token;
+        } else if (has_inmem_cow) {
+            cfg.upper_path = cow_w;
+            cfg.lower_path = mem_guard->token;
+            cfg.lower_backend_name = "plyfs_mem";
+            cfg.mount_flags = FASTFS_MOUNT_FLAG_COPY_ON_WRITE;
+        } else {
+            cfg.lower_path = mem_guard->token;
+            cfg.lower_backend_name = "plyfs_mem";
+            cfg.mount_flags = FASTFS_MOUNT_FLAG_READ_ONLY;
+        }
+    }
+
+    std::string create_err;
+    auto fe = create_vfsbridge(fe_type, cfg, &create_err);
+    if (!fe) {
+        std::fprintf(stderr, "%s: create_vfsbridge failed: %s\n", prog,
+                     create_err.empty() ? "error" : create_err.c_str());
+        return 1;
+    }
+    auto pipeline = std::make_unique<FrontendPipeline>(std::move(fe));
+    const int start_rc = pipeline->start(nullptr, 15000u);
+    if (start_rc != 0) {
+        std::fprintf(stderr, "%s: mount failed: %s\n", prog,
+                     pipeline->last_error().empty() ? "error" : pipeline->last_error().c_str());
+        pipeline->stop();
+        return 1;
+    }
+    if (fe_type == FrontendType::Dokan) {
+        wait_dokan_mount_accessible(target_w, pipeline.get(), 15000u);
+    }
+    handle = new plyfs_mount_handle_t();
+    handle->frontend = fe_name;
+    handle->target = wide_to_utf8(target_w);
+    handle->pipeline = std::move(pipeline);
+#elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "fuse3") {
+        std::fprintf(stderr, "%s: unsupported Linux frontend: %s\n", prog, frontend.c_str());
+        return 1;
+    }
+    auto fs = make_adapted(static_cast<uint32_t>(::geteuid()), static_cast<uint32_t>(::getegid()));
+    bool effective_ro = read_only;
+    if (!cow_dir.empty()) {
+        if (!create_dirs_posix(cow_dir)) {
+            std::fprintf(stderr, "%s: failed to create cow directory: %s\n", prog, cow_dir.c_str());
+            return 1;
+        }
+        auto lower = std::make_shared<PosixFsOpsLowerSource>(std::move(fs), "fuse_main");
+        auto store = std::make_unique<plyfs_fuse::OverlayStore>();
+        std::string serr;
+        if (!store->open(std::move(lower), cow_dir, plyfs_fuse::SymlinkPolicy::RejectEscape, &serr)) {
+            std::fprintf(stderr, "%s: OverlayStore::open failed: %s\n", prog, serr.c_str());
+            return 1;
+        }
+        fs = std::make_unique<OverlayStorePosixFsOps>(std::move(store), cow_dir);
+        effective_ro = false;
+    }
+
+    plyfs_fuse::Fuse3PosixMountOptions mopts;
+    mopts.mount_point = mountpoint;
+    mopts.fs_name = fs_name;
+    mopts.read_only = effective_ro;
+    mopts.allow_other = allow_other;
+    mopts.single_thread = single_thread;
+    mopts.kernel_cache_timeout_sec = 0.0;
+    mopts.ready_timeout_ms = 15000u;
+
+    auto mnt = std::make_unique<plyfs_fuse::Fuse3PosixMount>(std::move(fs), mopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        std::fprintf(stderr, "%s: FUSE3 mount failed: %s\n", prog,
+                     mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error().c_str());
+        return 1;
+    }
+    handle = new plyfs_mount_handle_t();
+    handle->frontend = "fuse3";
+    handle->target = mountpoint;
+    handle->fuse_mount = std::move(mnt);
+#else
+    (void)make_adapted;
+    (void)fe_req;
+    (void)allow_other;
+    (void)single_thread;
+    std::fprintf(stderr, "%s: mounting not supported on this platform/build\n", prog);
+    return 1;
+#endif
+
+    if (debug_mode) {
+        std::fprintf(stderr, "%s: mounted %s via %s (ro=%d, serialize=%d)\n",
+                     prog, handle->target.c_str(), handle->frontend.c_str(),
+                     read_only ? 1 : 0, serialize_calls ? 1 : 0);
+    }
+
+    if (!ready_file.empty()) {
+        if (FILE *rf = std::fopen(ready_file.c_str(), "wb")) {
+            std::fprintf(rf, "ready frontend=%s target=%s\n",
+                         handle->frontend.c_str(), handle->target.c_str());
+            std::fclose(rf);
+        }
+    }
+
+    g_fuse_main_stop.store(false, std::memory_order_release);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(fuse_main_ctrl_handler, TRUE);
+#else
+    struct sigaction sa{};
+    sa.sa_handler = fuse_main_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    struct sigaction prev_int{}, prev_term{};
+    sigaction(SIGINT, &sa, &prev_int);
+    sigaction(SIGTERM, &sa, &prev_term);
+#endif
+
+    while (!g_fuse_main_stop.load(std::memory_order_acquire) &&
+           plyfs_mount_is_running(handle)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+
+#ifdef _WIN32
+    SetConsoleCtrlHandler(fuse_main_ctrl_handler, FALSE);
+#else
+    sigaction(SIGINT, &prev_int, nullptr);
+    sigaction(SIGTERM, &prev_term, nullptr);
+#endif
+
+    plyfs_unmount(handle);
+    return 0;
 }
 
 } // extern "C"

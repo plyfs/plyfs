@@ -56,14 +56,29 @@ int fuse_rc_to_posix_errno(int rc) noexcept {
     return rc;
 }
 
-bool to_fuse_abs_path(const char *rel_path, std::string *out) {
+int ascii_tolower(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
+}
+
+bool ascii_iequals(const std::string &a, const std::string &b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ascii_tolower(static_cast<unsigned char>(a[i])) !=
+            ascii_tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool to_fuse_abs_path(const char *rel_path, std::string *out, bool enforce_windows_rules = false) {
     if (!out) return false;
     if (!rel_path || rel_path[0] == '\0') {
         *out = "/";
         return true;
     }
     std::string clean;
-    if (!plyfs::sanitize_relative_vfs_path(rel_path, &clean, /*enforce_windows_rules=*/false)) {
+    if (!plyfs::sanitize_relative_vfs_path(rel_path, &clean, enforce_windows_rules)) {
         return false;
     }
     if (clean.empty()) {
@@ -218,10 +233,83 @@ int FuseOpsAdapter::call_getattr(const std::string &fuse_path,
     return ENOTSUP;
 }
 
+bool FuseOpsAdapter::normalize_fuse_path(const char *rel_path, std::string *out) const {
+    return to_fuse_abs_path(rel_path, out, options_.enforce_windows_names);
+}
+
+bool FuseOpsAdapter::is_pending_unlink(const std::string &fuse_path) const {
+    if (!options_.deferred_unlink_open_files) return false;
+    std::lock_guard<std::mutex> lk(handle_mu_);
+    return pending_unlinks_.find(fuse_path) != pending_unlinks_.end();
+}
+
+bool FuseOpsAdapter::resolve_existing_fuse_path(const char *rel_path, std::string *out) const {
+    if (!normalize_fuse_path(rel_path, out)) return false;
+    if (!options_.case_insensitive_lookup || *out == "/" || (!ops_.readdir && !ops_.readdir_v2)) {
+        return true;
+    }
+    plyfs_fuse_stat probe{};
+    if (call_getattr(*out, &probe, nullptr) == 0) {
+        return true;
+    }
+    // Walk path components from "/" using case-insensitive ASCII matching.
+    std::string cur = "/";
+    size_t pos = 1;
+    while (pos < out->size()) {
+        size_t next = out->find('/', pos);
+        const std::string comp = (next == std::string::npos)
+            ? out->substr(pos)
+            : out->substr(pos, next - pos);
+        std::string cand = (cur == "/") ? ("/" + comp) : (cur + "/" + comp);
+        if (call_getattr(cand, &probe, nullptr) == 0) {
+            cur = std::move(cand);
+        } else {
+            std::vector<PosixDirEntry> entries;
+            ReaddirCollector collector;
+            collector.entries = &entries;
+            plyfs_fuse_file_info dfi{};
+            int drc = ENOTSUP;
+            {
+                ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+                ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+                bool opened = false;
+                if (ops_.opendir) {
+                    if (fuse_rc_to_posix_errno(ops_.opendir(cur.c_str(), &dfi)) == 0) {
+                        opened = true;
+                    }
+                }
+                if (ops_.readdir) {
+                    drc = fuse_rc_to_posix_errno(ops_.readdir(cur.c_str(), &collector, fuse_filler_common, 0, &dfi, 0u));
+                } else if (ops_.readdir_v2) {
+                    drc = fuse_rc_to_posix_errno(ops_.readdir_v2(cur.c_str(), &collector, fuse_filler_v2, 0, &dfi));
+                }
+                if (opened && ops_.releasedir) {
+                    ops_.releasedir(cur.c_str(), &dfi);
+                }
+            }
+            if (drc != 0) return true;
+            std::string matched;
+            for (const auto &e : entries) {
+                if (ascii_iequals(e.name, comp)) {
+                    matched = e.name;
+                    break;
+                }
+            }
+            if (matched.empty()) return true;
+            cur = (cur == "/") ? ("/" + matched) : (cur + "/" + matched);
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    *out = std::move(cur);
+    return true;
+}
+
 int FuseOpsAdapter::stat(const char *path, PosixStat *out) {
     if (!out) return EINVAL;
     std::string fp;
-    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    if (!resolve_existing_fuse_path(path, &fp)) return EINVAL;
+    if (is_pending_unlink(fp)) return ENOENT;
     plyfs_fuse_stat fst{};
     const int rc = call_getattr(fp, &fst, nullptr);
     if (rc != 0) return rc;
@@ -235,7 +323,8 @@ int FuseOpsAdapter::open(const char *path, bool writeable, void **fh_out) {
     if (writeable && options_.read_only) return EROFS;
 
     std::string fp;
-    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    if (!resolve_existing_fuse_path(path, &fp)) return EINVAL;
+    if (is_pending_unlink(fp)) return ENOENT;
     auto handle = std::make_unique<OpenFuseHandle>();
     handle->fuse_path = fp;
     handle->fi.flags = writeable ? PLYFS_O_RDWR : PLYFS_O_RDONLY;
@@ -253,6 +342,10 @@ int FuseOpsAdapter::open(const char *path, bool writeable, void **fh_out) {
         if (S_ISDIR(fst.st_mode)) return EISDIR;
     }
 
+    if (options_.deferred_unlink_open_files) {
+        std::lock_guard<std::mutex> lk(handle_mu_);
+        ++open_path_counts_[fp];
+    }
     *fh_out = handle.release();
     return 0;
 }
@@ -264,7 +357,7 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
     if (!ops_.create) return ENOTSUP;
 
     std::string fp;
-    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    if (!normalize_fuse_path(path, &fp)) return EINVAL;
     auto handle = std::make_unique<OpenFuseHandle>();
     handle->fuse_path = fp;
     handle->fi.flags = PLYFS_O_RDWR | PLYFS_O_CREAT | PLYFS_O_TRUNC;
@@ -275,6 +368,11 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
         ops_.create(fp.c_str(), S_IFREG | (mode & 07777u), &handle->fi));
     if (rc != 0) return rc;
 
+    if (options_.deferred_unlink_open_files) {
+        std::lock_guard<std::mutex> lk(handle_mu_);
+        pending_unlinks_.erase(fp);
+        ++open_path_counts_[fp];
+    }
     *fh_out = handle.release();
     return 0;
 }
@@ -328,12 +426,33 @@ int FuseOpsAdapter::write(void *fh, const void *buf, size_t size, uint64_t offse
 int FuseOpsAdapter::close(void *fh) {
     if (!fh) return 0;
     std::unique_ptr<OpenFuseHandle> handle(static_cast<OpenFuseHandle *>(fh));
+    int release_rc = 0;
     if (ops_.release) {
         ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
         ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
-        return fuse_rc_to_posix_errno(ops_.release(handle->fuse_path.c_str(), &handle->fi));
+        release_rc = fuse_rc_to_posix_errno(ops_.release(handle->fuse_path.c_str(), &handle->fi));
     }
-    return 0;
+    bool run_deferred_unlink = false;
+    if (options_.deferred_unlink_open_files) {
+        std::lock_guard<std::mutex> lk(handle_mu_);
+        auto it = open_path_counts_.find(handle->fuse_path);
+        if (it != open_path_counts_.end()) {
+            if (it->second <= 1u) {
+                open_path_counts_.erase(it);
+                if (pending_unlinks_.erase(handle->fuse_path) > 0) {
+                    run_deferred_unlink = true;
+                }
+            } else {
+                --it->second;
+            }
+        }
+    }
+    if (run_deferred_unlink && ops_.unlink) {
+        ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
+        ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
+        (void)ops_.unlink(handle->fuse_path.c_str());
+    }
+    return release_rc;
 }
 
 int FuseOpsAdapter::readdir(const char *path, std::vector<PosixDirEntry> *out) {
@@ -411,7 +530,15 @@ int FuseOpsAdapter::unlink(const char *path) {
     if (options_.read_only) return EROFS;
     if (!ops_.unlink) return ENOTSUP;
     std::string fp;
-    if (!to_fuse_abs_path(path, &fp)) return EINVAL;
+    if (!resolve_existing_fuse_path(path, &fp)) return EINVAL;
+    if (options_.deferred_unlink_open_files) {
+        std::lock_guard<std::mutex> lk(handle_mu_);
+        auto it = open_path_counts_.find(fp);
+        if (it != open_path_counts_.end() && it->second > 0) {
+            pending_unlinks_.insert(fp);
+            return 0;
+        }
+    }
     ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
     return fuse_rc_to_posix_errno(ops_.unlink(fp.c_str()));

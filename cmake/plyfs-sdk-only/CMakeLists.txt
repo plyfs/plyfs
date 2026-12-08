@@ -133,6 +133,9 @@ if(PLYFS_SDK_INSTALL)
     install(FILES "${UNIONFS_ROOT}/src/vfsbridge/plyfs_vfs_c.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge"
     )
+    install(DIRECTORY "${UNIONFS_ROOT}/include/plyfs_fuse3/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
+    )
 endif()
 
 if(PLYFS_SDK_BUILD_TESTS)
@@ -156,4 +159,41 @@ if(PLYFS_SDK_BUILD_TESTS)
     endif()
     add_test(NAME test_plyfs_sdk_c11
         COMMAND test_plyfs_sdk_c11 "${UNIONFS_ROOT}/assets/demo-qcow2-iso.qcow2")
+
+    foreach(_dropin_name hello_fuse3 memfs_fuse3)
+        add_executable(${_dropin_name}
+            "${UNIONFS_ROOT}/examples/fuse3-dropin/${_dropin_name}.c"
+        )
+        target_include_directories(${_dropin_name} PRIVATE
+            "${UNIONFS_ROOT}/include/plyfs_fuse3"
+            "${UNIONFS_ROOT}/src"
+        )
+        target_link_libraries(${_dropin_name} PRIVATE plyfs-sdk plyfs::plyfs)
+        target_compile_options(${_dropin_name} PRIVATE -Wall -Wextra -Werror)
+        set_target_properties(${_dropin_name} PROPERTIES
+            C_STANDARD 99
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            INSTALL_RPATH "\$ORIGIN"
+        )
+        add_test(NAME test_${_dropin_name}_version COMMAND ${_dropin_name} --version)
+    endforeach()
+
+    add_executable(tarfs_fuse3
+        "${UNIONFS_ROOT}/examples/fuse3-dropin/tarfs_fuse3_main.c"
+        "${UNIONFS_ROOT}/examples/fuse-tarfs-port/tarfs_fuse.c"
+    )
+    target_include_directories(tarfs_fuse3 PRIVATE
+        "${UNIONFS_ROOT}/include/plyfs_fuse3"
+        "${UNIONFS_ROOT}/src"
+    )
+    target_link_libraries(tarfs_fuse3 PRIVATE plyfs-sdk plyfs::plyfs)
+    target_compile_options(tarfs_fuse3 PRIVATE -Wall -Wextra -Werror)
+    set_target_properties(tarfs_fuse3 PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+        INSTALL_RPATH "\$ORIGIN"
+    )
+    add_test(NAME test_tarfs_fuse3_version COMMAND tarfs_fuse3 --version)
 endif()

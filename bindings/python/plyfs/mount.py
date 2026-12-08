@@ -83,6 +83,7 @@ def mount(
     *,
     frontend: str = "auto",
     format: Optional[str] = None,
+    part: int = 0,
     cow: Optional[Union[str, os.PathLike]] = None,
     cache: Optional[str] = "sparse",
     read_only: Optional[bool] = None,
@@ -131,9 +132,38 @@ def mount(
         raise_for_error(rc, f"plyfs.mount({type(source_or_fs).__name__}, {target!r})")
         return MountHandle(handle_ptr, keepalive=[ops_struct, *keepalive])
 
+    if hasattr(source_or_fs, "_to_plyfs_block_source_ops"):
+        if not hasattr(sdk, "plyfs_mount_block_source"):
+            raise RuntimeError("loaded plyfs-sdk does not export plyfs_mount_block_source")
+        src_ops, keepalive = source_or_fs._to_plyfs_block_source_ops()
+        effective_ro = (cow is None) if read_only is None else bool(read_only)
+        mopts = PlyfsMountOpts()
+        mopts.struct_size = ctypes.sizeof(PlyfsMountOpts)
+        mopts.version = PLYFS_VFS_ABI_VERSION
+        mopts.frontend = frontend_bytes
+        mopts.format_hint = format.encode("utf-8") if format else None
+        mopts.cow_dir_utf8 = cow_bytes
+        mopts.cache_mode = cache.encode("utf-8") if cache else None
+        mopts.read_only = 1 if effective_ro else 0
+        mopts.ready_timeout_ms = max(0, int(ready_timeout_ms))
+        mopts.allow_other = 1 if allow_other else 0
+        mopts.single_thread = 1 if single_thread else 0
+        mopts.kernel_cache_timeout_sec = float(kernel_cache_timeout_sec)
+
+        handle_ptr = ctypes.c_void_p()
+        rc = sdk.plyfs_mount_block_source(
+            ctypes.byref(src_ops),
+            target_bytes,
+            ctypes.byref(mopts),
+            max(0, int(part)),
+            ctypes.byref(handle_ptr),
+        )
+        raise_for_error(rc, f"plyfs.mount({type(source_or_fs).__name__}, {target!r})")
+        return MountHandle(handle_ptr, keepalive=keepalive)
+
     if not isinstance(source_or_fs, (str, os.PathLike)):
         raise TypeError(
-            "source_or_fs must be a path/URL string, PathLike, SimpleFS, or fusepy Operations"
+            "source_or_fs must be a path/URL string, PathLike, BlockSource, SimpleFS, or fusepy Operations"
         )
 
     effective_ro = (cow is None) if read_only is None else bool(read_only)

@@ -7,7 +7,7 @@ import io
 import os
 import stat as stat_mod
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Tuple, Union
+from typing import Any, Iterator, List, Optional, Tuple, Union
 
 from ._native import (
     PLYFS_VFS_ABI_VERSION,
@@ -137,9 +137,15 @@ class VfsFile(io.RawIOBase):
 class Vfs:
     """Zero-driver archive, container, or disk image reader."""
 
-    def __init__(self, handle: ctypes.c_void_p) -> None:
+    def __init__(
+        self,
+        handle: ctypes.c_void_p,
+        *,
+        keepalive: Optional[List[object]] = None,
+    ) -> None:
         self._sdk = load_sdk()
         self._handle: Optional[ctypes.c_void_p] = handle
+        self._keepalive: List[object] = list(keepalive) if keepalive else []
 
     def _ensure_open(self) -> ctypes.c_void_p:
         if self._handle is None:
@@ -308,7 +314,10 @@ class Vfs:
         if self._handle is not None:
             h = self._handle
             self._handle = None
-            self._sdk.plyfs_vfs_close(h)
+            try:
+                self._sdk.plyfs_vfs_close(h)
+            finally:
+                self._keepalive.clear()
 
     def __enter__(self) -> "Vfs":
         self._ensure_open()
@@ -326,14 +335,15 @@ class Vfs:
 
 
 def open(
-    source: Union[str, os.PathLike],
+    source: Union[str, os.PathLike, Any],
     *,
     format: Optional[str] = None,
+    part: int = 0,
     read_only: bool = True,
     cache: Union[bool, str] = True,
     meta_ttl_ms: int = 0,
 ) -> Vfs:
-    """Open an image, disk partition (`#part=1`), or container without kernel drivers."""
+    """Open an image, disk partition (`#part=1`), container, or Python `BlockSource` without drivers."""
     if isinstance(cache, bool):
         enable_cache = 1 if cache else 0
     elif isinstance(cache, str):
@@ -362,6 +372,19 @@ def open(
     opts.reserved = 0
 
     handle = ctypes.c_void_p()
+    if hasattr(source, "_to_plyfs_block_source_ops"):
+        if not hasattr(sdk, "plyfs_vfs_open_block_source"):
+            raise RuntimeError("loaded plyfs-sdk does not export plyfs_vfs_open_block_source")
+        src_ops, keepalive = source._to_plyfs_block_source_ops()
+        rc = sdk.plyfs_vfs_open_block_source(
+            ctypes.byref(src_ops),
+            ctypes.byref(opts),
+            max(0, int(part)),
+            ctypes.byref(handle),
+        )
+        raise_for_error(rc, f"plyfs.open({type(source).__name__})")
+        return Vfs(handle, keepalive=keepalive)
+
     rc = sdk.plyfs_vfs_open(_encode_path(source), ctypes.byref(opts), ctypes.byref(handle))
     raise_for_error(rc, f"plyfs.open({source!r})")
     return Vfs(handle)

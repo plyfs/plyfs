@@ -173,6 +173,7 @@ add_library(plyfs-sdk SHARED
 )
 target_include_directories(plyfs-sdk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
 )
 target_include_directories(plyfs-sdk PRIVATE
     ${PLYFS_BACKENDS_DIR}/src
@@ -191,8 +192,10 @@ target_compile_definitions(plyfs-sdk PRIVATE
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
     target_compile_definitions(plyfs-sdk PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)
 endif()
-target_link_libraries(plyfs-sdk PRIVATE
+target_link_libraries(plyfs-sdk PUBLIC
     vfsbridge
+)
+target_link_libraries(plyfs-sdk PRIVATE
     unionfs_shared
     fastfs-block-container
     fastfs-format-probe

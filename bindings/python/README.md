@@ -30,3 +30,32 @@ Zero-compiler Python bindings (`ctypes` over `plyfs-sdk`) providing:
    with plyfs.mount(HelloFS(), "M:"):
        ...
    ```
+4. **Custom Python `BlockSource` -> C++ parsers** (feed encrypted/chunked/S3 blocks directly into C++ QCOW2 / GPT / ZIP / Ext4 / ISO engines):
+   ```python
+   class XorBlockSource(plyfs.BlockSource):
+       def __init__(self, data: bytes, key: int = 0xA5):
+           self._data, self._key = data, key
+       def size(self) -> int:
+           return len(self._data)
+       def read_at(self, offset: int, size: int) -> bytes:
+           return bytes(b ^ self._key for b in self._data[offset : offset + size])
+
+   with plyfs.open(XorBlockSource(cipher_bytes)) as fs:
+       print(fs.format, fs.listdir("/"))
+   ```
+5. **Composable `MiddlewareFS` + C++ `CachedPosixFsOps` & `CowOverlay`**:
+   ```python
+   class AuditMiddleware(plyfs.MiddlewareFS):
+       def read(self, path, size, offset):
+           return super().read(path, size, offset).upper()
+
+   with plyfs.mount(AuditMiddleware("dataset.zip"), "M:", cow="./delta", enable_cache=True):
+       ...
+   ```
+6. **AI Agent Sandboxes (`plyfs.cowgit`)**:
+   ```python
+   with plyfs.cowgit.sandbox("./my-repo") as sb:
+       snap = sb.snapshot("before-edit")
+       sb.run(["pytest"])
+       sb.reset(snap)
+   ```

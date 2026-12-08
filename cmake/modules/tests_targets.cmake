@@ -3861,3 +3861,46 @@ add_dependencies(test_plyfs_sdk_c11
 )
 unionfs_copy_runtime_dlls(test_plyfs_sdk_c11)
 
+# Phase 3 M2: Drop-in <fuse3/fuse.h> + fuse_main() pure-C99 demo executables
+foreach(_dropin_name hello_fuse3 memfs_fuse3)
+    add_executable(${_dropin_name}
+        examples/fuse3-dropin/${_dropin_name}.c
+    )
+    target_include_directories(${_dropin_name} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_options(${_dropin_name} PRIVATE
+        -std=c99 -Wall -Wextra -Werror
+    )
+    set_target_properties(${_dropin_name} PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_link_libraries(${_dropin_name} PRIVATE plyfs-sdk)
+    add_dependencies(${_dropin_name} plyfs-sdk unionfs-plugin-manifest)
+    unionfs_copy_runtime_dlls(${_dropin_name})
+endforeach()
+
+add_executable(tarfs_fuse3
+    examples/fuse3-dropin/tarfs_fuse3_main.c
+    examples/fuse-tarfs-port/tarfs_fuse.c
+)
+target_include_directories(tarfs_fuse3 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(tarfs_fuse3 PRIVATE
+    -std=c99 -Wall -Wextra -Werror
+)
+set_target_properties(tarfs_fuse3 PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_link_libraries(tarfs_fuse3 PRIVATE plyfs-sdk)
+add_dependencies(tarfs_fuse3 plyfs-sdk unionfs-plugin-manifest)
+unionfs_copy_runtime_dlls(tarfs_fuse3)
+
+
