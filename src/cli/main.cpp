@@ -1014,11 +1014,17 @@ int wmain(int argc, wchar_t **argv) {
     }
 
     if (!explicit_frontend) {
-        const uint32_t cfg_fe = fastfs::worker::resolve_configured_default_frontend_id(true);
-        if (cfg_fe == FASTFS_FRONTEND_DOKAN) frontend_type = FrontendType::Dokan;
-        else if (cfg_fe == FASTFS_FRONTEND_PROJFS) frontend_type = FrontendType::ProjFs;
-        else if (cfg_fe == FASTFS_FRONTEND_WINFSP) frontend_type = FrontendType::WinFsp;
-        else frontend_type = FrontendType::Auto;
+        const std::string ext_fe = fastfs::worker::resolve_configured_external_frontend_name();
+        if (!ext_fe.empty()) {
+            custom_frontend_name = ext_fe;
+            frontend_type = FrontendType::Auto;
+        } else {
+            const uint32_t cfg_fe = fastfs::worker::resolve_configured_default_frontend_id(true);
+            if (cfg_fe == FASTFS_FRONTEND_DOKAN) frontend_type = FrontendType::Dokan;
+            else if (cfg_fe == FASTFS_FRONTEND_PROJFS) frontend_type = FrontendType::ProjFs;
+            else if (cfg_fe == FASTFS_FRONTEND_WINFSP) frontend_type = FrontendType::WinFsp;
+            else frontend_type = FrontendType::Auto;
+        }
     }
 
     bool auto_readonly_no_upper = false;

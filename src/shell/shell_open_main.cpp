@@ -1,5 +1,6 @@
 #include "shell_runtime.h"
 #include "settings_dialog.h"
+#include "../runtime/config/adjacent_mount_registry.h"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <cerrno>
@@ -170,6 +171,7 @@ int wmain(int argc, wchar_t **argv) {
                         MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
             return static_cast<int>(rc);
         }
+        plyfs::adjacent::record_adjacent_mount(source, target_dir);
         return 0;
     }
     if (argc == 3 && wcscmp(argv[1], L"--pin") == 0 && argv[2] && *argv[2]) {
@@ -218,6 +220,7 @@ int wmain(int argc, wchar_t **argv) {
                         MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
             return static_cast<int>(rc);
         }
+        plyfs::adjacent::cleanup_tracked_adjacent_mount(target);
         return 0;
     }
     if (argc == 3 && wcscmp(argv[1], L"--notify") == 0 && argv[2] && *argv[2]) {

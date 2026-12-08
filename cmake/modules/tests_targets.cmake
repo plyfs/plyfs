@@ -3794,6 +3794,7 @@ target_include_directories(test_settings_and_adjacent_mount PRIVATE
 )
 target_link_libraries(test_settings_and_adjacent_mount PRIVATE
     plyfs-runtime-config
+    fastfs-plugin-manifest
     user32 gdi32 comctl32 advapi32 version shell32 ole32
 )
 add_test(NAME test_settings_and_adjacent_mount COMMAND test_settings_and_adjacent_mount)

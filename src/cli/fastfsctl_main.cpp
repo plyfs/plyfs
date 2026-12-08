@@ -21,6 +21,7 @@
 #include "runtime/manager/manager_instance.h"
 #include "runtime/manager/manager_runtime.h"
 #include "runtime/config/plyfs_config.h"
+#include "runtime/config/adjacent_mount_registry.h"
 #include "runtime/worker/mount_plan_codec.h"
 #include "runtime/worker/service_owned_frontend_policy.h"
 #ifdef PLYFS_CLI_BRAND
@@ -275,13 +276,19 @@ int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &mount_point,
                                FormatProbeOptions probe_options,
                                bool readonly_mode,
-                               FrontendType explicit_frontend = FrontendType::Auto)
+                               FrontendType explicit_frontend = FrontendType::Auto,
+                               const std::string &custom_frontend_name = {})
 {
     const bool is_sftp = sftp_backend::is_sftp_uri_w(source);
     const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
+    std::string effective_custom_frontend = custom_frontend_name;
+    if (effective_custom_frontend.empty() && explicit_frontend == FrontendType::Auto) {
+        effective_custom_frontend = fastfs::worker::resolve_configured_external_frontend_name();
+    }
+    const bool use_custom_frontend = !effective_custom_frontend.empty();
 
     FrontendType requested_type = explicit_frontend;
-    if (requested_type == FrontendType::Auto && !is_drive_mp && readonly_mode) {
+    if (!use_custom_frontend && requested_type == FrontendType::Auto && !is_drive_mp && readonly_mode) {
         const uint32_t cfg_fe =
             fastfs::worker::resolve_configured_default_frontend_id(true);
         if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
@@ -314,7 +321,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
     BackendPlan plan;
     std::string probe_error;
-    if (!fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error)) {
+    const bool probed_ok = fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error);
+    if (!probed_ok && !use_custom_frontend) {
         std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
                      kCliName, probe_error.c_str());
         return static_cast<int>(ExitCode::SourceRejected);
@@ -329,16 +337,18 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
 
     fastfs::runtime::PluginLoader loader(plugin_dir);
-    const wchar_t *backend_plugin = !plan.plugin_dll.empty()
-        ? plan.plugin_dll.c_str()
-        : vfsbridge_backend_plugin_name(plan.backend);
-    if (backend_plugin != nullptr && backend_plugin[0] != L'\0') {
-        fastfs::runtime::PluginLoadResult load_res{};
-        std::string load_err;
-        if (!loader.load_fixed(backend_plugin, false, &load_res, &load_err)) {
-            std::fprintf(stderr, "%s: mount --direct 后端插件加载失败 (%ls): %s\n",
-                         kCliName, backend_plugin, load_err.c_str());
-            return static_cast<int>(ExitCode::ManagerRejected);
+    if (probed_ok) {
+        const wchar_t *backend_plugin = !plan.plugin_dll.empty()
+            ? plan.plugin_dll.c_str()
+            : vfsbridge_backend_plugin_name(plan.backend);
+        if (backend_plugin != nullptr && backend_plugin[0] != L'\0') {
+            fastfs::runtime::PluginLoadResult load_res{};
+            std::string load_err;
+            if (!loader.load_fixed(backend_plugin, false, &load_res, &load_err)) {
+                std::fprintf(stderr, "%s: mount --direct 后端插件加载失败 (%ls): %s\n",
+                             kCliName, backend_plugin, load_err.c_str());
+                return static_cast<int>(ExitCode::ManagerRejected);
+            }
         }
     }
 
@@ -354,7 +364,17 @@ int run_direct_mount_inprocess(const std::wstring &source,
         return load_res != fastfs::runtime::PluginLoadResult::Missing;
     };
 
-    if (requested_type == FrontendType::Dokan) {
+    if (use_custom_frontend) {
+        std::wstring plugin_dll(effective_custom_frontend.begin(), effective_custom_frontend.end());
+        plugin_dll += L"-frontend.dll";
+        fastfs::runtime::PluginLoadResult load_res{};
+        std::string load_err;
+        if (!loader.load_fixed(plugin_dll.c_str(), false, &load_res, &load_err)) {
+            std::fprintf(stderr, "%s: mount --direct 外部前端插件加载失败 (%ls): %s\n",
+                         kCliName, plugin_dll.c_str(), load_err.c_str());
+            return static_cast<int>(ExitCode::ManagerRejected);
+        }
+    } else if (requested_type == FrontendType::Dokan) {
         if (!load_frontend_plugin(L"dokany-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
@@ -505,7 +525,9 @@ int run_direct_mount_inprocess(const std::wstring &source,
 
     ScopedCliSourceReadLock direct_source_lock(readonly_mode ? effective_spec : std::wstring());
     std::string bridge_err;
-    auto frontend = create_vfsbridge(requested_type, cfg, &bridge_err);
+    auto frontend = use_custom_frontend
+        ? create_vfsbridge_by_name(effective_custom_frontend.c_str(), cfg, &bridge_err)
+        : create_vfsbridge(requested_type, cfg, &bridge_err);
     if (!frontend) {
         std::fprintf(stderr, "%s: mount --direct 创建前端失败: %s\n",
                      kCliName, bridge_err.c_str());
@@ -524,6 +546,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         : source;
     std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct, press Ctrl+C to unmount)\n",
                  kCliName, display_source.c_str(), mount_point.c_str(), frontend->name());
+    std::fflush(stdout);
     std::fflush(stdout);
     if (frontend->mount() != 0) {
         std::fprintf(stderr, "%s: mount --direct 挂载失败: %s\n",
@@ -1506,11 +1529,14 @@ int print_mount_error(bool json,
     return static_cast<int>(ExitCode::ManagerRejected);
 }
 
-const char *effective_managed_mount_frontend_name()
+std::string effective_managed_mount_frontend_name()
 {
 #if defined(UNIONFS_PACKAGE_MIT_ONLY)
     return "projfs";
 #else
+    const std::string ext_fe =
+        fastfs::worker::resolve_configured_external_frontend_name();
+    if (!ext_fe.empty()) return ext_fe;
     const uint32_t cfg_fe =
         fastfs::worker::resolve_configured_default_frontend_id(true);
     if (cfg_fe == FASTFS_FRONTEND_WINFSP) return "winfsp";
@@ -1532,7 +1558,7 @@ void print_human_mount(const std::string &source,
                 runtime_id_hex(result.mount_reply.mount_id).c_str());
     std::printf("mount_state: %s\n",
                 mount_state_name(result.mount_reply.mount_state));
-    std::printf("frontend: %s\n", effective_managed_mount_frontend_name());
+    std::printf("frontend: %s\n", effective_managed_mount_frontend_name().c_str());
     std::printf("mode: readonly\n");
     std::printf("manager: %s\n", result.manager_started ? "started" : "reused");
 }
@@ -1550,7 +1576,7 @@ void print_json_mount(const std::string &source,
         json_escape(mount_point).c_str(),
         runtime_id_hex(result.mount_reply.mount_id).c_str(),
         mount_state_name(result.mount_reply.mount_state),
-        effective_managed_mount_frontend_name(),
+        effective_managed_mount_frontend_name().c_str(),
         result.manager_started ? "started" : "reused");
 }
 
@@ -1569,6 +1595,7 @@ int run_mount(int argc, wchar_t **argv)
     bool have_reparse_policy = false;
 #ifdef PLYFS_CLI_BRAND
     FrontendType explicit_frontend = FrontendType::Auto;
+    std::string custom_frontend_name;
 #endif
     // FA10 第 2 票：per-mount reparse 策略覆盖（0 = 未指定，用机器级默认）。
     uint64_t reparse_policy_flags = 0;
@@ -1603,13 +1630,33 @@ int run_mount(int argc, wchar_t **argv)
                 std::fprintf(stderr, "%s: mount --frontend 参数无效\n", kCliName);
                 return static_cast<int>(ExitCode::Usage);
             }
-            if (fe_name == "auto") explicit_frontend = FrontendType::Auto;
-            else if (fe_name == "projfs") explicit_frontend = FrontendType::ProjFs;
-            else if (fe_name == "dokan") explicit_frontend = FrontendType::Dokan;
-            else if (fe_name == "winfsp") explicit_frontend = FrontendType::WinFsp;
-            else {
-                std::fprintf(stderr, "%s: mount --frontend 仅支持 auto|projfs|dokan|winfsp\n", kCliName);
-                return static_cast<int>(ExitCode::Usage);
+            if (fe_name == "auto") {
+                explicit_frontend = FrontendType::Auto;
+                custom_frontend_name.clear();
+            } else if (fe_name == "projfs") {
+                explicit_frontend = FrontendType::ProjFs;
+                custom_frontend_name.clear();
+            } else if (fe_name == "dokan") {
+                explicit_frontend = FrontendType::Dokan;
+                custom_frontend_name.clear();
+            } else if (fe_name == "winfsp") {
+                explicit_frontend = FrontendType::WinFsp;
+                custom_frontend_name.clear();
+            } else {
+                bool valid = !fe_name.empty() && fe_name.size() <= 48;
+                for (char ch : fe_name) {
+                    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                          ch == '-' || ch == '_')) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) {
+                    std::fprintf(stderr, "%s: mount --frontend 名称无效: %s\n", kCliName, fe_name.c_str());
+                    return static_cast<int>(ExitCode::Usage);
+                }
+                explicit_frontend = FrontendType::Auto;
+                custom_frontend_name = fe_name;
             }
 #endif
         } else if (std::wcscmp(argv[index], L"--rw") == 0) {
@@ -1754,7 +1801,7 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
         (void)explicit_readonly_mode;
         return run_direct_mount_inprocess(
-            source, mount_point, mount_probe_options, !want_rw, explicit_frontend);
+            source, mount_point, mount_probe_options, !want_rw, explicit_frontend, custom_frontend_name);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);
@@ -1832,7 +1879,7 @@ int run_mount(int argc, wchar_t **argv)
 
     if (has_explicit_probe_flags) {
         mount_probe_options.is_projfs =
-            (std::strcmp(effective_managed_mount_frontend_name(), "projfs") == 0);
+            (effective_managed_mount_frontend_name() == "projfs");
         BackendPlan pre_plan;
         std::string pre_error;
         if (!fastfs_resolve_backend_ex(source, mount_probe_options, &pre_plan, &pre_error)) {
@@ -2602,6 +2649,9 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         } else if (total == 0) {
             std::printf("%s\n", plyfs_cli::is_zh() ? "当前没有活跃挂载。" : "No active mounts.");
         }
+        if (failed == 0) {
+            plyfs::adjacent::cleanup_tracked_adjacent_mount({});
+        }
         return failed == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
     }
     if (mount_id_text.empty()) {
@@ -2696,6 +2746,12 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             return static_cast<int>(ExitCode::Usage);
         }
     }
+    std::wstring pre_unmount_mp_w;
+    if (is_unmount) {
+        if (const auto *meta = find_active_meta_by_id(load_active_mounts_meta(), mount_id_utf8)) {
+            (void)fastfs::worker::utf8_to_wide(meta->mount_point, &pre_unmount_mp_w);
+        }
+    }
     fastfs::manager::ProductManagerMountControlResult result;
     std::string error;
     const bool succeeded = std::strcmp(command, "status") == 0
@@ -2710,10 +2766,19 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         } else {
             print_human_status(mount_id_utf8, result);
         }
-    } else if (json) {
-        print_json_unmount(mount_id_utf8, result);
     } else {
-        print_human_unmount(mount_id_utf8, result);
+        // 若该挂载点是由「挂载到旁边」自动创建的空目录，卸载后自动安全清理（非空目录不删）
+        if (!pre_unmount_mp_w.empty()) {
+            plyfs::adjacent::cleanup_tracked_adjacent_mount(pre_unmount_mp_w);
+        }
+        if (!mount_id_text.empty()) {
+            plyfs::adjacent::cleanup_tracked_adjacent_mount(mount_id_text);
+        }
+        if (json) {
+            print_json_unmount(mount_id_utf8, result);
+        } else {
+            print_human_unmount(mount_id_utf8, result);
+        }
     }
     return static_cast<int>(ExitCode::Ok);
 }
@@ -3304,11 +3369,28 @@ int run_doctor(int argc, wchar_t **argv)
                       : (zh ? "Dokany 2 运行时已就绪（备选零盘写入引擎；推荐安装 WinFsp：https://winfsp.dev/rel/）。"
                             : "Dokany 2 runtime is ready (secondary zero-write engine; WinFsp is recommended: https://winfsp.dev/rel/)."))
                : fastfs::security::format_projfs_remediation_hint(rep, zh));
+    const std::string ext_fe_cfg =
+        fastfs::worker::resolve_configured_external_frontend_name();
+    std::string external_frontends_summary;
+    {
+        const std::wstring plug_dir = fastfs::manifest::executable_plugins_directory();
+        fastfs::manifest::PluginManifest pm;
+        std::string pm_err;
+        if (!plug_dir.empty() && fastfs::manifest::load_plugin_manifest(plug_dir, &pm, &pm_err)) {
+            const auto ext_fes = fastfs::manifest::list_external_frontends(pm);
+            for (size_t i = 0; i < ext_fes.size(); ++i) {
+                if (i > 0) external_frontends_summary += ", ";
+                external_frontends_summary += ext_fes[i].frontend;
+            }
+        }
+    }
+    const std::string effective_frontend_display =
+        !ext_fe_cfg.empty() ? ext_fe_cfg : std::string(effective_frontend);
     if (json) {
         std::printf(
             "{\"ok\":%s,\"command\":\"doctor\",\"dokany_ready\":%s,"
             "\"dokany_driver_version\":%lu,\"projfs_ready\":%s,"
-            "\"effective_frontend\":\"%s\","
+            "\"effective_frontend\":\"%s\",\"external_frontends\":\"%s\","
             "\"dll_present\":%s,\"driver_present\":%s,"
             "\"service_registered\":%s,\"service_running\":%s,"
             "\"service_state_unknown\":%s,\"service_state\":%lu,"
@@ -3320,7 +3402,8 @@ int run_doctor(int argc, wchar_t **argv)
             dokany_ready ? "true" : "false",
             static_cast<unsigned long>(dokan_probe.driver_version),
             rep.ready() ? "true" : "false",
-            effective_frontend,
+            json_escape(effective_frontend_display).c_str(),
+            json_escape(external_frontends_summary).c_str(),
             rep.dll_present ? "true" : "false",
             rep.driver_present ? "true" : "false",
             rep.service_registered ? "true" : "false",
@@ -3341,11 +3424,11 @@ int run_doctor(int argc, wchar_t **argv)
                     "service_registered: %s\nservice_running: %s\n"
                     "plyfs_service_registered: %s\nplyfs_service_running: %s\n"
                     "service_plugins_healthy: %s\n"
-                    "winfsp_present: %s\ndokany_present: %s\n%s\n",
+                    "winfsp_present: %s\ndokany_present: %s\n",
                     dokany_ready ? "true" : "false",
                     static_cast<unsigned long>(dokan_probe.driver_version),
                     rep.ready() ? "true" : "false",
-                    effective_frontend,
+                    effective_frontend_display.c_str(),
                     rep.dll_present ? "true" : "false",
                     rep.driver_present ? "true" : "false",
                     rep.service_registered ? "true" : "false",
@@ -3354,8 +3437,11 @@ int run_doctor(int argc, wchar_t **argv)
                     plyfs_svc.running ? "true" : "false",
                     plugins_integrity.healthy ? "true" : "false",
                     winfsp_present ? "true" : "false",
-                    dokany_present ? "true" : "false",
-                    hint.c_str());
+                    dokany_present ? "true" : "false");
+        if (!external_frontends_summary.empty()) {
+            std::printf("external_frontends: %s\n", external_frontends_summary.c_str());
+        }
+        std::printf("%s\n", hint.c_str());
         if (!plugins_integrity.healthy) {
             std::printf(zh
                 ? "警告: 检测到 PlyFS 插件清单 (plugins.manifest) 与磁盘 DLL 不一致（%zu 项: %s），服务侧挂载将被安全策略拒绝；请重新运行最新版安装程序修复。\n"

@@ -85,6 +85,52 @@ inline uint32_t resolve_configured_default_frontend_id(
     return FASTFS_FRONTEND_AUTO;
 }
 
+/*
+ * 若 PLYFS_DEFAULT_FRONTEND 配置为非内置的外部前端插件名（安全小写标识符），
+ * 返回该插件名；否则返回空字符串。
+ */
+inline std::string resolve_configured_external_frontend_name()
+{
+    std::string raw;
+#ifdef _WIN32
+    wchar_t buf[64]{};
+    const DWORD len = GetEnvironmentVariableW(L"PLYFS_DEFAULT_FRONTEND", buf, 64);
+    if (len > 0 && len < 64) {
+        raw.reserve(len);
+        for (DWORD i = 0; i < len; ++i) {
+            if (buf[i] <= 0x7F) {
+                raw.push_back(static_cast<char>(
+                    std::tolower(static_cast<unsigned char>(buf[i]))));
+            }
+        }
+    }
+#else
+    if (const char *env = std::getenv("PLYFS_DEFAULT_FRONTEND")) {
+        for (; *env != '\0'; ++env) {
+            raw.push_back(static_cast<char>(
+                std::tolower(static_cast<unsigned char>(*env))));
+        }
+    }
+#endif
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+        raw.erase(raw.begin());
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+        raw.pop_back();
+
+    if (raw.empty() || raw == "auto" || raw == "winfsp" ||
+        raw == "dokan" || raw == "projfs" || raw.size() > 48) {
+        return {};
+    }
+    if (!(raw[0] >= 'a' && raw[0] <= 'z')) return {};
+    for (char ch : raw) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+              ch == '-' || ch == '_')) {
+            return {};
+        }
+    }
+    return raw;
+}
+
 inline const char *frontend_id_display_name(uint32_t frontend) noexcept
 {
     switch (frontend) {

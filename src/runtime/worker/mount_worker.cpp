@@ -1628,9 +1628,11 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
     };
 
     struct FrontendCandidate final {
-        const wchar_t *plugin;
-        FrontendType type;
-        uint32_t id;
+        const wchar_t *plugin = nullptr;
+        FrontendType type = FrontendType::Auto;
+        uint32_t id = FASTFS_FRONTEND_AUTO;
+        std::string custom_name;
+        std::wstring custom_plugin_storage;
     };
     std::vector<FrontendCandidate> activation_candidates;
     const bool explicit_frontend_mode = (effective_frontend != FASTFS_FRONTEND_AUTO);
@@ -1656,24 +1658,32 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
                 : effective_frontend == FASTFS_FRONTEND_WINFSP
                     ? FrontendType::WinFsp
                     : FrontendType::Dokan;
-        activation_candidates.push_back({plugin, explicit_type, effective_frontend});
+        activation_candidates.push_back({plugin, explicit_type, effective_frontend, {}, {}});
     } else {
         /* 按统一优先级逐个尝试：默认 WinFsp > Dokan > ProjFS
          * （CLI / CowGit / Service 三端一致；ProjFS 仅作为兜底/技术验证可选项；
-         * 若显式设置了 PLYFS_DEFAULT_FRONTEND，则把指定前端排到首位）。
-         * 对依赖外部驱动 DLL 的 WinFsp 与 Dokan，先经由统一的
-         * verify_and_load_trusted_driver_dll() 完成受控路径/ACL/离线签名校验与
-         * 隔离加载，避免未装驱动触发硬错误或被非受控 DLL 劫持。 */
+         * 若显式设置了 PLYFS_DEFAULT_FRONTEND，则把指定前端排到首位，含已签清单外部前端插件）。 */
         activation_candidates = {
-            {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP},
-            {L"dokany-frontend.dll", FrontendType::Dokan, FASTFS_FRONTEND_DOKAN},
-            {L"projfs-frontend.dll", FrontendType::ProjFs, FASTFS_FRONTEND_PROJFS},
+            {L"winfsp-frontend.dll", FrontendType::WinFsp, FASTFS_FRONTEND_WINFSP, {}, {}},
+            {L"dokany-frontend.dll", FrontendType::Dokan, FASTFS_FRONTEND_DOKAN, {}, {}},
+            {L"projfs-frontend.dll", FrontendType::ProjFs, FASTFS_FRONTEND_PROJFS, {}, {}},
         };
+        const std::string ext_preferred =
+            resolve_configured_external_frontend_name();
         const uint32_t env_preferred =
             resolve_configured_default_frontend_id(true);
-        if (env_preferred == FASTFS_FRONTEND_PROJFS ||
-            env_preferred == FASTFS_FRONTEND_WINFSP ||
-            env_preferred == FASTFS_FRONTEND_DOKAN) {
+        if (!ext_preferred.empty()) {
+            FrontendCandidate ext_cand;
+            ext_cand.custom_name = ext_preferred;
+            ext_cand.custom_plugin_storage.assign(ext_preferred.begin(), ext_preferred.end());
+            ext_cand.custom_plugin_storage += L"-frontend.dll";
+            ext_cand.plugin = nullptr;
+            ext_cand.type = FrontendType::Auto;
+            ext_cand.id = FASTFS_FRONTEND_AUTO;
+            activation_candidates.insert(activation_candidates.begin(), std::move(ext_cand));
+        } else if (env_preferred == FASTFS_FRONTEND_PROJFS ||
+                   env_preferred == FASTFS_FRONTEND_WINFSP ||
+                   env_preferred == FASTFS_FRONTEND_DOKAN) {
             for (size_t i = 0; i < activation_candidates.size(); ++i) {
                 if (activation_candidates[i].id == env_preferred && i > 0) {
                     FrontendCandidate first = activation_candidates[i];
@@ -1826,37 +1836,47 @@ bool MountWorkerHost::activate_mount(fastfs_status_t *status)
                     "bound carrier leaf (requires in-place mount frontend)\n");
                 continue;
             }
-            if (config_.service_owned &&
+            const bool is_custom_ext = !candidate.custom_name.empty();
+            const wchar_t *plugin_name = is_custom_ext
+                ? candidate.custom_plugin_storage.c_str()
+                : candidate.plugin;
+            if (!is_custom_ext && config_.service_owned &&
                 !service_owned_auto_frontend_candidate_allowed(candidate.id)) {
                 continue;
             }
-            if (!fastfs::runtime::PluginLoader::is_allowed_name(
-                    candidate.plugin)) {
+            if (!is_custom_ext &&
+                !fastfs::runtime::PluginLoader::is_allowed_name(plugin_name)) {
                 continue;
             }
-            if ((candidate.type == FrontendType::WinFsp ||
+            if (!is_custom_ext &&
+                (candidate.type == FrontendType::WinFsp ||
                  candidate.type == FrontendType::Dokan) &&
                 !prepare_external_driver_dll(candidate.id, false, nullptr)) {
                 continue;
             }
             fastfs::runtime::PluginLoadResult result;
             std::string plugin_error;
-            if (!plugin_loader_->load_fixed(candidate.plugin, true, &result,
+            if (!plugin_loader_->load_fixed(plugin_name, true, &result,
                                             &plugin_error)) {
+                if (is_custom_ext) continue;
                 if (status != nullptr) *status = FASTFS_STATUS_IO;
                 return false;
             }
-            if (result == fastfs::runtime::PluginLoadResult::Missing ||
-                !vfsbridge_available(candidate.type)) {
+            if (result == fastfs::runtime::PluginLoadResult::Missing) {
+                continue;
+            }
+            const bool avail = is_custom_ext
+                ? vfsbridge_frontend_name_available(candidate.custom_name.c_str())
+                : vfsbridge_available(candidate.type);
+            if (!avail) {
                 continue;
             }
         }
 
         std::string frontend_error;
-        frontend_ = create_vfsbridge(
-            candidate.type,
-            config,
-            &frontend_error);
+        frontend_ = !candidate.custom_name.empty()
+            ? create_vfsbridge_by_name(candidate.custom_name.c_str(), config, &frontend_error)
+            : create_vfsbridge(candidate.type, config, &frontend_error);
         if (frontend_ == nullptr) {
             last_attempt_status = FASTFS_STATUS_UNSUPPORTED;
             if (explicit_frontend_mode) break;

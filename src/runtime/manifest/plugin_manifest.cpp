@@ -366,6 +366,12 @@ bool parse_plugin_metadata_json(const std::string &json_text,
     if (const auto *v = root.get("frontend"); v && v->kind == JsonValue::Kind::String) {
         plugin->frontend = to_lower_ascii(v->str_val);
     }
+    if (const auto *v = root.get("display_name"); v && v->kind == JsonValue::Kind::String) {
+        plugin->display_name = v->str_val;
+    }
+    if (const auto *v = root.get("display_name_zh"); v && v->kind == JsonValue::Kind::String) {
+        plugin->display_name_zh = v->str_val;
+    }
     if (const auto *v = root.get("container_extensions"); v && v->kind == JsonValue::Kind::Array) {
         for (const auto &ext : v->arr_val) {
             if (ext.kind != JsonValue::Kind::String || ext.str_val.empty()) continue;
@@ -781,6 +787,30 @@ std::vector<std::wstring> list_shell_visible_extensions(
     out.reserve(raw.size());
     for (const auto &s : raw) {
         out.push_back(widen_ascii(s));
+    }
+    return out;
+}
+
+std::vector<ManifestPluginEntry> list_external_frontends(
+    const PluginManifest &manifest)
+{
+    std::vector<ManifestPluginEntry> out;
+    for (const auto &plugin : manifest.plugins) {
+        if (plugin.kind != "frontend") continue;
+        if (!is_license_allowed_for_package(plugin.license)) continue;
+        if (plugin.frontend.empty()) continue;
+        if (plugin.frontend == "winfsp" || plugin.frontend == "dokan" ||
+            plugin.frontend == "projfs") {
+            continue;
+        }
+        bool dup = false;
+        for (const auto &existing : out) {
+            if (existing.frontend == plugin.frontend) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(plugin);
     }
     return out;
 }

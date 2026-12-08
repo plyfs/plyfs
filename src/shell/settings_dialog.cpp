@@ -1,6 +1,7 @@
 #include "settings_dialog.h"
 
 #include "../runtime/config/plyfs_config.h"
+#include "../runtime/manifest/plugin_manifest.h"
 #include "../runtime/security/dokany_crash_guard.h"
 #include "../runtime/security/trusted_driver_dll.h"
 
@@ -227,6 +228,7 @@ struct SettingsDialogState final {
     bool suppress_profile_sync = false;
     plyfs::config::PlyfsConfig system_cfg;
     plyfs::config::PlyfsConfig working_cfg;
+    std::vector<std::string> frontend_values;
 
     int S(int px) const noexcept {
         return MulDiv(px, dpi, 96);
@@ -309,9 +311,12 @@ struct SettingsDialogState final {
     void populate_controls_from_cfg(HWND hwnd, const plyfs::config::PlyfsConfig &cfg) {
         suppress_profile_sync = true;
         int fe_idx = 0;
-        if (cfg.default_frontend == "winfsp") fe_idx = 1;
-        else if (cfg.default_frontend == "dokan") fe_idx = 2;
-        else if (cfg.default_frontend == "projfs") fe_idx = 3;
+        for (size_t i = 0; i < frontend_values.size(); ++i) {
+            if (frontend_values[i] == cfg.default_frontend) {
+                fe_idx = static_cast<int>(i);
+                break;
+            }
+        }
         SendMessageW(ctrl(hwnd, IDC_CMB_FRONTEND), CB_SETCURSEL, fe_idx, 0);
 
         int prof_idx = 1; // Balanced
@@ -340,11 +345,10 @@ struct SettingsDialogState final {
         plyfs::config::PlyfsConfig cfg = working_cfg;
         const int fe_idx = static_cast<int>(
             SendMessageW(ctrl(hwnd, IDC_CMB_FRONTEND), CB_GETCURSEL, 0, 0));
-        switch (fe_idx) {
-        case 1: cfg.default_frontend = "winfsp"; break;
-        case 2: cfg.default_frontend = "dokan"; break;
-        case 3: cfg.default_frontend = "projfs"; break;
-        default: cfg.default_frontend = "auto"; break;
+        if (fe_idx >= 0 && static_cast<size_t>(fe_idx) < frontend_values.size()) {
+            cfg.default_frontend = frontend_values[static_cast<size_t>(fe_idx)];
+        } else {
+            cfg.default_frontend = "auto";
         }
 
         const int prof_idx = static_cast<int>(
@@ -599,6 +603,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HWND cmb_fe = add_child(hwnd, L"COMBOBOX", L"",
                                 CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
                                 pad + S(134), iy, S(408), S(160), IDC_CMB_FRONTEND, st->font);
+        st->frontend_values = {"auto", "winfsp", "dokan", "projfs"};
         SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
             zh ? L"\u81ea\u52a8 \u2014 WinFsp > Dokan > ProjFS\uff08\u63a8\u8350\uff09"
                : L"Auto - WinFsp > Dokan > ProjFS (Recommended)"));
@@ -611,6 +616,37 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
             zh ? L"Windows ProjFS\uff08\u514d\u9a71\u515c\u5e95 / \u6280\u672f\u9a8c\u8bc1\uff09"
                : L"Windows ProjFS (Built-in fallback / validation)"));
+        {
+            const std::wstring plug_dir = st->product_dir.empty()
+                ? fastfs::manifest::executable_plugins_directory()
+                : (st->product_dir + L"\\plugins");
+            fastfs::manifest::PluginManifest pm;
+            std::string pm_err;
+            if (!plug_dir.empty() && fastfs::manifest::load_plugin_manifest(plug_dir, &pm, &pm_err)) {
+                const auto ext_fes = fastfs::manifest::list_external_frontends(pm);
+                for (const auto &fe : ext_fes) {
+                    st->frontend_values.push_back(fe.frontend);
+                    std::wstring label;
+                    const std::string &src_label =
+                        (zh && !fe.display_name_zh.empty()) ? fe.display_name_zh
+                        : (!fe.display_name.empty() ? fe.display_name : fe.frontend);
+                    const int wlen = MultiByteToWideChar(
+                        CP_UTF8, 0, src_label.data(), static_cast<int>(src_label.size()), nullptr, 0);
+                    if (wlen > 0) {
+                        label.resize(static_cast<size_t>(wlen));
+                        MultiByteToWideChar(
+                            CP_UTF8, 0, src_label.data(), static_cast<int>(src_label.size()),
+                            label.data(), wlen);
+                    } else {
+                        label.assign(fe.frontend.begin(), fe.frontend.end());
+                    }
+                    if (fe.display_name.empty() && fe.display_name_zh.empty()) {
+                        label += zh ? L"\uff08\u5916\u90e8\u524d\u7aef\u63d2\u4ef6\uff09" : L" (External frontend plugin)";
+                    }
+                    SendMessageW(cmb_fe, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                }
+            }
+        }
 
         iy += S(34);
         add_child(hwnd, L"BUTTON", zh ? L"\u5237\u65b0\u72b6\u6001" : L"Refresh",

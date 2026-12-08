@@ -156,7 +156,19 @@ std::string normalize_key(const std::string &section, const std::string &key) {
 }
 
 bool is_valid_frontend(const std::string &s) {
-    return s == "auto" || s == "projfs" || s == "winfsp" || s == "dokan";
+    if (s == "auto" || s == "projfs" || s == "winfsp" || s == "dokan") {
+        return true;
+    }
+    // 兼容中性的外部前端插件名（ASCII 小写字母开头，仅含 [a-z0-9_-]，长度 <= 48）
+    if (s.empty() || s.size() > 48) return false;
+    if (!(s[0] >= 'a' && s[0] <= 'z')) return false;
+    for (char ch : s) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+              ch == '-' || ch == '_')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void push_warning(std::vector<std::string> *warnings, const std::string &msg) {
@@ -781,7 +793,7 @@ bool set_config_key_value(const std::string &key,
     }
     if (k == "default_frontend" || k == "frontend") {
         if (!is_valid_frontend(vlow)) {
-            if (error) *error = "invalid default_frontend (expected: auto | winfsp | dokan | projfs)";
+            if (error) *error = "invalid default_frontend (expected: auto | winfsp | dokan | projfs | <plugin>)";
             return false;
         }
         cfg->default_frontend = vlow;

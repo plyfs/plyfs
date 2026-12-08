@@ -75,6 +75,8 @@ struct ManifestPluginEntry {
     std::string kind = "backend";
     std::string license = "unknown";
     std::string frontend;
+    std::string display_name;
+    std::string display_name_zh;
     std::vector<std::string> container_extensions;
     std::vector<ManifestBackendEntry> backends;
 };
@@ -124,6 +126,11 @@ std::vector<ManifestBackendEntry> match_backends_by_extension(
 
 /// 列出清单中所有声明为 `shell_visible` 且当前包型允许的只读后缀（小写，含容器后缀）。
 std::vector<std::wstring> list_shell_visible_extensions(
+    const PluginManifest &manifest);
+
+/// 列出清单中声明为外部前端插件（`kind == "frontend"` 且非内置 winfsp/dokan/projfs）
+/// 且当前包型允许激活的条目，供设置界面、CLI 与 Worker 动态发现。
+std::vector<ManifestPluginEntry> list_external_frontends(
     const PluginManifest &manifest);
 
 /// 根据 OptionSpec 严格校验用户传入选项；对 Secret/sensitive 值不回显在错误中。
