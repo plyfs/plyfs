@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/plyfs/plyfs/releases/download/v0.3.4/plyfs-windows-x64-mit-0.3.4.zip",
-      "hash": "4428e6a8bbb98553525f67474fffd338b9e3ad5a2bc388f7c1104cdda10c033d"
+      "hash": "02f2198f5c5c2391c8c299bf7fb7e4838b7672fad188b165ca06d4ad3ce16738"
     }
   },
   "bin": [
