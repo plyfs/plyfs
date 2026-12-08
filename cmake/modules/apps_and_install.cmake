@@ -162,6 +162,7 @@ add_library(plyfs-sdk SHARED
     "${PLYFS_BACKENDS_DIR}/src/backends/udf/udf_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/zip/zip_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/webdav/webdav_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"

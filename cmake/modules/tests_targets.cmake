@@ -3903,4 +3903,18 @@ target_link_libraries(tarfs_fuse3 PRIVATE plyfs-sdk)
 add_dependencies(tarfs_fuse3 plyfs-sdk unionfs-plugin-manifest)
 unionfs_copy_runtime_dlls(tarfs_fuse3)
 
+# Phase 3 M3: Loopback ONC RPC / MOUNTv3 / NFSv3 protocol test (macOS kext-less frontend)
+add_executable(test_nfs3_loopback
+    tests/test_nfs3_loopback.cpp
+    src/frontends/nfs3/nfs3_loopback_server.cpp
+)
+target_include_directories(test_nfs3_loopback PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_nfs3_loopback PRIVATE
+    vfsbridge
+    ws2_32
+)
+unionfs_copy_runtime_dlls(test_nfs3_loopback)
+
 

@@ -106,6 +106,8 @@ add_library(fastfs-block-container STATIC
     "${PLYFS_BACKENDS_DIR}/src/backends/common/encrypted_container.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/common/dmg_container.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/common/http_range_port.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/network_url_auth.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/ftp_range_port.cpp"
 )
 target_include_directories(fastfs-block-container PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -113,6 +115,7 @@ target_include_directories(fastfs-block-container PUBLIC
 )
 target_link_libraries(fastfs-block-container PUBLIC
     bcrypt
+    ws2_32
 )
 
 # ================================================================

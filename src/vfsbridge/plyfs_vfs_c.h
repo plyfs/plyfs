@@ -53,6 +53,7 @@ extern "C" {
 #define PLYFS_SDK_CAP_MOUNT_COW    (UINT64_C(1) << 5)
 #define PLYFS_SDK_CAP_BLOCK_SOURCE (UINT64_C(1) << 6)
 #define PLYFS_SDK_CAP_FUSE_MAIN    (UINT64_C(1) << 7)
+#define PLYFS_SDK_CAP_MOUNT_NFS3   (UINT64_C(1) << 8)
 
 /* ------------------------------------------------------------------ */
 /*  Opaque Handles                                                    */

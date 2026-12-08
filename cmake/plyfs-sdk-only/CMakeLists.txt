@@ -82,6 +82,14 @@ if(PLYFS_SDK_ENABLE_FUSE3 AND NOT APPLE)
     endif()
 endif()
 
+set(PLYFS_SDK_HAVE_NFS3 FALSE)
+if(APPLE)
+    set(PLYFS_SDK_HAVE_NFS3 TRUE)
+    list(APPEND PLYFS_SDK_SOURCES
+        "${UNIONFS_ROOT}/src/frontends/nfs3/nfs3_loopback_server.cpp"
+    )
+endif()
+
 add_library(plyfs-sdk SHARED ${PLYFS_SDK_SOURCES})
 set_target_properties(plyfs-sdk PROPERTIES
     OUTPUT_NAME "plyfs-sdk"
@@ -120,6 +128,9 @@ if(PLYFS_SDK_HAVE_FUSE3)
         PLYFS_SDK_HAS_FUSE3=1
     )
     target_link_libraries(plyfs-sdk PRIVATE PkgConfig::FUSE3)
+endif()
+if(PLYFS_SDK_HAVE_NFS3)
+    target_compile_definitions(plyfs-sdk PRIVATE PLYFS_SDK_HAS_NFS3=1)
 endif()
 
 if(PLYFS_SDK_INSTALL)
@@ -196,4 +207,13 @@ if(PLYFS_SDK_BUILD_TESTS)
         INSTALL_RPATH "\$ORIGIN"
     )
     add_test(NAME test_tarfs_fuse3_version COMMAND tarfs_fuse3 --version)
+
+    add_executable(test_nfs3_loopback
+        "${UNIONFS_ROOT}/tests/test_nfs3_loopback.cpp"
+        "${UNIONFS_ROOT}/src/frontends/nfs3/nfs3_loopback_server.cpp"
+    )
+    target_include_directories(test_nfs3_loopback PRIVATE "${UNIONFS_ROOT}/src")
+    target_link_libraries(test_nfs3_loopback PRIVATE plyfs::plyfs Threads::Threads)
+    target_compile_options(test_nfs3_loopback PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_nfs3_loopback COMMAND test_nfs3_loopback)
 endif()

@@ -18,6 +18,7 @@
 #ifdef PLYFS_SDK_HAS_BACKENDS
 #include <common/block_image_port.h>
 #include <common/http_range_port.h>
+#include <common/network_url_auth.h>
 #include <common/posix_image_factory.h>
 #endif
 
@@ -47,6 +48,8 @@
 #ifdef PLYFS_SDK_HAS_BACKENDS
 #include "frontends/fuse3/image_lower.h"
 #endif
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+#include "frontends/nfs3/nfs3_loopback_server.h"
 #endif
 
 #include <algorithm>
@@ -82,6 +85,8 @@ struct plyfs_mount_handle_t {
     std::unique_ptr<FrontendPipeline> pipeline;
 #elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
     std::unique_ptr<plyfs_fuse::Fuse3PosixMount> fuse_mount;
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    std::unique_ptr<plyfs_nfs3::Nfs3PosixMount> nfs3_mount;
 #endif
 };
 
@@ -1226,6 +1231,8 @@ PLYFS_SDK_API uint64_t plyfs_sdk_capabilities(void) {
     }
 #elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
     caps |= PLYFS_SDK_CAP_MOUNT_FUSE3 | PLYFS_SDK_CAP_MOUNT_COW | PLYFS_SDK_CAP_FUSE_MAIN;
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    caps |= PLYFS_SDK_CAP_MOUNT_NFS3 | PLYFS_SDK_CAP_FUSE_MAIN;
 #endif
     return caps;
 }
@@ -1699,7 +1706,7 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
 
     bool is_http_src = false;
 #ifdef PLYFS_SDK_HAS_BACKENDS
-    is_http_src = unionfs_backends::is_http_url(source_w);
+    is_http_src = unionfs_backends::is_remote_network_url(source_w);
 #endif
 
     FrontendType fe_type = FrontendType::Auto;
@@ -1937,6 +1944,42 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
     handle->fuse_mount = std::move(mnt);
     *out_handle = handle;
     return clear_ok();
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "nfs3") {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported macOS frontend: " + fe_req);
+    }
+    if (!cow_dir.empty()) {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "cow_dir is not yet supported on macOS NFSv3 frontend");
+    }
+#ifdef PLYFS_SDK_HAS_BACKENDS
+    std::string fmt, img_err;
+    auto fs = unionfs_backends::open_posix_image_fs(
+        source_utf8, fmt_hint, read_only, &fmt, &img_err, &http_opts);
+    if (!fs) {
+        return set_err(PLYFS_ERR_UNSUPPORTED, img_err.empty() ? "failed to open image source" : img_err);
+    }
+    plyfs_nfs3::Nfs3MountOptions nopts;
+    nopts.mount_point = target_utf8;
+    nopts.read_only = read_only;
+    nopts.uid = static_cast<uint32_t>(::geteuid());
+    nopts.gid = static_cast<uint32_t>(::getegid());
+    nopts.ready_timeout_ms = ready_timeout;
+    auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        return set_err(errno_to_plyfs_err(rc),
+                       mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+    }
+    auto *handle = new plyfs_mount_handle_t();
+    handle->frontend = "nfs3";
+    handle->target = target_utf8;
+    handle->nfs3_mount = std::move(mnt);
+    *out_handle = handle;
+    return clear_ok();
+#else
+    (void)cow_dir;
+    return set_err(PLYFS_ERR_UNSUPPORTED, "plyfs_backends not linked");
+#endif
 #else
     (void)fe_req;
     (void)fmt_hint;
@@ -2099,6 +2142,33 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_block_source(
     handle->frontend = "fuse3";
     handle->target = target_utf8;
     handle->fuse_mount = std::move(mnt);
+    *out_handle = handle;
+    return clear_ok();
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "nfs3") {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported macOS frontend: " + fe_req);
+    }
+    if (!cow_dir.empty()) {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "cow_dir is not yet supported on macOS NFSv3 frontend");
+    }
+    plyfs_nfs3::Nfs3MountOptions nopts;
+    nopts.mount_point = target_utf8;
+    nopts.read_only = read_only;
+    nopts.uid = static_cast<uint32_t>(::geteuid());
+    nopts.gid = static_cast<uint32_t>(::getegid());
+    nopts.ready_timeout_ms = ready_timeout;
+
+    auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        return set_err(errno_to_plyfs_err(rc),
+                       mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+    }
+
+    auto *handle = new plyfs_mount_handle_t();
+    handle->frontend = "nfs3";
+    handle->target = target_utf8;
+    handle->nfs3_mount = std::move(mnt);
     *out_handle = handle;
     return clear_ok();
 #else
@@ -2272,6 +2342,34 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
     handle->fuse_mount = std::move(mnt);
     *out_handle = handle;
     return clear_ok();
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "nfs3") {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported macOS frontend: " + fe_req);
+    }
+    if (!cow_dir.empty()) {
+        return set_err(PLYFS_ERR_UNSUPPORTED, "cow_dir is not yet supported on macOS NFSv3 frontend");
+    }
+    auto fs = make_adapted_fs(static_cast<uint32_t>(::geteuid()), static_cast<uint32_t>(::getegid()));
+    plyfs_nfs3::Nfs3MountOptions nopts;
+    nopts.mount_point = opts->target_utf8;
+    nopts.read_only = read_only;
+    nopts.uid = static_cast<uint32_t>(::geteuid());
+    nopts.gid = static_cast<uint32_t>(::getegid());
+    nopts.ready_timeout_ms = ready_timeout;
+
+    auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        return set_err(errno_to_plyfs_err(rc),
+                       mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+    }
+
+    auto *handle = new plyfs_mount_handle_t();
+    handle->frontend = "nfs3";
+    handle->target = opts->target_utf8;
+    handle->nfs3_mount = std::move(mnt);
+    *out_handle = handle;
+    return clear_ok();
 #else
     (void)fe_req;
     (void)cow_dir;
@@ -2294,6 +2392,11 @@ PLYFS_SDK_API plyfs_error_t plyfs_unmount(plyfs_mount_handle_t *handle) {
         handle->fuse_mount->stop();
         handle->fuse_mount.reset();
     }
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    if (handle->nfs3_mount) {
+        handle->nfs3_mount->stop();
+        handle->nfs3_mount.reset();
+    }
 #endif
     delete handle;
     return clear_ok();
@@ -2313,6 +2416,8 @@ PLYFS_SDK_API int plyfs_mount_is_running(const plyfs_mount_handle_t *handle) {
     return (handle->pipeline && handle->pipeline->running()) ? 1 : 0;
 #elif defined(__linux__) && defined(PLYFS_SDK_HAS_FUSE3)
     return (handle->fuse_mount && handle->fuse_mount->is_running()) ? 1 : 0;
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    return (handle->nfs3_mount && handle->nfs3_mount->is_running()) ? 1 : 0;
 #else
     return 0;
 #endif
@@ -2633,6 +2738,36 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
     handle->frontend = "fuse3";
     handle->target = mountpoint;
     handle->fuse_mount = std::move(mnt);
+#elif defined(__APPLE__) && defined(PLYFS_SDK_HAS_NFS3)
+    (void)allow_other;
+    (void)single_thread;
+    if (!fe_req.empty() && fe_req != "auto" && fe_req != "nfs3") {
+        std::fprintf(stderr, "%s: unsupported macOS frontend: %s\n", prog, frontend.c_str());
+        return 1;
+    }
+    if (!cow_dir.empty()) {
+        std::fprintf(stderr, "%s: cow_dir is not yet supported on macOS NFSv3 frontend\n", prog);
+        return 1;
+    }
+    auto fs = make_adapted(static_cast<uint32_t>(::geteuid()), static_cast<uint32_t>(::getegid()));
+    plyfs_nfs3::Nfs3MountOptions nopts;
+    nopts.mount_point = mountpoint;
+    nopts.read_only = read_only;
+    nopts.uid = static_cast<uint32_t>(::geteuid());
+    nopts.gid = static_cast<uint32_t>(::getegid());
+    nopts.ready_timeout_ms = 15000u;
+
+    auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
+    const int rc = mnt->start();
+    if (rc != 0) {
+        std::fprintf(stderr, "%s: NFSv3 mount failed: %s\n", prog,
+                     mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+        return 1;
+    }
+    handle = new plyfs_mount_handle_t();
+    handle->frontend = "nfs3";
+    handle->target = mountpoint;
+    handle->nfs3_mount = std::move(mnt);
 #else
     (void)make_adapted;
     (void)fe_req;
