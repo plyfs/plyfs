@@ -22,6 +22,10 @@ namespace plyfs {
 class PosixFsOps;
 }
 
+namespace unionfs_backends {
+struct HttpRangeOptions;
+}
+
 namespace plyfs_fuse {
 
 class PosixImageLowerSource final : public LowerSource {
@@ -34,7 +38,8 @@ public:
 
     bool open(const std::string &image_spec,
               const std::string &format_hint = "",
-              std::string *err_out = nullptr);
+              std::string *err_out = nullptr,
+              const unionfs_backends::HttpRangeOptions *http_opts = nullptr);
 
     void close() noexcept;
 

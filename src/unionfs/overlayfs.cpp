@@ -787,6 +787,53 @@ int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
     if (r.layer == Layer::NotFound || r.layer == Layer::Whiteouted)
         return ENOENT;
 
+    // Resolve existing parent directory segments of `to` to canonical case
+    // when a case-insensitive frontend (e.g. WinFsp) uppercases parent segments
+    // on top of a case-sensitive PosixBackendAdapter upper backend.
+    std::wstring resolved_to = to;
+    const size_t last_sep = to.rfind(L'\\');
+    if (last_sep != std::wstring::npos && last_sep > 0) {
+        const std::wstring parent_part = to.substr(0, last_sep);
+        std::wstring cur;
+        size_t pos = 0;
+        while (pos < parent_part.size()) {
+            const size_t next = parent_part.find(L'\\', pos);
+            const std::wstring seg = (next == std::wstring::npos)
+                ? parent_part.substr(pos)
+                : parent_part.substr(pos, next - pos);
+            pos = (next == std::wstring::npos) ? parent_part.size() : (next + 1);
+            if (seg.empty()) continue;
+
+            std::wstring exact = cur.empty() ? seg : (cur + L"\\" + seg);
+            LookupResult plr = lookup(exact);
+            if (plr.layer == Layer::Upper || plr.layer == Layer::Lower) {
+                cur = std::move(exact);
+            } else {
+                std::vector<DirEntry> entries;
+                std::wstring matched;
+                if (readdir(cur, &entries) == 0) {
+                    for (const auto &e : entries) {
+                        if ((e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                            _wcsicmp(e.name.c_str(), seg.c_str()) == 0) {
+                            matched = e.name;
+                            break;
+                        }
+                    }
+                }
+                if (!matched.empty()) {
+                    cur = cur.empty() ? matched : (cur + L"\\" + matched);
+                } else {
+                    cur = std::move(exact);
+                }
+            }
+        }
+        resolved_to = cur.empty()
+            ? to.substr(last_sep + 1)
+            : (cur + L"\\" + to.substr(last_sep + 1));
+        if (is_protected_path(resolved_to))
+            return EROFS;
+    }
+
     if (r.stat.is_directory) {
         // 目录 rename：先递归 copy-up 可见子树，确保 lower 子项完整随目录迁出
         int rc = copy_up_dir_tree(from);
@@ -804,31 +851,31 @@ int OverlayFs::rename(const std::wstring &from, const std::wstring &to) {
         }
     }
 
-    int prc = ensure_parent(to);
+    int prc = ensure_parent(resolved_to);
     if (prc != 0) return prc;
     {
-        size_t tslash = to.rfind(L'\\');
-        std::wstring tname = (tslash != std::wstring::npos) ? to.substr(tslash + 1) : to;
-        std::wstring tparent = (tslash != std::wstring::npos) ? to.substr(0, tslash) : L"";
+        size_t tslash = resolved_to.rfind(L'\\');
+        std::wstring tname = (tslash != std::wstring::npos) ? resolved_to.substr(tslash + 1) : resolved_to;
+        std::wstring tparent = (tslash != std::wstring::npos) ? resolved_to.substr(0, tslash) : L"";
         std::wstring to_wh = tparent.empty() ? to_whiteout_name(tname)
                                              : tparent + L"\\" + to_whiteout_name(tname);
         if (upper_->exists(to_wh))
             upper_->unlink(to_wh);
-        const std::wstring to_cm = to + L".cowmap";
+        const std::wstring to_cm = resolved_to + L".cowmap";
         if (!r.stat.is_directory && upper_->exists(to_cm))
             upper_->unlink(to_cm);
     }
 
     // 现在文件/目录一定在 upper 中，执行 rename
-    int rc = upper_->rename(from, to);
+    int rc = upper_->rename(from, resolved_to);
     if (rc != 0) return rc;
 
     // 若目标路径在 lower 中存在目录，标记 .opaque 防止旧 lower 目录项穿透
-    if (r.stat.is_directory && !is_lower_blocked_by_ancestor(to)) {
-        int to_li = find_lower(to);
+    if (r.stat.is_directory && !is_lower_blocked_by_ancestor(resolved_to)) {
+        int to_li = find_lower(resolved_to);
         if (to_li >= 0) {
-            std::wstring opaque_path = to.empty() ? opaque_marker_name()
-                                                  : to + L"\\" + opaque_marker_name();
+            std::wstring opaque_path = resolved_to.empty() ? opaque_marker_name()
+                                                           : resolved_to + L"\\" + opaque_marker_name();
             if (!upper_->exists(opaque_path)) {
                 FileHandle oh = nullptr;
                 int orc = upper_->create(opaque_path, 0, &oh);

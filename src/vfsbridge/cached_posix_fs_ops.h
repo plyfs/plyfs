@@ -20,6 +20,8 @@ struct PosixCacheConfig {
     size_t data_max_per_file = 32ull * 1024ull * 1024ull;
     size_t whole_file_preload_max = 256ull * 1024ull;
     size_t chunk_size = 256ull * 1024ull;
+    uint64_t meta_ttl_ms = 0;               // 0 = no TTL expiry; >0 = short-TTL metadata expiry
+    bool cache_meta_when_writable = false;  // allow short-TTL stat caching on writable FSes with mutation invalidation
 };
 
 struct PosixCacheStats {
@@ -118,20 +120,32 @@ private:
         }
     };
 
+    struct CachedMetaEntry {
+        PosixStat st{};
+        uint64_t stored_ms = 0;
+    };
+
     bool caching_enabled() const noexcept {
         return inner_ && inner_->is_readonly();
+    }
+    bool meta_caching_enabled() const noexcept {
+        return inner_ && config_.meta_capacity > 0 &&
+               (inner_->is_readonly() || config_.cache_meta_when_writable);
     }
 
     static uint64_t monotonic_ms() noexcept;
     static std::string normalize_key(const char *path);
     void evict_data_if_needed(size_t incoming);
+    void invalidate_meta_path(const std::string &norm_path);
+    void invalidate_meta_prefix(const std::string &norm_path);
+    void invalidate_meta_all();
 
     std::shared_ptr<PosixFsOps> inner_;
     PosixCacheConfig config_;
     mutable std::mutex mu_;
     PosixCacheStats stats_;
 
-    BoundedLruCache<std::string, PosixStat> meta_cache_;
+    BoundedLruCache<std::string, CachedMetaEntry> meta_cache_;
     BoundedLruCache<std::string, std::shared_ptr<PooledHandle>> handle_cache_;
     BoundedLruCache<DataCacheKey, std::shared_ptr<const std::vector<uint8_t>>, DataCacheKeyHash> data_cache_;
     size_t data_bytes_ = 0;

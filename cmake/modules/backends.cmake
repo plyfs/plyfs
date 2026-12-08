@@ -120,13 +120,20 @@ target_link_libraries(fastfs-block-container PUBLIC
 # ================================================================
 add_library(archive-basic-core STATIC
     "${PLYFS_BACKENDS_DIR}/src/backends/archive_basic/archive_basic_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/deflate_checkpoint.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/zip/zip_fs.cpp"
 )
 target_include_directories(archive-basic-core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PLYFS_BACKENDS_DIR}/src
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
+target_compile_definitions(archive-basic-core PUBLIC
+    PLYFS_HAVE_ZLIB_HEADER=1
+    PLYFS_HAVE_ZSTD_HEADER=1
+)
 target_link_libraries(archive-basic-core PUBLIC
+    fastfs-block-container
     vfsbridge
     z
     zstd

@@ -152,6 +152,67 @@ install(TARGETS fastfs-control-sdk
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+# v0.3.5: Cross-platform unified UTF-8 C11 VFS & Mount SDK (pure MIT core + optional plugin loader)
+add_library(plyfs-sdk SHARED
+    src/sdk/plyfs_sdk.cpp
+    src/runtime/plugin/plugin_loader.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_image_factory.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/deflate_checkpoint.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/iso/iso9660_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/udf/udf_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/asar/asar_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/zip/zip_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/erofs/erofs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/f2fs/f2fs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/wim/wim_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/ext2/ext2_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/exfat/exfat_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/apfs/apfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/btrfs/btrfs_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/xfs/xfs_fs.cpp"
+)
+target_include_directories(plyfs-sdk PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_include_directories(plyfs-sdk PRIVATE
+    ${PLYFS_BACKENDS_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src/backends
+    ${MSYS2_MINGW64_INCLUDE_DIR}
+)
+target_compile_definitions(plyfs-sdk PRIVATE
+    PLYFS_SDK_BUILD=1
+    PLYFS_SDK_HAS_BACKENDS=1
+    PLYFS_HAVE_ZLIB_HEADER=1
+    PLYFS_HAVE_ZSTD_HEADER=1
+    FASTFS_HAVE_ZSTD_HEADER=1
+    FASTFS_HAVE_LZ4_HEADER=1
+    FASTFS_HAVE_LZMA_HEADER=1
+)
+if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
+    target_compile_definitions(plyfs-sdk PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)
+endif()
+target_link_libraries(plyfs-sdk PRIVATE
+    vfsbridge
+    unionfs_shared
+    fastfs-block-container
+    fastfs-format-probe
+    fastfs-plugin-manifest
+    z
+    zstd
+    lz4
+    lzma
+    bcrypt
+    ole32
+)
+set_target_properties(plyfs-sdk PROPERTIES
+    OUTPUT_NAME "plyfs-sdk"
+    PREFIX ""
+)
+unionfs_add_version_resource(plyfs-sdk VFT_DLL "plyfs-sdk.dll" "plyfs-sdk" "PlyFS Unified C11 VFS & Mount SDK")
+install(TARGETS plyfs-sdk
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
 # FA06：面向产品的公共 CLI。probe 不触碰 Service/Manager；mount/status/unmount
 # 通过不暴露 HANDLE 的 public-client 契约进入 Manager 控制面。
 add_executable(fastfsctl

@@ -21,6 +21,7 @@
 #include "git_lower.h"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
 #include "image_lower.h"
+#include <common/http_range_port.h>
 #endif
 #include "lower_source.h"
 #include "overlay_store.h"
@@ -28,6 +29,7 @@
 #include "stacked_lower.h"
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -43,13 +45,42 @@
 
 namespace {
 
+std::wstring utf8_to_wstring_cli(const std::string &s) {
+    std::wstring ws;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        uint32_t cp = b0;
+        size_t adv = 1;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            adv = 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            adv = 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            cp = ((b0 & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            adv = 4;
+        }
+        ws.push_back(static_cast<wchar_t>(cp));
+        i += adv;
+    }
+    return ws;
+}
+
 void print_usage(const char *prog) {
     std::fprintf(
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
         "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
         "--upper <dir> --mount <dir> "
-        "[--snapshots <dir>] [--cache-dir <dir>] "
+        "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
+        "[--http-cache sparse|none|full] [--fallback-download] "
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
@@ -285,6 +316,9 @@ int main(int argc, char **argv) {
     std::string mount_dir;
     std::string snapshots_dir;
     std::string cache_dir;
+    std::string cache_file;
+    std::string http_cache_mode;
+    bool fallback_download = false;
     std::string ready_file;
     std::string control_sock;
     std::vector<std::string> exclude_top;
@@ -314,6 +348,12 @@ int main(int argc, char **argv) {
             snapshots_dir = argv[++i];
         } else if (std::strcmp(arg, "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
+        } else if (std::strcmp(arg, "--cache-file") == 0 && i + 1 < argc) {
+            cache_file = argv[++i];
+        } else if (std::strcmp(arg, "--http-cache") == 0 && i + 1 < argc) {
+            http_cache_mode = argv[++i];
+        } else if (std::strcmp(arg, "--fallback-download") == 0) {
+            fallback_download = true;
         } else if (std::strcmp(arg, "--ready-file") == 0 && i + 1 < argc) {
             ready_file = argv[++i];
         } else if (std::strcmp(arg, "--control-sock") == 0 && i + 1 < argc) {
@@ -432,7 +472,7 @@ int main(int argc, char **argv) {
             }
             return true;
         };
-        return ends_ci(".zip") || ends_ci(".tar") || ends_ci(".tar.gz") ||
+        return ends_ci(".tar") || ends_ci(".tar.gz") ||
                ends_ci(".tgz") || ends_ci(".tar.zst") || ends_ci(".tzst");
     };
 #endif
@@ -443,8 +483,12 @@ int main(int argc, char **argv) {
     const bool use_dir =
         !use_git && ((lower_type == "dir") || (lower_type == "auto" && lower_is_dir));
     const bool use_explicit_arcfmt =
+#ifndef PLYFS_FUSE_HAS_FA14_BACKENDS
         (lower_type == "zip" || lower_type == "tar" ||
          lower_type == "tar.gz" || lower_type == "tar.zst");
+#else
+        (lower_type == "tar" || lower_type == "tar.gz" || lower_type == "tar.zst");
+#endif
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
     const bool use_image =
         !use_git && !use_dir && !use_explicit_arcfmt &&
@@ -452,6 +496,10 @@ int main(int argc, char **argv) {
          (lower_type == "auto" && (is_http_src || has_specifier || !has_archive_ext(lower_path))));
 #else
     [[maybe_unused]] const bool use_image = false;
+    (void)utf8_to_wstring_cli;
+    (void)cache_file;
+    (void)http_cache_mode;
+    (void)fallback_download;
 #endif
     if (use_git) {
         auto git_low = std::make_shared<plyfs_fuse::GitLowerSource>();
@@ -478,9 +526,33 @@ int main(int argc, char **argv) {
         lower = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
     } else if (use_image) {
+        unionfs_backends::HttpRangeOptions http_opts =
+            unionfs_backends::HttpRangeBlockImagePort::default_options_from_env();
+        if (!http_cache_mode.empty()) {
+            unionfs_backends::HttpCacheMode parsed_mode = http_opts.cache_mode;
+            if (!unionfs_backends::HttpRangeBlockImagePort::parse_cache_mode(http_cache_mode, &parsed_mode)) {
+                std::fprintf(stderr, "Invalid --http-cache value '%s' (expected sparse|none|full)\n",
+                             http_cache_mode.c_str());
+                plyfs_instance_close(inst);
+                plyfs_instance_release(inst);
+                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                return 2;
+            }
+            http_opts.cache_mode = parsed_mode;
+        }
+        if (!cache_file.empty()) http_opts.sparse_cache_path = utf8_to_wstring_cli(cache_file);
+        if (!cache_dir.empty()) http_opts.cache_dir = utf8_to_wstring_cli(cache_dir);
+        if (fallback_download) http_opts.fallback_download = true;
+        if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Full) {
+            http_opts.fallback_download = true;
+        } else if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Sparse &&
+                   http_opts.sparse_cache_path.empty() && http_opts.cache_dir.empty() &&
+                   is_http_src) {
+            http_opts.cache_dir = unionfs_backends::HttpRangeBlockImagePort::default_cache_directory();
+        }
         auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
         img_low->set_symlink_policy(symlink_policy);
-        if (!img_low->open(lower_path, lower_type, &lower_err)) {
+        if (!img_low->open(lower_path, lower_type, &lower_err, &http_opts)) {
             std::fprintf(stderr, "open image lower failed: %s\n",
                          lower_err.c_str());
             plyfs_instance_close(inst);
@@ -523,10 +595,10 @@ int main(int argc, char **argv) {
                          lower_type.c_str());
         } else {
             std::fprintf(stderr,
-                         "Archive formats (.zip/.tar) are not yet supported by the Linux FUSE3 CLI; "
+                         "TAR archives (.tar/.tar.gz/.tar.zst) are not yet supported by the Linux FUSE3 CLI; "
                          "supported types: dir, git"
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-                         ", image/iso/udf/asar/wim/ext2/ext4/exfat/erofs/f2fs/apfs/btrfs/xfs"
+                         ", zip, image/iso/udf/asar/wim/ext2/ext4/exfat/erofs/f2fs/apfs/btrfs/xfs"
 #endif
                          "\n");
         }

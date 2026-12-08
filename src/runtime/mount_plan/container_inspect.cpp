@@ -595,11 +595,16 @@ bool fastfs_inspect_source(const std::wstring &source_spec,
     // 打开底层端口（Local File / HTTP Range）
     std::unique_ptr<BlockImagePort> port;
     if (is_http) {
-        port = std::make_unique<HttpRangeBlockImagePort>(parsed.base_path);
-        if (!port->is_open()) {
-            set_error(error_out, "inspect: HTTP endpoint unreachable or Range unsupported");
+        const auto http_opts = HttpRangeBlockImagePort::default_options_from_env();
+        auto http_port = std::make_unique<HttpRangeBlockImagePort>(parsed.base_path, http_opts);
+        if (!http_port->is_open()) {
+            const std::string detail = http_port->last_error();
+            set_error(error_out,
+                      detail.empty() ? "inspect: HTTP endpoint unreachable or Range unsupported"
+                                     : ("inspect: " + detail));
             return false;
         }
+        port = std::move(http_port);
     } else {
         port = std::make_unique<FileBlockImagePort>(parsed.base_path, true);
         if (!port->is_open()) {

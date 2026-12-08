@@ -1,7 +1,8 @@
 /**
  * @file vfsbridge_c.h
  *
- * vfsbridge 纯 C API — 供任意语言/程序链接（MIT 纯净核心）。
+ * Legacy Windows UTF-16 (`wchar_t*`) C API for vfsbridge.dll.
+ * Note: For cross-platform UTF-8 pure-C11 VFS and Mount APIs, use `plyfs_vfs_c.h` (`plyfs-sdk`).
  *
  * 这是 vfsbridge.dll 的对外稳定接口（ABI 承诺）：
  *   - 纯 C 接口（extern "C"），C/C++/Rust/Python/Go 均可调用

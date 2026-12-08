@@ -6,6 +6,7 @@
  * 以及受控 readonly ProjFS run。
  */
 
+#include "backends/common/http_range_port.h"
 #include "backends/common/io_diagnostics.h"
 #include "backends/sftp/sftp_uri.h"
 #include "runtime/mount_plan/format_probe.h"
@@ -257,6 +258,55 @@ bool generate_random_operation_id(fastfs_runtime_id *out)
 #ifdef PLYFS_CLI_BRAND
 std::atomic<VfsFrontend *> g_direct_frontend{nullptr};
 
+struct ScopedWinEnvVar {
+    std::wstring name;
+    bool had_prev = false;
+    std::wstring prev_val;
+    bool active = false;
+
+    ScopedWinEnvVar() = default;
+    ~ScopedWinEnvVar() {
+        if (!active || name.empty()) return;
+        SetEnvironmentVariableW(name.c_str(), had_prev ? prev_val.c_str() : nullptr);
+    }
+    void set(const wchar_t *var_name, const std::wstring &new_val) {
+        if (!var_name || !*var_name) return;
+        if (!active) {
+            name = var_name;
+            wchar_t buf[32768]{};
+            SetLastError(ERROR_SUCCESS);
+            const DWORD n = GetEnvironmentVariableW(name.c_str(), buf, 32768);
+            had_prev = (n != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND);
+            if (had_prev && n < 32768) prev_val.assign(buf, n);
+            active = true;
+        }
+        SetEnvironmentVariableW(name.c_str(), new_val.c_str());
+    }
+    ScopedWinEnvVar(const ScopedWinEnvVar &) = delete;
+    ScopedWinEnvVar &operator=(const ScopedWinEnvVar &) = delete;
+};
+
+bool ensure_directory_recursive_cli_w(const std::wstring &dir) {
+    if (dir.empty()) return false;
+    std::wstring clean = dir;
+    for (wchar_t &c : clean) {
+        if (c == L'/') c = L'\\';
+    }
+    while (clean.size() > 3 && clean.back() == L'\\') clean.pop_back();
+    DWORD attrs = GetFileAttributesW(clean.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const size_t slash = clean.find_last_of(L'\\');
+    if (slash != std::wstring::npos && slash > 0) {
+        const std::wstring parent = clean.substr(0, slash);
+        if (!(parent.size() == 2 && parent[1] == L':')) {
+            if (!ensure_directory_recursive_cli_w(parent)) return false;
+        }
+    }
+    if (CreateDirectoryW(clean.c_str(), nullptr)) return true;
+    attrs = GetFileAttributesW(clean.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
 {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
@@ -277,9 +327,11 @@ int run_direct_mount_inprocess(const std::wstring &source,
                                FormatProbeOptions probe_options,
                                bool readonly_mode,
                                FrontendType explicit_frontend = FrontendType::Auto,
-                               const std::string &custom_frontend_name = {})
+                               const std::string &custom_frontend_name = {},
+                               const std::wstring &cow_dir = {})
 {
     const bool is_sftp = sftp_backend::is_sftp_uri_w(source);
+    const bool has_cow = !cow_dir.empty();
     const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
     std::string effective_custom_frontend = custom_frontend_name;
     if (effective_custom_frontend.empty() && explicit_frontend == FrontendType::Auto) {
@@ -288,7 +340,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
     const bool use_custom_frontend = !effective_custom_frontend.empty();
 
     FrontendType requested_type = explicit_frontend;
-    if (!use_custom_frontend && requested_type == FrontendType::Auto && !is_drive_mp && readonly_mode) {
+    if (!use_custom_frontend && requested_type == FrontendType::Auto && !is_drive_mp &&
+        readonly_mode && !has_cow) {
         const uint32_t cfg_fe =
             fastfs::worker::resolve_configured_default_frontend_id(true);
         if (cfg_fe == FASTFS_FRONTEND_DOKAN) requested_type = FrontendType::Dokan;
@@ -296,19 +349,25 @@ int run_direct_mount_inprocess(const std::wstring &source,
         else if (cfg_fe == FASTFS_FRONTEND_WINFSP) requested_type = FrontendType::WinFsp;
     }
 
-    if (!readonly_mode && requested_type == FrontendType::ProjFs) {
+    if ((!readonly_mode || has_cow) && requested_type == FrontendType::ProjFs) {
         std::fprintf(stderr,
-                     "%s: --rw 可写挂载不支持 ProjFS 前端，请使用 --frontend dokan 或 --frontend winfsp\n",
-                     kCliName);
+                     "%s: %s 不支持 ProjFS 前端，请使用 --frontend winfsp 或 --frontend dokan\n",
+                     kCliName, has_cow ? "--cow 写时复制叠层" : "--rw 可写挂载");
         return static_cast<int>(ExitCode::SourceRejected);
     }
 
-    probe_options.want_writable = !readonly_mode;
+    if (has_cow && !ensure_directory_recursive_cli_w(cow_dir)) {
+        std::fprintf(stderr, "%s: 无法创建 --cow 目录: %ls\n", kCliName, cow_dir.c_str());
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    probe_options.want_writable = !readonly_mode && !has_cow;
     if (requested_type == FrontendType::ProjFs) {
         probe_options.is_projfs = true;
     } else if (requested_type == FrontendType::Dokan ||
                requested_type == FrontendType::WinFsp ||
-               !readonly_mode) {
+               !readonly_mode ||
+               has_cow) {
         probe_options.is_projfs = false;
     } else {
 #if defined(UNIONFS_PACKAGE_MIT_ONLY)
@@ -386,8 +445,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (!load_frontend_plugin(L"winfsp-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
-    } else if (!readonly_mode) {
-        // 可写挂载（--rw）：优先 WinFsp > Dokan（禁止回退到 ProjFS）
+    } else if (!readonly_mode || has_cow) {
+        // 可写挂载（--rw / --cow）：优先 WinFsp > Dokan（禁止回退到 ProjFS）
         bool frontend_ready = false;
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (load_frontend_plugin(L"winfsp-frontend.dll", true) &&
@@ -405,8 +464,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
 #endif
         if (!frontend_ready) {
             std::fprintf(stderr,
-                         "%s: --rw 可写挂载需要 WinFsp 或 Dokany 2 驱动（ProjFS 不支持单层可写）\n",
-                         kCliName);
+                         "%s: %s 需要 WinFsp 或 Dokany 2 驱动（ProjFS 不支持）\n",
+                         kCliName, has_cow ? "--cow 写时复制" : "--rw 可写挂载");
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (is_drive_mp) {
@@ -502,11 +561,20 @@ int run_direct_mount_inprocess(const std::wstring &source,
     FrontendConfig cfg;
     cfg.mount_point = mount_point;
     const bool single_layer_rw =
+        !has_cow &&
         !readonly_mode &&
         (plan.capabilities & BACKEND_CAP_WRITABLE) != 0 &&
         !plan.backend_name.empty() &&
         plan.backend_name != "ntfs";
-    if (single_layer_rw) {
+    if (has_cow) {
+        // 写时复制叠层：lower 只读，upper 读写落入 --cow 目录
+        cfg.upper_path = cow_dir;
+        cfg.lower_path = effective_spec;
+        if (probed_ok && !plan.backend_name.empty()) {
+            cfg.lower_backend_name = plan.backend_name;
+        }
+        cfg.mount_flags = FASTFS_MOUNT_FLAG_COPY_ON_WRITE;
+    } else if (single_layer_rw) {
         // 单层可写后端（如 sftp / ext2 / exfat / fat）：直接挂到 upper_backend
         cfg.single_layer_writable = true;
         cfg.upper_backend_name = plan.backend_name;
@@ -516,14 +584,20 @@ int run_direct_mount_inprocess(const std::wstring &source,
         // 本地目录直挂可写叠层
         cfg.upper_path = mount_point;
         cfg.lower_path = effective_spec;
+        if (probed_ok && !plan.backend_name.empty()) {
+            cfg.lower_backend_name = plan.backend_name;
+        }
     } else {
         // 只读模式留空 upper_path（Dokan 走零盘写入 NullReadOnlyUpperBackend，
         // ProjFS 亦要求只读模式 upper_path 为空）
         cfg.lower_path = effective_spec;
+        if (probed_ok && !plan.backend_name.empty()) {
+            cfg.lower_backend_name = plan.backend_name;
+        }
         cfg.mount_flags |= FASTFS_MOUNT_FLAG_READ_ONLY;
     }
 
-    ScopedCliSourceReadLock direct_source_lock(readonly_mode ? effective_spec : std::wstring());
+    ScopedCliSourceReadLock direct_source_lock((readonly_mode || has_cow) ? effective_spec : std::wstring());
     std::string bridge_err;
     auto frontend = use_custom_frontend
         ? create_vfsbridge_by_name(effective_custom_frontend.c_str(), cfg, &bridge_err)
@@ -566,6 +640,10 @@ int run_direct_mount_inprocess(const std::wstring &source,
     const int rc = frontend->run();
     SetConsoleCtrlHandler(direct_mount_ctrl_handler, FALSE);
     g_direct_frontend.store(nullptr, std::memory_order_release);
+    if (rc != 0 && !frontend->last_error().empty()) {
+        std::fprintf(stderr, "%s: mount --direct 运行失败: %s\n",
+                     kCliName, frontend->last_error().c_str());
+    }
     frontend->unmount();
     frontend.reset();
     return rc == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
@@ -1588,6 +1666,11 @@ int run_mount(int argc, wchar_t **argv)
     bool explicit_readonly_mode = false;
 #ifdef PLYFS_CLI_BRAND
     bool want_rw = false;
+    std::wstring cow_dir;
+    std::wstring http_cache_mode;
+    std::wstring cache_file;
+    std::wstring cache_dir;
+    bool fallback_download = false;
 #endif
     bool direct = false;
     bool persistent = false;
@@ -1763,6 +1846,26 @@ int run_mount(int argc, wchar_t **argv)
                 return static_cast<int>(ExitCode::Usage);
             }
             operation_id_text = argv[++index];
+#ifdef PLYFS_CLI_BRAND
+        } else if (std::wcscmp(argv[index], L"--cow") == 0 && index + 1 < argc) {
+            cow_dir = argv[++index];
+        } else if (std::wcscmp(argv[index], L"--http-cache") == 0 && index + 1 < argc) {
+            std::string m_utf8;
+            const std::wstring raw_m = argv[++index];
+            unionfs_backends::HttpCacheMode parsed_mode = unionfs_backends::HttpCacheMode::Sparse;
+            if (!ascii_wide_to_lower_string(raw_m, &m_utf8) ||
+                !unionfs_backends::HttpRangeBlockImagePort::parse_cache_mode(m_utf8, &parsed_mode)) {
+                std::fprintf(stderr, "%s: mount --http-cache 仅支持 sparse|none|full\n", kCliName);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            http_cache_mode.assign(m_utf8.begin(), m_utf8.end());
+        } else if (std::wcscmp(argv[index], L"--cache-file") == 0 && index + 1 < argc) {
+            cache_file = argv[++index];
+        } else if (std::wcscmp(argv[index], L"--cache-dir") == 0 && index + 1 < argc) {
+            cache_dir = argv[++index];
+        } else if (std::wcscmp(argv[index], L"--fallback-download") == 0) {
+            fallback_download = true;
+#endif
         } else if (argv[index][0] != L'-' && positional.size() < 2) {
             positional.push_back(argv[index]);
         } else {
@@ -1792,6 +1895,51 @@ int run_mount(int argc, wchar_t **argv)
         }
         direct = true;
     }
+#ifdef PLYFS_CLI_BRAND
+    const bool is_http_source = unionfs_backends::is_http_url(source);
+    const bool has_http_cli_flags =
+        !http_cache_mode.empty() || !cache_file.empty() || !cache_dir.empty() || fallback_download;
+    if (is_http_source && (has_http_cli_flags || !cow_dir.empty() || direct)) {
+        mount_probe_options.allow_remote_http = true;
+    }
+    if (!cow_dir.empty()) {
+        if (want_rw) {
+            std::fprintf(stderr, "%s: --cow 不可与 --rw 同时使用（下层保持只读）\n", kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        if (persistent || have_reparse_policy || !operation_id_text.empty()) {
+            std::fprintf(stderr, "%s: --cow 当前以直挂模式运行，不支持 --persistent/--reparse-policy/--operation-id\n", kCliName);
+            return static_cast<int>(ExitCode::Usage);
+        }
+        direct = true;
+    } else if (is_http_source && has_http_cli_flags && !direct && have_mount_point &&
+               !persistent && !have_reparse_policy && operation_id_text.empty()) {
+        direct = true;
+    }
+
+    ScopedWinEnvVar env_cache_mode;
+    ScopedWinEnvVar env_cache_file;
+    ScopedWinEnvVar env_cache_dir;
+    ScopedWinEnvVar env_fallback_dl;
+    if (!http_cache_mode.empty()) {
+        env_cache_mode.set(L"PLYFS_HTTP_CACHE_MODE", http_cache_mode);
+        if (http_cache_mode == L"full") {
+            env_fallback_dl.set(L"PLYFS_HTTP_FALLBACK_DOWNLOAD", L"1");
+        }
+    }
+    if (!cache_file.empty()) {
+        env_cache_file.set(L"PLYFS_HTTP_CACHE_FILE", canonicalize_local_path_preserve_fragment(cache_file));
+    }
+    if (!cache_dir.empty()) {
+        env_cache_dir.set(L"PLYFS_HTTP_CACHE_DIR", canonicalize_local_path_preserve_fragment(cache_dir));
+    }
+    if (fallback_download) {
+        env_fallback_dl.set(L"PLYFS_HTTP_FALLBACK_DOWNLOAD", L"1");
+    }
+    if (!cow_dir.empty()) {
+        cow_dir = canonicalize_local_path_preserve_fragment(cow_dir);
+    }
+#endif
     if (direct) {
         if (source.empty() || !have_mount_point || mount_point.empty() || persistent || have_reparse_policy || !operation_id_text.empty()) {
             std::fprintf(stderr, "%s: mount --direct 需要 <source> 与挂载目录（<mount-point> 或 --mount-point <dir>），不支持 --persistent/--reparse-policy\n", kCliName);
@@ -1801,7 +1949,8 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
         (void)explicit_readonly_mode;
         return run_direct_mount_inprocess(
-            source, mount_point, mount_probe_options, !want_rw, explicit_frontend, custom_frontend_name);
+            source, mount_point, mount_probe_options, !want_rw,
+            explicit_frontend, custom_frontend_name, cow_dir);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);

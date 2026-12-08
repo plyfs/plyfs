@@ -876,11 +876,16 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
     // 打开有界底层 BlockImagePort（Local File / HTTP Range）
     std::unique_ptr<BlockImagePort> port;
     if (is_http) {
-        port = std::make_unique<HttpRangeBlockImagePort>(parsed.base_path);
-        if (!port->is_open()) {
-            set_error(error_out, "format probe: HTTP endpoint unreachable or Range unsupported");
+        const auto http_opts = HttpRangeBlockImagePort::default_options_from_env();
+        auto http_port = std::make_unique<HttpRangeBlockImagePort>(parsed.base_path, http_opts);
+        if (!http_port->is_open()) {
+            const std::string detail = http_port->last_error();
+            set_error(error_out,
+                      detail.empty() ? "format probe: HTTP endpoint unreachable or Range unsupported"
+                                     : ("format probe: " + detail));
             return false;
         }
+        port = std::move(http_port);
     } else {
         port = std::make_unique<FileBlockImagePort>(parsed.base_path, true);
         if (!port->is_open()) {

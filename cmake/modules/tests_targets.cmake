@@ -910,6 +910,26 @@ target_link_libraries(test_fa15_06_http_range PRIVATE
 )
 unionfs_copy_runtime_dlls(test_fa15_06_http_range)
 
+# v0.3.5 Phase 2：Deflate 断点寻址 / ZipFs / HTTP 三档缓存端到端测试
+add_executable(test_zip_deflate_checkpoint
+    "${PLYFS_BACKENDS_DIR}/tests/test_zip_deflate_checkpoint.cpp"
+)
+target_include_directories(test_zip_deflate_checkpoint PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    ${MSYS2_MINGW64_INCLUDE_DIR}
+)
+target_link_libraries(test_zip_deflate_checkpoint PRIVATE
+    archive-basic-core
+    fastfs-block-container
+    unionfs_shared
+    vfsbridge
+    z
+    zstd
+    ws2_32
+)
+unionfs_copy_runtime_dlls(test_zip_deflate_checkpoint)
+
 # FA15.07：统一 I/O 诊断、缓存命中率/解压耗时统计与三路嵌套容器微基准测试
 add_executable(test_fa15_07_io_diagnostics
     tests/test_fa15_07_io_diagnostics.cpp
@@ -3816,4 +3836,28 @@ target_link_libraries(test_overlay_meta_cache PRIVATE
 unionfs_copy_runtime_dlls(test_overlay_meta_cache)
 add_test(NAME test_overlay_meta_cache COMMAND test_overlay_meta_cache)
 endif()
+
+# v0.3.5: Unified pure-C11 UTF-8 VFS & Mount SDK contract test
+add_executable(test_plyfs_sdk_c11
+    tests/test_plyfs_sdk_c11.c
+)
+target_include_directories(test_plyfs_sdk_c11 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(test_plyfs_sdk_c11 PRIVATE
+    -std=c11 -Wall -Wextra -Werror
+)
+set_target_properties(test_plyfs_sdk_c11 PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+)
+target_link_libraries(test_plyfs_sdk_c11 PRIVATE
+    plyfs-sdk
+)
+add_dependencies(test_plyfs_sdk_c11
+    plyfs-sdk
+    unionfs-plugin-manifest
+)
+unionfs_copy_runtime_dlls(test_plyfs_sdk_c11)
 

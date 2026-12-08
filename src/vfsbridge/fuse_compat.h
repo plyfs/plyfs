@@ -1,4 +1,5 @@
-#pragma once
+#ifndef PLYFS_FUSE_COMPAT_H
+#define PLYFS_FUSE_COMPAT_H
 
 /**
  * @file fuse_compat.h
@@ -320,3 +321,5 @@ typedef plyfs_fuse_fill_dir_v2_t     fuse_fill_dir_v2_t;
 #define FUSE_FILL_DIR_PLUS           PLYFS_FUSE_FILL_DIR_PLUS
 #define FUSE_READDIR_PLUS            PLYFS_FUSE_READDIR_PLUS
 #endif
+
+#endif /* PLYFS_FUSE_COMPAT_H */

@@ -83,6 +83,10 @@ set(PLYFS_FUSE_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_readonly_ops.cpp"
 )
 
+set(PLYFS_FUSE_POSIX_SOURCES
+    "${UNIONFS_ROOT}/src/frontends/fuse3/fuse3_posix_bridge.cpp"
+)
+
 set(PLYFS_FUSE_CONTROL_SOURCES
     "${UNIONFS_ROOT}/src/frontends/fuse3/control/control_protocol.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse3/control/uds_auth.cpp"
@@ -92,7 +96,7 @@ set(PLYFS_FUSE_CONTROL_SOURCES
 )
 
 # 构建期硬约束：FUSE3 适配器及控制面源文件必须限定在 src/frontends/fuse3/
-foreach(_s IN LISTS PLYFS_FUSE_SOURCES PLYFS_FUSE_CONTROL_SOURCES)
+foreach(_s IN LISTS PLYFS_FUSE_SOURCES PLYFS_FUSE_POSIX_SOURCES PLYFS_FUSE_CONTROL_SOURCES)
     file(RELATIVE_PATH _rel "${UNIONFS_ROOT}" "${_s}")
     if(NOT _rel MATCHES "^src/frontends/fuse3/")
         message(FATAL_ERROR
@@ -101,6 +105,7 @@ foreach(_s IN LISTS PLYFS_FUSE_SOURCES PLYFS_FUSE_CONTROL_SOURCES)
 endforeach()
 
 add_library(plyfs_fuse_ro STATIC ${PLYFS_FUSE_SOURCES})
+set_target_properties(plyfs_fuse_ro PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(plyfs_fuse_ro PUBLIC
     $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/frontends/fuse3>
 )
@@ -112,7 +117,21 @@ target_link_libraries(plyfs_fuse_ro PUBLIC
     Threads::Threads
 )
 
+add_library(plyfs_fuse_posix STATIC ${PLYFS_FUSE_POSIX_SOURCES})
+set_target_properties(plyfs_fuse_posix PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(plyfs_fuse_posix PUBLIC
+    $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/frontends/fuse3>
+)
+target_compile_definitions(plyfs_fuse_posix PUBLIC FUSE_USE_VERSION=31)
+target_compile_options(plyfs_fuse_posix PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(plyfs_fuse_posix PUBLIC
+    plyfs::plyfs
+    plyfs_fuse3_dep
+    Threads::Threads
+)
+
 add_library(plyfs_fuse_control STATIC ${PLYFS_FUSE_CONTROL_SOURCES})
+set_target_properties(plyfs_fuse_control PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(plyfs_fuse_control PUBLIC
     $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/frontends/fuse3>
     $<BUILD_INTERFACE:${UNIONFS_ROOT}/src/frontends/fuse3/control>
@@ -197,6 +216,7 @@ foreach(_s IN LISTS PLYFS_FUSE_OVERLAY_SOURCES PLYFS_FUSE_FASTGIT_SOURCES)
 endforeach()
 
 add_library(plyfs_fuse_overlay_core STATIC ${PLYFS_FUSE_OVERLAY_SOURCES})
+set_target_properties(plyfs_fuse_overlay_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_options(plyfs_fuse_overlay_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(plyfs_fuse_overlay_core PUBLIC
     plyfs_fuse_ro
@@ -306,6 +326,24 @@ if(PLYFS_FUSE_BUILD_TESTS)
         target_link_libraries(test_plyfs_fuse_fa14_image PRIVATE plyfs_fuse_overlay_core ZLIB::ZLIB)
         add_test(NAME test_plyfs_fuse_fa14_image COMMAND test_plyfs_fuse_fa14_image)
     endif()
+
+    add_executable(test_plyfs_fuse_posix_bridge
+        "${UNIONFS_ROOT}/tests/test_plyfs_fuse_posix_bridge.cpp"
+        "${UNIONFS_ROOT}/examples/fuse-tarfs-port/tarfs_fuse.c"
+    )
+    target_include_directories(test_plyfs_fuse_posix_bridge PRIVATE
+        "${UNIONFS_ROOT}/examples/fuse-tarfs-port"
+    )
+    target_compile_definitions(test_plyfs_fuse_posix_bridge PRIVATE
+        PLYFS_TEST_SOURCE_DIR="${UNIONFS_ROOT}"
+    )
+    target_compile_options(test_plyfs_fuse_posix_bridge PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_plyfs_fuse_posix_bridge PRIVATE plyfs_fuse_posix)
+    if(TARGET plyfs_backends::plyfs_backends)
+        target_compile_definitions(test_plyfs_fuse_posix_bridge PRIVATE PLYFS_FUSE_HAS_FA14_BACKENDS=1)
+        target_link_libraries(test_plyfs_fuse_posix_bridge PRIVATE plyfs_backends::plyfs_backends)
+    endif()
+    add_test(NAME test_plyfs_fuse_posix_bridge COMMAND test_plyfs_fuse_posix_bridge)
 endif()
 
 foreach(_bin IN LISTS PLYFS_FUSE_INSTALL_BINS)

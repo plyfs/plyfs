@@ -1,0 +1,298 @@
+/**
+ * @file plyfs_vfs_c.h
+ *
+ * Unified pure-C11, UTF-8-only VFS & Mount ABI for cross-language bindings
+ * (Python / Rust / Go / C# / C11 consumers).
+ *
+ * Design invariants:
+ *   - Pure C11 compatible: zero C++, zero <windows.h>, zero wchar_t.
+ *   - All path, source, format, frontend, and error strings are UTF-8.
+ *   - All option structs carry struct_size and version for forward-compatible ABI checks.
+ */
+
+#ifndef PLYFS_VFS_C_H
+#define PLYFS_VFS_C_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "plyfs_c.h"
+#include "fuse_compat.h"
+
+#ifndef PLYFS_SDK_API
+#  if defined(PLYFS_SDK_STATIC)
+#    define PLYFS_SDK_API
+#  elif defined(_WIN32)
+#    if defined(PLYFS_SDK_BUILD)
+#      define PLYFS_SDK_API __declspec(dllexport)
+#    else
+#      define PLYFS_SDK_API __declspec(dllimport)
+#    endif
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define PLYFS_SDK_API __attribute__((visibility("default")))
+#  else
+#    define PLYFS_SDK_API
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ------------------------------------------------------------------ */
+/*  SDK ABI Version & Capability Bits                                 */
+/* ------------------------------------------------------------------ */
+
+#define PLYFS_VFS_ABI_VERSION 1u
+
+#define PLYFS_SDK_CAP_VFS_OPEN     (UINT64_C(1) << 0)
+#define PLYFS_SDK_CAP_MOUNT_WINFSP (UINT64_C(1) << 1)
+#define PLYFS_SDK_CAP_MOUNT_DOKAN  (UINT64_C(1) << 2)
+#define PLYFS_SDK_CAP_MOUNT_PROJFS (UINT64_C(1) << 3)
+#define PLYFS_SDK_CAP_MOUNT_FUSE3  (UINT64_C(1) << 4)
+#define PLYFS_SDK_CAP_MOUNT_COW    (UINT64_C(1) << 5)
+
+/* ------------------------------------------------------------------ */
+/*  Opaque Handles                                                    */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_vfs_t plyfs_vfs_t;
+typedef struct plyfs_vfs_file_t plyfs_vfs_file_t;
+typedef struct plyfs_mount_handle_t plyfs_mount_handle_t;
+
+/* ------------------------------------------------------------------ */
+/*  ABI Struct Layout Verification Descriptor                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_sdk_abi_layout_t {
+    uint32_t struct_size;
+    uint32_t version;
+    uint32_t vfs_open_opts_size;
+    uint32_t vfs_stat_size;
+    uint32_t vfs_dir_entry_size;
+    uint32_t mount_opts_size;
+    uint32_t fuse_mount_opts_size;
+    uint32_t fuse_stat_size;
+    uint32_t fuse_file_info_size;
+    uint32_t fuse_operations_size;
+    uint32_t fuse_statvfs_size;
+    uint32_t fuse_timespec_size;
+} plyfs_sdk_abi_layout_t;
+
+/* ------------------------------------------------------------------ */
+/*  Direct Zero-Driver VFS Structures                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_vfs_open_opts_t {
+    uint32_t struct_size;
+    uint32_t version;
+    const char *format_hint;  /* Optional explicit format/backend hint, or NULL / "auto" */
+    uint32_t read_only;       /* Non-zero for read-only (default 1) */
+    uint32_t enable_cache;    /* Non-zero to enable metadata/data LRU cache (default 1) */
+    uint64_t meta_ttl_ms;     /* 0 = infinite for read-only images; >0 = TTL in ms */
+    uint32_t reserved;
+} plyfs_vfs_open_opts_t;
+
+typedef struct plyfs_vfs_stat_t {
+    uint64_t size;
+    uint64_t blocks;
+    int64_t atime_ns;
+    int64_t mtime_ns;
+    int64_t ctime_ns;
+    uint32_t mode;
+    uint32_t nlink;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t ino;
+    uint32_t is_dir;
+    uint32_t is_symlink;
+} plyfs_vfs_stat_t;
+
+typedef struct plyfs_vfs_dir_entry_t {
+    const char *name;
+    uint64_t ino;
+    uint32_t mode;
+    uint32_t is_dir;
+    uint64_t size;
+    int64_t atime_ns;
+    int64_t mtime_ns;
+    int64_t ctime_ns;
+} plyfs_vfs_dir_entry_t;
+
+/**
+ * Callback invoked once per directory entry by plyfs_vfs_readdir().
+ * Return 0 to continue enumeration, non-zero to stop early.
+ */
+typedef int (*plyfs_vfs_readdir_cb)(
+    const plyfs_vfs_dir_entry_t *entry,
+    void *user_data);
+
+/* ------------------------------------------------------------------ */
+/*  Mount Option Structures                                           */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_mount_opts_t {
+    uint32_t struct_size;
+    uint32_t version;
+    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3" */
+    const char *format_hint;          /* Optional format/backend hint, or NULL / "auto" */
+    const char *cow_dir_utf8;         /* Optional writable COW upper directory, or NULL */
+    const char *cache_mode;           /* Optional cache policy ("sparse", "none", "full"), or NULL */
+    uint32_t read_only;               /* Non-zero to force read-only (ignored if cow_dir_utf8 set) */
+    uint32_t ready_timeout_ms;        /* Mount ready timeout in ms (0 = default 15000) */
+    uint32_t allow_other;             /* POSIX FUSE3 allow_other flag */
+    uint32_t single_thread;           /* Single-thread FUSE loop flag */
+    double kernel_cache_timeout_sec;  /* <0 = default (0.0); >=0 = FUSE entry/attr/neg timeout */
+} plyfs_mount_opts_t;
+
+typedef struct plyfs_fuse_mount_opts_t {
+    uint32_t struct_size;
+    uint32_t version;
+    const char *target_utf8;          /* Mount point ("M:" or directory path) */
+    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3" */
+    const char *cow_dir_utf8;         /* Optional COW upper dir (Windows WinFsp/Dokan overlay) */
+    const char *fs_name;              /* Filesystem name shown to OS (optional) */
+    void *user_data;                  /* Passed into plyfs_fuse_get_context()->private_data */
+    uint32_t read_only;               /* Non-zero for read-only mount */
+    uint32_t serialize_calls;         /* Non-zero to serialize FUSE callbacks with a mutex */
+    uint32_t enable_cache;            /* Non-zero to wrap with CachedPosixFsOps */
+    uint32_t ready_timeout_ms;        /* Mount ready timeout in ms (0 = default 15000) */
+    uint64_t meta_ttl_ms;             /* Metadata cache TTL in ms when caching enabled (0 = default 1000) */
+    uint32_t allow_other;             /* POSIX FUSE3 allow_other flag */
+    uint32_t single_thread;           /* Single-thread FUSE loop flag */
+    double kernel_cache_timeout_sec;  /* <0 = default (0.0); >=0 = FUSE entry/attr/neg timeout */
+} plyfs_fuse_mount_opts_t;
+
+static inline void plyfs_vfs_open_opts_init(plyfs_vfs_open_opts_t *opts) {
+    if (!opts) return;
+    opts->struct_size = (uint32_t)sizeof(*opts);
+    opts->version = PLYFS_VFS_ABI_VERSION;
+    opts->format_hint = NULL;
+    opts->read_only = 1u;
+    opts->enable_cache = 1u;
+    opts->meta_ttl_ms = 0u;
+    opts->reserved = 0u;
+}
+
+static inline void plyfs_mount_opts_init(plyfs_mount_opts_t *opts) {
+    if (!opts) return;
+    opts->struct_size = (uint32_t)sizeof(*opts);
+    opts->version = PLYFS_VFS_ABI_VERSION;
+    opts->frontend = "auto";
+    opts->format_hint = NULL;
+    opts->cow_dir_utf8 = NULL;
+    opts->cache_mode = NULL;
+    opts->read_only = 1u;
+    opts->ready_timeout_ms = 15000u;
+    opts->allow_other = 0u;
+    opts->single_thread = 0u;
+    opts->kernel_cache_timeout_sec = 0.0;
+}
+
+static inline void plyfs_fuse_mount_opts_init(plyfs_fuse_mount_opts_t *opts) {
+    if (!opts) return;
+    opts->struct_size = (uint32_t)sizeof(*opts);
+    opts->version = PLYFS_VFS_ABI_VERSION;
+    opts->target_utf8 = NULL;
+    opts->frontend = "auto";
+    opts->cow_dir_utf8 = NULL;
+    opts->fs_name = "plyfs";
+    opts->user_data = NULL;
+    opts->read_only = 1u;
+    opts->serialize_calls = 1u;
+    opts->enable_cache = 1u;
+    opts->ready_timeout_ms = 15000u;
+    opts->meta_ttl_ms = 1000u;
+    opts->allow_other = 0u;
+    opts->single_thread = 0u;
+    opts->kernel_cache_timeout_sec = 0.0;
+}
+
+/* ------------------------------------------------------------------ */
+/*  SDK Metadata & Diagnostics                                        */
+/* ------------------------------------------------------------------ */
+
+PLYFS_SDK_API const char *plyfs_sdk_version(void);
+PLYFS_SDK_API uint64_t plyfs_sdk_capabilities(void);
+PLYFS_SDK_API const char *plyfs_sdk_last_error(void);
+PLYFS_SDK_API void plyfs_sdk_get_abi_layout(plyfs_sdk_abi_layout_t *out_layout);
+
+/* ------------------------------------------------------------------ */
+/*  Zero-Driver Direct VFS Read API                                   */
+/* ------------------------------------------------------------------ */
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_open(
+    const char *source_utf8,
+    const plyfs_vfs_open_opts_t *opts,
+    plyfs_vfs_t **out_vfs);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_close(plyfs_vfs_t *vfs);
+
+PLYFS_SDK_API const char *plyfs_vfs_detected_format(const plyfs_vfs_t *vfs);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_stat(
+    plyfs_vfs_t *vfs,
+    const char *path_utf8,
+    plyfs_vfs_stat_t *out_stat);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_readdir(
+    plyfs_vfs_t *vfs,
+    const char *path_utf8,
+    plyfs_vfs_readdir_cb cb,
+    void *user_data);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_read(
+    plyfs_vfs_t *vfs,
+    const char *path_utf8,
+    uint64_t offset,
+    void *buf,
+    size_t size,
+    size_t *bytes_read_out);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_file_open(
+    plyfs_vfs_t *vfs,
+    const char *path_utf8,
+    plyfs_vfs_file_t **out_file);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_file_read(
+    plyfs_vfs_file_t *file,
+    uint64_t offset,
+    void *buf,
+    size_t size,
+    size_t *bytes_read_out);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_file_close(plyfs_vfs_file_t *file);
+
+PLYFS_SDK_API plyfs_error_t plyfs_vfs_readlink(
+    plyfs_vfs_t *vfs,
+    const char *path_utf8,
+    char *buf,
+    size_t buf_size,
+    size_t *len_out);
+
+/* ------------------------------------------------------------------ */
+/*  Cross-Platform Mount API                                          */
+/* ------------------------------------------------------------------ */
+
+PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
+    const char *source_utf8,
+    const char *target_utf8,
+    const plyfs_mount_opts_t *opts,
+    plyfs_mount_handle_t **out_handle);
+
+PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
+    const struct plyfs_fuse_operations *ops,
+    const plyfs_fuse_mount_opts_t *opts,
+    plyfs_mount_handle_t **out_handle);
+
+PLYFS_SDK_API plyfs_error_t plyfs_unmount(plyfs_mount_handle_t *handle);
+
+PLYFS_SDK_API const char *plyfs_mount_frontend_name(const plyfs_mount_handle_t *handle);
+PLYFS_SDK_API const char *plyfs_mount_target(const plyfs_mount_handle_t *handle);
+PLYFS_SDK_API int plyfs_mount_is_running(const plyfs_mount_handle_t *handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PLYFS_VFS_C_H */

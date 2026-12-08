@@ -19,12 +19,16 @@
 #include "vfsbridge/plyfs_path.h"
 #include "vfsbridge/plyfs_c.h"
 #include "vfsbridge/plyfs_view.h"
+#include "vfsbridge/cached_posix_fs_ops.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1217,6 +1221,171 @@ int main()
         const size_t cleared = tree.trim_idle_ms(0, [](const std::string &, int &) {}, 100);
         state.check("BoundedLruCache trim_idle_ms(0) 清空剩余条目",
                     cleared == 1 && tree.empty());
+    }
+
+    // ---------------------------------------------------------- CachedPosixFsOps short-TTL & writable invalidation
+    {
+        class MockCountPosixFs final : public plyfs::PosixFsOps {
+        public:
+            explicit MockCountPosixFs(bool ro) : ro_(ro) {
+                files_[""] = {true, ""};
+                files_["hello.txt"] = {false, "hello"};
+                files_["dir"] = {true, ""};
+                files_["dir/a.txt"] = {false, "aaa"};
+            }
+            struct Node {
+                bool is_dir = false;
+                std::string data;
+            };
+            int stat(const char *path, plyfs::PosixStat *out) override {
+                ++stat_calls;
+                const std::string k = path ? path : "";
+                auto it = files_.find(k);
+                if (it == files_.end()) return ENOENT;
+                if (out) {
+                    *out = plyfs::PosixStat{};
+                    out->is_dir = it->second.is_dir;
+                    out->mode = it->second.is_dir ? (0040000u | 0755u) : (0100000u | 0644u);
+                    out->nlink = it->second.is_dir ? 2u : 1u;
+                    out->size = it->second.is_dir ? 0 : it->second.data.size();
+                }
+                return 0;
+            }
+            int open(const char *path, bool, void **fh_out) override {
+                const std::string k = path ? path : "";
+                if (files_.find(k) == files_.end()) return ENOENT;
+                *fh_out = new std::string(k);
+                return 0;
+            }
+            int create(const char *path, uint32_t, void **fh_out) override {
+                if (ro_) return EROFS;
+                const std::string k = path ? path : "";
+                files_[k] = {false, ""};
+                *fh_out = new std::string(k);
+                return 0;
+            }
+            int read(void *fh, void *buf, size_t size, uint64_t offset, size_t *br) override {
+                auto *k = static_cast<std::string *>(fh);
+                auto it = files_.find(*k);
+                if (it == files_.end()) return ENOENT;
+                const auto &d = it->second.data;
+                if (offset >= d.size()) {
+                    if (br) *br = 0;
+                    return 0;
+                }
+                const size_t n = (std::min<size_t>)(size, d.size() - static_cast<size_t>(offset));
+                std::memcpy(buf, d.data() + offset, n);
+                if (br) *br = n;
+                return 0;
+            }
+            int write(void *fh, const void *buf, size_t size, uint64_t offset, size_t *bw) override {
+                if (ro_) return EROFS;
+                auto *k = static_cast<std::string *>(fh);
+                auto &d = files_[*k].data;
+                if (offset + size > d.size()) d.resize(static_cast<size_t>(offset + size), '\0');
+                std::memcpy(&d[static_cast<size_t>(offset)], buf, size);
+                if (bw) *bw = size;
+                return 0;
+            }
+            int close(void *fh) override {
+                delete static_cast<std::string *>(fh);
+                return 0;
+            }
+            int readdir(const char *, std::vector<plyfs::PosixDirEntry> *out) override {
+                if (out) out->clear();
+                return 0;
+            }
+            int mkdir(const char *path, uint32_t) override {
+                if (ro_) return EROFS;
+                files_[path ? path : ""] = {true, ""};
+                return 0;
+            }
+            int unlink(const char *path) override {
+                if (ro_) return EROFS;
+                return files_.erase(path ? path : "") ? 0 : ENOENT;
+            }
+            int rmdir(const char *path) override {
+                if (ro_) return EROFS;
+                return files_.erase(path ? path : "") ? 0 : ENOENT;
+            }
+            int rename(const char *from, const char *to) override {
+                if (ro_) return EROFS;
+                auto it = files_.find(from ? from : "");
+                if (it == files_.end()) return ENOENT;
+                files_[to ? to : ""] = it->second;
+                files_.erase(it);
+                return 0;
+            }
+            int truncate(const char *path, uint64_t sz) override {
+                if (ro_) return EROFS;
+                auto it = files_.find(path ? path : "");
+                if (it == files_.end()) return ENOENT;
+                it->second.data.resize(static_cast<size_t>(sz), '\0');
+                return 0;
+            }
+            bool is_readonly() const override { return ro_; }
+            std::string root_utf8() const override { return "/"; }
+
+            std::map<std::string, Node> files_;
+            int stat_calls = 0;
+            bool ro_ = true;
+        };
+
+        // 1. Read-only short TTL expiry
+        {
+            auto inner = std::make_unique<MockCountPosixFs>(true);
+            auto *raw = inner.get();
+            plyfs::PosixCacheConfig cfg;
+            cfg.meta_ttl_ms = 50;
+            plyfs::CachedPosixFsOps cached(std::move(inner), cfg);
+
+            plyfs::PosixStat st{};
+            state.check("CachedPosixFsOps TTL first stat hits inner",
+                        cached.stat("hello.txt", &st) == 0 && st.size == 5 && raw->stat_calls == 1);
+            state.check("CachedPosixFsOps TTL immediate repeat hits cache",
+                        cached.stat("hello.txt", &st) == 0 && raw->stat_calls == 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
+            state.check("CachedPosixFsOps TTL after expiry refreshes from inner",
+                        cached.stat("hello.txt", &st) == 0 && raw->stat_calls == 2);
+        }
+
+        // 2. Writable metadata caching + mutation invalidation
+        {
+            auto inner = std::make_unique<MockCountPosixFs>(false);
+            auto *raw = inner.get();
+            plyfs::PosixCacheConfig cfg;
+            cfg.meta_ttl_ms = 5000;
+            cfg.cache_meta_when_writable = true;
+            plyfs::CachedPosixFsOps cached(std::move(inner), cfg);
+
+            plyfs::PosixStat st{};
+            state.check("Writable CachedPosixFsOps caches repeated stat",
+                        cached.stat("hello.txt", &st) == 0 && st.size == 5 &&
+                            cached.stat("hello.txt", &st) == 0 && raw->stat_calls == 1);
+
+            void *fh = nullptr;
+            size_t bw = 0;
+            state.check("Writable CachedPosixFsOps write invalidates meta cache",
+                        cached.open("hello.txt", true, &fh) == 0 &&
+                            cached.write(fh, "world!!!", 8, 5, &bw) == 0 && bw == 8 &&
+                            cached.close(fh) == 0 &&
+                            cached.stat("hello.txt", &st) == 0 && st.size == 13 &&
+                            raw->stat_calls == 2);
+
+            state.check("Writable CachedPosixFsOps truncate invalidates meta cache",
+                        cached.truncate("hello.txt", 3) == 0 &&
+                            cached.stat("hello.txt", &st) == 0 && st.size == 3 &&
+                            raw->stat_calls == 3);
+
+            state.check("Writable CachedPosixFsOps mkdir/rename/unlink invalidate meta cache",
+                        cached.mkdir("sub", 0755) == 0 &&
+                            cached.stat("sub", &st) == 0 && st.is_dir &&
+                            cached.rename("hello.txt", "renamed.txt") == 0 &&
+                            cached.stat("hello.txt", &st) == ENOENT &&
+                            cached.stat("renamed.txt", &st) == 0 && st.size == 3 &&
+                            cached.unlink("renamed.txt") == 0 &&
+                            cached.stat("renamed.txt", &st) == ENOENT);
+        }
     }
 
     std::printf("plyfs contract: %d checks, %d failures\n", state.tests,

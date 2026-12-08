@@ -30,7 +30,44 @@ std::string CachedPosixFsOps::normalize_key(const char *path) {
 }
 
 uint64_t CachedPosixFsOps::monotonic_ms() noexcept {
-    return BoundedLruCache<std::string, PosixStat>::monotonic_ms();
+    return BoundedLruCache<std::string, CachedMetaEntry>::monotonic_ms();
+}
+
+void CachedPosixFsOps::invalidate_meta_path(const std::string &norm_path) {
+    if (!config_.cache_meta_when_writable && (!inner_ || inner_->is_readonly()))
+        return;
+    std::lock_guard<std::mutex> lk(mu_);
+    meta_cache_.erase(norm_path);
+    if (!norm_path.empty()) {
+        const size_t slash = norm_path.rfind('/');
+        const std::string parent = (slash == std::string::npos) ? std::string() : norm_path.substr(0, slash);
+        meta_cache_.erase(parent);
+    }
+}
+
+void CachedPosixFsOps::invalidate_meta_prefix(const std::string &norm_path) {
+    if (!config_.cache_meta_when_writable && (!inner_ || inner_->is_readonly()))
+        return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (norm_path.empty()) {
+        meta_cache_.clear();
+        return;
+    }
+    const std::string prefix = norm_path + "/";
+    meta_cache_.erase_if([&](const std::string &k, const CachedMetaEntry &) {
+        return k == norm_path ||
+               (k.size() >= prefix.size() && k.compare(0, prefix.size(), prefix) == 0);
+    });
+    const size_t slash = norm_path.rfind('/');
+    const std::string parent = (slash == std::string::npos) ? std::string() : norm_path.substr(0, slash);
+    meta_cache_.erase(parent);
+}
+
+void CachedPosixFsOps::invalidate_meta_all() {
+    if (!config_.cache_meta_when_writable && (!inner_ || inner_->is_readonly()))
+        return;
+    std::lock_guard<std::mutex> lk(mu_);
+    meta_cache_.clear();
 }
 
 PosixCacheStats CachedPosixFsOps::cache_stats() const {
@@ -138,14 +175,23 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
     if (!inner_) return EIO;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    if (!caching_enabled())
+    if (!meta_caching_enabled())
         return inner_->stat(key.c_str(), out);
     const uint64_t now = monotonic_ms();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (meta_cache_.get(key, out, now)) {
-            ++stats_.meta_hits;
-            return 0;
+        CachedMetaEntry cached{};
+        if (meta_cache_.get(key, &cached, now)) {
+            const bool expired =
+                config_.meta_ttl_ms > 0 &&
+                now >= cached.stored_ms &&
+                (now - cached.stored_ms) >= config_.meta_ttl_ms;
+            if (!expired) {
+                ++stats_.meta_hits;
+                if (out) *out = cached.st;
+                return 0;
+            }
+            meta_cache_.erase(key);
         }
         ++stats_.meta_misses;
     }
@@ -158,7 +204,7 @@ int CachedPosixFsOps::stat(const char *path, PosixStat *out) {
     if (config_.meta_capacity > 0) {
         const uint64_t store_now = monotonic_ms();
         std::lock_guard<std::mutex> lk(mu_);
-        meta_cache_.put(key, st, store_now);
+        meta_cache_.put(key, CachedMetaEntry{st, store_now}, store_now);
     }
     if (out) *out = st;
     return 0;
@@ -182,10 +228,16 @@ int CachedPosixFsOps::open(const char *path, bool writeable, void **fh_out) {
     const uint64_t now = monotonic_ms();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        PosixStat cached_st{};
-        if (meta_cache_.peek(key, &cached_st) && !cached_st.is_dir) {
-            known_size = cached_st.size;
-            has_size = true;
+        CachedMetaEntry cached_meta{};
+        if (meta_cache_.peek(key, &cached_meta) && !cached_meta.st.is_dir) {
+            const bool expired =
+                config_.meta_ttl_ms > 0 &&
+                now >= cached_meta.stored_ms &&
+                (now - cached_meta.stored_ms) >= config_.meta_ttl_ms;
+            if (!expired) {
+                known_size = cached_meta.st.size;
+                has_size = true;
+            }
         }
         if (handle_cache_.get(key, &pooled, now)) {
             ++stats_.handle_hits;
@@ -237,7 +289,9 @@ int CachedPosixFsOps::create(const char *path, uint32_t mode, void **fh_out) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->create(key.c_str(), mode, fh_out);
+    const int rc = inner_->create(key.c_str(), mode, fh_out);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, size_t *bytes_read) {
@@ -457,7 +511,9 @@ int CachedPosixFsOps::read(void *fh, void *buf, size_t size, uint64_t offset, si
 int CachedPosixFsOps::write(void *fh, const void *buf, size_t size, uint64_t offset, size_t *bytes_written) {
     if (!inner_) return EIO;
     if (inner_->is_readonly()) return EROFS;
-    return inner_->write(fh, buf, size, offset, bytes_written);
+    const int rc = inner_->write(fh, buf, size, offset, bytes_written);
+    if (rc == 0) invalidate_meta_all();
+    return rc;
 }
 
 int CachedPosixFsOps::close(void *fh) {
@@ -493,7 +549,9 @@ int CachedPosixFsOps::mkdir(const char *path, uint32_t mode) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->mkdir(key.c_str(), mode);
+    const int rc = inner_->mkdir(key.c_str(), mode);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::unlink(const char *path) {
@@ -501,7 +559,9 @@ int CachedPosixFsOps::unlink(const char *path) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->unlink(key.c_str());
+    const int rc = inner_->unlink(key.c_str());
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::rmdir(const char *path) {
@@ -509,7 +569,9 @@ int CachedPosixFsOps::rmdir(const char *path) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->rmdir(key.c_str());
+    const int rc = inner_->rmdir(key.c_str());
+    if (rc == 0) invalidate_meta_prefix(key);
+    return rc;
 }
 
 int CachedPosixFsOps::rename(const char *from, const char *to) {
@@ -522,7 +584,12 @@ int CachedPosixFsOps::rename(const char *from, const char *to) {
         !sanitize_relative_vfs_path(to, &kt, false)) {
         return EINVAL;
     }
-    return inner_->rename(kf.c_str(), kt.c_str());
+    const int rc = inner_->rename(kf.c_str(), kt.c_str());
+    if (rc == 0) {
+        invalidate_meta_prefix(kf);
+        invalidate_meta_prefix(kt);
+    }
+    return rc;
 }
 
 int CachedPosixFsOps::truncate(const char *path, uint64_t size) {
@@ -530,13 +597,19 @@ int CachedPosixFsOps::truncate(const char *path, uint64_t size) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->truncate(key.c_str(), size);
+    const int rc = inner_->truncate(key.c_str(), size);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::ftruncate(void *fh, uint64_t size) {
     if (!inner_) return EIO;
     if (inner_->is_readonly()) return EROFS;
-    if (!caching_enabled()) return inner_->ftruncate(fh, size);
+    if (!caching_enabled()) {
+        const int rc = inner_->ftruncate(fh, size);
+        if (rc == 0) invalidate_meta_all();
+        return rc;
+    }
     return EROFS;
 }
 
@@ -565,7 +638,9 @@ int CachedPosixFsOps::chmod(const char *path, uint32_t mode) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->chmod(key.c_str(), mode);
+    const int rc = inner_->chmod(key.c_str(), mode);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::chown(const char *path, uint32_t uid, uint32_t gid) {
@@ -573,7 +648,9 @@ int CachedPosixFsOps::chown(const char *path, uint32_t uid, uint32_t gid) {
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->chown(key.c_str(), uid, gid);
+    const int rc = inner_->chown(key.c_str(), uid, gid);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::utimens(const char *path, int64_t atime_ns, int64_t mtime_ns) {
@@ -581,7 +658,9 @@ int CachedPosixFsOps::utimens(const char *path, int64_t atime_ns, int64_t mtime_
     if (inner_->is_readonly()) return EROFS;
     std::string key;
     if (!path || !sanitize_relative_vfs_path(path, &key, false)) return EINVAL;
-    return inner_->utimens(key.c_str(), atime_ns, mtime_ns);
+    const int rc = inner_->utimens(key.c_str(), atime_ns, mtime_ns);
+    if (rc == 0) invalidate_meta_path(key);
+    return rc;
 }
 
 int CachedPosixFsOps::statfs(PosixStatVfs *out) {
@@ -606,7 +685,12 @@ int CachedPosixFsOps::link(const char *target, const char *linkpath) {
         !sanitize_relative_vfs_path(linkpath, &kl, false)) {
         return EINVAL;
     }
-    return inner_->link(kt.c_str(), kl.c_str());
+    const int rc = inner_->link(kt.c_str(), kl.c_str());
+    if (rc == 0) {
+        invalidate_meta_path(kt);
+        invalidate_meta_path(kl);
+    }
+    return rc;
 }
 
 int CachedPosixFsOps::symlink(const char *target, const char *linkpath) {
@@ -616,7 +700,9 @@ int CachedPosixFsOps::symlink(const char *target, const char *linkpath) {
     if (!target || !linkpath || !sanitize_relative_vfs_path(linkpath, &kl, false)) {
         return EINVAL;
     }
-    return inner_->symlink(target, kl.c_str());
+    const int rc = inner_->symlink(target, kl.c_str());
+    if (rc == 0) invalidate_meta_path(kl);
+    return rc;
 }
 
 int CachedPosixFsOps::readlink(const char *path, std::string *target_out) {

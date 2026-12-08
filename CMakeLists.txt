@@ -86,6 +86,7 @@ add_library(plyfs::plyfs ALIAS plyfs)
 
 include(GNUInstallDirs)
 file(GLOB PLYFS_PORT_HEADERS "${UNIONFS_ROOT}/src/vfsbridge/plyfs_*.h")
+list(APPEND PLYFS_PORT_HEADERS "${UNIONFS_ROOT}/src/vfsbridge/fuse_compat.h")
 set(PLYFS_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated-include")
 foreach(_hdr IN LISTS PLYFS_PORT_HEADERS)
     get_filename_component(_hdr_name "${_hdr}" NAME)
@@ -164,19 +165,31 @@ if(PLYFS_BUILD_TESTS)
 
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/plyfs_c11_check.c"
         "#include \"plyfs_c.h\"\n"
+        "#include \"plyfs_vfs_c.h\"\n"
         "#include <stdio.h>\n"
         "int main(void) {\n"
         "    uint32_t ver = plyfs_abi_version();\n"
         "    uint64_t caps = plyfs_layer_capabilities();\n"
+        "    plyfs_vfs_open_opts_t vopts;\n"
+        "    plyfs_mount_opts_t mopts;\n"
+        "    plyfs_fuse_mount_opts_t fopts;\n"
+        "    plyfs_vfs_open_opts_init(&vopts);\n"
+        "    plyfs_mount_opts_init(&mopts);\n"
+        "    plyfs_fuse_mount_opts_init(&fopts);\n"
         "    (void)caps;\n"
         "    printf(\"plyfs c11 abi=0x%08x\\n\", (unsigned)ver);\n"
-        "    return ver == PLYFS_ABI_VERSION_CURRENT ? 0 : 1;\n"
+        "    return (ver == PLYFS_ABI_VERSION_CURRENT && vopts.version == PLYFS_VFS_ABI_VERSION) ? 0 : 1;\n"
         "}\n"
     )
     add_executable(test_plyfs_c11
         "${CMAKE_CURRENT_BINARY_DIR}/plyfs_c11_check.c"
     )
     target_link_libraries(test_plyfs_c11 PRIVATE plyfs::plyfs)
+    if(MSVC)
+        target_compile_options(test_plyfs_c11 PRIVATE /TC /W4 /WX)
+    else()
+        target_compile_options(test_plyfs_c11 PRIVATE -Wall -Wextra -Werror)
+    endif()
     set_target_properties(test_plyfs_c11 PROPERTIES
         C_STANDARD 11
         C_STANDARD_REQUIRED ON

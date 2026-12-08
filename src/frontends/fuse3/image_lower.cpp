@@ -6,6 +6,7 @@
 
 #include "image_lower.h"
 
+#include <common/http_range_port.h>
 #include <common/posix_image_factory.h>
 #include <vfsbridge/cached_posix_fs_ops.h>
 #include <vfsbridge/plyfs_path.h>
@@ -52,13 +53,22 @@ bool PosixImageLowerSource::is_http_source_spec(const std::string &spec) noexcep
 
 bool PosixImageLowerSource::open(const std::string &image_spec,
                                  const std::string &format_hint,
-                                 std::string *err_out) {
+                                 std::string *err_out,
+                                 const unionfs_backends::HttpRangeOptions *http_opts) {
     close();
     std::string fmt;
     auto ops = unionfs_backends::open_posix_image_fs(
-        image_spec, format_hint, /*readonly=*/true, &fmt, err_out);
+        image_spec, format_hint, /*readonly=*/true, &fmt, err_out, http_opts);
     if (!ops) return false;
-    if (ops->is_readonly()) {
+    const bool disable_cache =
+        (http_opts && http_opts->cache_mode == unionfs_backends::HttpCacheMode::None);
+    if (disable_cache) {
+        BackendCacheHints hints;
+        hints.prefer_zero_data_cache = true;
+        hints.has_data_cache_mb = true;
+        hints.data_cache_mb = 0;
+        ops->configure_cache(hints);
+    } else if (ops->is_readonly()) {
         bool has_env_mb = false;
         size_t env_mb = 0;
         if (const char *env = std::getenv("PLYFS_FUSE_IMAGE_DATA_CACHE_MB")) {

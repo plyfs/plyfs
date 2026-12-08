@@ -527,10 +527,15 @@ public:
             // 的 backend 决定，不能在此复制后缀判断。
             for (const auto &lp : lower_paths) {
                 BackendPlan plan;
-                std::string probe_error;
-                if (!vfsbridge_resolve_backend(lp, &plan, &probe_error)) {
-                    error_ = probe_error + ": " + to_utf8(lp);
-                    return 1;
+                if (!config_.lower_backend_name.empty()) {
+                    plan.backend_name = config_.lower_backend_name;
+                    plan.effective_source_path = lp;
+                } else {
+                    std::string probe_error;
+                    if (!vfsbridge_resolve_backend(lp, &plan, &probe_error)) {
+                        error_ = probe_error + ": " + to_utf8(lp);
+                        return 1;
+                    }
                 }
                 std::unique_ptr<Backend> bk;
                 const std::string &bk_name = !plan.backend_name.empty()

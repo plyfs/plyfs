@@ -66,8 +66,13 @@ add_test(NAME test_fa15_05_inspect COMMAND test_fa15_05_inspect)
 set_tests_properties(test_fa15_05_inspect PROPERTIES TIMEOUT 60)
 add_test(NAME test_fa15_14_control_sdk COMMAND test_fa15_14_control_sdk)
 set_tests_properties(test_fa15_14_control_sdk PROPERTIES TIMEOUT 60)
+add_test(NAME test_plyfs_sdk_c11
+    COMMAND test_plyfs_sdk_c11 "${CMAKE_CURRENT_SOURCE_DIR}/assets/demo-qcow2-iso.qcow2")
+set_tests_properties(test_plyfs_sdk_c11 PROPERTIES TIMEOUT 60)
 add_test(NAME test_fa15_06_http_range COMMAND test_fa15_06_http_range)
 set_tests_properties(test_fa15_06_http_range PROPERTIES TIMEOUT 90)
+add_test(NAME test_zip_deflate_checkpoint COMMAND test_zip_deflate_checkpoint)
+set_tests_properties(test_zip_deflate_checkpoint PROPERTIES TIMEOUT 60)
 add_test(NAME test_fa15_07_io_diagnostics COMMAND test_fa15_07_io_diagnostics)
 set_tests_properties(test_fa15_07_io_diagnostics PROPERTIES TIMEOUT 90)
 add_test(NAME test_fa15_08_overlay_diff COMMAND test_fa15_08_overlay_diff)
@@ -1412,6 +1417,7 @@ set(_ci_gate_targets
     test_fa15_04_fuzz
     test_fa15_05_inspect
     test_fa15_06_http_range
+    test_zip_deflate_checkpoint
     test_fa15_07_io_diagnostics
     test_fa15_08_overlay_diff
     test_fa15_09_agent_workspace

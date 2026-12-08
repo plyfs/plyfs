@@ -52,6 +52,7 @@ set(_scope_dirs
     "src/backends/udf|pure-backend"
     "src/backends/wim|pure-backend"
     "src/backends/xfs|pure-backend"
+    "src/backends/zip|pure-backend"
     "src/control_sdk|control-sdk"
 )
 if(IS_DIRECTORY "${_root}/src/backends/archive")
@@ -107,6 +108,7 @@ set(_pure_backend_prefixes
     "${_backends_root}/udf/"
     "${_backends_root}/wim/"
     "${_backends_root}/xfs/"
+    "${_backends_root}/zip/"
 )
 
 # ---------------------------------------------------------------- vendored 目录
