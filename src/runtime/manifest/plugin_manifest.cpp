@@ -520,8 +520,9 @@ bool is_safe_plugin_filename(const std::wstring &name) noexcept
     };
     const bool is_backend = ends_with("-backend.dll");
     const bool is_frontend = ends_with("-frontend.dll");
-    if (!is_backend && !is_frontend) return false;
-    const size_t suffix_len = is_backend ? 12 : 13;
+    const bool is_service_ext = ends_with("-service-ext.dll");
+    if (!is_backend && !is_frontend && !is_service_ext) return false;
+    const size_t suffix_len = is_backend ? 12 : (is_frontend ? 13 : 16);
     const size_t stem_len = ascii.size() - suffix_len;
     if (stem_len == 0) return false;
     for (size_t i = 0; i < stem_len; ++i) {

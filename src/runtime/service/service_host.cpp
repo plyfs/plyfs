@@ -1,5 +1,6 @@
 #include "service_host.h"
 #include "service_pipe_security.h"
+#include "runtime/manifest/plugin_manifest.h"
 #include "machine_shared_grant.h"
 #include "persistent_mount_worker_plan.h"
 #include "persistent_mount_operation_terminal.h"
@@ -1866,8 +1867,99 @@ bool ServiceHost::start()
         return false;
     }
     pipe_server_.set_persistent_mount_recovery_ready(true);
+    if (fixed_service_pipe_) {
+        start_service_extensions();
+    }
     append_log("service host running");
     return true;
+}
+
+void ServiceHost::start_service_extensions() noexcept
+{
+    try {
+        const std::wstring plugins_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+        if (plugins_dir.empty()) return;
+
+        fastfs::manifest::PluginManifest manifest;
+        std::string manifest_err;
+        if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, &manifest_err)) {
+            return;
+        }
+
+        std::vector<std::wstring> ext_dlls;
+        for (const auto &entry : manifest.plugins) {
+            if (entry.kind != "service-extension") continue;
+            if (!fastfs::manifest::is_safe_plugin_filename(entry.plugin_dll)) continue;
+            if (!fastfs::manifest::is_license_allowed_for_package(entry.license)) continue;
+            ext_dlls.push_back(entry.plugin_dll);
+        }
+        if (ext_dlls.empty()) return;
+
+        service_ext_loader_ = std::make_unique<fastfs::runtime::PluginLoader>(plugins_dir);
+        for (const auto &dll_name : ext_dlls) {
+            fastfs::runtime::PluginLoadResult res = fastfs::runtime::PluginLoadResult::Missing;
+            std::string load_err;
+            if (!service_ext_loader_->load_fixed(dll_name, true, &res, &load_err)) {
+                append_log(("service extension rejected: " + load_err).c_str());
+                continue;
+            }
+            if (res == fastfs::runtime::PluginLoadResult::Missing) continue;
+
+            auto abi_fn = reinterpret_cast<FastfsServiceExtAbiVersionFn>(
+                service_ext_loader_->loaded_export(dll_name, "fastfs_service_ext_abi_version"));
+            auto start_fn = reinterpret_cast<FastfsServiceExtStartFn>(
+                service_ext_loader_->loaded_export(dll_name, "fastfs_service_ext_start"));
+            auto stop_fn = reinterpret_cast<FastfsServiceExtStopFn>(
+                service_ext_loader_->loaded_export(dll_name, "fastfs_service_ext_stop"));
+            auto resume_fn = reinterpret_cast<FastfsServiceExtPowerResumeFn>(
+                service_ext_loader_->loaded_export(dll_name, "fastfs_service_ext_power_resume"));
+            if (!abi_fn || !start_fn || !stop_fn ||
+                abi_fn() != FASTFS_SERVICE_EXT_ABI_VERSION) {
+                append_log("service extension ABI mismatch; skipped");
+                continue;
+            }
+
+            FastfsServiceExtHostContext ctx{};
+            ctx.abi_version = FASTFS_SERVICE_EXT_ABI_VERSION;
+            ctx.is_production_service = fixed_service_pipe_ ? 1u : 0u;
+            ctx.plugins_dir = plugins_dir.c_str();
+            ctx.log_fn = [](const char *msg, void *ud) {
+                if (msg && ud) static_cast<ServiceHost *>(ud)->append_log(msg);
+            };
+            ctx.log_user_data = this;
+
+            void *handle = nullptr;
+            char err_buf[256] = {};
+            const int rc = start_fn(&ctx, &handle, err_buf, sizeof(err_buf));
+            if (rc != 0 || !handle) {
+                append_log(err_buf[0] ? err_buf : "service extension start failed");
+                continue;
+            }
+            LoadedServiceExtension loaded;
+            loaded.dll_name = dll_name;
+            loaded.handle = handle;
+            loaded.stop_fn = stop_fn;
+            loaded.power_resume_fn = resume_fn;
+            service_extensions_.push_back(std::move(loaded));
+            append_log("service extension started");
+        }
+    } catch (...) {
+        append_log("service extension loader threw unexpected exception");
+    }
+}
+
+void ServiceHost::stop_service_extensions() noexcept
+{
+    for (auto it = service_extensions_.rbegin(); it != service_extensions_.rend(); ++it) {
+        try {
+            if (it->stop_fn && it->handle) {
+                it->stop_fn(it->handle);
+            }
+        } catch (...) {
+        }
+    }
+    service_extensions_.clear();
+    service_ext_loader_.reset();
 }
 
 #if defined(FASTFS_TEST_STORE_PATH_HOOK) && \
@@ -3282,6 +3374,7 @@ void ServiceHost::stop()
     stop_test_persistent_workers_for_service_shutdown();
 #endif
     stop_bound_workers_for_service_shutdown();
+    stop_service_extensions();
     if (test_worker_exit_event_ != nullptr)
         SetEvent(test_worker_exit_event_);
     pipe_server_.stop();

@@ -15,6 +15,8 @@
 #include "persistent_mount_accepted_dispatcher.h"
 #include "persistent_mount_removal_coordinator.h"
 #include "service_worker_supervisor.h"
+#include "service_extension_abi.h"
+#include "runtime/plugin/plugin_loader.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -371,6 +373,17 @@ private:
         DWORD timeout_ms = 15000,
         std::string *error = nullptr);
     void stop_bound_workers_for_service_shutdown() noexcept;
+    void start_service_extensions() noexcept;
+    void stop_service_extensions() noexcept;
+
+    struct LoadedServiceExtension final {
+        std::wstring dll_name;
+        void *handle = nullptr;
+        FastfsServiceExtStopFn stop_fn = nullptr;
+        FastfsServiceExtPowerResumeFn power_resume_fn = nullptr;
+    };
+    std::unique_ptr<fastfs::runtime::PluginLoader> service_ext_loader_;
+    std::vector<LoadedServiceExtension> service_extensions_;
 
     struct BoundRequestKeyLess final {
         bool operator()(const fastfs_request_key &a,

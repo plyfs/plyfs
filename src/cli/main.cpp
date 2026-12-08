@@ -961,6 +961,7 @@ int wmain(int argc, wchar_t **argv) {
     PWSTR mount_point = nullptr;
     std::vector<std::wstring> lower_dirs;   // 多 lower（从底到顶）
     FrontendType frontend_type = FrontendType::Auto;
+    std::string custom_frontend_name;
     bool explicit_frontend = false;
     std::string upper_backend_name;
 
@@ -989,7 +990,22 @@ int wmain(int argc, wchar_t **argv) {
             else if (t == L"winfsp") frontend_type = FrontendType::WinFsp;
             else if (t == L"projfs") frontend_type = FrontendType::ProjFs;
             else if (t == L"dokan") frontend_type = FrontendType::Dokan;
-            else { usage(); return 1; }
+            else {
+                // 允许通过声明式插件清单按名称加载第三方前端插件（<name>-frontend.dll）
+                std::string candidate;
+                bool safe_name = !t.empty() && t.size() <= 32;
+                for (wchar_t ch : t) {
+                    if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+                    if (!((ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9') ||
+                          ch == L'-' || ch == L'_')) {
+                        safe_name = false;
+                        break;
+                    }
+                    candidate.push_back(static_cast<char>(ch));
+                }
+                if (!safe_name) { usage(); return 1; }
+                custom_frontend_name = std::move(candidate);
+            }
             explicit_frontend = true;
             break;
         }
@@ -1007,14 +1023,15 @@ int wmain(int argc, wchar_t **argv) {
 
     bool auto_readonly_no_upper = false;
     if (!upper_dir && mount_point && !lower_dirs.empty() &&
-        (frontend_type == FrontendType::Auto ||
+        (!custom_frontend_name.empty() ||
+         frontend_type == FrontendType::Auto ||
          frontend_type == FrontendType::ProjFs ||
          frontend_type == FrontendType::Dokan ||
          frontend_type == FrontendType::WinFsp) &&
         upper_backend_name.empty()) {
-        // 未指定 -u 时：Auto/Dokan/WinFsp 走零写入只读挂载（不传 upper，避免递归/写盘）；
+        // 未指定 -u 时：Auto/Dokan/WinFsp 与外部命名前端走零写入只读挂载（不传 upper，避免递归/写盘）；
         // 显式 ProjFS 保持在挂载目录承载实体写入的兼容行为。
-        if (frontend_type == FrontendType::ProjFs) {
+        if (custom_frontend_name.empty() && frontend_type == FrontendType::ProjFs) {
             upper_dir = mount_point;
         } else {
             auto_readonly_no_upper = true;
@@ -1029,7 +1046,11 @@ int wmain(int argc, wchar_t **argv) {
     // Auto 优先 Dokan（仅当宿主 dokan2 驱动就绪时加载，避免缺 DLL 阻断回退），
     // 再回退 ProjFS / WinFsp。MIT-only 编译由 allowlist 自动排除非 MIT 插件。
     std::vector<std::wstring> plugins;
-    switch (frontend_type) {
+    if (!custom_frontend_name.empty()) {
+        std::wstring custom_dll(custom_frontend_name.begin(), custom_frontend_name.end());
+        custom_dll += L"-frontend.dll";
+        append_plugin(&plugins, custom_dll.c_str());
+    } else switch (frontend_type) {
     case FrontendType::Auto:
 #if !defined(UNIONFS_PACKAGE_MIT_ONLY)
         if (fastfs::security::probe_dokany_runtime().ready()) {
@@ -1070,7 +1091,8 @@ int wmain(int argc, wchar_t **argv) {
             lower_dirs.size(),
             lower_dirs.empty() ? L"(none)" : lower_dirs.back().c_str(),
             mount_point,
-            vfsbridge_type_name(frontend_type));
+            custom_frontend_name.empty() ? vfsbridge_type_name(frontend_type)
+                                         : custom_frontend_name.c_str());
 
     // 构建配置（lower_paths 从底到顶；单层时兼容 lower_path）
     FrontendConfig cfg;
@@ -1093,7 +1115,9 @@ int wmain(int argc, wchar_t **argv) {
 
     // 创建 frontend
     std::string err;
-    auto frontend = create_vfsbridge(frontend_type, cfg, &err);
+    auto frontend = custom_frontend_name.empty()
+                        ? create_vfsbridge(frontend_type, cfg, &err)
+                        : create_vfsbridge_by_name(custom_frontend_name.c_str(), cfg, &err);
     if (!frontend) {
         fprintf(stderr, "%s: frontend creation failed: %s\n",
                 PROGNAME, err.c_str());
@@ -1106,6 +1130,7 @@ int wmain(int argc, wchar_t **argv) {
         return 1;
     }
     fprintf(stdout, "%s: using frontend: %s\n", PROGNAME, frontend->name());
+    fflush(stdout);
 
     // 挂载 + 运行（阻塞直到停止；安装控制台信号处理确保 Ctrl+C 优雅卸载）
     if (frontend->mount() != 0) {

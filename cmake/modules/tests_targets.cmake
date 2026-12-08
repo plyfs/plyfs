@@ -1334,6 +1334,7 @@ set(FASTFS_SERVICE_CORE_SOURCES
     src/runtime/service/bound_mount_worker_plan_builder.cpp
     src/runtime/service/bound_worker_launch_session.cpp
     src/runtime/service/bound_mount_operation_lifecycle.cpp
+    src/runtime/plugin/plugin_loader.cpp
 )
 add_library(fastfs-service-core STATIC ${FASTFS_SERVICE_CORE_SOURCES})
 target_include_directories(fastfs-service-core PUBLIC
@@ -1353,6 +1354,7 @@ target_link_libraries(fastfs-service-core PUBLIC
     fastfs-mount-directory-identity
     fastfs-persistent-mount-definition
     fastfs-worker-session
+    fastfs-plugin-manifest
     advapi32 shell32 ole32 bcrypt
 )
 
@@ -1397,6 +1399,7 @@ target_link_libraries(fastfs-service-test-core PUBLIC
     fastfs-mount-plan
     fastfs-shared-content-store-test
     fastfs-worker-session
+    fastfs-plugin-manifest
     advapi32 shell32 ole32 bcrypt
 )
 
@@ -1425,6 +1428,7 @@ target_link_libraries(fastfs-service-bound-e2e-test-core PUBLIC
     fastfs-mount-plan
     fastfs-shared-content-store-test
     fastfs-worker-session
+    fastfs-plugin-manifest
     advapi32 shell32 ole32 bcrypt
 )
 
@@ -1496,6 +1500,7 @@ target_link_libraries(fastfs-service-share37-test-core PUBLIC
     fastfs-shared-content-store-test
     fastfs-mount-plan
     fastfs-worker-session
+    fastfs-plugin-manifest
     advapi32 shell32 ole32 bcrypt
 )
 add_executable(fastfs-service-share37-test
@@ -1634,6 +1639,7 @@ target_link_libraries(fastfs-service-worker-recovery-test-core PUBLIC
     fastfs-shared-content-store-test
     fastfs-worker-session
     fastfs-mount-plan
+    fastfs-plugin-manifest
     advapi32 shell32 ole32 bcrypt
 )
 

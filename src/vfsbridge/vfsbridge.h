@@ -204,6 +204,30 @@ VFSBRIDGE_API void vfsbridge_register(
     VfsFrontendCreator creator,
     VfsFrontendAvailable available_fn = nullptr);
 
+/// 通用按名称注册外部 Frontend 插件（不改枚举即可扩展第三方前端）。
+VFSBRIDGE_API void vfsbridge_register_frontend_by_name(
+    const char *name,
+    VfsFrontendCreator creator,
+    VfsFrontendAvailable available_fn = nullptr);
+
+/// C 链接签名入口，便于外部插件 DLL 通过 GetProcAddress/dlsym 无修饰名注册。
+extern "C" VFSBRIDGE_API void vfsbridge_register_named_frontend_c(
+    const char *name,
+    VfsFrontendCreator creator,
+    VfsFrontendAvailable available_fn);
+
+/// 查询指定名称的 Frontend（含内置名与外部扩展名）是否已注册且可用。
+VFSBRIDGE_API bool vfsbridge_frontend_name_available(const char *name);
+
+/// 按名称创建 Frontend 实例（内置名 "winfsp"/"projfs"/"dokan"/"auto" 或已注册的外部名）。
+VFSBRIDGE_API std::unique_ptr<VfsFrontend> create_vfsbridge_by_name(
+    const char *name,
+    const FrontendConfig &config,
+    std::string *error_out = nullptr);
+
+/// 列出所有已注册的外部命名 Frontend 名称。
+VFSBRIDGE_API std::vector<std::string> vfsbridge_registered_frontend_names();
+
 // ------------------------------------------------------------------
 // Backend 注册表（供后端插件注册自己的工厂，许可证隔离）
 // ------------------------------------------------------------------

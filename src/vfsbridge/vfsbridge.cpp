@@ -44,6 +44,20 @@ static auto &registry() {
     return r;
 }
 
+static auto &named_frontend_registry() {
+    static std::map<std::string, FrontendReg> r;
+    return r;
+}
+
+static std::string normalize_frontend_name(const char *name) {
+    if (!name) return {};
+    std::string out(name);
+    for (char &ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
 void vfsbridge_register(
     FrontendType type,
     VfsFrontendCreator creator,
@@ -53,6 +67,28 @@ void vfsbridge_register(
         return;
     std::lock_guard<std::mutex> lk(registry_mutex());
     registry()[type] = {creator, available_fn};
+}
+
+void vfsbridge_register_frontend_by_name(
+    const char *name,
+    VfsFrontendCreator creator,
+    VfsFrontendAvailable available_fn)
+{
+    if (!name || !creator)
+        return;
+    std::string key = normalize_frontend_name(name);
+    if (key.empty() || key == "auto" || key == "winfsp" || key == "projfs" || key == "dokan")
+        return;
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    named_frontend_registry()[std::move(key)] = {creator, available_fn};
+}
+
+extern "C" void vfsbridge_register_named_frontend_c(
+    const char *name,
+    VfsFrontendCreator creator,
+    VfsFrontendAvailable available_fn)
+{
+    vfsbridge_register_frontend_by_name(name, creator, available_fn);
 }
 
 // ------------------------------------------------------------------
@@ -315,4 +351,68 @@ std::unique_ptr<VfsFrontend> create_vfsbridge(
         creator = it->second.creator;
     }
     return creator(config);
+}
+
+bool vfsbridge_frontend_name_available(const char *name) {
+    std::string key = normalize_frontend_name(name);
+    if (key.empty()) return false;
+    if (key == "auto") return vfsbridge_available(FrontendType::Auto);
+    if (key == "winfsp") return vfsbridge_available(FrontendType::WinFsp);
+    if (key == "projfs") return vfsbridge_available(FrontendType::ProjFs);
+    if (key == "dokan") return vfsbridge_available(FrontendType::Dokan);
+
+    VfsFrontendAvailable avail = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = named_frontend_registry().find(key);
+        if (it == named_frontend_registry().end() || !it->second.creator)
+            return false;
+        avail = it->second.available;
+    }
+    return avail ? avail() : true;
+}
+
+std::unique_ptr<VfsFrontend> create_vfsbridge_by_name(
+    const char *name,
+    const FrontendConfig &config,
+    std::string *error_out)
+{
+    std::string key = normalize_frontend_name(name);
+    if (key == "auto") return create_vfsbridge(FrontendType::Auto, config, error_out);
+    if (key == "winfsp") return create_vfsbridge(FrontendType::WinFsp, config, error_out);
+    if (key == "projfs") return create_vfsbridge(FrontendType::ProjFs, config, error_out);
+    if (key == "dokan") return create_vfsbridge(FrontendType::Dokan, config, error_out);
+
+    if (key.empty()) {
+        if (error_out) *error_out = "empty frontend name";
+        return nullptr;
+    }
+
+    VfsFrontendCreator creator = nullptr;
+    VfsFrontendAvailable avail = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(registry_mutex());
+        auto it = named_frontend_registry().find(key);
+        if (it == named_frontend_registry().end() || !it->second.creator) {
+            if (error_out) *error_out = std::string("frontend not registered: ") + key;
+            return nullptr;
+        }
+        creator = it->second.creator;
+        avail = it->second.available;
+    }
+    if (avail && !avail()) {
+        if (error_out) *error_out = std::string("frontend not available: ") + key;
+        return nullptr;
+    }
+    return creator(config);
+}
+
+std::vector<std::string> vfsbridge_registered_frontend_names() {
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lk(registry_mutex());
+    out.reserve(named_frontend_registry().size());
+    for (const auto &kv : named_frontend_registry()) {
+        if (kv.second.creator) out.push_back(kv.first);
+    }
+    return out;
 }
