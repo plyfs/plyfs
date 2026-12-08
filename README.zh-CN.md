@@ -7,7 +7,7 @@
 [官网](https://plyfs.github.io) | [命令行指南](docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
-> - Windows 10 1809+ / 11（完整桌面版，推荐：UAC 全局安装 + 预选 Dokany 2 驱动与 DwarFS/NTFS/Ext4 插件 + 右键菜单）：`irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11（完整桌面版，推荐：UAC 全局安装 + 预选 WinFsp 2.2 主引擎与 DwarFS/NTFS/Ext4 插件 + 右键“同目录挂载”与原生设置界面）：`irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11（纯 MIT 免 UAC 命令行版）：`irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux（`glibc >= 2.28` / 全静态 `static`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew（Homebrew）：`brew install plyfs/tap/plyfs`（或 `brew install plyfs/tap/cowgit`）
@@ -23,21 +23,22 @@
 
 | 使用场景 | 状态 | 一行示例命令 | 专属页面 |
 |---|---|---|---|
-| **大游戏与 Mod 整合包免解压挂载**（`.dwarfs` / `.squashfs`，Dokany 严格 0 落盘 + COW 存档隔离） | **已就绪（`v0.2.0`）** | `plyfs mount EUV-fast.dwarfs` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
-| **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.2.0`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
-| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> QCOW2/VHDX/DMG -> GPT -> APFS/Ext4/ISO/WIM/ZIP`） | **已就绪（`v0.2.0`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
-| **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（Dokany 主引擎 + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.2.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
-| **CowGit / AI Agent 零拷贝 CoW 沙盒与 Worktree**（`cowgit` / `git-cow`：毫秒级零拷贝共享 `node_modules`/`.venv` + 快照回滚 + 11 工具 MCP + `plyfs-cowgit` 插件） | **已就绪（`v0.3.1`）** | `cowgit run -- npm test` | [**设计文档**](docs/cowgit/DESIGN.md) · [**Agent 插件**](plugins/plyfs-cowgit/README.md) |
+| **大游戏与 Mod 整合包免解压挂载**（本地或远程 HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`，三档稀疏缓存 + COW 存档隔离） | **已就绪（`v0.3.5`）** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
+| **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.3.4`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
+| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`） | **已就绪（`v0.3.5`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
+| **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（WinFsp / Dokany + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.3.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
+| **CowGit / AI Agent 零拷贝 CoW 沙盒与 Worktree**（`cowgit` / `git-cow`：跨 Win / Linux FUSE3 / macOS APFS 零拷贝共享 `node_modules`/`.venv` + 快照回滚 + 11 工具 MCP + `plyfs-cowgit` 插件） | **已就绪（`v0.3.4`）** | `cowgit run -- npm test` | [**CowGit 专题页**](https://plyfs.github.io/agents/) · [**设计文档**](docs/cowgit/DESIGN.md) · [**Agent 插件**](plugins/plyfs-cowgit/README.md) |
+| **跨平台 VFS / FUSE SDK 与 Python 绑定**（统一 UTF-8 C11 ABI `plyfs_vfs_c.h`、Linux `PosixFsOps -> FUSE3` 桥、免编译 `bindings/python`：`plyfs.open` / `mount` / `SimpleFS` / `fusepy`） | **已就绪（`v0.3.5`）** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK 专题页**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
 > **`v0.3.4` 系统支持矩阵与三端成熟度**：
-> - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（向导安装包、资源管理器右键菜单、Dokany 零写入首选引擎 + ProjFS/WinFsp，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
+> - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（智能驱动版本检测安装向导、原生 Win32 **PlyFS Settings** 设置面板 `plyfs settings` / `plyfs config`、资源管理器右键**同目录挂载**、统一 **`WinFsp 2.2 > Dokany 2 > ProjFS`** 优先级与受信任驱动 DLL 验签，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
 > - **Linux（`x86_64` / `arm64`）**：
 >   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
->   - **全发行版通用全静态版 `static`**（`*-static.tar.gz`，基于 `musl` 静态链接，`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 中运行；`install.sh` 在老 `glibc < 2.28` 或缺少 `libfuse3.so.3` 时自动回退；提供 `.tar.gz`/`.apk`）。
->   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
-> - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 v0.3.x。）*
+>   - **全发行版通用全静态版 `static`**（`*-static.tar.gz`，基于 `musl` 静态链接，`0` 个 `.so` 运行时依赖，实测可在裸 `busybox` 与 WSL2 Alpine 运行；`install.sh` 在老 `glibc < 2.28` 或缺少 `libfuse3.so.3` 时自动回退；提供 `.tar.gz`/`.apk`）。
+>   - 内置 FUSE3 挂载（`plyfs mount`/`unmount`，自动选分区、自动建挂载点与 COW 覆盖层）、完整 `cowgit` FUSE3 沙盒与 Worktree（非 root 普通用户实测全通），以及免 FUSE 的 `plyfs inspect`/`ls`/`cat`/`doctor`。*注：非 root FUSE3 挂载仍需内核 `/dev/fuse` 与 `fusermount3`；`inspect`/`ls`/`cat` 无需任何 FUSE 依赖。*
+> - **macOS `13.0+`（`Universal`：Apple Silicon `arm64` + Intel `x86_64`）**：完整原生 APFS `clonefile(2)` `cowgit` 沙盒/Worktree 与 11 工具 MCP（Apple Silicon CI 全通）、免 FUSE 命令行工具（`plyfs inspect`/`ls`/`cat`/`doctor`）+ C/C++ SDK（`libplyfs.dylib` + 纯 MIT 后端库）。*（免内核扩展的 Apple `FSKit` 系统挂载前端规划于 Wave-2。）*
 
-`plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`）、统一命令行（`plyfs` / `plyfs.exe`，支持 Windows FUSE `ProjFS`/可选 `WinFsp`/`Dokany` 与 Linux `FUSE3` 挂载压缩包及磁盘镜像如 `ZIP`/`TAR`/`ISO`/`DMG`/`QCOW2`/`VHDX`/`APFS`/`Ext4`/`SquashFS`/可选 `DwarFS`）、稳定的 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及通用三层只读 LRU 缓存装饰器（`CachedPosixFsOps`）。
+`plyfs` 提供全平台多文件系统纯 MIT VFS 抽象层（`plyfs::plyfs`），底层由 **26,000+ 行从零自研的纯 MIT C++17 容器与文件系统解析器**驱动（非 `libguestfs` 或外部压缩命令行套壳），统一提供 Windows FUSE（`WinFsp` / `Dokany 2` / 免驱 `ProjFS`）与 Linux `FUSE3` 命令行（`plyfs` / `plyfs.exe`）、稳定 C11 ABI（`plyfs_c.h`）、动态插件加载器、路径安全净化（`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`）、Symlink 越狱拦截（`RejectEscape`）及分块 LRU 缓存（`CachedPosixFsOps`）。
 
 ## 架构分层与同类方案对比
 
@@ -86,14 +87,16 @@ flowchart LR
 | QEMU QCOW2 | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | VHD Fixed / Dynamic | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（2×1M libFuzzer） |
 | VHDX | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
+| Seekable Zstd（`.zst` 随机读块容器） | `plyfs-backends`（`virtual_disk_container`） | MIT | Win / Linux / macOS | Beta |
 | GPT / MBR 分区表 | `plyfs-backends`（`partition_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android Sparse 镜像 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | Android `super` 动态分区 | `plyfs-backends`（`android_container`） | MIT | Win / Linux / macOS | **Fuzzed**（1M libFuzzer） |
 | FAT32 / FAT16（可写） | `plyfs-backends`（`fat`） | MIT | Windows | Beta |
 | SquashFS | `plyfs-backends`（`squashfs` + `libsquash`） | MIT + BSD-2-Clause / Unlicense | Windows | Beta |
-| ZIP（`Store`/`Deflate`/`BZip2`/`Zstd`，`0x7075` + `CP_ACP`）/ TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends`（`archive_basic`） | MIT | Windows | Beta |
+| ZIP（`Store` / `Deflate` 惰性检查点 / `Zstd`，ZIP64，`0x7075` UTF-8） | `plyfs-backends`（`zip_fs`） | MIT | Win / Linux / macOS | Beta |
+| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends`（`archive_basic`） | MIT | Windows | Beta |
 | SFTP / SSHFS（`sftp://`、`plyfs sshfs`） | `plyfs-backends`（`sftp-backend` + `libssh2`） | MIT（+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL） | Windows（CLI）/ POSIX（SDK） | Beta |
-| HTTP/HTTPS Range 远程块设备 | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
+| HTTP/HTTPS Range 远程块设备（`sparse`/`none`/`full` 三档缓存） | `plyfs-backends`（`http_range_port`） | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends`（`encrypted_container`） | MIT（可选 OpenSSL） | Windows | Experimental |
 | Git 对象/Pack 虚拟树 | `plyfs-backends`（`git-backend`） | MIT | Win / Linux | Beta |
 | DwarFS（`.dwarfs`） | `plyfs-plugins-gpl`（`dwarfs-backend`） | MIT 桥接 + GPL-3.0 `dwarfs.dll` | Windows | Beta |
@@ -105,8 +108,8 @@ flowchart LR
 
 ### 压缩包性能预期与格式建议（物理边界说明）
 
-- **随机读性能梯度**：原生块/文件系统镜像（`SquashFS` / `EROFS` / `ISO9660` / `WIM` / `QCOW2` / `VHDX` / `DMG` / `DwarFS`）≈ 原生磁盘随机读写 `>>` 未压缩 `TAR` / `Store ZIP` `>` 压缩 `ZIP`（> 8 MiB 条目）与固实流式 `.tar.{gz,zst,xz,bz2}`。
-- **无硬性大小上限，不爆内存不爆磁盘**：`archive-basic` 不设硬性体积上限，也绝不把解压内容落盘占满临时空间；`<= 64 MiB` 压缩 TAR 缓存于有界内存以加快浏览，超大包与超大压缩 ZIP 条目自动切换为 O(1) 内存纯流式游标读取（顺序读取/拷贝顺畅，但向后随机跳读受流式格式物理特性限制必须重放流，速度较慢）。针对部分固实压缩格式的索引随机读能力正在开发中。
+- **随机读性能梯度**：原生块/文件系统镜像（`SquashFS` / `EROFS` / `ISO9660` / `WIM` / `QCOW2` / `VHDX` / `DMG` / `DwarFS`）≈ 原生磁盘随机读写 `>>` 未压缩 `TAR` / `Store ZIP` `>` `Deflate ZIP`（`ZipFs` 按需惰性检查点随机跳读，本地与 HTTP Range 均适用）`>` 固实流式 `.tar.{gz,zst,xz,bz2}`。
+- **HTTP(S) 三档缓存与 O(1) 内存**：远程 HTTP(S) ZIP 与磁盘镜像默认 `--http-cache sparse`（仅按需稀疏缓存实际读取字节，带 `If-Range`/首尾指纹失效校验与空洞回收），也支持 `--http-cache none`（局域网严格 0 落盘）与 `--http-cache full` / `--fallback-download`（对不支持 Range 的服务器自动整包下载后挂载）。本地 `<= 64 MiB` 压缩 TAR 缓存于有界内存，超大固实流式归档自动切至 O(1) 内存顺序流式读取。
 - **大包高频随机读推荐转换命令**：
 ```bash
 mksquashfs <dir> out.squashfs -comp zstd     # 推荐：纯 MIT 高压缩比、接近原生随机读
@@ -202,6 +205,17 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
+### 4. Python SDK（`bindings/python`，免编译 `ctypes`）
+
+基于统一 UTF-8 C11 VFS/Mount ABI（`<vfsbridge/plyfs_vfs_c.h>`）与 Linux `PosixFsOps -> FUSE3` 桥接，提供免驱直读 28+ 格式（`plyfs.open`）、远程 HTTP ZIP / 本地镜像挂载（`plyfs.mount`）及 10 行自定义跨平台虚拟盘（`plyfs.SimpleFS` / `fusepy` 兼容层）。详见 [`bindings/python/README.md`](bindings/python/README.md)：
+
+```python
+import plyfs
+
+with plyfs.open("https://example.com/dataset.zip", cache="sparse") as vfs:
+    print(vfs.listdir("/"), vfs.read_text("/readme.txt"))
+```
+
 ## 发行校验与代码签名策略
 
 所有正式发行包均由公开 GitHub Actions 工作流从源码标签自动构建，并附带 `.sha256` 校验文件。**当前 Windows 二进制尚未加装代码签名**（首次运行可能触发 Windows SmartScreen“未知发布者”提示；你可以对照公开 CI 日志校验 `.sha256` 或直接从源码编译）。待社区规模进一步成长后，我们将再次申请开源代码签名。
@@ -212,4 +226,4 @@ fastfs_ctrl_client_destroy(client);
 
 ## 投票决定 Wave-2 优先方向
 
-随着 **CowGit + 11 工具 Agent MCP（`v0.3.1`）** 与 **现代 SFTP/SSHFS（`v0.2.4`）** 已正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5 / Zstd seekable）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！
+随着 **CowGit + 11 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.3.4`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！

@@ -7,18 +7,18 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
-> - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + Dokany 2 & GPL プラグイン): `irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + WinFsp 2.2 優先エンジン & GPL プラグイン + 設定 UI / 右クリック「同階層マウント」): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (純 MIT CLI・UAC 不要): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (`glibc >= 2.28` / 汎用 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (または `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
 > - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.3.4-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
 > - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.3.4_amd64.deb` / `sudo dnf install ./plyfs-0.3.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.4-x86_64.apk`
-> - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応)、Linux `glibc >= 2.28` & ゼロ依存 `static` (`x86_64`/`arm64`, 旧 glibc 環境では `install.sh` が自動で `static` にフォールバック; 非 root FUSE3 マウントには `/dev/fuse` + `fusermount3` が必要)、macOS `13.0+` Universal (`arm64`+`x86_64`, `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは v0.3.x 予定)
+> - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応、`WinFsp 2.2 > Dokany 2 > ProjFS` + ネイティブ設定 UI `plyfs settings`)、Linux `glibc >= 2.28` & ゼロ依存 `static` (`x86_64`/`arm64`, 旧 glibc 環境では `install.sh` が自動で `static` にフォールバック; 非 root FUSE3 マウントおよび `cowgit` 検証済み)、macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは Wave-2 予定)
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)
 
-`plyfs` は、純 MIT ライセンスのクロスプラットフォーム VFS 抽象層（`plyfs::plyfs`）、統一 CLI（`plyfs` / `plyfs.exe`：Windows 標準 `ProjFS` によるドライバ不要マウント、任意の `WinFsp` / `Dokany 2`、Linux `FUSE3` 対応）、安定 C11 ABI（`plyfs_c.h`）、動的バックエンドロード、厳格なパスサニタイズ（`..`・予約デバイス名拒否）、Symlink 脱出防止（`RejectEscape`）、および 3 階層読み取り専用 LRU キャッシュ（`CachedPosixFsOps`）を提供します。
+`plyfs` は、**26,000 行以上のゼロから実装した純 MIT C++17 コンテナ／ファイルシステムパーサ**（`libguestfs` や外部 CLI ラッパー不使用）を基盤とするクロスプラットフォーム VFS 抽象層（`plyfs::plyfs`）、統一 CLI（`plyfs` / `plyfs.exe`：Windows `WinFsp` / `Dokany 2` / ドライバ不要 `ProjFS`、Linux `FUSE3` 対応）、安定 C11 ABI（`plyfs_c.h`）、動的バックエンドロード、厳格なパスサニタイズ、Symlink 脱出防止（`RejectEscape`）、およびチャンク型 LRU キャッシュ（`CachedPosixFsOps`）を提供します。
 
 ## アーキテクチャと比較
 
@@ -74,8 +74,10 @@ plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (自動パー�
 
 ## 開発者向けクイックガイド（C++17 / C11 / 控制 SDK）
 
-- `plyfs::PosixFsOps`（UTF-8 `/` パスのみ・Win32 依存ゼロ）を継承し、`plyfs::PosixBackendAdapter` でラップするだけで約 50 行で新しい読み取り専用 FS を追加できます（[`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)）。
-- C11 / Rust / Go / Python からは `<vfsbridge/plyfs_c.h>`（ABI ネゴシエーション）、GUI / エージェント制御からは `fastfs_control_sdk.h`（`plyfs-control-sdk.dll`）を利用できます。
+- **開発者向けクイックガイド（C++17 / C11 / Python / 制御 SDK）**：
+  - `plyfs::PosixFsOps`（UTF-8 `/` パスのみ・Win32 依存ゼロ）を継承し、`plyfs::PosixBackendAdapter` / Linux `fuse3_posix_bridge` で約 50 行からクロスプラットフォーム FS を実装できます（[`examples/custom-fs-plugin/minimal_fs_plugin.cpp`](examples/custom-fs-plugin/minimal_fs_plugin.cpp)）。
+  - 統一 UTF-8 C11 VFS/Mount ABI（`<vfsbridge/plyfs_vfs_c.h>`）とコンパイラ不要の Python バインディング（[`bindings/python/README.md`](bindings/python/README.md)：`plyfs.open` / `plyfs.mount` / `SimpleFS` / `fusepy` 互換）、GUI・エージェント制御向けの `fastfs_control_sdk.h` を提供します。
+  - クロスプラットフォーム `ZipFs`（遅延 Deflate チェックポイントによるランダムリード）と 3 段階 HTTP(S) スパースキャッシュ（`--http-cache sparse|none|full` + `--cow`）により、リモート ZIP も解凍なしでオンデマンドにマウントできます。
 
 ## リリース検証とコード署名ポリシー
 
@@ -87,4 +89,4 @@ plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (自動パー�
 
 ## CowGit & Wave-2 ロードマップ投票
 
-**CowGit（ゼロコピー APFS `clonefile` / Dokany / FUSE3 CoW サンドボックス＆ワークツリー + 11 ツール MCP）** および **AI エージェント向け統合プラグイン（[`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md)）** は `v0.3.1` で利用可能になりました。次期 Wave-2 で優先すべき機能（**PlyFS Desktop GUI**、**macOS `FSKit` ネイティブマウント**、**ソリッド書庫の高速ランダムアクセス**、**さらなる書き込み対応 FS**）について、GitHub Discussions の投票にぜひご参加ください！
+**CowGit（ゼロコピー APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW サンドボックス＆ワークツリー + 11 ツール MCP：[ガイド](https://plyfs.github.io/agents/)）**、**ネイティブ設定 UI（`plyfs settings`）**、**Seekable Zstd**、および **AI エージェント向け統合プラグイン（[`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md)）** は `v0.3.4` で利用可能です。次期 Wave-2 で優先すべき機能（**PlyFS Desktop GUI**、**macOS `FSKit` ネイティブマウント**、**ソリッド書庫の高速ランダムアクセス**、**さらなる書き込み対応 FS**）について、GitHub Discussions の投票にぜひご参加ください！

@@ -7,7 +7,7 @@
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 > **Install in 10 seconds** (or download MIT / Full-GPLv3 builds from [**Releases**](https://github.com/plyfs/plyfs/releases)):
-> - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, Dokany 2 + DwarFS/NTFS/Ext4 GPL plugins + Explorer menu): `irm https://plyfs.github.io/install-full.ps1 | iex`
+> - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, WinFsp 2.2 primary engine + optional Dokany 2 & DwarFS/NTFS/Ext4 GPL plugins + Explorer menu & Native Settings UI): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (Pure-MIT user-space CLI, no UAC): `irm https://plyfs.github.io/install.ps1 | iex`
 > - Linux (`glibc >= 2.28` / distro-agnostic `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (or `brew install plyfs/tap/cowgit`)
@@ -23,21 +23,22 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 
 | Use Case | Status | One-Line Example | Dedicated Guide |
 |---|---|---|---|
-| **Large Games & Modpack Zero-Extract Mount** (`.dwarfs` / `.squashfs`, 0 B disk write on Dokany + COW saves) | **Ready (`v0.2.0`)** | `plyfs mount EUV-fast.dwarfs` | [**Gaming Guide**](https://plyfs.github.io/gaming/) |
-| **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.2.0`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
-| **Archives & Chained Disk Images** (`HTTP Range -> QCOW2/VHDX/DMG -> GPT -> APFS/Ext4/ISO/WIM/ZIP`) | **Ready (`v0.2.0`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
-| **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, Dokany primary + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.2.4`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
-| **CowGit & AI Agent CoW Sandboxes / Worktrees** (`cowgit` / `git-cow`, instant COW `node_modules`/`.venv` sharing + snapshots + 11-tool MCP + `plyfs-cowgit` plugin) | **Ready (`v0.3.1`)** | `cowgit run -- npm test` | [**CowGit Design**](docs/cowgit/DESIGN.md) · [**Agent Plugin**](plugins/plyfs-cowgit/README.md) |
+| **Large Games & Modpack Zero-Extract Mount** (local or remote HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`, 3-tier sparse cache + COW saves) | **Ready (`v0.3.5`)** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**Gaming Guide**](https://plyfs.github.io/gaming/) |
+| **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.3.4`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
+| **Archives & Chained Disk Images** (`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`) | **Ready (`v0.3.5`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
+| **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, WinFsp / Dokany + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.3.4`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
+| **CowGit & AI Agent CoW Sandboxes / Worktrees** (`cowgit` / `git-cow`, instant COW `node_modules`/`.venv` sharing across Win / Linux FUSE3 / macOS APFS + snapshots + 11-tool MCP + `plyfs-cowgit` plugin) | **Ready (`v0.3.4`)** | `cowgit run -- npm test` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**Agent Plugin**](plugins/plyfs-cowgit/README.md) |
+| **Cross-Platform VFS / FUSE SDK & Python Bindings** (C11 `plyfs_vfs_c.h`, Linux `PosixFsOps -> FUSE3`, zero-compiler `bindings/python`: `plyfs.open` / `mount` / `SimpleFS` / `fusepy`) | **Ready (`v0.3.5`)** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK Guide**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
 > **v0.3.4 OS Support Matrix & Platform Readiness**:
-> - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer, Explorer context menu, Dokany zero-write primary engine + ProjFS/WinFsp, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*
+> - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer with smart driver detection, Native Win32 Settings UI `plyfs settings` / `plyfs config`, Explorer context menu with **Mount Next to File**, unified **`WinFsp 2.2 > Dokany 2 > ProjFS`** priority with trusted driver DLL verification, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*
 > - **Linux (`x86_64` / `arm64`)**:
 >   - **`glibc >= 2.28`** (built on AlmaLinux 8; covers RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, Arch; `.tar.gz`/`.deb`/`.rpm`).
->   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox`; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
->   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay) plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
-> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`) + C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for v0.3.x.)*
+>   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox` & WSL2 Alpine; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
+>   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay), full `cowgit` FUSE3 sandboxes & worktrees (unprivileged non-root verified), plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
+> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 11-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
 
-`plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`), unified Windows FUSE (`ProjFS` / optional `WinFsp` / `Dokany`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`) for archive and disk-image mounting (`ZIP`, `TAR`, `ISO`, `DMG`, `QCOW2`, `VHDX`, `APFS`, `Ext4`, `SquashFS`, optional `DwarFS`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and three-tier read-only LRU caching (`CachedPosixFsOps`).
+`plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`) backed by **26,000+ LOC of from-scratch pure-MIT C++17 container & filesystem parsers** (zero `libguestfs` or external archive-CLI wrapping), unified Windows FUSE (`WinFsp` / `Dokany 2` / driverless `ProjFS`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and chunked LRU caching (`CachedPosixFsOps`).
 
 ## Architecture & Comparison
 
@@ -88,14 +89,16 @@ flowchart LR
 | QEMU QCOW2 | `plyfs-backends` (`virtual_disk_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | VHD Fixed & Dynamic | `plyfs-backends` (`virtual_disk_container`) | MIT | Win / Linux / macOS | **Fuzzed** (2×1M libFuzzer) |
 | VHDX | `plyfs-backends` (`virtual_disk_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
+| Seekable Zstd (`.zst` random-access block) | `plyfs-backends` (`virtual_disk_container`) | MIT | Win / Linux / macOS | Beta |
 | GPT / MBR Partition Tables | `plyfs-backends` (`partition_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android Sparse Image | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | Android `super` Dynamic Partition | `plyfs-backends` (`android_container`) | MIT | Win / Linux / macOS | **Fuzzed** (1M libFuzzer) |
 | FAT32 / FAT16 (writable) | `plyfs-backends` (`fat`) | MIT | Win | Beta |
 | SquashFS | `plyfs-backends` (`squashfs` + `libsquash`) | MIT + BSD-2-Clause / Unlicense | Win | Beta |
-| ZIP (`Store`/`Deflate`/`BZip2`/`Zstd`, `0x7075` + `CP_ACP`) / TAR / `.tar.{gz,zst,xz,bz2}` | `plyfs-backends` (`archive_basic`) | MIT | Win | Beta |
+| ZIP (`Store`/`Deflate` lazy checkpoints/`Zstd`, ZIP64, `0x7075` UTF-8) | `plyfs-backends` (`zip_fs`) | MIT | Win / Linux / macOS | Beta |
+| TAR / `.tar.{gz,zst,xz,bz2}` / BZip2-ZIP | `plyfs-backends` (`archive_basic`) | MIT | Win | Beta |
 | SFTP / SSHFS (`sftp://`, `plyfs sshfs`) | `plyfs-backends` (`sftp-backend` + `libssh2`) | MIT (+ BSD-3-Clause `libssh2` / Apache-2.0 OpenSSL) | Win (CLI) / POSIX (SDK) | Beta |
-| HTTP/HTTPS Range Remote Block | `plyfs-backends` (`http_range_port`) | MIT | Win / Linux / macOS | Beta |
+| HTTP/HTTPS Range Remote Block (3-tier `sparse`/`none`/`full` cache) | `plyfs-backends` (`http_range_port`) | MIT | Win / Linux / macOS | Beta |
 | LUKS2 / BitLocker / VeraCrypt | `plyfs-backends` (`encrypted_container`) | MIT (+ optional OpenSSL) | Win | Experimental |
 | Git Object / Pack Tree | `plyfs-backends` (`git-backend`) | MIT | Win / Linux | Beta |
 | DwarFS (`.dwarfs`) | `plyfs-plugins-gpl` (`dwarfs-backend`) | MIT bridge + GPL-3.0-or-later `dwarfs.dll` | Win | Beta |
@@ -107,8 +110,8 @@ flowchart LR
 
 ### Archive Performance Expectations & Format Guidance
 
-- **Random-read performance hierarchy**: Native block/filesystem images (`SquashFS`, `EROFS`, `ISO9660`, `WIM`, `QCOW2`, `VHDX`, `DMG`, `DwarFS`) ≈ native disk random access `>>` uncompressed `TAR` / `Store ZIP` `>` compressed `ZIP` (`Deflate`/`BZip2`/`Zstd` > 8 MiB) & solid streams (`.tar.gz` / `.tar.zst` / `.tar.xz` / `.tar.bz2`).
-- **No hard size cap, O(1) memory & zero temp disk**: `archive-basic` does **not** impose an archive size limit or dump extracted files to temporary disk; `.tar.{gz,zst,xz,bz2}` `<= 64 MiB` cache in memory, while larger streams and compressed ZIP entries (`> 8 MiB`) switch automatically to O(1)-memory sequential streaming (`sequential copies remain smooth`, while backward/random seeks must replay the solid stream — an inherent limitation of non-indexed solid streams). Indexed random-read support for selected solid archive formats is under active development.
+- **Random-read performance hierarchy**: Native block/filesystem images (`SquashFS`, `EROFS`, `ISO9660`, `WIM`, `QCOW2`, `VHDX`, `DMG`, `DwarFS`) ≈ native disk random access `>>` uncompressed `TAR` / `Store ZIP` `>` `Deflate ZIP` (on-demand lazy checkpoints in `ZipFs`, local or over HTTP Range) `>` solid streams (`.tar.gz` / `.tar.zst` / `.tar.xz` / `.tar.bz2`).
+- **3-tier HTTP(S) cache & O(1) memory**: Remote HTTP(S) ZIPs and disk images default to `--http-cache sparse` (caches only touched byte ranges with `If-Range` / head-tail validation and hole-punching), `--http-cache none` (strict zero disk writes for fast LANs), or `--http-cache full` / `--fallback-download` for servers without HTTP Range. Local `.tar.{gz,zst,xz,bz2}` `<= 64 MiB` cache in bounded memory, while larger solid streams switch automatically to O(1)-memory sequential streaming.
 - **Convert large or solid archives for instant random reads**:
 ```bash
 mksquashfs <dir> out.squashfs -comp zstd     # Recommended pure-MIT compressed random-read FS
@@ -205,6 +208,17 @@ if (fastfs_ctrl_inspect(client, "assets/demo-qcow2-iso.qcow2", NULL, &json) == F
 fastfs_ctrl_client_destroy(client);
 ```
 
+### 4. Python SDK (`bindings/python`, Zero-Compiler `ctypes`)
+
+Read 28+ formats directly without drivers (`plyfs.open`) or mount custom filesystems (`plyfs.SimpleFS` / `fusepy` compat) and remote HTTP ZIPs (`plyfs.mount`) across Windows (`WinFsp` / `Dokan` / `ProjFS`) and Linux (`FUSE3`) via the unified UTF-8 C11 ABI (`<vfsbridge/plyfs_vfs_c.h>`). See [`bindings/python/README.md`](bindings/python/README.md):
+
+```python
+import plyfs
+
+with plyfs.open("https://example.com/dataset.zip", cache="sparse") as vfs:
+    print(vfs.listdir("/"), vfs.read_text("/readme.txt"))
+```
+
 ## Release verification & Code signing policy
 
 Official releases are built publicly via GitHub Actions from tagged commits and include `.sha256` verification sidecars. **Windows binaries are currently unsigned** (Windows SmartScreen may display an "Unknown publisher" notice on first run; you can verify `.sha256` checksums against the CI logs or build from source). We plan to reapply for free OSS code signing once the project reaches broader community adoption.
@@ -215,4 +229,4 @@ Official releases are built publicly via GitHub Actions from tagged commits and 
 
 ## Vote on the Wave-2 Roadmap
 
-With **CowGit + 11-tool Agent MCP (`v0.3.1`)** and **Modern SFTP/SSHFS (`v0.2.4`)** now shipped, what should we prioritize next: **PlyFS Desktop GUI**, **macOS kext-less Apple `FSKit` mounting**, **solid-archive (`7z` / `RAR5` / seekable Zstd) fast random-read**, or **more writable filesystems**? Join the pinned polls in GitHub Discussions!
+With **CowGit + 11-tool Agent MCP**, **Native Win32 Settings UI**, **Seekable Zstd**, and **Modern SFTP/SSHFS** now shipped in **`v0.3.4`**, what should we prioritize next: **PlyFS Desktop GUI**, **macOS kext-less Apple `FSKit` mounting**, **solid-archive (`7z` / `RAR5`) fast random-read**, or **more writable filesystems**? Join the pinned polls in GitHub Discussions!
