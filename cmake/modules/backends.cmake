@@ -415,6 +415,7 @@ target_include_directories(fat-backend PRIVATE
     ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(fat-backend PRIVATE
+    fastfs-block-container
     vfsbridge
 )
 set_target_properties(fat-backend PROPERTIES

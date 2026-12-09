@@ -32,6 +32,14 @@
             ".xz", ".zip", ".zst", ".tar.gz", ".tar.bz2", ".tar.lz4",
             ".tar.xz", ".tar.zst"
           ]
+        },
+        {
+          "name": "zip",
+          "caps": ["ro", "rw", "http", "shell"],
+          "tier": "fs",
+          "priority": 145,
+          "shell_visible": true,
+          "extensions": [".zip"]
         }
       ]
     },
@@ -83,11 +91,18 @@
       "backends": [
         {
           "name": "fat",
-          "caps": ["ro", "rw", "shell"],
+          "caps": ["ro", "rw", "container", "shell"],
           "tier": "fs",
           "priority": 140,
           "shell_visible": true,
-          "extensions": [".fat", ".vfat", ".fat32"]
+          "extensions": [".fat", ".vfat", ".fat32"],
+          "options": [
+            {
+              "name": "part",
+              "type": "string",
+              "description": "Container partition index or name"
+            }
+          ]
         }
       ]
     },

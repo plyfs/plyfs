@@ -453,6 +453,7 @@ target_include_directories(test_fat_backend PRIVATE
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fat_backend PRIVATE
+    fastfs-block-container
     unionfs_shared
     vfsbridge
 )
@@ -469,6 +470,7 @@ target_include_directories(test_fat_mount_matrix PRIVATE
     ${MSYS2_MINGW64_INCLUDE_DIR}
 )
 target_link_libraries(test_fat_mount_matrix PRIVATE
+    fastfs-block-container
     vfsbridge
 )
 add_dependencies(test_fat_mount_matrix fat-backend dwarfs-union)
@@ -3944,5 +3946,35 @@ target_link_libraries(test_fuse3_dropin_abi PRIVATE
 )
 add_dependencies(test_fuse3_dropin_abi plyfs-sdk)
 unionfs_copy_runtime_dlls(test_fuse3_dropin_abi)
+
+# Writable Backends Phase 1: Writable VHDX 1.0, FAT32-in-VHDX, Pure-MIT RW ZIP, and format_probe RW routing
+add_executable(test_writable_backends_and_vhdx
+    tests/test_writable_backends_and_vhdx.cpp
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat32_image.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/fat/fat_backend.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/zip/zip_fs.cpp"
+    "${PLYFS_BACKENDS_DIR}/src/backends/common/deflate_checkpoint.cpp"
+)
+target_include_directories(test_writable_backends_and_vhdx PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${PLYFS_BACKENDS_DIR}/src
+    ${MSYS2_MINGW64_INCLUDE_DIR}
+)
+target_compile_definitions(test_writable_backends_and_vhdx PRIVATE
+    PLYFS_HAVE_ZLIB_HEADER=1
+    PLYFS_HAVE_ZSTD_HEADER=1
+)
+target_link_libraries(test_writable_backends_and_vhdx PRIVATE
+    fastfs-format-probe
+    fastfs-block-container
+    vfsbridge
+    z
+    zstd
+    lz4
+    lzma
+    bcrypt
+)
+add_dependencies(test_writable_backends_and_vhdx unionfs-plugin-manifest)
+unionfs_copy_runtime_dlls(test_writable_backends_and_vhdx)
 
 

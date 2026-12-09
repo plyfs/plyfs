@@ -224,7 +224,9 @@ using FsMagicHit = FastfsFsMagicMatch;
 
 bool probe_strong_fs_magic(BlockImagePort &port,
                            const fastfs::manifest::PluginManifest &manifest,
-                           FsMagicHit *hit)
+                           FsMagicHit *hit,
+                           bool want_writable = false,
+                           bool is_http = false)
 {
     if (!port.is_open() || hit == nullptr) return false;
     std::array<uint8_t, 4096> head{};
@@ -324,7 +326,13 @@ bool probe_strong_fs_magic(BlockImagePort &port,
         const bool is_ext3_or_4 = ((compat & 0x0004u) != 0) ||   // HAS_JOURNAL
                                   ((incompat & 0x02C0u) != 0); // EXTENTS|64BIT|FLEX_BG
         if (is_ext3_or_4) {
-            *hit = {"ext4", "ext4", BackendType::Ntfs, L"ext2-backend.dll"};
+            fastfs::manifest::ManifestBackendEntry fuse2fs_entry;
+            if (want_writable && !is_http &&
+                fastfs::manifest::find_backend(manifest, "fuse2fs", &fuse2fs_entry, false)) {
+                *hit = {"fuse2fs", "ext4", BackendType::Ntfs, L"fuse2fs-backend.dll"};
+            } else {
+                *hit = {"ext4", "ext4", BackendType::Ntfs, L"ext2-backend.dll"};
+            }
         } else {
             *hit = {"ext2", "ext2", BackendType::Ntfs, L"ext2-backend.dll"};
         }
@@ -354,7 +362,13 @@ bool probe_strong_fs_magic(BlockImagePort &port,
     static constexpr uint8_t zip_empty[] = {0x50, 0x4b, 0x05, 0x06};
     static constexpr uint8_t zip_spanned[] = {0x50, 0x4b, 0x07, 0x08};
     if (has_bytes(0, zip_local, 4) || has_bytes(0, zip_empty, 4) || has_bytes(0, zip_spanned, 4)) {
-        *hit = {"archive", "zip", BackendType::Archive, L"archive-backend.dll"};
+        fastfs::manifest::ManifestBackendEntry zip_entry;
+        if (want_writable && !is_http &&
+            fastfs::manifest::find_backend(manifest, "zip", &zip_entry, false)) {
+            *hit = {"zip", "zip", BackendType::Archive, L"archive-backend.dll"};
+        } else {
+            *hit = {"archive", "zip", BackendType::Archive, L"archive-backend.dll"};
+        }
         return true;
     }
     static constexpr uint8_t seven_zip[] = {0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c};
@@ -983,7 +997,7 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         }
         // 未指定分区：若 offset 0 未直接命中强魔数，且容器内存在 super.img 或 GPT/MBR 分区，
         // 则在只读/只探测安全前提下自动穿透分区表定位首个可识别文件系统分区。
-        magic_matched = probe_strong_fs_magic(*port, manifest, &magic_hit);
+        magic_matched = probe_strong_fs_magic(*port, manifest, &magic_hit, options.want_writable, is_http);
         if (magic_matched) {
             fs_port = std::move(port);
         } else if (has_super && !is_http) {
@@ -1018,7 +1032,7 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
                 auto sliced = std::make_unique<PartitionSliceBlockImagePort>(
                     std::make_unique<BorrowedPort>(port.get()),
                     part.byte_offset, part.byte_length);
-                if (sliced->is_open() && probe_strong_fs_magic(*sliced, manifest, &magic_hit)) {
+                if (sliced->is_open() && probe_strong_fs_magic(*sliced, manifest, &magic_hit, options.want_writable, is_http)) {
                     chosen_part = std::to_string(part.index);
                     out->selected_partition = chosen_part;
                     magic_matched = true;
@@ -1028,6 +1042,38 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
             fs_port = std::move(port);
         } else {
             fs_port = std::move(port);
+        }
+    }
+
+    // --------------------------------------------------------------
+    // Stage 3.5: Fail fast if --rw requested on a read-only container
+    // --------------------------------------------------------------
+    if (options.want_writable) {
+        auto is_ro_container = [](const std::string &c) noexcept {
+            return c == "qcow2" || c == "sparse" || c == "super" || c == "dmg" ||
+                   c == "seekable-zstd" || c == "luks2" || c == "bitlocker" || c == "veracrypt";
+        };
+        if (!out->block_container.empty() && out->block_container != "none") {
+            size_t pos = 0;
+            while (pos < out->block_container.size()) {
+                size_t plus = out->block_container.find('+', pos);
+                const std::string c = (plus == std::string::npos)
+                    ? out->block_container.substr(pos)
+                    : out->block_container.substr(pos, plus - pos);
+                if (is_ro_container(c)) {
+                    set_error(error_out,
+                              "format probe: container '" + c +
+                                  "' is read-only and does not support --rw (use a raw/VHD/VHDX image or --cow <dir>)");
+                    return false;
+                }
+                if (plus == std::string::npos) break;
+                pos = plus + 1u;
+            }
+        }
+        if (out->volume_layer == "super") {
+            set_error(error_out,
+                      "format probe: Android super.img volume is read-only and does not support --rw (use --cow <dir>)");
+            return false;
         }
     }
 
@@ -1072,7 +1118,7 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
                       "format probe: detected encrypted BitLocker volume (passphrase or recovery_key required; use `plyfs inspect` for details)");
             return false;
         }
-        magic_matched = probe_strong_fs_magic(*fs_port, manifest, &magic_hit);
+        magic_matched = probe_strong_fs_magic(*fs_port, manifest, &magic_hit, options.want_writable, is_http);
     }
     if (magic_matched) {
         out->confidence = FormatProbeConfidence::Signature;
