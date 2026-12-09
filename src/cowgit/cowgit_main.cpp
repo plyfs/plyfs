@@ -2075,7 +2075,7 @@ int main(int argc, char **argv) {
         }
         // Remove working tree files now that .git and dirty edits are secured in store
         for (const auto &it : fs::directory_iterator(base.repo_root, ec)) {
-            fs::remove_all(it.path(), ec);
+            remove_all_force(it.path(), ec);
         }
 
         StoreEntry e;
