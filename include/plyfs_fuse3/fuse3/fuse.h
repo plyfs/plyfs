@@ -57,6 +57,73 @@ static inline int plyfs_host_stat_path(const char *path, struct stat *st) {
     return stat(path, st);
 }
 
+#ifndef _WIN32
+static inline void plyfs_posix_copy_host_stat_(const struct stat *src,
+                                               struct plyfs_fuse_stat *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->st_dev = (uint64_t)src->st_dev;
+    dst->st_ino = (uint64_t)src->st_ino;
+    dst->st_mode = (uint32_t)src->st_mode;
+    dst->st_nlink = (uint32_t)src->st_nlink;
+    dst->st_uid = (uint32_t)src->st_uid;
+    dst->st_gid = (uint32_t)src->st_gid;
+    dst->st_rdev = (uint64_t)src->st_rdev;
+    dst->st_size = (int64_t)src->st_size;
+    dst->st_blksize = (int64_t)src->st_blksize;
+    dst->st_blocks = (int64_t)src->st_blocks;
+#ifdef __APPLE__
+    dst->st_atim.tv_sec = (int64_t)src->st_atimespec.tv_sec;
+    dst->st_atim.tv_nsec = (int64_t)src->st_atimespec.tv_nsec;
+    dst->st_mtim.tv_sec = (int64_t)src->st_mtimespec.tv_sec;
+    dst->st_mtim.tv_nsec = (int64_t)src->st_mtimespec.tv_nsec;
+    dst->st_ctim.tv_sec = (int64_t)src->st_ctimespec.tv_sec;
+    dst->st_ctim.tv_nsec = (int64_t)src->st_ctimespec.tv_nsec;
+#else
+    dst->st_atim.tv_sec = (int64_t)src->st_atim.tv_sec;
+    dst->st_atim.tv_nsec = (int64_t)src->st_atim.tv_nsec;
+    dst->st_mtim.tv_sec = (int64_t)src->st_mtim.tv_sec;
+    dst->st_mtim.tv_nsec = (int64_t)src->st_mtim.tv_nsec;
+    dst->st_ctim.tv_sec = (int64_t)src->st_ctim.tv_sec;
+    dst->st_ctim.tv_nsec = (int64_t)src->st_ctim.tv_nsec;
+#endif
+    dst->st_atime_sec = dst->st_atim.tv_sec;
+    dst->st_mtime_sec = dst->st_mtim.tv_sec;
+    dst->st_ctime_sec = dst->st_ctim.tv_sec;
+}
+
+static inline int plyfs_posix_lstat_adapt_(const char *path, struct plyfs_fuse_stat *out) {
+    struct stat hst;
+    if (lstat(path, &hst) != 0) return -1;
+    plyfs_posix_copy_host_stat_(&hst, out);
+    return 0;
+}
+
+static inline int plyfs_posix_fstat_adapt_(int fd, struct plyfs_fuse_stat *out) {
+    struct stat hst;
+    if (fstat(fd, &hst) != 0) return -1;
+    plyfs_posix_copy_host_stat_(&hst, out);
+    return 0;
+}
+
+static inline int plyfs_posix_statvfs_adapt_(const char *path, struct plyfs_fuse_statvfs *out) {
+    struct statvfs hsv;
+    if (statvfs(path, &hsv) != 0) return -1;
+    memset(out, 0, sizeof(*out));
+    out->f_bsize = (uint64_t)hsv.f_bsize;
+    out->f_frsize = (uint64_t)hsv.f_frsize;
+    out->f_blocks = (uint64_t)hsv.f_blocks;
+    out->f_bfree = (uint64_t)hsv.f_bfree;
+    out->f_bavail = (uint64_t)hsv.f_bavail;
+    out->f_files = (uint64_t)hsv.f_files;
+    out->f_ffree = (uint64_t)hsv.f_ffree;
+    out->f_favail = (uint64_t)hsv.f_favail;
+    out->f_fsid = (uint64_t)hsv.f_fsid;
+    out->f_flag = (uint64_t)hsv.f_flag;
+    out->f_namemax = (uint64_t)hsv.f_namemax;
+    return 0;
+}
+#endif
+
 /* Ensure standard POSIX errno/mode/open constants exist on MSVC/MinGW */
 #ifndef ENOTSUP
 #define ENOTSUP 129
@@ -188,6 +255,100 @@ typedef int (*fuse_fill_dir_t)(
     plyfs_fuse_off_t off,
     enum fuse_fill_dir_flags flags);
 
+/* ------------------------------------------------------------------ */
+/*  FUSE3 Buffer Vector (struct fuse_buf / fuse_bufvec)               */
+/* ------------------------------------------------------------------ */
+
+enum fuse_buf_flags {
+    FUSE_BUF_IS_FD    = (1 << 1),
+    FUSE_BUF_FD_SEEK  = (1 << 2),
+    FUSE_BUF_FD_RETRY = (1 << 3)
+};
+
+enum fuse_buf_copy_flags {
+    FUSE_BUF_NO_SPLICE       = (1 << 1),
+    FUSE_BUF_FORCE_SPLICE    = (1 << 2),
+    FUSE_BUF_SPLICE_MOVE     = (1 << 3),
+    FUSE_BUF_SPLICE_NONBLOCK = (1 << 4)
+};
+
+struct fuse_buf {
+    size_t size;
+    enum fuse_buf_flags flags;
+    void *mem;
+    int fd;
+    plyfs_fuse_off_t pos;
+};
+
+struct fuse_bufvec {
+    size_t count;
+    size_t idx;
+    size_t off;
+    struct fuse_buf buf[1];
+};
+
+#define FUSE_BUFVEC_INIT(size__) \
+    ((struct fuse_bufvec) { 1, 0, 0, { { (size__), (enum fuse_buf_flags)0, NULL, -1, 0 } } })
+
+static inline size_t fuse_buf_size(const struct fuse_bufvec *bufv) {
+    size_t i, total = 0;
+    if (!bufv) return 0;
+    for (i = 0; i < bufv->count; ++i) {
+        total += bufv->buf[i].size;
+    }
+    return total;
+}
+
+static inline int64_t plyfs_fuse_buf_copy_mem_fd_(struct fuse_bufvec *dst,
+                                                  struct fuse_bufvec *src,
+                                                  enum fuse_buf_copy_flags flags) {
+    (void)flags;
+    if (!dst || !src || dst->count == 0 || src->count == 0) return 0;
+    size_t copied = 0;
+    size_t di = dst->idx, doff = dst->off;
+    size_t si = src->idx, soff = src->off;
+    while (di < dst->count && si < src->count) {
+        const struct fuse_buf *db = &dst->buf[di];
+        const struct fuse_buf *sb = &src->buf[si];
+        size_t drem = (doff < db->size) ? (db->size - doff) : 0;
+        size_t srem = (soff < sb->size) ? (sb->size - soff) : 0;
+        size_t n = drem < srem ? drem : srem;
+        if (n > 0) {
+            if (!(db->flags & FUSE_BUF_IS_FD) && !(sb->flags & FUSE_BUF_IS_FD)) {
+                if (!db->mem || !sb->mem) return -EINVAL;
+                memcpy((char *)db->mem + doff, (const char *)sb->mem + soff, n);
+            } else {
+                return -ENOSYS;
+            }
+            copied += n;
+            doff += n;
+            soff += n;
+        }
+        if (doff >= db->size) { ++di; doff = 0; }
+        if (soff >= sb->size) { ++si; soff = 0; }
+    }
+    dst->idx = di; dst->off = doff;
+    src->idx = si; src->off = soff;
+    return (int64_t)copied;
+}
+
+#ifndef _WIN32
+static inline ssize_t fuse_buf_copy(struct fuse_bufvec *dst,
+                                    struct fuse_bufvec *src,
+                                    enum fuse_buf_copy_flags flags) {
+    return (ssize_t)plyfs_fuse_buf_copy_mem_fd_(dst, src, flags);
+}
+#else
+PLYFS_SDK_API int64_t plyfs_win_fuse_buf_copy(struct fuse_bufvec *dst,
+                                              struct fuse_bufvec *src,
+                                              int flags);
+static inline int64_t fuse_buf_copy(struct fuse_bufvec *dst,
+                                    struct fuse_bufvec *src,
+                                    enum fuse_buf_copy_flags flags) {
+    return plyfs_win_fuse_buf_copy(dst, src, (int)flags);
+}
+#endif
+
 /* Standard FUSE3 high-level operations table */
 struct fuse_operations {
     void *(*init)(struct plyfs_fuse_conn_info *conn, struct plyfs_fuse_config *cfg);
@@ -196,6 +357,7 @@ struct fuse_operations {
     int (*getattr)(const char *path, struct plyfs_fuse_stat *stbuf,
                    struct plyfs_fuse_file_info *fi);
     int (*readlink)(const char *path, char *buf, size_t size);
+    int (*mknod)(const char *path, plyfs_fuse_mode_t mode, dev_t rdev);
     int (*readdir)(const char *path, void *buf, fuse_fill_dir_t filler,
                    plyfs_fuse_off_t offset, struct plyfs_fuse_file_info *fi,
                    enum fuse_readdir_flags flags);
@@ -230,6 +392,25 @@ struct fuse_operations {
                    struct plyfs_fuse_file_info *fi);
     int (*statfs)(const char *path, struct plyfs_fuse_statvfs *stbuf);
     int (*access)(const char *path, int mask);
+
+    /* Optional extended FUSE3 slots for source-level compatibility */
+    int (*setxattr)(const char *path, const char *name, const char *value, size_t size, int flags);
+    int (*getxattr)(const char *path, const char *name, char *value, size_t size);
+    int (*listxattr)(const char *path, char *list, size_t size);
+    int (*removexattr)(const char *path, const char *name);
+    int (*read_buf)(const char *path, struct fuse_bufvec **bufp, size_t size,
+                    plyfs_fuse_off_t off, struct plyfs_fuse_file_info *fi);
+    int (*write_buf)(const char *path, struct fuse_bufvec *buf,
+                     plyfs_fuse_off_t off, struct plyfs_fuse_file_info *fi);
+    int (*flock)(const char *path, struct plyfs_fuse_file_info *fi, int op);
+    int (*fallocate)(const char *path, int mode, plyfs_fuse_off_t offset,
+                     plyfs_fuse_off_t length, struct plyfs_fuse_file_info *fi);
+    int64_t (*copy_file_range)(const char *path_in, struct plyfs_fuse_file_info *fi_in,
+                               plyfs_fuse_off_t offset_in, const char *path_out,
+                               struct plyfs_fuse_file_info *fi_out, plyfs_fuse_off_t offset_out,
+                               size_t size, int flags);
+    plyfs_fuse_off_t (*lseek)(const char *path, plyfs_fuse_off_t off, int whence,
+                              struct plyfs_fuse_file_info *fi);
 };
 
 /* ------------------------------------------------------------------ */
@@ -327,6 +508,22 @@ static inline int plyfs_fuse_main_dropin_(
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef _WIN32
+#include "../plyfs_posix_win32.h"
+#elif !defined(PLYFS_FUSE_KEEP_HOST_STAT)
+#  ifndef lstat
+#    define lstat(p, s) plyfs_posix_lstat_adapt_((p), (s))
+#  endif
+#  ifndef fstat
+#    define fstat(fd, s) plyfs_posix_fstat_adapt_((fd), (s))
+#  endif
+#  ifndef __cplusplus
+static inline int plyfs_fuse_statvfs(const char *path, struct plyfs_fuse_statvfs *out) {
+    return plyfs_posix_statvfs_adapt_(path, out);
+}
+#  endif
 #endif
 
 #endif /* PLYFS_DROPIN_FUSE3_FUSE_H */

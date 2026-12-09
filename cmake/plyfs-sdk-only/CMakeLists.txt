@@ -183,7 +183,7 @@ if(PLYFS_SDK_BUILD_TESTS)
     add_test(NAME test_plyfs_sdk_c11
         COMMAND test_plyfs_sdk_c11 "${UNIONFS_ROOT}/assets/demo-qcow2-iso.qcow2")
 
-    foreach(_dropin_name hello_fuse3 memfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
+    foreach(_dropin_name hello_fuse3 memfs_fuse3 passthrough_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
         add_executable(${_dropin_name}
             "${UNIONFS_ROOT}/examples/fuse3-dropin/${_dropin_name}.c"
         )

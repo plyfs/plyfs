@@ -210,3 +210,63 @@ def test_dropin_tarfs_fuse3_e2e(tmp_path: Path) -> None:
         assert (mnt / "dir" / "note.txt").read_text(encoding="utf-8") == "Hello from Drop-in tarfs_fuse3!"
     finally:
         _stop_demo(proc, mnt)
+
+
+def test_dropin_passthrough_fuse3_rw_e2e(tmp_path: Path) -> None:
+    """Verify pure-C99 POSIX host-directory passthrough FUSE3 (lstat/fstat/opendir/d_type/
+    pread/pwrite/fsync/ftruncate/mkdir(2)/rename/unlink/rmdir/statvfs) on Windows & Linux."""
+    exe = _find_demo_bin("passthrough_fuse3")
+    if exe is None:
+        pytest.skip("passthrough_fuse3 demo binary not built")
+    if sys.platform.startswith("linux") and not os.access("/dev/fuse", os.R_OK | os.W_OK):
+        pytest.skip("/dev/fuse not accessible")
+    rw = available_rw_frontends()
+    if not rw:
+        pytest.skip("No writable mount frontend available")
+    fe = rw[0] if sys.platform == "win32" else None
+
+    backing = tmp_path / "backing_root"
+    backing.mkdir()
+    (backing / "seed.txt").write_text("backed-by-host-disk", encoding="utf-8")
+
+    mnt = tmp_path / "mnt_passthrough"
+    if sys.platform != "win32":
+        mnt.mkdir()
+    ready = tmp_path / "passthrough.ready"
+
+    proc = _start_demo(
+        [str(exe), f"--root={backing}", str(mnt), "-f", "-o", _mount_opt(ready, frontend=fe)]
+    )
+    try:
+        _wait_ready(proc, ready)
+        assert (mnt / "seed.txt").read_text(encoding="utf-8") == "backed-by-host-disk"
+
+        sub = mnt / "nested"
+        sub.mkdir()
+        f1 = sub / "rw.bin"
+        f1.write_bytes(b"0123456789ABCDEF")
+        with f1.open("r+b") as fp:
+            fp.seek(4)
+            fp.write(b"ZZZZ")
+            fp.flush()
+            os.fsync(fp.fileno())
+        assert f1.read_bytes() == b"0123ZZZZ89ABCDEF"
+
+        with f1.open("r+b") as fp:
+            fp.truncate(8)
+        assert f1.read_bytes() == b"0123ZZZZ"
+
+        f2 = mnt / "moved.bin"
+        f1.rename(f2)
+        assert not f1.exists()
+        assert f2.read_bytes() == b"0123ZZZZ"
+        assert (backing / "moved.bin").read_bytes() == b"0123ZZZZ"
+
+        assert sorted(p.name for p in mnt.iterdir()) == ["moved.bin", "nested", "seed.txt"]
+
+        f2.unlink()
+        sub.rmdir()
+        assert not (backing / "moved.bin").exists()
+        assert not (backing / "nested").exists()
+    finally:
+        _stop_demo(proc, mnt)

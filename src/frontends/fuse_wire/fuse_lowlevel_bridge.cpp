@@ -13,9 +13,12 @@
  */
 
 #define PLYFS_FUSE_KEEP_HOST_STAT 1
+#define PLYFS_FUSE_NO_POSIX_SHIM  1
 #include "fuse_wire_protocol.h"
 #include "fuse3/fuse_lowlevel.h"
 #include "vfsbridge/plyfs_vfs_c.h"
+
+#include <fcntl.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -53,6 +56,19 @@
 using namespace plyfs_fuse_wire;
 
 namespace {
+
+inline int wire_open_flags_to_host(uint32_t linux_flags) noexcept {
+#ifdef _WIN32
+    int out = static_cast<int>(linux_flags & 3u); // O_RDONLY / O_WRONLY / O_RDWR
+    if (linux_flags & 0100u)  out |= O_CREAT;
+    if (linux_flags & 0200u)  out |= O_EXCL;
+    if (linux_flags & 01000u) out |= O_TRUNC;
+    if (linux_flags & 02000u) out |= O_APPEND;
+    return out;
+#else
+    return static_cast<int>(linux_flags);
+#endif
+}
 
 #ifdef _WIN32
 void ensure_ll_winsock() {
@@ -628,7 +644,7 @@ void dispatch_frame(struct fuse_session *se,
         if (pay.size() >= sizeof(FuseOpenIn)) {
             FuseOpenIn oi{};
             std::memcpy(&oi, pay.data(), sizeof(oi));
-            fi.flags = static_cast<int>(oi.flags);
+            fi.flags = wire_open_flags_to_host(oi.flags);
         }
         if (se->ops.open) {
             se->ops.open(req, ih.nodeid, &fi);
@@ -646,7 +662,7 @@ void dispatch_frame(struct fuse_session *se,
         FuseCreateIn ci{};
         std::memcpy(&ci, pay.data(), sizeof(ci));
         struct plyfs_fuse_file_info fi{};
-        fi.flags = static_cast<int>(ci.flags);
+        fi.flags = wire_open_flags_to_host(ci.flags);
         const char *s = reinterpret_cast<const char *>(pay.data() + sizeof(ci));
         const std::string name(s, ::strnlen(s, pay.size() - sizeof(ci)));
         se->ops.create(req, ih.nodeid, name.c_str(), ci.mode, &fi);
@@ -662,7 +678,7 @@ void dispatch_frame(struct fuse_session *se,
         std::memcpy(&ri, pay.data(), sizeof(ri));
         struct plyfs_fuse_file_info fi{};
         fi.fh = ri.fh;
-        fi.flags = static_cast<int>(ri.flags);
+        fi.flags = wire_open_flags_to_host(ri.flags);
         se->ops.read(req, ih.nodeid, ri.size, static_cast<plyfs_fuse_off_t>(ri.offset), &fi);
         return;
     }
@@ -678,7 +694,7 @@ void dispatch_frame(struct fuse_session *se,
         const size_t n = (std::min<size_t>)(wi.size, avail);
         struct plyfs_fuse_file_info fi{};
         fi.fh = wi.fh;
-        fi.flags = static_cast<int>(wi.flags);
+        fi.flags = wire_open_flags_to_host(wi.flags);
         se->ops.write(req, ih.nodeid,
                       reinterpret_cast<const char *>(pay.data() + sizeof(wi)),
                       n, static_cast<plyfs_fuse_off_t>(wi.offset), &fi);
@@ -710,7 +726,7 @@ void dispatch_frame(struct fuse_session *se,
             FuseReleaseIn rin{};
             std::memcpy(&rin, pay.data(), sizeof(rin));
             fi.fh = rin.fh;
-            fi.flags = static_cast<int>(rin.flags);
+            fi.flags = wire_open_flags_to_host(rin.flags);
         }
         se->ops.release(req, ih.nodeid, &fi);
         return;
@@ -738,7 +754,7 @@ void dispatch_frame(struct fuse_session *se,
         if (pay.size() >= sizeof(FuseOpenIn)) {
             FuseOpenIn oi{};
             std::memcpy(&oi, pay.data(), sizeof(oi));
-            fi.flags = static_cast<int>(oi.flags);
+            fi.flags = wire_open_flags_to_host(oi.flags);
         }
         if (se->ops.opendir) {
             se->ops.opendir(req, ih.nodeid, &fi);

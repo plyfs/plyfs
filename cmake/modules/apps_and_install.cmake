@@ -157,6 +157,7 @@ add_library(plyfs-sdk SHARED
     src/sdk/plyfs_sdk.cpp
     src/frontends/fuse_wire/fuse_wire_posix_fs.cpp
     src/frontends/fuse_wire/fuse_lowlevel_bridge.cpp
+    src/frontends/fuse_wire/posix_win32_shim.cpp
     src/runtime/plugin/plugin_loader.cpp
     "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_image_factory.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/common/deflate_checkpoint.cpp"

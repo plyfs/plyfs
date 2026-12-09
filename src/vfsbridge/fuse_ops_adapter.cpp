@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <vector>
 
@@ -360,7 +361,11 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
     if (!normalize_fuse_path(path, &fp)) return EINVAL;
     auto handle = std::make_unique<OpenFuseHandle>();
     handle->fuse_path = fp;
+#ifdef _WIN32
+    handle->fi.flags = O_RDWR | O_CREAT | O_TRUNC;
+#else
     handle->fi.flags = PLYFS_O_RDWR | PLYFS_O_CREAT | PLYFS_O_TRUNC;
+#endif
 
     ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);

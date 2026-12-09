@@ -354,4 +354,8 @@ PLYFS_SDK_API int plyfs_ll_fuse_daemonize(int foreground);
 }
 #endif
 
+#ifdef _WIN32
+#include "../plyfs_posix_win32.h"
+#endif
+
 #endif /* PLYFS_DROPIN_FUSE3_FUSE_LOWLEVEL_H */
