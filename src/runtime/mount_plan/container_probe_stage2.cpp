@@ -9,6 +9,9 @@
 #include "backends/common/android_container.h"
 #include "backends/common/dmg_container.h"
 #include "backends/common/encrypted_container.h"
+#include "backends/common/ftp_range_port.h"
+#include "backends/common/http_range_port.h"
+#include "backends/common/network_url_auth.h"
 #include "backends/common/partition_container.h"
 #include "backends/common/virtual_disk_container.h"
 
@@ -44,7 +47,51 @@ void set_prefixed_error(std::string *error_out,
 bool is_http_spec(const std::wstring &path) noexcept
 {
     return (path.size() >= 7 && _wcsnicmp(path.c_str(), L"http://", 7) == 0) ||
-           (path.size() >= 8 && _wcsnicmp(path.c_str(), L"https://", 8) == 0);
+           (path.size() >= 8 && _wcsnicmp(path.c_str(), L"https://", 8) == 0) ||
+           (path.size() >= 5 && _wcsnicmp(path.c_str(), L"s3://", 5) == 0) ||
+           (path.size() >= 6 && _wcsnicmp(path.c_str(), L"dav://", 6) == 0) ||
+           (path.size() >= 7 && _wcsnicmp(path.c_str(), L"davs://", 7) == 0) ||
+           (path.size() >= 9 && _wcsnicmp(path.c_str(), L"webdav://", 9) == 0) ||
+           (path.size() >= 10 && _wcsnicmp(path.c_str(), L"webdavs://", 10) == 0) ||
+           (path.size() >= 6 && _wcsnicmp(path.c_str(), L"ftp://", 6) == 0) ||
+           (path.size() >= 7 && _wcsnicmp(path.c_str(), L"ftps://", 7) == 0);
+}
+
+std::unique_ptr<unionfs_backends::BlockImagePort> open_remote_network_block_port(
+    const std::wstring &url,
+    std::string *error_out)
+{
+    auto http_opts = unionfs_backends::HttpRangeBlockImagePort::default_options_from_env();
+    if (unionfs_backends::is_ftp_url(url)) {
+        auto ftp_port = std::make_unique<unionfs_backends::FtpRangeBlockImagePort>(url, http_opts);
+        if (!ftp_port->is_open()) {
+            if (error_out) {
+                *error_out = ftp_port->last_error().empty()
+                    ? "FTP endpoint unreachable or SIZE/REST unsupported"
+                    : ftp_port->last_error();
+            }
+            return nullptr;
+        }
+        return ftp_port;
+    }
+    std::wstring resolved_url;
+    std::string resolve_err;
+    if (!unionfs_backends::resolve_http_family_url(url, &resolved_url, &http_opts, &resolve_err)) {
+        if (error_out) {
+            *error_out = resolve_err.empty() ? "invalid remote URL" : resolve_err;
+        }
+        return nullptr;
+    }
+    auto http_port = std::make_unique<unionfs_backends::HttpRangeBlockImagePort>(resolved_url, http_opts);
+    if (!http_port->is_open()) {
+        if (error_out) {
+            *error_out = http_port->last_error().empty()
+                ? "HTTP endpoint unreachable or Range unsupported"
+                : http_port->last_error();
+        }
+        return nullptr;
+    }
+    return http_port;
 }
 
 bool unwrap_stage2_block_containers(

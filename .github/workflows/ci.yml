@@ -3,29 +3,100 @@ on: [push, pull_request]
 jobs:
   posix:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          path: _ci-backends
+      - name: Install Linux build and FUSE3 dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libfuse3-dev fuse3 zlib1g-dev libzstd-dev python3-pytest
+      - name: Build and test core, backends, FUSE3, SDK, NFSv3, and CowGit
+        run: |
+          set -euo pipefail
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
-          cmake -G "$GEN" -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/plyfs-stg
+          STG="/tmp/plyfs-stg"
+          rm -rf "$STG"
+
+          # 1. plyfs core library + custom-fs-plugin example
+          cmake -G "$GEN" -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DPLYFS_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX="$STG"
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           cmake --install build
-          cmake -G "$GEN" -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/plyfs-stg
+
+          cmake -G "$GEN" -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STG"
           cmake --build build-ex --parallel
           ctest --test-dir build-ex --output-on-failure
-          cmake -G "$GEN" -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/plyfs-stg
+
+          # 2. plyfs-backends (ZipFs, Deflate checkpoint, HTTP/S3/WebDAV/FTP, image containers)
+          cmake -G "$GEN" -S _ci-backends -B build-backends -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STG" -DCMAKE_INSTALL_PREFIX="$STG"
+          cmake --build build-backends --parallel
+          ctest --test-dir build-backends --output-on-failure
+          cmake --install build-backends
+
+          # 3. Linux FUSE3 overlay runtime + tests
+          if [ "$(uname -s)" = "Linux" ]; then
+            cmake -G "$GEN" -S cmake/plyfs-fuse-only -B build-fuse -DCMAKE_BUILD_TYPE=Release \
+              -DPLYFS_FUSE_REQUIRE_BACKENDS=ON -DCMAKE_PREFIX_PATH="$STG"
+            cmake --build build-fuse --parallel
+            ctest --test-dir build-fuse --output-on-failure
+          fi
+
+          # 4. plyfs-sdk (C11 VFS/Mount ABI, 3 Drop-in FUSE3 demos, loopback NFSv3 test)
+          SDK_FUSE_FLAG="-DPLYFS_SDK_ENABLE_FUSE3=ON"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            SDK_FUSE_FLAG="-DPLYFS_SDK_ENABLE_FUSE3=OFF"
+          fi
+          cmake -G "$GEN" -S cmake/plyfs-sdk-only -B build-sdk -DCMAKE_BUILD_TYPE=Release \
+            "$SDK_FUSE_FLAG" -DPLYFS_SDK_REQUIRE_BACKENDS=ON -DCMAKE_PREFIX_PATH="$STG"
+          cmake --build build-sdk --parallel
+          ctest --test-dir build-sdk --output-on-failure
+
+          # 5. cowgit CLI + MCP + macOS E2E
+          cmake -G "$GEN" -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$STG"
           cmake --build build-cowgit --parallel
           cmake --install build-cowgit
-          /tmp/plyfs-stg/bin/cowgit --version
-          /tmp/plyfs-stg/bin/git-cow --version
-          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | /tmp/plyfs-stg/bin/cowgit mcp | grep -q 'worktree_remove'
+          "$STG/bin/cowgit" --version
+          "$STG/bin/git-cow" --version
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$STG/bin/cowgit" mcp | grep -q 'worktree_remove'
           if [ "$(uname -s)" = "Darwin" ]; then
-            sh tests/test_cowgit_posix_e2e.sh /tmp/plyfs-stg/bin/cowgit
+            sh tests/test_cowgit_posix_e2e.sh "$STG/bin/cowgit"
           fi
+      - name: Run Python SDK & M2/M3 protocol/mount E2E tests
+        run: |
+          set -euo pipefail
+          PY="python3"
+          if ! python3 -m pytest --version >/dev/null 2>&1; then
+            python3 -m venv /tmp/plyfs-venv
+            /tmp/plyfs-venv/bin/pip install --quiet pytest
+            PY="/tmp/plyfs-venv/bin/python"
+          fi
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONPATH="$PWD/bindings/python"
+          export PLYFS_FUSE3_DEMOS_DIR="$PWD/build-sdk"
+          export PLYFS_COWGIT_BIN="/tmp/plyfs-stg/bin/cowgit"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            export PLYFS_SDK_LIB="$PWD/build-sdk/libplyfs-sdk.dylib"
+            export DYLD_LIBRARY_PATH="/tmp/plyfs-stg/lib:$PWD/build-sdk"
+          else
+            export PLYFS_SDK_LIB="$PWD/build-sdk/libplyfs-sdk.so"
+            export PLYFS_FUSE_OVERLAY_BIN="$PWD/build-fuse/plyfs-fuse-overlay"
+            export LD_LIBRARY_PATH="/tmp/plyfs-stg/lib:$PWD/build-sdk"
+          fi
+          "$PY" -m pytest -v -o cache_dir=/tmp/plyfs-pytest-cache bindings/python/tests
+
   windows:
     runs-on: windows-latest
     steps:
@@ -37,21 +108,60 @@ jobs:
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
-      - shell: msys2 {0}
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-zstd
+            mingw-w64-x86_64-lz4
+            mingw-w64-x86_64-xz
+            mingw-w64-x86_64-bzip2
+      - name: Build and test core, runtime SDK, M2/M3 CTests, and CowGit
+        shell: msys2 {0}
         run: |
+          set -euo pipefail
           cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/inst"
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
           cmake --install build
+
           cmake -G Ninja -S examples/custom-fs-plugin -B build-ex -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/inst"
           cmake --build build-ex --parallel
           PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure
+
           cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends"
-          cmake --build bld-cowgit --target cowgit git-cow --parallel
+          cmake --build bld-cowgit --target \
+            cowgit git-cow plyfs-sdk plyfs \
+            hello_fuse3 memfs_fuse3 tarfs_fuse3 \
+            test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback \
+            --parallel
+
+          ctest --test-dir bld-cowgit --output-on-failure \
+            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback)$"
+
+          "$PWD/bld-cowgit/hello_fuse3.exe" --version
+          "$PWD/bld-cowgit/memfs_fuse3.exe" --version
+          "$PWD/bld-cowgit/tarfs_fuse3.exe" --version
           "$PWD/bld-cowgit/cowgit.exe" --version
           "$PWD/bld-cowgit/git-cow.exe" --version
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$PWD/bld-cowgit/cowgit.exe" mcp | grep -q 'worktree_remove'
           TMP_HOME_WIN="$(cygpath -w "$RUNNER_TEMP/cowgit-ci-home")"
           USERPROFILE="$TMP_HOME_WIN" "$PWD/bld-cowgit/cowgit.exe" mcp install --all --json | grep -q '"ok":true'
           USERPROFILE="$TMP_HOME_WIN" "$PWD/bld-cowgit/cowgit.exe" mcp uninstall --all --json | grep -q '"ok":true'
+      - name: Run Windows Python SDK & M2/M3 protocol tests
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pytest
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          $env:PYTHONPATH = "$PWD\bindings\python"
+          $env:PLYFS_SDK_LIB = "$PWD\bld-cowgit\plyfs-sdk.dll"
+          $env:PLYFS_CLI_BIN = "$PWD\bld-cowgit\plyfs.exe"
+          $env:PLYFS_FUSE3_DEMOS_DIR = "$PWD\bld-cowgit"
+          $env:PLYFS_COWGIT_BIN = "$PWD\bld-cowgit\cowgit.exe"
+          python -m pytest -v -o "cache_dir=$env:RUNNER_TEMP\plyfs_pytest_cache" `
+            bindings/python/tests/test_abi_layout.py `
+            bindings/python/tests/test_vfs_open.py `
+            bindings/python/tests/test_http_zip.py `
+            bindings/python/tests/test_phase3_m3_protocols.py `
+            bindings/python/tests/test_phase3_pipeline.py

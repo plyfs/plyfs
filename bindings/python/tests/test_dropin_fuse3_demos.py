@@ -69,6 +69,13 @@ def _stop_demo(proc: subprocess.Popen, mnt: Path) -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
+    elif sys.platform == "darwin" and mnt.exists():
+        subprocess.run(
+            ["/sbin/umount", "-f", str(mnt)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
 
 def _wait_ready(proc: subprocess.Popen, ready_file: Path, timeout_sec: float = 12.0) -> None:

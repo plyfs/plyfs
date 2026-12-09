@@ -41,8 +41,13 @@ enum class EncryptedContainerKind : uint8_t {
     BitLocker = 2,
 };
 
-/// 判断路径是否为 http:// 或 https:// 远程规范（大小写无关）。
+/// 判断路径是否为远程网络块/归档 URL（http(s)://, s3://, dav(s)://, webdav(s)://, ftp(s)://，大小写无关）。
 bool is_http_spec(const std::wstring &path) noexcept;
+
+/// 打开远程网络块端口（支持 http(s)://, s3://, dav(s)://, webdav(s)://, ftp(s)://）。
+std::unique_ptr<unionfs_backends::BlockImagePort> open_remote_network_block_port(
+    const std::wstring &url,
+    std::string *error_out);
 
 /// 依次解包 Stage 2 块容器：Android Sparse -> VHDX / QCOW2 / Dynamic VHD / Fixed VHD / UDIF DMG。
 /// 成功时就地更新 *port_io 并追加解包容器名至 *containers_out；失败时写入 "<error_prefix>: ..."。

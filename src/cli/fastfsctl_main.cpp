@@ -7,6 +7,7 @@
  */
 
 #include "backends/common/http_range_port.h"
+#include "backends/common/network_url_auth.h"
 #include "backends/common/io_diagnostics.h"
 #include "backends/sftp/sftp_uri.h"
 #include "runtime/mount_plan/format_probe.h"
@@ -1896,7 +1897,7 @@ int run_mount(int argc, wchar_t **argv)
         direct = true;
     }
 #ifdef PLYFS_CLI_BRAND
-    const bool is_http_source = unionfs_backends::is_http_url(source);
+    const bool is_http_source = unionfs_backends::is_remote_network_url(source);
     const bool has_http_cli_flags =
         !http_cache_mode.empty() || !cache_file.empty() || !cache_dir.empty() || fallback_download;
     if (is_http_source && (has_http_cli_flags || !cow_dir.empty() || direct)) {

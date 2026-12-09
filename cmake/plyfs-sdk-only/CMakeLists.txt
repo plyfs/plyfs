@@ -151,6 +151,11 @@ endif()
 
 if(PLYFS_SDK_BUILD_TESTS)
     enable_testing()
+    if(APPLE)
+        set(_SDK_TEST_RPATH "@loader_path")
+    else()
+        set(_SDK_TEST_RPATH "\$ORIGIN")
+    endif()
     add_executable(test_plyfs_sdk_c11
         "${UNIONFS_ROOT}/tests/test_plyfs_sdk_c11.c"
     )
@@ -163,7 +168,7 @@ if(PLYFS_SDK_BUILD_TESTS)
         C_STANDARD 11
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
-        INSTALL_RPATH "\$ORIGIN"
+        INSTALL_RPATH "${_SDK_TEST_RPATH}"
     )
     if(TARGET plyfs_backends::plyfs_backends)
         target_compile_definitions(test_plyfs_sdk_c11 PRIVATE PLYFS_SDK_TEST_HAS_BACKENDS=1)
@@ -185,7 +190,7 @@ if(PLYFS_SDK_BUILD_TESTS)
             C_STANDARD 99
             C_STANDARD_REQUIRED ON
             C_EXTENSIONS OFF
-            INSTALL_RPATH "\$ORIGIN"
+            INSTALL_RPATH "${_SDK_TEST_RPATH}"
         )
         add_test(NAME test_${_dropin_name}_version COMMAND ${_dropin_name} --version)
     endforeach()
@@ -204,7 +209,7 @@ if(PLYFS_SDK_BUILD_TESTS)
         C_STANDARD 99
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
-        INSTALL_RPATH "\$ORIGIN"
+        INSTALL_RPATH "${_SDK_TEST_RPATH}"
     )
     add_test(NAME test_tarfs_fuse3_version COMMAND tarfs_fuse3 --version)
 

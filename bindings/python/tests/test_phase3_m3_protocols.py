@@ -10,7 +10,10 @@ import base64
 import hashlib
 import hmac
 import io
+import os
 import socket
+import subprocess
+import sys
 import threading
 import urllib.parse
 import zipfile
@@ -23,6 +26,13 @@ import pytest
 
 import plyfs
 from conftest import available_mount_frontends, available_rw_frontends
+from test_cli_http_zip_e2e import (
+    _find_linux_fuse_overlay_cli,
+    _find_win_cli,
+    _stop_linux_cli,
+    _stop_win_cli,
+    _wait_for_path,
+)
 from test_http_zip import _make_deterministic_blob
 
 FRONTENDS = available_mount_frontends()
@@ -608,3 +618,126 @@ def test_ftp_range_zip_open_and_cow_mount(tmp_path: Path, monkeypatch) -> None:
             assert (cow / "ftp_save.txt").read_text(encoding="utf-8") == "cow-on-ftp-zip"
     finally:
         srv.stop()
+
+
+def test_cli_m3_s3_and_ftp_cow_mount(tmp_path: Path) -> None:
+    """Black-box CLI E2E verifying Windows `plyfs.exe mount` and Linux `plyfs-fuse-overlay`
+    accept `s3://` and `ftp://` remote URLs with sparse cache + COW."""
+    if not RW_FRONTENDS:
+        pytest.skip("no writable mount frontend available")
+
+    win_cli = _find_win_cli()
+    linux_cli = _find_linux_fuse_overlay_cli()
+    if win_cli is None and linux_cli is None:
+        pytest.skip("neither Windows plyfs.exe nor Linux plyfs-fuse-overlay binary found")
+
+    zip_bytes = _build_test_zip()
+    s3_srv = _SigV4S3Server(
+        {"/cli-bucket/pack.zip": zip_bytes},
+        ak="AKIACLITEST",
+        sk="wJalrXUtnFEMI/K7MDENG/bPxRfiCYCLIKEY",
+    ).start()
+    ftp_srv = _LoopbackFtpServer({"/pack.zip": zip_bytes}).start()
+    try:
+        s3_url = f"s3://cli-bucket/pack.zip?endpoint={urllib.parse.quote(s3_srv.endpoint, safe='')}"
+        ftp_url = f"ftp://ftpuser:ftppass@127.0.0.1:{ftp_srv.port}/pack.zip"
+        env = os.environ.copy()
+        env["AWS_ACCESS_KEY_ID"] = "AKIACLITEST"
+        env["AWS_SECRET_ACCESS_KEY"] = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYCLIKEY"
+        env["AWS_REGION"] = "us-east-1"
+
+        if win_cli is not None:
+            fe = RW_FRONTENDS[0]
+            for tag, url in (("s3", s3_url), ("ftp", ftp_url)):
+                mnt = tmp_path / f"cli_win_mnt_{tag}"
+                cow = tmp_path / f"cli_win_cow_{tag}"
+                cdir = tmp_path / f"cli_win_cache_{tag}"
+                cmd = [
+                    str(win_cli),
+                    "mount",
+                    url,
+                    str(mnt),
+                    "--cow",
+                    str(cow),
+                    "--frontend",
+                    fe,
+                    "--http-cache",
+                    "sparse",
+                    "--cache-dir",
+                    str(cdir),
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+                try:
+                    _wait_for_path(proc, mnt / "readme.txt", timeout_sec=15.0)
+                    assert (mnt / "readme.txt").read_text(encoding="utf-8") == "Hello M3 Multi-Protocol ZIP!"
+                    (mnt / f"cli_{tag}.txt").write_text(f"cli-cow-{tag}", encoding="utf-8")
+                finally:
+                    _stop_win_cli(proc)
+                assert (cow / f"cli_{tag}.txt").read_text(encoding="utf-8") == f"cli-cow-{tag}"
+        elif linux_cli is not None:
+            # Fail-closed guard: omitting --allow-remote must reject s3://
+            denied = subprocess.run(
+                [
+                    str(linux_cli),
+                    "--lower",
+                    s3_url,
+                    "--upper",
+                    str(tmp_path / "denied_cow"),
+                    "--mount",
+                    str(tmp_path / "denied_mnt"),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert denied.returncode == 2
+            assert "requires explicit --allow-remote" in denied.stderr
+
+            for tag, url in (("s3", s3_url), ("ftp", ftp_url)):
+                mnt = tmp_path / f"cli_lnx_mnt_{tag}"
+                cow = tmp_path / f"cli_lnx_cow_{tag}"
+                cdir = tmp_path / f"cli_lnx_cache_{tag}"
+                mnt.mkdir(parents=True, exist_ok=True)
+                cow.mkdir(parents=True, exist_ok=True)
+                cdir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    str(linux_cli),
+                    "--lower",
+                    url,
+                    "--upper",
+                    str(cow),
+                    "--mount",
+                    str(mnt),
+                    "--allow-remote",
+                    "--http-cache",
+                    "sparse",
+                    "--cache-dir",
+                    str(cdir),
+                ]
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    _wait_for_path(proc, mnt / "readme.txt", timeout_sec=15.0)
+                    assert (mnt / "readme.txt").read_text(encoding="utf-8") == "Hello M3 Multi-Protocol ZIP!"
+                    (mnt / f"cli_{tag}.txt").write_text(f"cli-cow-{tag}", encoding="utf-8")
+                finally:
+                    _stop_linux_cli(proc, mnt)
+                assert (cow / f"cli_{tag}.txt").read_text(encoding="utf-8") == f"cli-cow-{tag}"
+    finally:
+        s3_srv.stop()
+        ftp_srv.stop()

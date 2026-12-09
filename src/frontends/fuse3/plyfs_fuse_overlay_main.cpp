@@ -432,11 +432,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    auto starts_with_ci = [](const std::string &s, const char *prefix) -> bool {
+        const size_t n = std::strlen(prefix);
+        if (s.size() < n) return false;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::tolower(static_cast<unsigned char>(s[i])) !=
+                std::tolower(static_cast<unsigned char>(prefix[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
     const bool is_http_src =
-        (lower_path.rfind("http://", 0) == 0 || lower_path.rfind("https://", 0) == 0 ||
-         lower_path.rfind("HTTP://", 0) == 0 || lower_path.rfind("HTTPS://", 0) == 0);
+        starts_with_ci(lower_path, "http://") || starts_with_ci(lower_path, "https://") ||
+        starts_with_ci(lower_path, "s3://") || starts_with_ci(lower_path, "dav://") ||
+        starts_with_ci(lower_path, "davs://") || starts_with_ci(lower_path, "webdav://") ||
+        starts_with_ci(lower_path, "webdavs://") || starts_with_ci(lower_path, "ftp://") ||
+        starts_with_ci(lower_path, "ftps://");
     if (is_http_src && !allow_remote) {
-        std::fprintf(stderr, "remote http(s):// lower requires explicit --allow-remote\n");
+        std::fprintf(stderr,
+                     "remote network lower (http(s)://, s3://, dav(s)://, webdav(s)://, ftp://) requires explicit --allow-remote\n");
         plyfs_instance_close(inst);
         plyfs_instance_release(inst);
         plyfs_fuse::unregister_plyfs_fuse_overlay_impl();

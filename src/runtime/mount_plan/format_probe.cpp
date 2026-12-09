@@ -873,19 +873,17 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
         }
     }
 
-    // 打开有界底层 BlockImagePort（Local File / HTTP Range）
+    // 打开有界底层 BlockImagePort（Local File / Remote HTTP/S3/WebDAV/FTP Range）
     std::unique_ptr<BlockImagePort> port;
     if (is_http) {
-        const auto http_opts = HttpRangeBlockImagePort::default_options_from_env();
-        auto http_port = std::make_unique<HttpRangeBlockImagePort>(parsed.base_path, http_opts);
-        if (!http_port->is_open()) {
-            const std::string detail = http_port->last_error();
+        std::string detail;
+        port = fastfs::mount_plan::open_remote_network_block_port(parsed.base_path, &detail);
+        if (!port) {
             set_error(error_out,
-                      detail.empty() ? "format probe: HTTP endpoint unreachable or Range unsupported"
+                      detail.empty() ? "format probe: remote endpoint unreachable or Range unsupported"
                                      : ("format probe: " + detail));
             return false;
         }
-        port = std::move(http_port);
     } else {
         port = std::make_unique<FileBlockImagePort>(parsed.base_path, true);
         if (!port->is_open()) {
