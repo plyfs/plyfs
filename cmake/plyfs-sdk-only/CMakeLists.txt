@@ -59,6 +59,7 @@ endif()
 
 set(PLYFS_SDK_SOURCES
     "${UNIONFS_ROOT}/src/sdk/plyfs_sdk.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_wire_posix_fs.cpp"
 )
 
 set(PLYFS_SDK_HAVE_FUSE3 FALSE)
@@ -221,4 +222,13 @@ if(PLYFS_SDK_BUILD_TESTS)
     target_link_libraries(test_nfs3_loopback PRIVATE plyfs::plyfs Threads::Threads)
     target_compile_options(test_nfs3_loopback PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_nfs3_loopback COMMAND test_nfs3_loopback)
+
+    add_executable(test_fuse_wire_engine
+        "${UNIONFS_ROOT}/tests/test_fuse_wire_engine.cpp"
+        "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_wire_posix_fs.cpp"
+    )
+    target_include_directories(test_fuse_wire_engine PRIVATE "${UNIONFS_ROOT}/src")
+    target_link_libraries(test_fuse_wire_engine PRIVATE plyfs::plyfs Threads::Threads)
+    target_compile_options(test_fuse_wire_engine PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME test_fuse_wire_engine COMMAND test_fuse_wire_engine)
 endif()

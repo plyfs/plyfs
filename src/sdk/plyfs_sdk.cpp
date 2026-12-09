@@ -52,6 +52,8 @@
 #include "frontends/nfs3/nfs3_loopback_server.h"
 #endif
 
+#include "frontends/fuse_wire/fuse_wire_posix_fs.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1215,7 +1217,7 @@ PLYFS_SDK_API const char *plyfs_sdk_version(void) {
 }
 
 PLYFS_SDK_API uint64_t plyfs_sdk_capabilities(void) {
-    uint64_t caps = 0;
+    uint64_t caps = PLYFS_SDK_CAP_FUSE_WIRE;
 #ifdef PLYFS_SDK_HAS_BACKENDS
     caps |= PLYFS_SDK_CAP_VFS_OPEN | PLYFS_SDK_CAP_BLOCK_SOURCE;
 #endif
@@ -1285,8 +1287,22 @@ PLYFS_SDK_API plyfs_error_t plyfs_vfs_open(
     std::string detected_fmt;
     std::string err;
 
+    if (plyfs_fuse_wire::is_fuse_wire_uri(source_utf8)) {
+        fs = plyfs_fuse_wire::open_fuse_wire_fs(source_utf8, read_only, &err);
+        if (fs) {
+            detected_fmt = "fusewire";
+            if (enable_cache && meta_ttl_ms > 0) {
+                plyfs::PosixCacheConfig ccfg;
+                ccfg.meta_ttl_ms = meta_ttl_ms;
+                ccfg.cache_meta_when_writable = !read_only;
+                ccfg.data_max_bytes = 0;
+                fs = std::make_unique<plyfs::CachedPosixFsOps>(std::move(fs), ccfg);
+            }
+        }
+    }
+
 #ifdef PLYFS_SDK_HAS_BACKENDS
-    {
+    if (!fs) {
         unionfs_backends::HttpRangeOptions http_opts;
         if (!build_sdk_http_options(nullptr, enable_cache_mode, &http_opts, &err)) {
             return set_err(PLYFS_ERR_INVALID_ARGUMENT, err);
@@ -1704,16 +1720,18 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
         }
     }
 
+    const bool is_fusewire = plyfs_fuse_wire::is_fuse_wire_uri(source_utf8);
     bool is_http_src = false;
 #ifdef PLYFS_SDK_HAS_BACKENDS
-    is_http_src = unionfs_backends::is_remote_network_url(source_w);
+    is_http_src = !is_fusewire && unionfs_backends::is_remote_network_url(source_w);
 #endif
 
+    const bool single_layer_writable = is_fusewire && !read_only && cow_w.empty();
     FrontendType fe_type = FrontendType::Auto;
     std::string fe_name;
     const plyfs_error_t fe_err = select_windows_frontend(
-        fe_req, /*single_layer_writable=*/false,
-        /*has_inmem_cow=*/(is_http_src && !cow_w.empty()), &fe_type, &fe_name);
+        fe_req, single_layer_writable,
+        /*has_inmem_cow=*/((is_http_src || is_fusewire) && !cow_w.empty()), &fe_type, &fe_name);
     if (fe_err != PLYFS_OK) return fe_err;
 
     std::unique_ptr<ScopedMemBackendToken> mem_guard;
@@ -1730,6 +1748,31 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
     bool resolved_by_probe = false;
     BackendPlan plan;
     std::string probe_err;
+
+    if (is_fusewire) {
+        std::string fw_err;
+        auto posix_fs = plyfs_fuse_wire::open_fuse_wire_fs(
+            source_utf8, /*read_only=*/read_only || !cow_w.empty(), &fw_err);
+        if (!posix_fs) {
+            return set_err(PLYFS_ERR_IO_ERROR,
+                           fw_err.empty() ? "failed to connect fusewire:// endpoint" : fw_err);
+        }
+        auto bk = std::make_unique<plyfs::PosixBackendAdapter>(std::move(posix_fs));
+        if (fe_type == FrontendType::ProjFs && cow_w.empty() && read_only) {
+            cfg.preopened_readonly_lower = std::shared_ptr<Backend>(std::move(bk));
+        } else {
+            mem_guard = std::make_unique<ScopedMemBackendToken>(std::move(bk));
+            if (single_layer_writable) {
+                cfg.single_layer_writable = true;
+                cfg.upper_backend_name = "plyfs_mem";
+                cfg.upper_path = mem_guard->token;
+            } else {
+                cfg.lower_backend_name = "plyfs_mem";
+                cfg.lower_path = mem_guard->token;
+            }
+        }
+        mounted_via_inmem = true;
+    }
 
 #ifdef PLYFS_SDK_HAS_BACKENDS
     if (is_http_src) {
@@ -1786,7 +1829,7 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
         }
     }
 
-    if (cfg.lower_path.empty() && !cfg.preopened_readonly_lower) {
+    if (!mounted_via_inmem && cfg.lower_path.empty() && !cfg.preopened_readonly_lower) {
         // Fallback: open directly via built-in MIT PosixImageFactory when plugin DLLs are absent.
 #ifdef PLYFS_SDK_HAS_BACKENDS
         std::string fmt, img_err;
@@ -1857,8 +1900,9 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
         return set_err(PLYFS_ERR_UNSUPPORTED, "unsupported Linux frontend: " + fe_req);
     }
 
+    const bool is_fusewire = plyfs_fuse_wire::is_fuse_wire_uri(source_utf8);
     struct stat src_st{};
-    const bool is_host_dir = (::stat(source_utf8, &src_st) == 0 && S_ISDIR(src_st.st_mode));
+    const bool is_host_dir = !is_fusewire && (::stat(source_utf8, &src_st) == 0 && S_ISDIR(src_st.st_mode));
     std::unique_ptr<plyfs::PosixFsOps> fs;
 
     if (!cow_dir.empty()) {
@@ -1866,7 +1910,15 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
             return set_err(PLYFS_ERR_IO_ERROR, "failed to create cow directory: " + cow_dir);
         }
         std::shared_ptr<plyfs_fuse::LowerSource> lower;
-        if (is_host_dir) {
+        if (is_fusewire) {
+            std::string fw_err;
+            auto fw = plyfs_fuse_wire::open_fuse_wire_fs(source_utf8, /*read_only=*/true, &fw_err);
+            if (!fw) {
+                return set_err(PLYFS_ERR_IO_ERROR,
+                               fw_err.empty() ? "failed to connect fusewire:// endpoint" : fw_err);
+            }
+            lower = std::make_shared<PosixFsOpsLowerSource>(std::move(fw), "fusewire");
+        } else if (is_host_dir) {
             auto rl = std::make_shared<plyfs_fuse::ReadonlyLower>();
             std::string lerr;
             if (!rl->open_root(source_utf8, &lerr)) {
@@ -1892,7 +1944,14 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
         }
         fs = std::make_unique<OverlayStorePosixFsOps>(std::move(store), cow_dir);
     } else {
-        if (is_host_dir) {
+        if (is_fusewire) {
+            std::string fw_err;
+            fs = plyfs_fuse_wire::open_fuse_wire_fs(source_utf8, read_only, &fw_err);
+            if (!fs) {
+                return set_err(PLYFS_ERR_IO_ERROR,
+                               fw_err.empty() ? "failed to connect fusewire:// endpoint" : fw_err);
+            }
+        } else if (is_host_dir) {
             auto rl = std::make_shared<plyfs_fuse::ReadonlyLower>();
             std::string lerr;
             if (!rl->open_root(source_utf8, &lerr)) {
@@ -1951,12 +2010,25 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
     if (!cow_dir.empty()) {
         return set_err(PLYFS_ERR_UNSUPPORTED, "cow_dir is not yet supported on macOS NFSv3 frontend");
     }
+    std::unique_ptr<plyfs::PosixFsOps> fs;
+    if (plyfs_fuse_wire::is_fuse_wire_uri(source_utf8)) {
+        std::string fw_err;
+        fs = plyfs_fuse_wire::open_fuse_wire_fs(source_utf8, read_only, &fw_err);
+        if (!fs) {
+            return set_err(PLYFS_ERR_IO_ERROR,
+                           fw_err.empty() ? "failed to connect fusewire:// endpoint" : fw_err);
+        }
+    } else {
 #ifdef PLYFS_SDK_HAS_BACKENDS
-    std::string fmt, img_err;
-    auto fs = unionfs_backends::open_posix_image_fs(
-        source_utf8, fmt_hint, read_only, &fmt, &img_err, &http_opts);
-    if (!fs) {
-        return set_err(PLYFS_ERR_UNSUPPORTED, img_err.empty() ? "failed to open image source" : img_err);
+        std::string fmt, img_err;
+        fs = unionfs_backends::open_posix_image_fs(
+            source_utf8, fmt_hint, read_only, &fmt, &img_err, &http_opts);
+        if (!fs) {
+            return set_err(PLYFS_ERR_UNSUPPORTED, img_err.empty() ? "failed to open image source" : img_err);
+        }
+#else
+        return set_err(PLYFS_ERR_UNSUPPORTED, "plyfs_backends not linked");
+#endif
     }
     plyfs_nfs3::Nfs3MountOptions nopts;
     nopts.mount_point = target_utf8;
@@ -1976,10 +2048,6 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_source(
     handle->nfs3_mount = std::move(mnt);
     *out_handle = handle;
     return clear_ok();
-#else
-    (void)cow_dir;
-    return set_err(PLYFS_ERR_UNSUPPORTED, "plyfs_backends not linked");
-#endif
 #else
     (void)fe_req;
     (void)fmt_hint;

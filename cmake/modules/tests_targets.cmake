@@ -3917,4 +3917,18 @@ target_link_libraries(test_nfs3_loopback PRIVATE
 )
 unionfs_copy_runtime_dlls(test_nfs3_loopback)
 
+# Phase 3 L2: Userspace Linux /dev/fuse Wire-Protocol Engine test
+add_executable(test_fuse_wire_engine
+    tests/test_fuse_wire_engine.cpp
+    src/frontends/fuse_wire/fuse_wire_posix_fs.cpp
+)
+target_include_directories(test_fuse_wire_engine PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_fuse_wire_engine PRIVATE
+    vfsbridge
+    ws2_32
+)
+unionfs_copy_runtime_dlls(test_fuse_wire_engine)
+
 

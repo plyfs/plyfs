@@ -155,6 +155,7 @@ install(TARGETS fastfs-control-sdk
 # v0.3.5: Cross-platform unified UTF-8 C11 VFS & Mount SDK (pure MIT core + optional plugin loader)
 add_library(plyfs-sdk SHARED
     src/sdk/plyfs_sdk.cpp
+    src/frontends/fuse_wire/fuse_wire_posix_fs.cpp
     src/runtime/plugin/plugin_loader.cpp
     "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_image_factory.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/common/deflate_checkpoint.cpp"

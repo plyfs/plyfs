@@ -134,11 +134,11 @@ jobs:
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs \
             hello_fuse3 memfs_fuse3 tarfs_fuse3 \
-            test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback \
+            test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine \
             --parallel
 
           ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback)$"
+            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/memfs_fuse3.exe" --version
@@ -164,4 +164,5 @@ jobs:
             bindings/python/tests/test_vfs_open.py `
             bindings/python/tests/test_http_zip.py `
             bindings/python/tests/test_phase3_m3_protocols.py `
+            bindings/python/tests/test_phase3_l2_fuse_wire.py `
             bindings/python/tests/test_phase3_pipeline.py

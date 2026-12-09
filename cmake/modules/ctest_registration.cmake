@@ -76,6 +76,8 @@ set_tests_properties(test_zip_deflate_checkpoint PROPERTIES TIMEOUT 60)
 
 add_test(NAME test_nfs3_loopback COMMAND test_nfs3_loopback)
 set_tests_properties(test_nfs3_loopback PROPERTIES TIMEOUT 60)
+add_test(NAME test_fuse_wire_engine COMMAND test_fuse_wire_engine)
+set_tests_properties(test_fuse_wire_engine PROPERTIES TIMEOUT 60)
 add_test(NAME test_fa15_07_io_diagnostics COMMAND test_fa15_07_io_diagnostics)
 set_tests_properties(test_fa15_07_io_diagnostics PROPERTIES TIMEOUT 90)
 add_test(NAME test_fa15_08_overlay_diff COMMAND test_fa15_08_overlay_diff)
@@ -1422,6 +1424,7 @@ set(_ci_gate_targets
     test_fa15_06_http_range
     test_zip_deflate_checkpoint
     test_nfs3_loopback
+    test_fuse_wire_engine
     test_fa15_07_io_diagnostics
     test_fa15_08_overlay_diff
     test_fa15_09_agent_workspace
