@@ -173,17 +173,6 @@ struct fuse_session;
 #define FUSE_SET_ATTR_FORCE     (1 << 9)
 #define FUSE_SET_ATTR_CTIME     (1 << 10)
 
-/* FUSE_INIT capability bits (matching libfuse3) */
-#define FUSE_CAP_ASYNC_READ       (1 << 0)
-#define FUSE_CAP_ATOMIC_O_TRUNC   (1 << 3)
-#define FUSE_CAP_BIG_WRITES       (1 << 5)
-#define FUSE_CAP_AUTO_INVAL_DATA  (1 << 12)
-#define FUSE_CAP_READDIRPLUS      (1 << 13)
-#define FUSE_CAP_READDIRPLUS_AUTO (1 << 14)
-#define FUSE_CAP_ASYNC_DIO        (1 << 15)
-#define FUSE_CAP_WRITEBACK_CACHE  (1 << 16)
-#define FUSE_CAP_PARALLEL_DIROPS  (1 << 18)
-
 struct fuse_ctx {
     plyfs_fuse_uid_t uid;
     plyfs_fuse_gid_t gid;
@@ -295,9 +284,10 @@ struct fuse_lowlevel_ops {
 #define fuse_reply_data             plyfs_ll_fuse_reply_data
 #define fuse_reply_statfs           plyfs_ll_fuse_reply_statfs
 #define fuse_reply_xattr            plyfs_ll_fuse_reply_xattr
-#define fuse_lowlevel_notify_inval_inode plyfs_ll_fuse_lowlevel_notify_inval_inode
-#define fuse_lowlevel_notify_inval_entry plyfs_ll_fuse_lowlevel_notify_inval_entry
-#define fuse_lowlevel_notify_delete      plyfs_ll_fuse_lowlevel_notify_delete
+#define fuse_lowlevel_notify_inval_inode  plyfs_ll_fuse_lowlevel_notify_inval_inode
+#define fuse_lowlevel_notify_inval_entry  plyfs_ll_fuse_lowlevel_notify_inval_entry
+#define fuse_lowlevel_notify_expire_entry plyfs_ll_fuse_lowlevel_notify_expire_entry
+#define fuse_lowlevel_notify_delete       plyfs_ll_fuse_lowlevel_notify_delete
 #define fuse_add_direntry           plyfs_ll_fuse_add_direntry
 #define fuse_add_direntry_plus      plyfs_ll_fuse_add_direntry_plus
 #define fuse_req_userdata           plyfs_ll_fuse_req_userdata
@@ -344,6 +334,12 @@ PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_inval_entry(struct fuse_session 
                                                             fuse_ino_t parent,
                                                             const char *name,
                                                             size_t namelen);
+static inline int plyfs_ll_fuse_lowlevel_notify_expire_entry(struct fuse_session *se,
+                                                             fuse_ino_t parent,
+                                                             const char *name,
+                                                             size_t namelen) {
+    return plyfs_ll_fuse_lowlevel_notify_inval_entry(se, parent, name, namelen);
+}
 PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_delete(struct fuse_session *se,
                                                        fuse_ino_t parent,
                                                        fuse_ino_t child,

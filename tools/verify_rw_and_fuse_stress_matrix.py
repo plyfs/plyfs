@@ -245,6 +245,42 @@ def create_dynamic_vhdx_with_ext4(vhdx_path: Path, mke2fs_bin: str, size_mb: int
         raw_tmp.unlink(missing_ok=True)
 
 
+def find_mkntfs() -> Optional[str]:
+    env_bin = os.environ.get("PLYFS_MKNTFS", "")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for cand in (
+        BUILD_DIR / "test_mkntfs.exe",
+        REPO_ROOT.parent / "unionfs-win" / "build" / "test_mkntfs.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    for name in ("mkntfs", "mkfs.ntfs"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return None
+
+
+def create_ntfs_raw(path: Path, mkntfs_bin: str, size_mb: int = 32) -> None:
+    with open(path, "wb") as f:
+        f.truncate(size_mb * 1024 * 1024)
+    r = subprocess.run(
+        [mkntfs_bin, "-F", "-Q", "-L", "PLYFS_NTFS", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    assert r.returncode == 0, f"mkntfs failed (rc={r.returncode}): {r.stdout} {r.stderr}"
+
+
+def create_dynamic_vhdx_with_ntfs(vhdx_path: Path, mkntfs_bin: str, size_mb: int = 32) -> None:
+    raw_tmp = vhdx_path.with_suffix(".seed.ntfs")
+    create_ntfs_raw(raw_tmp, mkntfs_bin, size_mb=size_mb)
+    try:
+        wrap_raw_in_dynamic_vhdx(raw_tmp, vhdx_path)
+    finally:
+        raw_tmp.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------------------
 # Process mount helper
 # ---------------------------------------------------------------------------
@@ -482,9 +518,12 @@ class CaseResult:
 
 
 results: List[CaseResult] = []
+_only_groups: Optional[set] = None
 
 
 def run_case(group: str, name: str, fn: Callable[[], str]) -> None:
+    if _only_groups is not None and group not in _only_groups:
+        return
     t0 = time.perf_counter()
     try:
         detail = fn()
@@ -498,6 +537,9 @@ def run_case(group: str, name: str, fn: Callable[[], str]) -> None:
 
 
 def main() -> int:
+    global _only_groups
+    if len(sys.argv) >= 3 and sys.argv[1] == "--only":
+        _only_groups = {g.strip() for g in sys.argv[2].split(",") if g.strip()}
     with tempfile.TemporaryDirectory(prefix="plyfs_stress_") as td:
         root = Path(td)
 
@@ -1010,6 +1052,144 @@ def main() -> int:
                 return "1MiB committed intact after mid-2MiB+30-file kill -9 + post-crash write persisted"
 
             run_case("M5-CRASH", "ext4_rw mid-write kill -9 recovery", case_ext4_kill_recovery)
+
+        # ===================================================================
+        # GROUP 6: Live Writable NTFS-Image & NTFS-in-VHDX (when ntfs-backend + mkntfs available)
+        # ===================================================================
+        has_ntfs_img = (BUILD_DIR / "plugins" / "ntfs-backend.dll").is_file() or (
+            BUILD_DIR / "ntfs-backend.dll"
+        ).is_file()
+        mkntfs_bin = find_mkntfs()
+        if has_ntfs_img and mkntfs_bin:
+            for fe in ("winfsp", "dokan"):
+                def case_ntfs_rw(fe_name: str = fe) -> str:
+                    nimg = root / f"disk_{fe_name}.ntfs"
+                    create_ntfs_raw(nimg, mkntfs_bin, size_mb=32)
+                    mnt1 = root / f"mnt_ntfs_{fe_name}_1"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(nimg), str(mnt1)],
+                        mnt1, lambda: mnt1.exists(), f"ntfs_rw[{fe_name}]"
+                    ):
+                        workload_basic_unicode_and_atomic_replace(mnt1)
+                        sql_info = workload_real_sqlite(mnt1)
+                        git_info = workload_real_git(mnt1)
+                        tp_info = workload_throughput(mnt1, size_mb=4, name="bulk_4m.bin")
+                        persist_sha = hashlib.sha256((mnt1 / "bulk_4m.bin").read_bytes()).hexdigest()
+                    mnt2 = root / f"mnt_ntfs_{fe_name}_2"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(nimg), str(mnt2)],
+                        mnt2, lambda: (mnt2 / "bulk_4m.bin").is_file(), f"ntfs_rw_remount[{fe_name}]"
+                    ):
+                        assert hashlib.sha256((mnt2 / "bulk_4m.bin").read_bytes()).hexdigest() == persist_sha
+                        conn = sqlite3.connect(str(mnt2 / "app.sqlite3"))
+                        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                        conn.close()
+                    return f"remount ok | {sql_info} | {git_info} | {tp_info}"
+
+                run_case("M6-NTFS", f"ntfs_rw[{fe}] (Unicode+SQLite+Git+4MiB+remount)", case_ntfs_rw)
+
+                def case_ntfs_in_vhdx_rw(fe_name: str = fe) -> str:
+                    vhdx = root / f"ntfs_{fe_name}.vhdx"
+                    create_dynamic_vhdx_with_ntfs(vhdx, mkntfs_bin, size_mb=32)
+                    mnt1 = root / f"mnt_ntfs_vhdx_{fe_name}_1"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(vhdx), str(mnt1)],
+                        mnt1, lambda: mnt1.exists(), f"ntfs_vhdx[{fe_name}]"
+                    ):
+                        tp_info = workload_throughput(mnt1, size_mb=4, name="bulk_4m.bin")
+                        want_sha = hashlib.sha256((mnt1 / "bulk_4m.bin").read_bytes()).hexdigest()
+                    mnt2 = root / f"mnt_ntfs_vhdx_{fe_name}_2"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(vhdx), str(mnt2)],
+                        mnt2, lambda: (mnt2 / "bulk_4m.bin").is_file(), f"ntfs_vhdx_remount[{fe_name}]"
+                    ):
+                        assert hashlib.sha256((mnt2 / "bulk_4m.bin").read_bytes()).hexdigest() == want_sha
+                    return f"VHDX-NTFS persisted across remount | {tp_info}"
+
+                run_case("M6-NTFS", f"ntfs_in_vhdx_rw[{fe}] (4MiB+remount)", case_ntfs_in_vhdx_rw)
+
+            def case_ntfs_ro_cow_isolation() -> str:
+                nimg = root / "ntfs_iso.ntfs"
+                create_ntfs_raw(nimg, mkntfs_bin, size_mb=32)
+                mnt_seed = root / "mnt_ntfs_seed"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(nimg), str(mnt_seed)],
+                    mnt_seed, lambda: mnt_seed.exists(), "ntfs_seed"
+                ):
+                    (mnt_seed / "base.txt").write_text("immutable-ntfs", encoding="utf-8")
+                orig_sha = hashlib.sha256(nimg.read_bytes()).hexdigest()
+
+                mnt_ro = root / "mnt_ntfs_ro"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--frontend", "winfsp", str(nimg), str(mnt_ro)],
+                    mnt_ro, lambda: (mnt_ro / "base.txt").is_file(), "ntfs_ro"
+                ):
+                    assert (mnt_ro / "base.txt").read_text(encoding="utf-8") == "immutable-ntfs"
+                    try:
+                        (mnt_ro / "nope.txt").write_text("no")
+                        raise AssertionError("RO ntfs mount unexpectedly allowed write!")
+                    except OSError:
+                        pass
+                assert hashlib.sha256(nimg.read_bytes()).hexdigest() == orig_sha
+
+                mnt_cow = root / "mnt_ntfs_cow"
+                cow_dir = root / "cow_ntfs"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--frontend", "winfsp",
+                     "--cow", str(cow_dir), str(nimg), str(mnt_cow)],
+                    mnt_cow, lambda: (mnt_cow / "base.txt").is_file(), "ntfs_cow"
+                ):
+                    (mnt_cow / "base.txt").write_text("shadowed-ntfs", encoding="utf-8")
+                    (mnt_cow / "cow_only.txt").write_text("cow-ntfs", encoding="utf-8")
+                assert hashlib.sha256(nimg.read_bytes()).hexdigest() == orig_sha
+                assert (cow_dir / "cow_only.txt").read_text(encoding="utf-8") == "cow-ntfs"
+                return "RO blocked write + COW isolated upper + ntfs SHA-256 unchanged"
+
+            run_case("M6-NTFS", "ntfs RO vs COW isolation [winfsp]", case_ntfs_ro_cow_isolation)
+
+            def case_ntfs_kill_recovery() -> str:
+                nimg = root / "ntfs_crash.ntfs"
+                create_ntfs_raw(nimg, mkntfs_bin, size_mb=32)
+                committed = os.urandom(1024 * 1024)
+                c_sha = hashlib.sha256(committed).hexdigest()
+                mnt1 = root / "mnt_ntfs_kill_1"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(nimg), str(mnt1)],
+                    mnt1, lambda: mnt1.exists(), "ntfs_kill_1"
+                ):
+                    (mnt1 / "committed.bin").write_bytes(committed)
+
+                mnt2 = root / "mnt_ntfs_kill_2"
+                proc = subprocess.Popen(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(nimg), str(mnt2)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for _ in range(80):
+                    if (mnt2 / "committed.bin").is_file():
+                        break
+                    time.sleep(0.05)
+                assert (mnt2 / "committed.bin").is_file()
+                (mnt2 / "inflight.bin").write_bytes(os.urandom(2 * 1024 * 1024))
+                proc.kill()
+                proc.wait(timeout=5)
+                time.sleep(0.25)
+
+                mnt3 = root / "mnt_ntfs_kill_3"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(nimg), str(mnt3)],
+                    mnt3, lambda: (mnt3 / "committed.bin").is_file(), "ntfs_kill_3"
+                ):
+                    assert hashlib.sha256((mnt3 / "committed.bin").read_bytes()).hexdigest() == c_sha
+                    (mnt3 / "post_crash.txt").write_bytes(b"ntfs-alive\n")
+                mnt4 = root / "mnt_ntfs_kill_4"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(nimg), str(mnt4)],
+                    mnt4, lambda: (mnt4 / "post_crash.txt").is_file(), "ntfs_kill_4"
+                ):
+                    assert (mnt4 / "post_crash.txt").read_bytes() == b"ntfs-alive\n"
+                return "1MiB committed intact after mid-2MiB kill -9 + post-crash write persisted"
+
+            run_case("M6-NTFS", "ntfs_rw mid-write kill -9 recovery", case_ntfs_kill_recovery)
 
     # Summary
     passed = sum(1 for r in results if r.passed)

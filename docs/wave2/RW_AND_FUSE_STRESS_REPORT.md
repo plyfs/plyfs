@@ -1,8 +1,8 @@
 # PlyFS 可写后端与虚拟 Linux FUSE 实机压测与场景组合报告
 
-> 测试环境：Windows x64（WinFsp + Dokany 2 + Windows ProjFS 实机驱动同时可用；Full 模式启用 `fuse2fs-backend.dll`）  
-> 测试脚本：[`tools/verify_rw_and_fuse_stress_matrix.py`](../../tools/verify_rw_and_fuse_stress_matrix.py)  
-> 结论：**25 / 25 实机压测、ext4 可写镜像、崩溃恢复与排列组合场景全部通过**，累计在实机压测与强杀恢复中捕获并根因修复 **4 个真实生产缺陷**。
+> 测试环境：Windows x64（WinFsp + Dokany 2 + Windows ProjFS 实机驱动同时可用；Full 模式启用 `fuse2fs-backend.dll` 与 `ntfs-backend.dll`）  
+> 测试脚本：[`tools/verify_rw_and_fuse_stress_matrix.py`](../../tools/verify_rw_and_fuse_stress_matrix.py)（支持 `--only M6-NTFS` 等分组筛选）  
+> 结论：**31 / 31 实机压测、ext4/NTFS 可写镜像、崩溃恢复与排列组合场景全部通过**，累计在实机压测与上游原版 FUSE3 实战编译中捕获并根因修复 **5 类真实生产缺陷 / 头文件缺口**。
 
 ---
 
@@ -29,7 +29,7 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 1. **Windows 挂载前端**：`winfsp`、`dokan`（Dokany 2）、`projfs`（Windows Projected File System）
 2. **后端与协议**：
    - 可写归档：纯 MIT 可写 `ZipFs`（含已有条目读写、0 条目空 ZIP 创建与写回、ZIP 完整性校验）
-   - 可写虚拟磁盘 + 文件系统：动态 VHDX 1.0 容器内嵌 FAT32（`fat32_in_vhdx_rw`）、原生可写 ext4（`ext4_rw`，基于 `fuse2fs-backend.dll`）及动态 VHDX 1.0 容器内嵌 ext4（`ext4_in_vhdx_rw`），均含卸载后二次挂载持久化验证
+   - 可写虚拟磁盘 + 文件系统：动态 VHDX 1.0 容器内嵌 FAT32（`fat32_in_vhdx_rw`）、原生可写 ext4（`ext4_rw`，`fuse2fs-backend.dll`）、动态 VHDX 内嵌 ext4（`ext4_in_vhdx_rw`）、原生可写 NTFS 镜像（`ntfs_rw`，`ntfs-backend.dll`）及动态 VHDX 内嵌 NTFS（`ntfs_in_vhdx_rw`），均含卸载后二次挂载持久化验证
    - Drop-in Linux FUSE 3 / FUSE 2：`passthrough_fuse3`（高阶 API）、`memfs_ll_fuse3`（低阶多线程 API）、`hello_fuse2`（FUSE2 兼容层）
    - 跨进程 FUSE Wire 协议：`plyfs mount --direct --rw fusewire://...` 驱动纯 Python Linux FUSE 守护进程
 3. **挂载模式与护栏**：`--rw`（直接落盘）、`--cow`（下层隔离、上层写）、默认只读（阻断写入）、只读容器 `qcow2` 的 `--rw` 快速拒绝护栏
@@ -44,7 +44,7 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 
 ---
 
-## 3. 25 组实机测试结果明细
+## 3. 31 组实机测试结果明细
 
 ### 3.1 基础读写、虚拟 FUSE 与隔离矩阵（M1–M3，16 / 16 通过）
 
@@ -86,6 +86,17 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 | M5-CRASH | `fat32_in_vhdx_rw mid-write kill -9 recovery` | 2.10s | 写 2 MiB 中途 `kill -9` 后重挂：已提交 1 MiB SHA-256 完好，崩溃后新写入可正常持久化 | PASS |
 | M5-CRASH | `ext4_rw mid-write kill -9 recovery` | 0.97s | 写 2 MiB + 30 文件中途 `kill -9` 后重挂：已提交 1 MiB SHA-256 完好，崩溃后新写入可正常持久化 | PASS |
 
+### 3.4 原生 NTFS 镜像与 VHDX 内嵌 NTFS 实机可写验证（M6-NTFS，6 / 6 通过）
+
+| 分组 | 测试场景 | 实测数据与验证结果 | 状态 |
+| :--- | :--- | :--- | :---: |
+| M6-NTFS | `ntfs_rw[winfsp]` (Unicode+SQLite+Git+4MiB+remount) | 重挂后 SQLite `integrity=ok`；Git 2 commits + diff；4MiB 写 `1505.1 MB/s` / 读 `1121.9 MB/s` | PASS |
+| M6-NTFS | `ntfs_rw[dokan]` (Unicode+SQLite+Git+4MiB+remount) | 重挂后 SQLite `integrity=ok`；Git 2 commits + diff；4MiB 写 `539.7 MB/s` / 读 `752.1 MB/s` | PASS |
+| M6-NTFS | `ntfs_in_vhdx_rw[winfsp]` (4MiB+remount) | 动态 VHDX+NTFS 重挂持久化 + SHA-256 一致；4MiB 写 `717.3 MB/s` / 读 `1045.0 MB/s` | PASS |
+| M6-NTFS | `ntfs_in_vhdx_rw[dokan]` (4MiB+remount) | 动态 VHDX+NTFS 重挂持久化 + SHA-256 一致；4MiB 写 `469.1 MB/s` / 读 `811.0 MB/s` | PASS |
+| M6-NTFS | `ntfs RO vs COW isolation [winfsp]` | RO 阻断写入；COW 隔离到 upper；原 `.ntfs` 镜像 SHA-256 零变动 | PASS |
+| M6-NTFS | `ntfs_rw mid-write kill -9 recovery` | 写 2 MiB 中途 `kill -9` 后重挂：已提交 1 MiB SHA-256 完好，崩溃后新写入正常持久化 | PASS |
+
 ---
 
 ## 4. 压测捕获并修复的 4 个生产缺陷
@@ -110,3 +121,30 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 ### 缺陷 4：可写 `ZipFs` 崩溃后遗留 `.plyfs-tmp.*` 临时大文件 + Windows 替换瞬态共享冲突
 - **现象**：在 5 轮并发写入中途 `kill -9` 压测中，虽然目标 `.zip` 始终保持原子完整（`testzip=OK`），但进程被强杀在临时包写入阶段时，会永久遗留与整个压缩包等大的 `<name>.zip.plyfs-tmp.<seq>` 孤儿文件；同时纯序数命名存在跨进程碰撞风险，Windows 下 `MoveFileExW` 若遇杀软/索引器瞬态占用也会直接失败。
 - **修复仓库**：`plyfs-backends`（`src/backends/zip/zip_fs.cpp`），改为 `.<pid>.<seq>` 命名隔离、可写打开时自动清扫上一次崩溃遗留的可删除 `.plyfs-tmp.*` 孤儿文件，并为 Windows `MoveFileExW` 增加针对 `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` 的有界退避重试。
+
+---
+
+## 5. 真实上游 Linux FUSE 源码“0 改动编译 + 实机挂载”检验
+
+使用上游原版 `libfuse 3.16.2`（`example/*.c`，零行改动）及 2 个第三方 GitHub 开源 FUSE 仓库，仅传入 `-I include/plyfs_fuse3 -I src libplyfs-sdk.dll.a` 直接用 MinGW `gcc` 编译并在 Windows 上实机挂载：
+
+| 上游源码 / 外部仓库 | 0 改动编译 | 实机 Windows 挂载 | 说明与暴露的边界 |
+| :--- | :---: | :---: | :--- |
+| `libfuse 3.16.2 / example/hello.c` | **PASS** | **PASS** | 读出 `'Hello World!'` |
+| `libfuse 3.16.2 / example/hello_ll.c` | **PASS** | **PASS** | 低阶 FUSE3 API，读出 `'Hello World!'` |
+| `libfuse 3.16.2 / example/passthrough.c` | **PASS** | **PASS** | 配合 `PLYFS_POSIX_ROOT` 实现真实读写透传（创建/目录/写回宿主机全通） |
+| `libfuse 3.16.2 / example/passthrough_fh.c` | **PASS** | 1 行 LLP64 后 **PASS** | 0 改动直接编译通过；上游第 133 行写了 Linux LP64 假定 `fi->fh = (unsigned long) d;`（Windows LLP64 下 32 位截断堆指针），仅将该强转改为 `(uintptr_t)` 后 `opendir`/`readdir`/`read_buf`/`write_buf`（`fuse_bufvec`）实机读写全通 |
+| `libfuse 3.16.2 / example/notify_inval_inode.c` | **PASS** | **PASS** | 读出实时 `'The current time is ...'` |
+| `libfuse 3.16.2 / example/null.c` | **PASS** | — | 首轮暴露 `#define stat plyfs_fuse_stat` 函数调用宏冲突与 `getuid/getgid` 缺失，修复头文件后 0 改动编过 |
+| `libfuse 3.16.2 / example/printcap.c` | **PASS** | — | 首轮暴露缺失部分 `FUSE_CAP_*` 能力常量，补齐 `fuse_common.h` 后 0 改动编过 |
+| 外部仓库 `fntlnz/fuse-example`（FUSE2） | **PASS** | **PASS** | 第三方 GitHub FUSE2 源码 0 改动编译并实机读出文件内容 |
+| `libfuse 3.16.2 / notify_inval_entry.c` | FAIL（边界） | — | 已补齐 4 参 `fuse_lowlevel_notify_expire_entry`；仅余 Linux `SIGPIPE` 信号常量（属非文件系统信号语义边界） |
+| `libfuse 3.16.2 / invalidate_path.c` | FAIL（边界） | — | 使用高阶手动生命周期 API（`fuse_new`/`fuse_mount`/`fuse_invalidate_path`） |
+| `libfuse 3.16.2 / passthrough_ll.c` | FAIL（边界） | — | 强依赖 `<sys/xattr.h>` 与 Linux `O_PATH` / `/proc/self/fd` |
+| 外部仓库 `mpartel/bindfs`（92 KB 中型项目） | FAIL（边界） | — | 依赖 Autotools `./configure` 生成的 `config.h` 及 `pwd.h`/`grp.h` 用户组映射，符合架构红线预期 |
+
+**实战中顺手修复的 3 处纯 FUSE3 头文件缺口**：
+1. `include/plyfs_fuse3/plyfs_posix_win32.h`：补齐 `plyfs_fuse_stat(path, st)` 内联封装（修复 `#define stat plyfs_fuse_stat` 导致调用 `stat()` 报错）以及 `getuid`/`geteuid`/`getgid`/`getegid` 内联辅助。
+2. `include/plyfs_fuse3/fuse3/fuse_common.h`：补齐标准 `libfuse3` 完整 `FUSE_CAP_*` 能力位宏定义。
+3. `include/plyfs_fuse3/fuse3/fuse_lowlevel.h`：补齐 `fuse_lowlevel_notify_expire_entry`（4 参）转发。
+

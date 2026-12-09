@@ -156,12 +156,37 @@ PLYFS_SDK_API int plyfs_win_unlinkat(int dirfd, const char *path, int flags);
 PLYFS_SDK_API int plyfs_win_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 PLYFS_SDK_API int plyfs_win_utimensat(int dirfd, const char *path, const struct plyfs_fuse_timespec times[2], int flags);
 
-/* Both C and C++ allow `struct plyfs_fuse_statvfs` (elaborated type specifier)
- * to coexist with the function `plyfs_fuse_statvfs(path, st)` alongside
- * `#define statvfs plyfs_fuse_statvfs`. */
+/* Both C and C++ allow `struct plyfs_fuse_stat` / `struct plyfs_fuse_statvfs`
+ * (elaborated type specifiers) to coexist with the inline functions
+ * `plyfs_fuse_stat(path, st)` / `plyfs_fuse_statvfs(path, st)` alongside
+ * `#define stat plyfs_fuse_stat` and `#define statvfs plyfs_fuse_statvfs`. */
+static inline int plyfs_fuse_stat(const char *path, struct plyfs_fuse_stat *st) {
+    return plyfs_win_stat(path, st);
+}
 static inline int plyfs_fuse_statvfs(const char *path, struct plyfs_fuse_statvfs *st) {
     return plyfs_win_statvfs(path, st);
 }
+
+/* Minimal owner-ID helpers commonly used inside FUSE getattr() callbacks. */
+#ifndef PLYFS_WIN_UID_HELPERS_DEFINED
+#define PLYFS_WIN_UID_HELPERS_DEFINED
+static inline uint32_t plyfs_win_getuid(void)  { return 0u; }
+static inline uint32_t plyfs_win_geteuid(void) { return 0u; }
+static inline uint32_t plyfs_win_getgid(void)  { return 0u; }
+static inline uint32_t plyfs_win_getegid(void) { return 0u; }
+#  ifndef getuid
+#    define getuid()  plyfs_win_getuid()
+#  endif
+#  ifndef geteuid
+#    define geteuid() plyfs_win_geteuid()
+#  endif
+#  ifndef getgid
+#    define getgid()  plyfs_win_getgid()
+#  endif
+#  ifndef getegid
+#    define getegid() plyfs_win_getegid()
+#  endif
+#endif
 
 /* Transparent drop-in POSIX symbol redirections.
  * Function-like macros ensure struct member names (e.g. `.open`, `.mkdir`, `.readdir`,

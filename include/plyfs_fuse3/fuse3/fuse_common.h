@@ -30,6 +30,92 @@ typedef int32_t  plyfs_fuse_pid_t;
 #endif
 
 /* ------------------------------------------------------------------ */
+/*  FUSE3 Capability Flags (matching upstream libfuse3 fuse_common.h) */
+/* ------------------------------------------------------------------ */
+
+#ifndef FUSE_CAP_ASYNC_READ
+#define FUSE_CAP_ASYNC_READ          (1u << 0)
+#endif
+#ifndef FUSE_CAP_POSIX_LOCKS
+#define FUSE_CAP_POSIX_LOCKS         (1u << 1)
+#endif
+#ifndef FUSE_CAP_ATOMIC_O_TRUNC
+#define FUSE_CAP_ATOMIC_O_TRUNC      (1u << 3)
+#endif
+#ifndef FUSE_CAP_EXPORT_SUPPORT
+#define FUSE_CAP_EXPORT_SUPPORT      (1u << 4)
+#endif
+#ifndef FUSE_CAP_BIG_WRITES
+#define FUSE_CAP_BIG_WRITES          (1u << 5)
+#endif
+#ifndef FUSE_CAP_DONT_MASK
+#define FUSE_CAP_DONT_MASK           (1u << 6)
+#endif
+#ifndef FUSE_CAP_SPLICE_WRITE
+#define FUSE_CAP_SPLICE_WRITE        (1u << 7)
+#endif
+#ifndef FUSE_CAP_SPLICE_MOVE
+#define FUSE_CAP_SPLICE_MOVE         (1u << 8)
+#endif
+#ifndef FUSE_CAP_SPLICE_READ
+#define FUSE_CAP_SPLICE_READ         (1u << 9)
+#endif
+#ifndef FUSE_CAP_FLOCK_LOCKS
+#define FUSE_CAP_FLOCK_LOCKS         (1u << 10)
+#endif
+#ifndef FUSE_CAP_IOCTL_DIR
+#define FUSE_CAP_IOCTL_DIR           (1u << 11)
+#endif
+#ifndef FUSE_CAP_AUTO_INVAL_DATA
+#define FUSE_CAP_AUTO_INVAL_DATA     (1u << 12)
+#endif
+#ifndef FUSE_CAP_READDIRPLUS
+#define FUSE_CAP_READDIRPLUS         (1u << 13)
+#endif
+#ifndef FUSE_CAP_READDIRPLUS_AUTO
+#define FUSE_CAP_READDIRPLUS_AUTO    (1u << 14)
+#endif
+#ifndef FUSE_CAP_ASYNC_DIO
+#define FUSE_CAP_ASYNC_DIO           (1u << 15)
+#endif
+#ifndef FUSE_CAP_WRITEBACK_CACHE
+#define FUSE_CAP_WRITEBACK_CACHE     (1u << 16)
+#endif
+#ifndef FUSE_CAP_NO_OPEN_SUPPORT
+#define FUSE_CAP_NO_OPEN_SUPPORT     (1u << 17)
+#endif
+#ifndef FUSE_CAP_PARALLEL_DIROPS
+#define FUSE_CAP_PARALLEL_DIROPS     (1u << 18)
+#endif
+#ifndef FUSE_CAP_POSIX_ACL
+#define FUSE_CAP_POSIX_ACL           (1u << 19)
+#endif
+#ifndef FUSE_CAP_HANDLE_KILLPRIV
+#define FUSE_CAP_HANDLE_KILLPRIV     (1u << 20)
+#endif
+#ifndef FUSE_CAP_CACHE_SYMLINKS
+#define FUSE_CAP_CACHE_SYMLINKS      (1u << 23)
+#endif
+#ifndef FUSE_CAP_NO_OPENDIR_SUPPORT
+#define FUSE_CAP_NO_OPENDIR_SUPPORT  (1u << 24)
+#endif
+#ifndef FUSE_CAP_EXPLICIT_INVAL_DATA
+#define FUSE_CAP_EXPLICIT_INVAL_DATA (1u << 25)
+#endif
+#ifndef FUSE_CAP_EXPIRE_ONLY
+#define FUSE_CAP_EXPIRE_ONLY         (1u << 26)
+#endif
+#ifndef FUSE_CAP_SETXATTR_EXT
+#define FUSE_CAP_SETXATTR_EXT        (1u << 27)
+#endif
+#ifndef FUSE_CAP_HANDLE_KILLPRIV_V2
+#define FUSE_CAP_HANDLE_KILLPRIV_V2  (1u << 28)
+#endif
+#ifndef FUSE_CAP_DIRECT_IO_ALLOW_MMAP
+#define FUSE_CAP_DIRECT_IO_ALLOW_MMAP (1u << 29)
+#endif
+
+/* ------------------------------------------------------------------ */
 /*  FUSE3 Buffer Vector (struct fuse_buf / fuse_bufvec)               */
 /* ------------------------------------------------------------------ */
 
