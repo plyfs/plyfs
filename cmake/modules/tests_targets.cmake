@@ -3862,7 +3862,7 @@ add_dependencies(test_plyfs_sdk_c11
 unionfs_copy_runtime_dlls(test_plyfs_sdk_c11)
 
 # Phase 3 M2: Drop-in <fuse3/fuse.h> + fuse_main() pure-C99 demo executables
-foreach(_dropin_name hello_fuse3 memfs_fuse3)
+foreach(_dropin_name hello_fuse3 memfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
     add_executable(${_dropin_name}
         examples/fuse3-dropin/${_dropin_name}.c
     )

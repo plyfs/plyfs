@@ -60,6 +60,7 @@ endif()
 set(PLYFS_SDK_SOURCES
     "${UNIONFS_ROOT}/src/sdk/plyfs_sdk.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_wire_posix_fs.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_lowlevel_bridge.cpp"
 )
 
 set(PLYFS_SDK_HAVE_FUSE3 FALSE)
@@ -111,6 +112,11 @@ endif()
 target_include_directories(plyfs-sdk PRIVATE
     "${UNIONFS_ROOT}/src"
     "${UNIONFS_ROOT}/src/frontends/fuse3"
+)
+# Scope drop-in include/plyfs_fuse3 strictly to fuse_lowlevel_bridge.cpp so
+# fuse3_posix_bridge.cpp always includes system <fuse3/fuse.h> on Linux.
+set_source_files_properties("${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_lowlevel_bridge.cpp"
+    PROPERTIES INCLUDE_DIRECTORIES "${UNIONFS_ROOT}/include/plyfs_fuse3"
 )
 target_compile_definitions(plyfs-sdk PRIVATE PLYFS_SDK_BUILD=1)
 target_compile_options(plyfs-sdk PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -177,7 +183,7 @@ if(PLYFS_SDK_BUILD_TESTS)
     add_test(NAME test_plyfs_sdk_c11
         COMMAND test_plyfs_sdk_c11 "${UNIONFS_ROOT}/assets/demo-qcow2-iso.qcow2")
 
-    foreach(_dropin_name hello_fuse3 memfs_fuse3)
+    foreach(_dropin_name hello_fuse3 memfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
         add_executable(${_dropin_name}
             "${UNIONFS_ROOT}/examples/fuse3-dropin/${_dropin_name}.c"
         )

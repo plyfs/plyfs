@@ -133,7 +133,7 @@ jobs:
           cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends"
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs \
-            hello_fuse3 memfs_fuse3 tarfs_fuse3 \
+            hello_fuse3 memfs_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine \
             --parallel
 
@@ -143,6 +143,8 @@ jobs:
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/memfs_fuse3.exe" --version
           "$PWD/bld-cowgit/tarfs_fuse3.exe" --version
+          "$PWD/bld-cowgit/hello_ll_fuse3.exe" --version
+          "$PWD/bld-cowgit/memfs_ll_fuse3.exe" --version
           "$PWD/bld-cowgit/cowgit.exe" --version
           "$PWD/bld-cowgit/git-cow.exe" --version
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$PWD/bld-cowgit/cowgit.exe" mcp | grep -q 'worktree_remove'

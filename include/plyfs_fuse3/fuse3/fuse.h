@@ -49,6 +49,7 @@
 #include <unistd.h>
 #endif
 
+#include "fuse_opt.h"
 #include "vfsbridge/plyfs_vfs_c.h"
 
 /* Host stat escape hatch before `struct stat` compatibility mapping */
@@ -71,6 +72,9 @@ static inline int plyfs_host_stat_path(const char *path, struct stat *st) {
 #endif
 #ifndef EOVERFLOW
 #define EOVERFLOW 75
+#endif
+#ifndef O_ACCMODE
+#define O_ACCMODE 3
 #endif
 #ifndef UTIME_NOW
 #define UTIME_NOW PLYFS_UTIME_NOW
@@ -107,10 +111,14 @@ enum fuse_fill_dir_flags {
     FUSE_FILL_DIR_PLUS = (1 << 1)
 };
 
+#ifndef PLYFS_FUSE_PORTABLE_TYPES_DEFINED
+#define PLYFS_FUSE_PORTABLE_TYPES_DEFINED
 typedef int64_t  plyfs_fuse_off_t;
 typedef uint32_t plyfs_fuse_mode_t;
 typedef uint32_t plyfs_fuse_uid_t;
 typedef uint32_t plyfs_fuse_gid_t;
+typedef int32_t  plyfs_fuse_pid_t;
+#endif
 
 typedef struct plyfs_fuse_file_info  plyfs_dropin_file_info_t;
 typedef struct plyfs_fuse_conn_info  plyfs_dropin_conn_info_t;
@@ -120,6 +128,8 @@ typedef struct plyfs_fuse_context    plyfs_dropin_context_t;
 /* Map standard POSIX struct tags & scalar types to PlyFS 64-bit portable ABI
  * unless the consumer explicitly opts out with PLYFS_FUSE_KEEP_HOST_STAT. */
 #ifndef PLYFS_FUSE_KEEP_HOST_STAT
+#  ifndef PLYFS_FUSE_STAT_MACROS_APPLIED
+#    define PLYFS_FUSE_STAT_MACROS_APPLIED
 #  ifdef stat
 #    undef stat
 #  endif
@@ -161,6 +171,7 @@ typedef struct plyfs_fuse_context    plyfs_dropin_context_t;
 #  define st_atime st_atim.tv_sec
 #  define st_mtime st_mtim.tv_sec
 #  define st_ctime st_ctim.tv_sec
+#  endif
 #endif
 
 #define fuse_file_info plyfs_fuse_file_info
