@@ -12,6 +12,9 @@
 #include "cowgit_mcp.h"
 #include "cowgit_shim.h"
 #include "cowgit_store.h"
+#ifdef _WIN32
+#include "runtime/config/plyfs_config.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -321,7 +324,10 @@ int cmd_sandbox(const std::vector<std::string> &args,
         bool include_dirty = true;
         std::vector<std::string> cli_submounts;
         for (std::size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--name" && i + 1 < args.size()) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--submount <rel=src>]\n");
+                return 0;
+            } else if (args[i] == "--name" && i + 1 < args.size()) {
                 name = args[++i];
             } else if (args[i] == "--frontend" && i + 1 < args.size()) {
                 frontend = args[++i];
@@ -342,9 +348,10 @@ int cmd_sandbox(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+        const std::string warn = engine_last_mount_warning();
         if (as_json) {
             std::printf("{\"ok\": true, \"id\": %s, \"name\": %s, \"view_path\": %s, "
-                        "\"base_repo\": %s, \"git_dir\": %s, \"cow_dir\": %s, \"frontend\": %s}\n",
+                        "\"base_repo\": %s, \"git_dir\": %s, \"cow_dir\": %s, \"frontend\": %s",
                         json::quote(e.id).c_str(),
                         json::quote(e.name).c_str(),
                         json::quote(e.mount_point_abs).c_str(),
@@ -352,15 +359,26 @@ int cmd_sandbox(const std::vector<std::string> &args,
                         json::quote(e.git_dir_abs).c_str(),
                         json::quote(e.cow_dir_abs).c_str(),
                         json::quote(e.frontend).c_str());
+            if (!warn.empty()) {
+                std::printf(", \"warning\": %s", json::quote(warn).c_str());
+            }
+            std::printf("}\n");
         } else {
             std::printf("Created sandbox %s\n  view : %s\n  base : %s\n  cow  : %s\n",
                         e.id.c_str(), e.mount_point_abs.c_str(),
                         e.base_repo.c_str(), e.cow_dir_abs.c_str());
+            if (!warn.empty()) {
+                std::fprintf(stderr, "Warning: %s\n", warn.c_str());
+            }
         }
         return 0;
     }
 
     if (sub == "list") {
+        if (args.size() >= 2 && (args[1] == "-h" || args[1] == "--help")) {
+            std::printf("Usage: cowgit sandbox list [base]\n");
+            return 0;
+        }
         const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
         const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
         std::vector<StoreEntry> all;
@@ -400,6 +418,10 @@ int cmd_sandbox(const std::vector<std::string> &args,
         return 0;
     }
 
+    if (args.size() >= 2 && (args[1] == "-h" || args[1] == "--help")) {
+        std::printf("Usage: cowgit sandbox %s <id> [options]\n", sub.c_str());
+        return 0;
+    }
     if (args.size() < 2) {
         print_error(as_json, "missing sandbox id for: cowgit sandbox " + sub);
         return 2;
@@ -417,9 +439,24 @@ int cmd_sandbox(const std::vector<std::string> &args,
         for (std::size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--label" && i + 1 < args.size()) label = args[++i];
         }
+        const bool need_quiesce = is_block_overlay_cow(entry.cow_dir_abs) && engine_status(entry).mounted;
+        if (need_quiesce && !engine_unmount(entry, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
         SnapshotInfo snap;
-        if (!create_cow_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs,
-                                 entry.git_dir_abs, label, &snap, &err)) {
+        const bool snap_ok = create_cow_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs,
+                                                 entry.git_dir_abs, label, &snap, &err);
+        if (need_quiesce) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            std::string rem_err;
+            if (!engine_mount(entry, mopts, &rem_err) && snap_ok) {
+                print_error(as_json, "snapshot created but remount failed: " + rem_err);
+                return 1;
+            }
+        }
+        if (!snap_ok) {
             print_error(as_json, err);
             return 1;
         }
@@ -734,7 +771,10 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::vector<std::string> cli_submounts;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "-b" && i + 1 < args.size()) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--submount <rel=src>]\n");
+                return 0;
+            } else if (args[i] == "-b" && i + 1 < args.size()) {
                 branch = args[++i];
                 create_branch = true;
             } else if (args[i] == "--base" && i + 1 < args.size()) {
@@ -863,12 +903,18 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         upsert_registry_entry(base.cowgit_root, e);
 
+        const std::string warn = engine_last_mount_warning();
         if (as_json) {
-            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"share_ignored\": %s}\n",
+            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"share_ignored\": %s",
                         json::quote(e.id).c_str(),
                         json::quote(e.mount_point_abs).c_str(),
                         json::quote(e.branch).c_str(),
+                        json::quote(e.frontend).c_str(),
                         json::string_array(e.share_ignored).c_str());
+            if (!warn.empty()) {
+                std::printf(", \"warning\": %s", json::quote(warn).c_str());
+            }
+            std::printf("}\n");
         } else {
             std::printf("Created COW worktree %s\n  path   : %s\n  branch : %s\n",
                         e.id.c_str(), e.mount_point_abs.c_str(),
@@ -876,11 +922,18 @@ int cmd_worktree(const std::vector<std::string> &args,
             if (!e.share_ignored.empty()) {
                 std::printf("  shared : %s\n", json::string_array(e.share_ignored).c_str());
             }
+            if (!warn.empty()) {
+                std::fprintf(stderr, "Warning: %s\n", warn.c_str());
+            }
         }
         return 0;
     }
 
     if (sub == "list") {
+        if (args.size() >= 2 && (args[1] == "-h" || args[1] == "--help")) {
+            std::printf("Usage: cowgit worktree list [base]\n");
+            return 0;
+        }
         const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
         const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
         std::vector<StoreEntry> all;
@@ -1129,6 +1182,23 @@ int cmd_restore(const std::vector<std::string> &args,
         return 1;
     }
 #else
+    const bool block_overlay = is_block_overlay_cow(entry.cow_dir_abs);
+    const fs::path restore_stage = fs::path(entry.meta_dir_abs) / "restore-stage";
+    if (block_overlay) {
+        if (!engine_status(entry).mounted) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            if (!engine_mount(entry, mopts, &err)) {
+                print_error(as_json, "failed mounting block-overlay repo to extract uncommitted edits: " + err);
+                return 1;
+            }
+        }
+        if (!stage_view_changes_for_restore(mp, entry.cow_dir_abs, restore_stage, &applied, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+    }
+
     if (!engine_unmount(entry, false, &err)) {
         print_error(as_json, err);
         return 1;
@@ -1154,7 +1224,12 @@ int cmd_restore(const std::vector<std::string> &args,
     }
 
     // Re-apply COW edits & deletions on top
-    if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
+    if (block_overlay) {
+        if (!apply_staged_restore_changes(restore_stage, applied, mp, &err)) {
+            print_error(as_json, "failed reapplying staged block-overlay edits: " + err);
+            return 1;
+        }
+    } else if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
         print_error(as_json, "failed reapplying cow edits: " + err);
         return 1;
     }
@@ -1176,20 +1251,132 @@ int cmd_restore(const std::vector<std::string> &args,
 int cmd_list(const std::vector<std::string> &args,
              const std::string &explicit_store_dir,
              bool as_json) {
-    const fs::path p = (!args.empty() && args[0][0] != '-') ? fs::path(args[0]) : fs::current_path();
+    bool global_mode = false;
+    bool as_tsv = false;
+    std::string target_arg;
+    for (const auto &a : args) {
+        if (a == "-h" || a == "--help") {
+            std::printf("Usage: cowgit list [dir] [--global] [--tsv]\n");
+            return 0;
+        } else if (a == "--global" || a == "-g") {
+            global_mode = true;
+        } else if (a == "--tsv") {
+            as_tsv = true;
+        } else if (!a.empty() && a[0] != '-') {
+            target_arg = a;
+        }
+    }
+
+    if (global_mode) {
+        std::vector<fs::path> roots = load_global_cowgit_roots();
+        // Also include the local store discovered from CWD/target if not yet registered.
+        std::error_code ec;
+        const fs::path probe = target_arg.empty() ? fs::current_path(ec) : fs::path(target_arg);
+        bool found_local = false;
+        const fs::path local_root = resolve_cowgit_root(probe, explicit_store_dir, &found_local, true);
+        if (found_local) {
+            const std::string ls = to_generic_string(normalize_abs_path(local_root));
+            bool dup = false;
+            for (const auto &r : roots) {
+                if (to_generic_string(r) == ls) { dup = true; break; }
+            }
+            if (!dup) roots.push_back(normalize_abs_path(local_root));
+        }
+
+        struct GlobalItem {
+            std::string cowgit_root;
+            StoreEntry entry;
+            MountStatus st;
+        };
+        std::vector<GlobalItem> items;
+        for (const auto &r : roots) {
+            std::vector<StoreEntry> entries;
+            load_registry(r, &entries);
+            for (auto &e : entries) {
+                MountStatus st = engine_status(e);
+                items.push_back({to_generic_string(r), std::move(e), std::move(st)});
+            }
+        }
+
+        if (as_tsv) {
+            // Format: kind\tmounted\tfrontend\tpid\tid\tmount_point\tbase_repo\tcowgit_root
+            for (const auto &it : items) {
+                std::printf("%s\t%d\t%s\t%lld\t%s\t%s\t%s\t%s\n",
+                            entry_kind_name(it.entry.kind),
+                            it.st.mounted ? 1 : 0,
+                            it.st.frontend.c_str(),
+                            it.st.pid,
+                            it.entry.id.c_str(),
+                            it.entry.mount_point_abs.c_str(),
+                            it.entry.base_repo.c_str(),
+                            it.cowgit_root.c_str());
+            }
+            return 0;
+        }
+        if (as_json) {
+            std::size_t active_count = 0, managed_repo_count = 0;
+            for (const auto &it : items) {
+                if (it.st.mounted) ++active_count;
+                if (it.entry.kind == EntryKind::Repo) ++managed_repo_count;
+            }
+            std::printf("{\"ok\": true, \"global\": true, \"stores\": %zu, \"active_mounts\": %zu, \"managed_repos\": %zu, \"entries\": [",
+                        roots.size(), active_count, managed_repo_count);
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) std::printf(", ");
+                std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"pid\": %lld, \"path\": %s, \"base_repo\": %s, \"cowgit_root\": %s}",
+                            json::quote(entry_kind_name(items[i].entry.kind)).c_str(),
+                            json::quote(items[i].entry.id).c_str(),
+                            items[i].st.mounted ? "true" : "false",
+                            json::quote(items[i].st.frontend).c_str(),
+                            items[i].st.pid,
+                            json::quote(items[i].entry.mount_point_abs).c_str(),
+                            json::quote(items[i].entry.base_repo).c_str(),
+                            json::quote(items[i].cowgit_root).c_str());
+            }
+            std::printf("]}\n");
+            return 0;
+        }
+        std::printf("Global CowGit Index (%zu store(s), %zu entry/entries)\n", roots.size(), items.size());
+        for (const auto &it : items) {
+            std::printf("  [%-8s]  %-36s  %-9s  (%-6s)  %s\n",
+                        entry_kind_name(it.entry.kind), it.entry.id.c_str(),
+                        it.st.mounted ? "mounted" : "unmounted",
+                        it.st.frontend.c_str(),
+                        it.entry.mount_point_abs.c_str());
+        }
+        return 0;
+    }
+
+    const fs::path p = !target_arg.empty() ? fs::path(target_arg) : fs::current_path();
     const fs::path cg_root = resolve_cowgit_root(p, explicit_store_dir, nullptr, true);
     std::vector<StoreEntry> entries;
     load_registry(cg_root, &entries);
+    if (as_tsv) {
+        for (const auto &e : entries) {
+            const MountStatus st = engine_status(e);
+            std::printf("%s\t%d\t%s\t%lld\t%s\t%s\t%s\t%s\n",
+                        entry_kind_name(e.kind),
+                        st.mounted ? 1 : 0,
+                        st.frontend.c_str(),
+                        st.pid,
+                        e.id.c_str(),
+                        e.mount_point_abs.c_str(),
+                        e.base_repo.c_str(),
+                        to_generic_string(cg_root).c_str());
+        }
+        return 0;
+    }
     if (as_json) {
         std::printf("{\"ok\": true, \"cowgit_root\": %s, \"entries\": [",
                     json::quote(to_generic_string(cg_root)).c_str());
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const MountStatus st = engine_status(entries[i]);
             if (i > 0) std::printf(", ");
-            std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"path\": %s}",
+            std::printf("{\"kind\": %s, \"id\": %s, \"mounted\": %s, \"frontend\": %s, \"path\": %s}",
                         json::quote(entry_kind_name(entries[i].kind)).c_str(),
                         json::quote(entries[i].id).c_str(),
                         st.mounted ? "true" : "false",
+                        json::quote(st.frontend).c_str(),
                         json::quote(entries[i].mount_point_abs).c_str());
         }
         std::printf("]}\n");
@@ -1589,6 +1776,12 @@ int main(int argc, char **argv) {
         return run_git_shim_dispatch(argc, argv);
     }
 
+#ifdef _WIN32
+    // Load unified PlyFS user/system config.toml and propagate defaults (e.g. default_frontend)
+    // without overriding explicit environment variables or CLI flags.
+    (void)plyfs::config::load_and_apply_runtime_config(false);
+#endif
+
     std::string explicit_store_dir;
     bool as_json = false;
     std::vector<std::string> pos;
@@ -1635,10 +1828,93 @@ int main(int argc, char **argv) {
 
     if (cmd == "mount" || cmd == "unmount" || cmd == "status") {
         if (!sub.empty() && (sub[0] == "-h" || sub[0] == "--help")) {
-            std::printf("Usage: cowgit %s %s\n",
-                        cmd.c_str(),
-                        cmd == "status" ? "[id|path]" : "<id|path>");
+            if (cmd == "unmount") {
+                std::printf("Usage: cowgit unmount <id|path>\n"
+                            "       cowgit unmount --all [--frontend <name>] [--dry-run]\n");
+            } else {
+                std::printf("Usage: cowgit %s %s\n",
+                            cmd.c_str(),
+                            cmd == "status" ? "[id|path]" : "<id|path>");
+            }
             return 0;
+        }
+        if (cmd == "unmount" && !sub.empty() && sub[0] == "--all") {
+            std::string fe_filter;
+            bool dry_run = false;
+            for (std::size_t i = 1; i < sub.size(); ++i) {
+                if (sub[i] == "--frontend" && i + 1 < sub.size()) fe_filter = sub[++i];
+                else if (sub[i] == "--dry-run" || sub[i] == "-n") dry_run = true;
+            }
+            for (char &c : fe_filter) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            std::vector<fs::path> roots = load_global_cowgit_roots();
+            std::error_code ec;
+            bool found_local = false;
+            const fs::path local_root = resolve_cowgit_root(fs::current_path(ec), explicit_store_dir, &found_local, true);
+            if (found_local) {
+                const std::string ls = to_generic_string(normalize_abs_path(local_root));
+                bool dup = false;
+                for (const auto &r : roots) {
+                    if (to_generic_string(r) == ls) { dup = true; break; }
+                }
+                if (!dup) roots.push_back(normalize_abs_path(local_root));
+            }
+            std::size_t unmounted = 0, failed = 0;
+            std::ostringstream fail_json;
+            bool first_fail = true;
+            for (const auto &r : roots) {
+                std::vector<StoreEntry> entries;
+                load_registry(r, &entries);
+                for (const auto &e : entries) {
+                    const MountStatus st = engine_status(e);
+                    if (!st.mounted) continue;
+                    std::string fe_low = st.frontend;
+                    for (char &c : fe_low) {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (!fe_filter.empty() && fe_low != fe_filter) continue;
+                    if (dry_run) {
+                        ++unmounted;
+                        if (!as_json) {
+                            std::printf("  [dry-run] would unmount %s (%s) at %s\n",
+                                        e.id.c_str(), st.frontend.c_str(), e.mount_point_abs.c_str());
+                        }
+                        continue;
+                    }
+                    std::string uerr;
+                    if (engine_unmount(e, true, &uerr)) {
+                        ++unmounted;
+                        if (!as_json) {
+                            std::printf("  [ok] unmounted %s (%s) at %s\n",
+                                        e.id.c_str(), st.frontend.c_str(), e.mount_point_abs.c_str());
+                        }
+                    } else {
+                        ++failed;
+                        if (as_json) {
+                            if (!first_fail) fail_json << ",";
+                            first_fail = false;
+                            fail_json << "{\"id\":" << json::quote(e.id)
+                                      << ",\"path\":" << json::quote(e.mount_point_abs)
+                                      << ",\"error\":" << json::quote(uerr) << "}";
+                        } else {
+                            std::fprintf(stderr, "  [failed] %s at %s: %s\n",
+                                         e.id.c_str(), e.mount_point_abs.c_str(), uerr.c_str());
+                        }
+                    }
+                }
+            }
+            if (as_json) {
+                std::printf("{\"ok\": %s, \"dry_run\": %s, \"unmounted\": %zu, \"failed\": %zu, \"failures\": [%s]}\n",
+                            failed == 0 ? "true" : "false",
+                            dry_run ? "true" : "false",
+                            unmounted, failed, fail_json.str().c_str());
+            } else {
+                std::printf("%s: %zu unmounted, %zu failed.\n",
+                            dry_run ? "Dry-run complete" : "Unmount all complete",
+                            unmounted, failed);
+            }
+            return failed == 0 ? 0 : 1;
         }
         if (sub.empty()) {
             if (cmd == "status") {
@@ -1661,8 +1937,15 @@ int main(int argc, char **argv) {
                 print_error(as_json, err);
                 return 1;
             }
-            if (as_json) std::printf("{\"ok\": true, \"mounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
-            else std::printf("Mounted %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            const std::string warn = engine_last_mount_warning();
+            if (as_json) {
+                std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
+                if (!warn.empty()) std::printf(", \"warning\": %s", json::quote(warn).c_str());
+                std::printf("}\n");
+            } else {
+                std::printf("Mounted %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+                if (!warn.empty()) std::fprintf(stderr, "Warning: %s\n", warn.c_str());
+            }
             return 0;
         }
         if (cmd == "unmount") {

@@ -166,31 +166,54 @@ std::string build_tools_list_json() {
         "\"snapshot_id\":{\"type\":\"string\",\"description\":\"Optional snapshot ID or label (omit to reset to initial state).\"}"
         "}}},"
         "{\"name\":\"sandbox_diff\","
-        "\"description\":\"List files added, modified, or deleted in the sandbox COW layer.\","
+        "\"description\":\"List files added, modified, or deleted in the sandbox COW layer, with optional bounded unified diff patch.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
-        "\"stat_only\":{\"type\":\"boolean\",\"description\":\"Return summary counts only.\"}"
+        "\"stat_only\":{\"type\":\"boolean\",\"description\":\"Return summary counts only.\"},"
+        "\"include_patch\":{\"type\":\"boolean\",\"description\":\"Include bounded unified diff patch text (default false, capped at 32 KiB).\"}"
         "}}},"
         "{\"name\":\"sandbox_apply\","
-        "\"description\":\"Apply verified sandbox file changes back to the base repository working tree.\","
+        "\"description\":\"Apply verified sandbox file changes back to the base repository working tree, with concurrent base-repo conflict precheck.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
-        "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Preview changes without modifying base repo.\"}"
+        "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Preview changes and conflict precheck without modifying base repo.\"},"
+        "\"force\":{\"type\":\"boolean\",\"description\":\"Overwrite base_repo files even if modified after sandbox creation (default false).\"},"
+        "\"destroy_after\":{\"type\":\"boolean\",\"description\":\"Unmount and destroy the sandbox immediately after a successful non-dry-run apply (default false).\"}"
         "}}},"
         "{\"name\":\"sandbox_promote\","
         "\"description\":\"Fetch commits created inside the sandbox into a named branch in the base repository.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\",\"branch\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
-        "\"branch\":{\"type\":\"string\",\"description\":\"Target branch name in the base repository.\"}"
+        "\"branch\":{\"type\":\"string\",\"description\":\"Target branch name in the base repository.\"},"
+        "\"destroy_after\":{\"type\":\"boolean\",\"description\":\"Unmount and destroy the sandbox immediately after promoting (default false).\"}"
         "}}},"
         "{\"name\":\"sandbox_destroy\","
         "\"description\":\"Unmount and completely remove a sandbox and its temporary store.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"}"
+        "}}},"
+        "{\"name\":\"sandbox_exec\","
+        "\"description\":\"Run a command inside an existing or ephemeral Copy-on-Write sandbox in a single tool call, returning exit_code, bounded stdout/stderr, and COW diff summary.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{\"type\":\"string\",\"description\":\"Shell command string to run inside the sandbox mountpoint (mutually exclusive with argv).\"},"
+        "\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Direct argv array to execute without shell interpolation (mutually exclusive with command).\"},"
+        "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Optional existing sandbox ID/path; omit to spin up an ephemeral sandbox automatically.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository (recommended on every call).\"},"
+        "\"name\":{\"type\":\"string\",\"description\":\"Optional slug name when creating an ephemeral sandbox.\"},"
+        "\"include_dirty\":{\"type\":\"boolean\",\"description\":\"Include uncommitted edits and gitignored deps when creating an ephemeral sandbox (default true).\"},"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override when creating an ephemeral sandbox.\"},"
+        "\"auto_destroy\":{\"type\":\"boolean\",\"description\":\"Destroy sandbox after execution (defaults to true for ephemeral sandboxes, false when sandbox_id is provided).\"},"
+        "\"include_diff\":{\"type\":\"boolean\",\"description\":\"Include COW change summary after execution (default true).\"},"
+        "\"max_output_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes captured per stdout/stderr stream (default 16384, max 65536).\"}"
+        "}}},"
+        "{\"name\":\"cowgit_doctor\","
+        "\"description\":\"Inspect CowGit runtime health, active mount engine, available frontends (including external plugins), and leftover mounts.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository to inspect store health.\"}"
         "}}},"
         "{\"name\":\"worktree_add\","
         "\"description\":\"Create an instant Copy-on-Write Git worktree with clean HEAD semantics plus selective COW sharing of gitignored dependencies (e.g. node_modules, .venv) from .cowgit.toml or share_ignored.\","
@@ -270,9 +293,279 @@ std::string make_tool_result(const std::string &payload_json, bool is_error) {
            "}],\"isError\":" + (is_error ? "true" : "false") + "}";
 }
 
+std::string make_unmount_error_result(const std::string &err, const fs::path &mp) {
+    const auto holders = engine_list_lock_holders(mp);
+    std::ostringstream os;
+    os << "{\"ok\":false,\"error\":" << json::quote(err);
+    if (!holders.empty()) {
+        os << ",\"blocking_processes\":[";
+        for (std::size_t i = 0; i < holders.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"pid\":" << holders[i].pid
+               << ",\"app\":" << json::quote(holders[i].app_name) << "}";
+        }
+        os << "],\"hint\":"
+           << json::quote("Close or cd out of the mountpoint in the listed blocking process(es), then retry.");
+    }
+    os << "}";
+    return make_tool_result(os.str(), true);
+}
+
+std::string truncate_output_bounded(const std::string &text,
+                                    std::size_t limit,
+                                    bool *truncated_out) {
+    if (text.size() <= limit) {
+        if (truncated_out) *truncated_out = false;
+        return text;
+    }
+    if (truncated_out) *truncated_out = true;
+    return text.substr(0, limit) + "\n... [truncated]";
+}
+
+bool create_mcp_sandbox(const std::string &base_repo,
+                        const std::string &name,
+                        const std::string &frontend,
+                        bool include_dirty,
+                        const std::string &explicit_store_dir,
+                        fs::path *cg_root_out,
+                        StoreEntry *entry_out,
+                        std::string *err_out) {
+    const fs::path base_p = base_repo.empty() ? fs::current_path() : fs::path(base_repo);
+    BaseRepoInfo base;
+    if (!detect_base_repo(base_p, explicit_store_dir, &base, err_out)) {
+        return false;
+    }
+    if (!ensure_cowgit_root(base.cowgit_root, false, err_out)) {
+        return false;
+    }
+    const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
+    const std::string sb_slug = sanitize_slug(name.empty() ? "agent" : name, "agent");
+    const std::string id = repo_slug + "__" + sb_slug + "-" + generate_short_id(repo_slug + sb_slug);
+    const fs::path sb_store = base.cowgit_root / "sandboxes" / id;
+    const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+    fs::path view_dir;
+    if (!resolve_entry_mount_point(base.repo_root, sb_store / "view", rcfg, id, "", &view_dir, err_out)) {
+        return false;
+    }
+    const fs::path git_dir = sb_store / ".git";
+    const fs::path cow_dir = sb_store / "cow";
+    const fs::path snaps_dir = sb_store / "snapshots";
+    const fs::path meta_dir = sb_store / "meta";
+
+    std::error_code ec;
+    fs::create_directories(cow_dir, ec);
+    fs::create_directories(snaps_dir, ec);
+    fs::create_directories(meta_dir, ec);
+
+    const std::string resolved_frontend =
+        (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
+#ifdef _WIN32
+    const bool disable_symlinks = (resolved_frontend == "winfsp");
+#else
+    const bool disable_symlinks = false;
+#endif
+    if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty,
+                              err_out, disable_symlinks)) {
+        fs::remove_all(sb_store, ec);
+        return false;
+    }
+
+    StoreEntry e;
+    e.kind = EntryKind::Sandbox;
+    e.id = id;
+    e.name = sb_slug;
+    e.base_repo = to_generic_string(base.repo_root);
+    e.store_dir_abs = to_generic_string(sb_store);
+    e.store_dir_rel = to_generic_string(fs::relative(sb_store, base.cowgit_root, ec));
+    e.mount_point_abs = to_generic_string(view_dir);
+    e.mount_point_rel = to_generic_string(fs::relative(view_dir, base.cowgit_root, ec));
+    e.git_dir_abs = to_generic_string(git_dir);
+    e.cow_dir_abs = to_generic_string(cow_dir);
+    e.snapshots_dir_abs = to_generic_string(snaps_dir);
+    e.meta_dir_abs = to_generic_string(meta_dir);
+    e.branch = base.head_branch;
+    e.base_commit = base.head_commit;
+    e.frontend = resolved_frontend;
+    e.include_dirty = include_dirty;
+    e.env_submounts = rcfg.env_submounts;
+    write_entry_state(e);
+
+    MountOptions mopts;
+    mopts.frontend = frontend.empty() ? "auto" : frontend;
+    mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
+    if (mopts.base_is_managed_repo) {
+        mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
+    }
+    if (!engine_mount(e, mopts, err_out)) {
+        cleanup_external_mountpoint(e);
+        fs::remove_all(sb_store, ec);
+        return false;
+    }
+    upsert_registry_entry(base.cowgit_root, e);
+    if (cg_root_out) *cg_root_out = base.cowgit_root;
+    if (entry_out) *entry_out = std::move(e);
+    return true;
+}
+
 std::string handle_tool_call(const std::string &tool_name,
                              const std::string &args_json,
                              const std::string &explicit_store_dir) {
+    if (tool_name == "cowgit_doctor") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        auto git_res = run_process({"git", "--version"});
+        const bool git_ok = (git_res.exit_code == 0);
+        std::string git_ver = git_ok ? git_res.stdout_str : "not found";
+        while (!git_ver.empty() && (git_ver.back() == '\n' || git_ver.back() == '\r' || git_ver.back() == ' ')) {
+            git_ver.pop_back();
+        }
+        const EngineDoctorInfo eng = engine_doctor();
+        const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+        std::vector<StoreEntry> entries;
+        load_registry(cg_root, &entries);
+        const DokanQuarantineInfo q = engine_check_dokan_quarantine(cg_root, entries);
+        std::size_t sb_count = 0, wt_count = 0, active_mounts = 0;
+        for (const auto &e : entries) {
+            if (e.kind == EntryKind::Sandbox) ++sb_count;
+            else if (e.kind == EntryKind::Worktree) ++wt_count;
+            if (engine_status(e).mounted) ++active_mounts;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":" << ((git_ok && eng.ready) ? "true" : "false")
+           << ",\"version\":" << json::quote(COWGIT_VERSION_STRING)
+           << ",\"platform\":" << json::quote(eng.platform)
+           << ",\"git_ok\":" << (git_ok ? "true" : "false")
+           << ",\"git_version\":" << json::quote(git_ver)
+           << ",\"engine_ready\":" << (eng.ready ? "true" : "false")
+           << ",\"default_frontend\":" << json::quote(eng.default_frontend)
+           << ",\"available_frontends\":" << json::string_array(eng.available_frontends)
+           << ",\"engine_detail\":" << json::quote(eng.detail)
+           << ",\"dokan_quarantined\":" << (q.tripped ? "true" : "false")
+           << ",\"cowgit_root\":" << json::quote(to_generic_string(cg_root))
+           << ",\"sandbox_count\":" << sb_count
+           << ",\"worktree_count\":" << wt_count
+           << ",\"active_mounts\":" << active_mounts << "}";
+        return make_tool_result(os.str(), !(git_ok && eng.ready));
+    }
+
+    if (tool_name == "sandbox_exec") {
+        std::string command;
+        std::vector<std::string> argv;
+        std::string sandbox_id;
+        std::string base_repo;
+        std::string name;
+        std::string frontend = "auto";
+        bool include_dirty = true;
+        bool include_diff = true;
+        int64_t max_out_i = 16384;
+        json::get_string(args_json, "command", &command);
+        json::get_string_array(args_json, "argv", &argv);
+        json::get_string(args_json, "sandbox_id", &sandbox_id);
+        json::get_string(args_json, "base_repo", &base_repo);
+        json::get_string(args_json, "name", &name);
+        json::get_string(args_json, "frontend", &frontend);
+        json::get_bool(args_json, "include_dirty", &include_dirty);
+        json::get_bool(args_json, "include_diff", &include_diff);
+        json::get_int64(args_json, "max_output_bytes", &max_out_i);
+        if (max_out_i < 256) max_out_i = 256;
+        if (max_out_i > 65536) max_out_i = 65536;
+        const std::size_t max_out = static_cast<std::size_t>(max_out_i);
+
+        if (command.empty() && argv.empty()) {
+            return make_tool_result("{\"ok\":false,\"error\":\"sandbox_exec requires either 'command' or 'argv'\"}", true);
+        }
+        if (!command.empty() && !argv.empty()) {
+            return make_tool_result("{\"ok\":false,\"error\":\"pass either 'command' or 'argv', not both\"}", true);
+        }
+
+        const bool ephemeral = sandbox_id.empty();
+        bool auto_destroy = ephemeral;
+        json::get_bool(args_json, "auto_destroy", &auto_destroy);
+
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string err;
+        if (ephemeral) {
+            if (!create_mcp_sandbox(base_repo, name.empty() ? "exec" : name, frontend,
+                                    include_dirty, explicit_store_dir, &cg_root, &entry, &err)) {
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
+        } else {
+            if (!resolve_mcp_entry(sandbox_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
+            if (!engine_status(entry).mounted) {
+                MountOptions mopts;
+                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                if (!engine_mount(entry, mopts, &err)) {
+                    return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                }
+            }
+        }
+
+        std::vector<std::string> exec_argv = argv;
+        if (exec_argv.empty()) {
+#ifdef _WIN32
+            exec_argv = {"cmd.exe", "/C", command};
+#else
+            exec_argv = {"/bin/sh", "-c", command};
+#endif
+        }
+
+        const ProcessResult proc = run_process(exec_argv, fs::path(entry.mount_point_abs));
+        bool out_trunc = false, err_trunc = false;
+        const std::string out_s = truncate_output_bounded(proc.stdout_str, max_out, &out_trunc);
+        const std::string err_s = truncate_output_bounded(proc.stderr_str, max_out, &err_trunc);
+
+        std::vector<CowChange> changes;
+        if (include_diff) {
+            scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes);
+        }
+
+        bool destroyed = false;
+        std::string destroy_warn;
+        if (auto_destroy) {
+            std::string uerr;
+            if (engine_unmount(entry, false, &uerr)) {
+                cleanup_external_mountpoint(entry);
+                std::error_code ec;
+                remove_all_force(entry.store_dir_abs, ec);
+                remove_registry_entry(cg_root, entry.id);
+                destroyed = true;
+            } else {
+                destroy_warn = "auto_destroy unmount failed: " + uerr;
+            }
+        }
+
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"exit_code\":" << proc.exit_code
+           << ",\"stdout\":" << json::quote(out_s)
+           << ",\"stderr\":" << json::quote(err_s)
+           << ",\"truncated\":" << ((out_trunc || err_trunc) ? "true" : "false")
+           << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
+           << ",\"destroyed\":" << (destroyed ? "true" : "false");
+        if (!destroyed) {
+            os << ",\"sandbox_id\":" << json::quote(entry.id)
+               << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
+        }
+        if (include_diff) {
+            os << ",\"changes_count\":" << changes.size() << ",\"changes\":[";
+            const std::size_t cap = std::min<std::size_t>(changes.size(), 64);
+            for (std::size_t i = 0; i < cap; ++i) {
+                if (i > 0) os << ",";
+                os << "{\"kind\":" << json::quote(change_kind_name(changes[i].kind))
+                   << ",\"path\":" << json::quote(changes[i].rel_path) << "}";
+            }
+            os << "]";
+        }
+        if (!destroy_warn.empty()) {
+            os << ",\"warning\":" << json::quote(destroy_warn);
+        }
+        os << "}";
+        return make_tool_result(os.str(), false);
+    }
+
     if (tool_name == "sandbox_create") {
         std::string base_repo;
         std::string name;
@@ -283,87 +576,25 @@ std::string handle_tool_call(const std::string &tool_name,
         json::get_string(args_json, "frontend", &frontend);
         json::get_bool(args_json, "include_dirty", &include_dirty);
 
-        const fs::path base_p = base_repo.empty() ? fs::current_path() : fs::path(base_repo);
-        BaseRepoInfo base;
-        std::string err;
-        if (!detect_base_repo(base_p, explicit_store_dir, &base, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
-        }
-        if (!ensure_cowgit_root(base.cowgit_root, false, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
-        }
-        const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
-        const std::string sb_slug = sanitize_slug(name.empty() ? "agent" : name, "agent");
-        const std::string id = repo_slug + "__" + sb_slug + "-" + generate_short_id(repo_slug + sb_slug);
-        const fs::path sb_store = base.cowgit_root / "sandboxes" / id;
-        const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
-        fs::path view_dir;
-        if (!resolve_entry_mount_point(base.repo_root, sb_store / "view", rcfg, id, "", &view_dir, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
-        }
-        const fs::path git_dir = sb_store / ".git";
-        const fs::path cow_dir = sb_store / "cow";
-        const fs::path snaps_dir = sb_store / "snapshots";
-        const fs::path meta_dir = sb_store / "meta";
-
-        std::error_code ec;
-        fs::create_directories(cow_dir, ec);
-        fs::create_directories(snaps_dir, ec);
-        fs::create_directories(meta_dir, ec);
-
-        const std::string resolved_frontend =
-            (frontend.empty() || frontend == "auto") ? default_platform_frontend() : frontend;
-#ifdef _WIN32
-        const bool disable_symlinks = (resolved_frontend == "winfsp");
-#else
-        const bool disable_symlinks = false;
-#endif
-        if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty,
-                                  &err, disable_symlinks)) {
-            fs::remove_all(sb_store, ec);
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
-        }
-
+        fs::path cg_root;
         StoreEntry e;
-        e.kind = EntryKind::Sandbox;
-        e.id = id;
-        e.name = sb_slug;
-        e.base_repo = to_generic_string(base.repo_root);
-        e.store_dir_abs = to_generic_string(sb_store);
-        e.store_dir_rel = to_generic_string(fs::relative(sb_store, base.cowgit_root, ec));
-        e.mount_point_abs = to_generic_string(view_dir);
-        e.mount_point_rel = to_generic_string(fs::relative(view_dir, base.cowgit_root, ec));
-        e.git_dir_abs = to_generic_string(git_dir);
-        e.cow_dir_abs = to_generic_string(cow_dir);
-        e.snapshots_dir_abs = to_generic_string(snaps_dir);
-        e.meta_dir_abs = to_generic_string(meta_dir);
-        e.branch = base.head_branch;
-        e.base_commit = base.head_commit;
-        e.frontend = resolved_frontend;
-        e.include_dirty = include_dirty;
-        e.env_submounts = rcfg.env_submounts;
-        write_entry_state(e);
-
-        MountOptions mopts;
-        mopts.frontend = frontend.empty() ? "auto" : frontend;
-        mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
-        if (mopts.base_is_managed_repo) {
-            mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
-        }
-        if (!engine_mount(e, mopts, &err)) {
-            cleanup_external_mountpoint(e);
-            fs::remove_all(sb_store, ec);
+        std::string err;
+        if (!create_mcp_sandbox(base_repo, name, frontend, include_dirty,
+                                explicit_store_dir, &cg_root, &e, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
-        upsert_registry_entry(base.cowgit_root, e);
         const MountStatus st = engine_status(e);
-        const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
-                                ",\"path\":" + json::quote(e.mount_point_abs) +
-                                ",\"mountpoint\":" + json::quote(e.mount_point_abs) +
-                                ",\"base_repo\":" + json::quote(e.base_repo) +
-                                ",\"frontend\":" + json::quote(e.frontend) +
-                                ",\"pid\":" + std::to_string(st.pid) + "}";
-        return make_tool_result(res, false);
+        const std::string warn = engine_last_mount_warning();
+        std::ostringstream os;
+        os << "{\"ok\":true,\"id\":" << json::quote(e.id)
+           << ",\"path\":" << json::quote(e.mount_point_abs)
+           << ",\"mountpoint\":" << json::quote(e.mount_point_abs)
+           << ",\"base_repo\":" << json::quote(e.base_repo)
+           << ",\"frontend\":" << json::quote(e.frontend)
+           << ",\"pid\":" << st.pid;
+        if (!warn.empty()) os << ",\"warning\":" << json::quote(warn);
+        os << "}";
+        return make_tool_result(os.str(), false);
     }
 
     if (tool_name == "sandbox_list") {
@@ -572,7 +803,7 @@ std::string handle_tool_call(const std::string &tool_name,
             return make_tool_result("{\"ok\":false,\"error\":\"entry is not a worktree: " + entry.id + "\"}", true);
         }
         if (!engine_unmount(entry, false, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
         }
         remove_worktree_metadata(entry.base_repo, entry.git_dir_abs);
         cleanup_external_mountpoint(entry);
@@ -600,8 +831,22 @@ std::string handle_tool_call(const std::string &tool_name,
     if (tool_name == "sandbox_snapshot") {
         std::string label;
         json::get_string(args_json, "label", &label);
+        const bool need_quiesce = is_block_overlay_cow(entry.cow_dir_abs) && engine_status(entry).mounted;
+        if (need_quiesce && !engine_unmount(entry, false, &err)) {
+            return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
+        }
         SnapshotInfo snap;
-        if (!create_cow_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs, entry.git_dir_abs, label, &snap, &err)) {
+        const bool snap_ok = create_cow_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs, entry.git_dir_abs, label, &snap, &err);
+        if (need_quiesce) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            std::string rem_err;
+            if (!engine_mount(entry, mopts, &rem_err) && snap_ok) {
+                return make_tool_result("{\"ok\":false,\"error\":" +
+                                        json::quote("snapshot created but remount failed: " + rem_err) + "}", true);
+            }
+        }
+        if (!snap_ok) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         const std::string res = "{\"ok\":true,\"snapshot_id\":" + json::quote(snap.id) +
@@ -616,7 +861,7 @@ std::string handle_tool_call(const std::string &tool_name,
         const bool was_mounted = engine_status(entry).mounted;
 #ifndef __APPLE__
         if (was_mounted && !engine_unmount(entry, false, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
         }
 #endif
         if (!reset_cow_to_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs, entry.git_dir_abs, snap_id, &err)) {
@@ -639,10 +884,19 @@ std::string handle_tool_call(const std::string &tool_name,
 
     if (tool_name == "sandbox_diff") {
         bool stat_only = false;
+        bool include_patch = false;
         json::get_bool(args_json, "stat_only", &stat_only);
+        json::get_bool(args_json, "include_patch", &include_patch);
         std::vector<CowChange> changes;
-        if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        std::string diff_text;
+        if (include_patch && !stat_only) {
+            if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text, &err)) {
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
+        } else {
+            if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err)) {
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
         }
         std::size_t added = 0, modified = 0, deleted = 0;
         for (const auto &c : changes) {
@@ -662,6 +916,12 @@ std::string handle_tool_call(const std::string &tool_name,
                    << ",\"bytes\":" << changes[i].size << "}";
             }
             os << "]";
+            if (include_patch) {
+                bool p_trunc = false;
+                const std::string bounded = truncate_output_bounded(diff_text, 32768, &p_trunc);
+                os << ",\"patch\":" << json::quote(bounded)
+                   << ",\"patch_truncated\":" << (p_trunc ? "true" : "false");
+            }
         }
         os << "}";
         return make_tool_result(os.str(), false);
@@ -669,18 +929,61 @@ std::string handle_tool_call(const std::string &tool_name,
 
     if (tool_name == "sandbox_apply") {
         bool dry_run = false;
+        bool force = false;
+        bool destroy_after = false;
         json::get_bool(args_json, "dry_run", &dry_run);
+        json::get_bool(args_json, "force", &force);
+        json::get_bool(args_json, "destroy_after", &destroy_after);
+
+        std::vector<std::string> conflicts;
+        const fs::path state_marker = fs::path(entry.meta_dir_abs) / "state.json";
+        if (!detect_apply_conflicts(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
+                                    state_marker, &conflicts, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+        if (!conflicts.empty() && !force && !dry_run) {
+            std::ostringstream os;
+            os << "{\"ok\":false,\"error\":"
+               << json::quote("Base repository files were modified after sandbox creation; refusing blind overwrite. "
+                              "Inspect conflicts and pass force=true, or commit inside the sandbox and use sandbox_promote.")
+               << ",\"conflicts\":" << json::string_array(conflicts) << "}";
+            return make_tool_result(os.str(), true);
+        }
+
         std::vector<CowChange> applied;
         if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run, &applied, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
-        return make_tool_result("{\"ok\":true,\"dry_run\":" + std::string(dry_run ? "true" : "false") +
-                                ",\"applied_count\":" + std::to_string(applied.size()) + "}", false);
+
+        bool destroyed = false;
+        std::string destroy_warn;
+        if (destroy_after && !dry_run) {
+            std::string uerr;
+            if (engine_unmount(entry, false, &uerr)) {
+                cleanup_external_mountpoint(entry);
+                std::error_code ec;
+                remove_all_force(entry.store_dir_abs, ec);
+                remove_registry_entry(cg_root, entry.id);
+                destroyed = true;
+            } else {
+                destroy_warn = "Applied changes, but destroy_after unmount failed: " + uerr;
+            }
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"dry_run\":" << (dry_run ? "true" : "false")
+           << ",\"applied_count\":" << applied.size()
+           << ",\"conflicts\":" << json::string_array(conflicts)
+           << ",\"destroyed\":" << (destroyed ? "true" : "false");
+        if (!destroy_warn.empty()) os << ",\"warning\":" << json::quote(destroy_warn);
+        os << "}";
+        return make_tool_result(os.str(), false);
     }
 
     if (tool_name == "sandbox_promote") {
         std::string branch;
+        bool destroy_after = false;
         json::get_string(args_json, "branch", &branch);
+        json::get_bool(args_json, "destroy_after", &destroy_after);
         if (branch.empty()) {
             return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: branch\"}", true);
         }
@@ -694,16 +997,33 @@ std::string handle_tool_call(const std::string &tool_name,
         if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
+        bool destroyed = false;
+        std::string destroy_warn;
+        if (destroy_after) {
+            std::string uerr;
+            if (engine_unmount(entry, false, &uerr)) {
+                cleanup_external_mountpoint(entry);
+                std::error_code ec;
+                remove_all_force(entry.store_dir_abs, ec);
+                remove_registry_entry(cg_root, entry.id);
+                destroyed = true;
+            } else {
+                destroy_warn = "Promoted branch, but destroy_after unmount failed: " + uerr;
+            }
+        }
         std::ostringstream os;
         os << "{\"ok\":true,\"branch\":" << json::quote(branch)
            << ",\"base_repo\":" << json::quote(entry.base_repo)
            << ",\"head_commit\":" << json::quote(sb_head)
-           << ",\"uncommitted_changes\":" << cow_changes.size();
+           << ",\"uncommitted_changes\":" << cow_changes.size()
+           << ",\"destroyed\":" << (destroyed ? "true" : "false");
         if (!cow_changes.empty() && !entry.base_commit.empty() && sb_head == entry.base_commit) {
             os << ",\"warning\":"
                << json::quote("Sandbox has " + std::to_string(cow_changes.size()) +
                               " uncommitted COW file change(s) and HEAD has not moved from base commit; "
                               "commit inside the sandbox mount before sandbox_promote, or use sandbox_apply.");
+        } else if (!destroy_warn.empty()) {
+            os << ",\"warning\":" << json::quote(destroy_warn);
         }
         os << "}";
         return make_tool_result(os.str(), false);
@@ -711,7 +1031,7 @@ std::string handle_tool_call(const std::string &tool_name,
 
     if (tool_name == "sandbox_destroy") {
         if (!engine_unmount(entry, false, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
         }
         cleanup_external_mountpoint(entry);
         std::error_code ec;

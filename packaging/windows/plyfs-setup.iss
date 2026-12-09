@@ -235,12 +235,28 @@ english.DownloadPartialFailHeader=The following optional online components could
 chinesesimplified.DownloadPartialFailHeader=以下可选在线组件在全部下载源均下载失败：
 english.DownloadPartialFailFooter=PlyFS core (with built-in Windows ProjFS) does not require these downloads.%nYou can also retry later or pass /MIRROR=https://your-mirror/ to the installer.%n%nClick Yes to continue installing PlyFS core, or No to go back.
 chinesesimplified.DownloadPartialFailFooter=PlyFS 核心功能（基于 Windows 内置 ProjFS）不依赖上述可选下载。%n您也可以稍后手动安装，或在启动安装程序时传入 /MIRROR=https://你的镜像站/。%n%n单击“是”继续安装 PlyFS 核心，或单击“否”返回上一页。
-english.UninstallActiveMountsHeader=The following PlyFS mounted directories were detected:
-chinesesimplified.UninstallActiveMountsHeader=检测到以下 PlyFS 挂载目录：
+english.UninstallActiveMountsHeader=The following PlyFS / CowGit mounted directories were detected:
+chinesesimplified.UninstallActiveMountsHeader=检测到以下 PlyFS / CowGit 挂载目录：
 english.UninstallActiveMountsMore=  ... and %1 more mounted director(ies)
 chinesesimplified.UninstallActiveMountsMore=  ……以及另外 %1 个挂载目录
 english.UninstallActiveMountsFooter=Before uninstalling, PlyFS will gracefully unmount all of them, clean up virtual directory placeholders, and remove pinned mount entries.%nPlease save and close any applications currently accessing these folders.%n%nUnmount them and continue uninstalling PlyFS?
 chinesesimplified.UninstallActiveMountsFooter=卸载前将自动优雅卸载上述全部挂载、清理虚拟目录占位，并移除固定挂载配置。%n请先保存并关闭正在访问这些目录的程序，以免目录被占用。%n%n是否卸载这些挂载并继续卸载 PlyFS？
+english.UninstallManagedReposHeader=The following CowGit managed repositories (Geek Mode) were also detected:
+chinesesimplified.UninstallManagedReposHeader=同时检测到以下 CowGit 托管仓库（极客模式）：
+english.UninstallManagedReposNote=Your Git data inside `.cowgit/` is NEVER deleted on uninstall, but after uninstalling PlyFS these directories will show `_COWGIT_NOT_MOUNTED.txt` until you reinstall PlyFS or run `cowgit restore <path>` beforehand.
+chinesesimplified.UninstallManagedReposNote=卸载绝不会删除 `.cowgit/` 中的任何 Git 数据，但卸载后上述目录将显示 `_COWGIT_NOT_MOUNTED.txt`，直到重新安装 PlyFS 或事先运行 `cowgit restore <目录>` 还原为标准 Git 仓库。
+english.UninstallConfirm2=Second confirmation: Active mounts or CowGit managed repositories are still present.%n%nAre you sure you want to unmount them and proceed with uninstalling PlyFS now?
+chinesesimplified.UninstallConfirm2=二次确认：当前仍存在活跃挂载或未还原的 CowGit 托管仓库。%n%n确定要立即卸载上述挂载并继续卸载 PlyFS 吗？
+english.UpgradeActiveMountsHeader=This upgrade requires stopping the service or updating a kernel driver, which will disconnect the following active mounted directories:
+chinesesimplified.UpgradeActiveMountsHeader=本次升级需要重启服务或更新内核驱动，将导致以下正在使用的挂载目录暂时断开：
+english.UpgradeActiveMountsChoice=Choose how you want to proceed:%n  • YES (Recommended): Keep all active mounts running undisturbed and automatically apply this upgrade on next Windows reboot.%n  • NO: Gracefully unmount the listed directories now and upgrade immediately (requires second confirmation).%n  • CANCEL: Go back without making changes.
+chinesesimplified.UpgradeActiveMountsChoice=请选择升级方式：%n  • 是（推荐）：保持当前正在读写的挂载不断线，在下次重启电脑后自动实装本次升级。%n  • 否：立即优雅卸载上述挂载并立刻升级（需二次确认）。%n  • 取消：返回上一页，不做任何更改。
+english.UpgradeUnmountConfirm2=Second confirmation: Proceeding now will gracefully unmount the listed active directories before upgrading.%nPlease save open files and close terminals/editors inside those paths.%n%nContinue with immediate unmount and upgrade?
+chinesesimplified.UpgradeUnmountConfirm2=二次确认：立即升级将先优雅卸载上述活跃挂载目录。%n请确认已保存文件并退出位于挂载目录内的终端或编辑器。%n%n确定立即卸载并开始升级吗？
+english.UpgradeStagedOnRebootDone=Upgrade scheduled for next Windows reboot.%n%nAll current mounted directories remain active and untouched. After rebooting, the staged installer will run automatically before mounts resume.
+chinesesimplified.UpgradeStagedOnRebootDone=已将本次升级暂存为「重启后自动实装」。%n%n您当前正在使用的挂载目录完全不受影响。下次重启 Windows 后，安装程序将自动启动并完成升级。
+english.UpgradeUnmountBlockedError=Could not gracefully unmount one or more active CowGit directories (files or shells are still open inside them).%n%nUpgrade was aborted safely without touching your files. Please close the occupying apps or choose "Schedule on next reboot".
+chinesesimplified.UpgradeUnmountBlockedError=无法优雅卸载部分活跃 CowGit 目录（仍有程序或终端占用目录句柄）。%n%n为保护数据，本次升级已安全中止且未修改任何文件。请关闭占用程序后重试，或选择「重启后自动实装」。
 english.MountTagTemp=temporary
 chinesesimplified.MountTagTemp=临时
 english.MountTagPersistent=persistent
@@ -341,6 +357,7 @@ var
   GUninstallRenamedLocked: Boolean;
   GInstallReplacedLockedShell: Boolean;
   GDriverRebootRequired: Boolean;
+  GUpgradeImmediateUnmount: Boolean;
   GDownloadPage: TDownloadWizardPage;
   GPreDownloadedGplPath: string;
   GPreDownloadedGplSha: string;
@@ -1264,6 +1281,8 @@ begin
     RefreshDriverTaskItems();
 end;
 
+function CheckUpgradeMountSafety(): Boolean; forward;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   BadPath: string;
@@ -1280,6 +1299,10 @@ begin
       Exit;
     end;
   end else if CurPageID = wpReady then begin
+    if not CheckUpgradeMountSafety() then begin
+      Result := False;
+      Exit;
+    end;
     Result := RunOnlineDownloadsBeforeInstall();
   end;
 end;
@@ -1700,13 +1723,26 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  BinDir, PlyfsExe: string;
+  BinDir, PlyfsExe, CowgitExe: string;
   DummyCode: Integer;
 begin
   Result := '';
   GInstallReplacedLockedShell := False;
   BinDir := ExpandConstant('{app}\bin');
   PlyfsExe := BinDir + '\plyfs.exe';
+  CowgitExe := BinDir + '\cowgit.exe';
+  // If a destructive/driver upgrade was explicitly confirmed for immediate unmount,
+  // gracefully unmount active CowGit mounts BEFORE touching services or drivers.
+  // Abort safely if any mountpoint is still locked by an open handle.
+  if GUpgradeImmediateUnmount and FileExists(CowgitExe) then begin
+    DummyCode := 0;
+    if not ExecAsOriginalUser(CowgitExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode) then
+      Exec(CowgitExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+    if DummyCode <> 0 then begin
+      Result := CustomMessage('UpgradeUnmountBlockedError');
+      Exit;
+    end;
+  end;
   // During upgrade, only unmount temporary mounts gracefully so pinned persistent mounts
   // remain registered and auto-restore once the upgraded service/manager starts.
   if FileExists(PlyfsExe) then begin
@@ -1874,10 +1910,161 @@ begin
   end;
 end;
 
+procedure CollectCowgitGlobalItems(const CowgitExe: string; SeenPaths, ActiveMountItems, ManagedRepoItems: TStringList);
+var
+  TmpOut, CmdParams, Text, Line, Kind, MountedFlag, Frontend, MountPath, BaseRepo, TagText: string;
+  Raw: AnsiString;
+  Lines: TStringList;
+  I, DummyCode: Integer;
+begin
+  if not FileExists(CowgitExe) then
+    Exit;
+  TmpOut := ExpandConstant('{tmp}\plyfs-cowgit-global.tsv');
+  DeleteFile(TmpOut);
+  CmdParams := '/C ""' + CowgitExe + '" list --global --tsv > "' + TmpOut + '" 2>nul"';
+  if not ExecAsOriginalUser(ExpandConstant('{cmd}'), CmdParams, '', SW_HIDE, ewWaitUntilTerminated, DummyCode) then
+    Exec(ExpandConstant('{cmd}'), CmdParams, '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  if not FileExists(TmpOut) then
+    Exit;
+  if not LoadStringFromFile(TmpOut, Raw) then begin
+    DeleteFile(TmpOut);
+    Exit;
+  end;
+  DeleteFile(TmpOut);
+  Text := Utf8BytesToString(Raw);
+  Lines := TStringList.Create;
+  try
+    SplitLinesToList(Text, Lines);
+    for I := 0 to Lines.Count - 1 do begin
+      Line := Trim(Lines.Strings[I]);
+      if (Line = '') or (Line[1] = '#') then
+        Continue;
+      Kind := Lowercase(Trim(GetTsvColumn(Line, 0)));
+      MountedFlag := Trim(GetTsvColumn(Line, 1));
+      Frontend := Trim(GetTsvColumn(Line, 2));
+      MountPath := Trim(GetTsvColumn(Line, 5));
+      BaseRepo := Trim(GetTsvColumn(Line, 6));
+      if MountPath = '' then
+        Continue;
+      if MountedFlag = '1' then begin
+        TagText := 'cowgit ' + Kind;
+        if Frontend <> '' then
+          TagText := TagText + ' / ' + Frontend;
+        AddMountDisplayEntry(SeenPaths, ActiveMountItems, BaseRepo, MountPath, TagText);
+      end;
+      if (Kind = 'repo') and (ManagedRepoItems <> nil) then begin
+        ManagedRepoItems.Add('  • ' + MountPath + '  (cowgit repo)');
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+function ScheduleStagedUpgradeOnReboot(): Boolean;
+var
+  StageDir, StagedExe, SrcExe, SubKey: string;
+  RootKey: Integer;
+begin
+  Result := False;
+  SrcExe := ExpandConstant('{srcexe}');
+  if not FileExists(SrcExe) then
+    Exit;
+  StageDir := ExpandConstant('{localappdata}\PlyFS\staged-upgrade');
+  if not ForceDirectories(StageDir) then
+    Exit;
+  StagedExe := StageDir + '\plyfs-setup-staged.exe';
+  if not FileCopy(SrcExe, StagedExe, False) then
+    Exit;
+  if IsAdminInstallMode then
+    RootKey := HKLM
+  else
+    RootKey := HKCU;
+  SubKey := 'Software\Microsoft\Windows\CurrentVersion\RunOnce';
+  Result := RegWriteStringValue(RootKey, SubKey, 'PlyFSStagedUpgrade', '"' + StagedExe + '"');
+end;
+
+function CheckUpgradeMountSafety(): Boolean;
+var
+  BinDir, RuntimeDir, CowgitExe, Listing, MsgText: string;
+  SeenPaths, DisruptedItems, UnusedRepos: TStringList;
+  WillChangeDriver: Boolean;
+  I, MaxShow, Choice: Integer;
+begin
+  Result := True;
+  GUpgradeImmediateUnmount := False;
+  if WizardSilent then
+    Exit;
+
+  BinDir := ExpandConstant('{app}\bin');
+  if (not FileExists(BinDir + '\plyfs.exe')) and (not FileExists(BinDir + '\cowgit.exe')) then
+    Exit;
+
+  WillChangeDriver :=
+    (NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp')) or
+    (NeedDokanyDriver() and WizardIsTaskSelected('installdokany'));
+
+  RuntimeDir := ExpandConstant('{localappdata}\PlyFS\runtime');
+  CowgitExe := BinDir + '\cowgit.exe';
+  SeenPaths := TStringList.Create;
+  DisruptedItems := TStringList.Create;
+  UnusedRepos := TStringList.Create;
+  try
+    // Active PlyFS service mounts are always restarted during upgrade.
+    CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisruptedItems);
+    // CowGit workers survive pure user-space upgrades via SweepAndRenameLockedDir,
+    // so only flag active CowGit mounts when a kernel driver upgrade is selected.
+    if WillChangeDriver then
+      CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisruptedItems, UnusedRepos);
+
+    if DisruptedItems.Count = 0 then
+      Exit;
+
+    Listing := '';
+    MaxShow := DisruptedItems.Count;
+    if MaxShow > 12 then
+      MaxShow := 12;
+    for I := 0 to MaxShow - 1 do
+      Listing := Listing + DisruptedItems.Strings[I] + #13#10;
+    if DisruptedItems.Count > MaxShow then
+      Listing := Listing + FmtMessage(CustomMessage('UninstallActiveMountsMore'), [IntToStr(DisruptedItems.Count - MaxShow)]) + #13#10;
+
+    MsgText :=
+      CustomMessage('UpgradeActiveMountsHeader') + #13#10 + #13#10 +
+      Listing + #13#10 +
+      CustomMessage('UpgradeActiveMountsChoice');
+
+    Choice := MsgBox(MsgText, mbConfirmation, MB_YESNOCANCEL);
+    if Choice = IDYES then begin
+      if ScheduleStagedUpgradeOnReboot() then begin
+        MsgBox(CustomMessage('UpgradeStagedOnRebootDone'), mbInformation, MB_OK);
+        WizardForm.Close;
+      end;
+      Result := False;
+      Exit;
+    end else if Choice = IDNO then begin
+      if MsgBox(CustomMessage('UpgradeUnmountConfirm2'), mbConfirmation, MB_YESNO) = IDYES then begin
+        GUpgradeImmediateUnmount := True;
+        Result := True;
+      end else begin
+        Result := False;
+      end;
+      Exit;
+    end else begin
+      Result := False;
+      Exit;
+    end;
+  finally
+    SeenPaths.Free;
+    DisruptedItems.Free;
+    UnusedRepos.Free;
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
-  RuntimeDir, Listing, MsgText: string;
-  SeenPaths, DisplayItems: TStringList;
+  RuntimeDir, CowgitExe, Listing, RepoListing, MsgText: string;
+  SeenPaths, DisplayItems, ManagedRepos: TStringList;
   I, MaxShow: Integer;
 begin
   Result := True;
@@ -1885,34 +2072,58 @@ begin
     Exit;
 
   RuntimeDir := ExpandConstant('{localappdata}\PlyFS\runtime');
+  CowgitExe := ExpandConstant('{app}\bin\cowgit.exe');
   SeenPaths := TStringList.Create;
   DisplayItems := TStringList.Create;
+  ManagedRepos := TStringList.Create;
   try
     CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisplayItems);
     CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems);
+    CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisplayItems, ManagedRepos);
 
-    if DisplayItems.Count = 0 then
+    if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) then
       Exit;
 
-    Listing := '';
-    MaxShow := DisplayItems.Count;
-    if MaxShow > 12 then
-      MaxShow := 12;
-    for I := 0 to MaxShow - 1 do
-      Listing := Listing + DisplayItems.Strings[I] + #13#10;
-    if DisplayItems.Count > MaxShow then
-      Listing := Listing + FmtMessage(CustomMessage('UninstallActiveMountsMore'), [IntToStr(DisplayItems.Count - MaxShow)]) + #13#10;
+    MsgText := '';
+    if DisplayItems.Count > 0 then begin
+      Listing := '';
+      MaxShow := DisplayItems.Count;
+      if MaxShow > 12 then
+        MaxShow := 12;
+      for I := 0 to MaxShow - 1 do
+        Listing := Listing + DisplayItems.Strings[I] + #13#10;
+      if DisplayItems.Count > MaxShow then
+        Listing := Listing + FmtMessage(CustomMessage('UninstallActiveMountsMore'), [IntToStr(DisplayItems.Count - MaxShow)]) + #13#10;
+      MsgText :=
+        CustomMessage('UninstallActiveMountsHeader') + #13#10 + #13#10 +
+        Listing + #13#10;
+    end;
 
-    MsgText :=
-      CustomMessage('UninstallActiveMountsHeader') + #13#10 + #13#10 +
-      Listing + #13#10 +
-      CustomMessage('UninstallActiveMountsFooter');
+    if ManagedRepos.Count > 0 then begin
+      RepoListing := '';
+      MaxShow := ManagedRepos.Count;
+      if MaxShow > 8 then
+        MaxShow := 8;
+      for I := 0 to MaxShow - 1 do
+        RepoListing := RepoListing + ManagedRepos.Strings[I] + #13#10;
+      MsgText := MsgText +
+        CustomMessage('UninstallManagedReposHeader') + #13#10 +
+        RepoListing + #13#10 +
+        CustomMessage('UninstallManagedReposNote') + #13#10 + #13#10;
+    end;
 
-    if MsgBox(MsgText, mbConfirmation, MB_YESNO) <> IDYES then
+    MsgText := MsgText + CustomMessage('UninstallActiveMountsFooter');
+
+    if MsgBox(MsgText, mbConfirmation, MB_YESNO) <> IDYES then begin
+      Result := False;
+      Exit;
+    end;
+    if MsgBox(CustomMessage('UninstallConfirm2'), mbConfirmation, MB_YESNO) <> IDYES then
       Result := False;
   finally
     SeenPaths.Free;
     DisplayItems.Free;
+    ManagedRepos.Free;
   end;
 end;
 
@@ -2123,8 +2334,10 @@ begin
       Exec(PlyfsExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
       Sleep(400);
     end;
-    if FileExists(BinDir + '\cowgit.exe') then
+    if FileExists(BinDir + '\cowgit.exe') then begin
+      Exec(BinDir + '\cowgit.exe', 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
       Exec(BinDir + '\cowgit.exe', 'shim disable', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+    end;
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PlyFSManager');
     ShellExe := BinDir + '\plyfs-shell-register.exe';
     if FileExists(ShellExe) then

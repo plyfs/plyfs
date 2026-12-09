@@ -238,6 +238,7 @@ void scan_dir_rec(const fs::path &base_dir,
         }
         if (name.find(".cowtmp.") != std::string::npos) continue;
         if (name.size() > 7 && name.compare(name.size() - 7, 7, ".cowmap") == 0) continue;
+        if (rel_dir.empty() && name.rfind(".plyfs-overlay.", 0) == 0) continue;
         std::string wh_target;
         if (name.rfind(kWhiteoutPrefix, 0) == 0 && name.size() > 4) {
             wh_target = name.substr(4);
@@ -281,20 +282,6 @@ void scan_dir_rec(const fs::path &base_dir,
     }
 }
 
-#ifdef __APPLE__
-bool is_apfs_workspace(const fs::path &cow_dir, fs::path *view_out, fs::path *baseline_out) {
-    std::error_code ec;
-    const fs::path store = cow_dir.parent_path();
-    const fs::path view = store / "view";
-    const fs::path baseline = store / "meta" / "apfs-baseline";
-    if (fs::is_directory(view, ec) && fs::is_directory(baseline, ec)) {
-        if (view_out) *view_out = view;
-        if (baseline_out) *baseline_out = baseline;
-        return true;
-    }
-    return false;
-}
-
 bool files_identical_bytes(const fs::path &a, const fs::path &b) {
     std::error_code ec;
     const auto sa = fs::symlink_status(a, ec);
@@ -320,9 +307,119 @@ bool files_identical_bytes(const fs::path &a, const fs::path &b) {
     return true;
 }
 
-void scan_apfs_diff_rec(const fs::path &baseline_dir,
+bool has_block_overlay_file(const fs::path &cow_dir) {
+    std::error_code ec;
+    if (!fs::is_directory(cow_dir, ec)) return false;
+    for (const auto &it : fs::directory_iterator(cow_dir, ec)) {
+        if (ec) break;
+        const std::string name = it.path().filename().string();
+        if (name.rfind(".plyfs-overlay.", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct BlockOverlayContext {
+    fs::path view_dir;
+    fs::path git_dir;
+    fs::path state_json;
+    EntryKind kind = EntryKind::Sandbox;
+    bool include_dirty = true;
+    bool mounted = false;
+};
+
+bool resolve_block_overlay_context(const fs::path &cow_dir, BlockOverlayContext *out) {
+    if (!has_block_overlay_file(cow_dir)) return false;
+    if (!out) return true;
+    *out = {};
+    const fs::path store = cow_dir.parent_path();
+    out->state_json = store / "meta" / "state.json";
+    StoreEntry entry;
+    if (read_entry_state(out->state_json, &entry)) {
+        out->view_dir = fs::path(entry.mount_point_abs);
+        out->git_dir = fs::path(entry.git_dir_abs);
+        out->kind = entry.kind;
+        out->include_dirty = entry.include_dirty;
+    } else {
+        out->view_dir = store / "view";
+        out->git_dir = store / ".git";
+    }
+    std::error_code ec;
+    const bool dir_ok = !out->view_dir.empty() && fs::is_directory(out->view_dir, ec);
+    const bool has_sentinel = dir_ok && fs::exists(out->view_dir / kSentinelFileName, ec);
+    out->mounted = dir_ok && !has_sentinel;
+    return true;
+}
+
+bool scan_git_porcelain_changes(const fs::path &view_dir,
+                                const fs::path &git_dir,
+                                std::vector<CowChange> *out,
+                                std::string *err_out) {
+    std::vector<std::string> argv = {"git"};
+    if (!git_dir.empty()) {
+        argv.push_back("--git-dir");
+        argv.push_back(git_dir.string());
+        argv.push_back("--work-tree");
+        argv.push_back(view_dir.string());
+    }
+    argv.push_back("status");
+    argv.push_back("--porcelain=v1");
+    argv.push_back("-z");
+    argv.push_back("--untracked-files=all");
+    auto res = run_process(argv, view_dir);
+    if (res.exit_code != 0) {
+        if (err_out) *err_out = "git status failed on mounted block-overlay view: " + res.stderr_str;
+        return false;
+    }
+    const std::string &buf = res.stdout_str;
+    std::size_t pos = 0;
+    std::error_code ec;
+    while (pos < buf.size()) {
+        std::size_t nul = buf.find('\0', pos);
+        if (nul == std::string::npos) nul = buf.size();
+        const std::string rec = buf.substr(pos, nul - pos);
+        pos = (nul < buf.size()) ? (nul + 1) : buf.size();
+        if (rec.size() < 4) continue;
+        const char x = rec[0];
+        const char y = rec[1];
+        std::string path_str = rec.substr(3);
+        std::string orig_path;
+        if (x == 'R' || y == 'R' || x == 'C' || y == 'C') {
+            std::size_t nul2 = buf.find('\0', pos);
+            if (nul2 == std::string::npos) nul2 = buf.size();
+            orig_path = buf.substr(pos, nul2 - pos);
+            pos = (nul2 < buf.size()) ? (nul2 + 1) : buf.size();
+        }
+        if (path_str.empty() || path_str == ".git" || path_str.rfind(".git/", 0) == 0 ||
+            path_str == kSentinelFileName || path_str.rfind(".plyfs-overlay.", 0) == 0) {
+            continue;
+        }
+        if ((x == 'R' || y == 'R') && !orig_path.empty()) {
+            out->push_back({orig_path, ChangeKind::Deleted, 0});
+        }
+        if (x == 'D' || y == 'D') {
+            out->push_back({path_str, ChangeKind::Deleted, 0});
+        } else if ((x == '?' && y == '?') || x == 'A' || y == 'A' || x == 'R' || y == 'R' || x == 'C' || y == 'C') {
+            const fs::path vp = view_dir / path_str;
+            const auto st = fs::symlink_status(vp, ec);
+            uint64_t sz = fs::is_regular_file(st) ? fs::file_size(vp, ec) : 0;
+            out->push_back({path_str, ChangeKind::Added, sz});
+        } else {
+            const fs::path vp = view_dir / path_str;
+            const auto st = fs::symlink_status(vp, ec);
+            uint64_t sz = fs::is_regular_file(st) ? fs::file_size(vp, ec) : 0;
+            out->push_back({path_str, ChangeKind::Modified, sz});
+        }
+    }
+    return true;
+}
+
+void scan_view_diff_rec(const fs::path &baseline_dir,
                         const fs::path &view_dir,
                         const fs::path &rel_dir,
+                        bool has_t0,
+                        fs::file_time_type t0,
                         std::vector<CowChange> *out) {
     std::error_code ec;
     const fs::path cur_v = rel_dir.empty() ? view_dir : (view_dir / rel_dir);
@@ -331,39 +428,82 @@ void scan_apfs_diff_rec(const fs::path &baseline_dir,
     std::unordered_set<std::string> seen;
     if (fs::is_directory(cur_v, ec)) {
         for (const auto &it : fs::directory_iterator(cur_v, ec)) {
+            if (ec) break;
             const std::string name = it.path().filename().string();
-            if (rel_dir.empty() && name == ".git") continue;
+            if (rel_dir.empty() && (name == ".git" || name == ".GIT" || name == kCowgitDirName ||
+                                    name == kSentinelFileName || name.rfind(".plyfs-overlay.", 0) == 0)) {
+                continue;
+            }
             seen.insert(name);
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
             const fs::path base_p = baseline_dir / child_rel;
             const auto vst = fs::symlink_status(it.path(), ec);
             if (fs::is_directory(vst)) {
-                scan_apfs_diff_rec(baseline_dir, view_dir, child_rel, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
             } else {
-                const bool base_exists = fs::exists(fs::symlink_status(base_p, ec));
-                uint64_t sz = fs::is_regular_file(vst) ? fs::file_size(it.path(), ec) : 0;
+                const auto bst = fs::symlink_status(base_p, ec);
+                const bool base_exists = fs::exists(bst);
+                uint64_t vsz = fs::is_regular_file(vst) ? fs::file_size(it.path(), ec) : 0;
                 if (!base_exists) {
-                    out->push_back({to_generic_string(child_rel), ChangeKind::Added, sz});
-                } else if (!files_identical_bytes(base_p, it.path())) {
-                    out->push_back({to_generic_string(child_rel), ChangeKind::Modified, sz});
+                    out->push_back({to_generic_string(child_rel), ChangeKind::Added, vsz});
+                } else {
+                    if (has_t0 && fs::is_regular_file(vst) && fs::is_regular_file(bst)) {
+                        std::error_code fec1, fec2;
+                        const uint64_t bsz = fs::file_size(base_p, fec1);
+                        if (!fec1 && bsz == vsz) {
+                            const auto bm = fs::last_write_time(base_p, fec1);
+                            const auto vm = fs::last_write_time(it.path(), fec2);
+                            if (!fec1 && !fec2 && bm == vm && vm < t0) {
+                                continue;
+                            }
+                        }
+                    }
+                    if (!files_identical_bytes(base_p, it.path())) {
+                        out->push_back({to_generic_string(child_rel), ChangeKind::Modified, vsz});
+                    }
                 }
             }
         }
     }
-    if (fs::is_directory(cur_b, ec)) {
+    if (!baseline_dir.empty() && fs::is_directory(cur_b, ec)) {
         for (const auto &it : fs::directory_iterator(cur_b, ec)) {
+            if (ec) break;
             const std::string name = it.path().filename().string();
-            if (rel_dir.empty() && name == ".git") continue;
+            if (rel_dir.empty() && (name == ".git" || name == ".GIT" || name == kCowgitDirName ||
+                                    name == kSentinelFileName)) {
+                continue;
+            }
             if (seen.count(name) > 0) continue;
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
             const auto bst = fs::symlink_status(it.path(), ec);
             if (fs::is_directory(bst)) {
-                scan_apfs_diff_rec(baseline_dir, view_dir, child_rel, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
             } else {
                 out->push_back({to_generic_string(child_rel), ChangeKind::Deleted, 0});
             }
         }
     }
+}
+
+#ifdef __APPLE__
+bool is_apfs_workspace(const fs::path &cow_dir, fs::path *view_out, fs::path *baseline_out) {
+    std::error_code ec;
+    const fs::path store = cow_dir.parent_path();
+    const fs::path view = store / "view";
+    const fs::path baseline = store / "meta" / "apfs-baseline";
+    if (fs::is_directory(view, ec) && fs::is_directory(baseline, ec)) {
+        if (view_out) *view_out = view;
+        if (baseline_out) *baseline_out = baseline;
+        return true;
+    }
+    return false;
+}
+
+void scan_apfs_diff_rec(const fs::path &baseline_dir,
+                        const fs::path &view_dir,
+                        const fs::path &rel_dir,
+                        std::vector<CowChange> *out) {
+    scan_view_diff_rec(baseline_dir, view_dir, rel_dir, false, fs::file_time_type{}, out);
 }
 
 bool apfs_clone_or_copy(const fs::path &src, const fs::path &dst, std::string *err_out) {
@@ -392,11 +532,96 @@ const char *change_kind_name(ChangeKind k) noexcept {
     return "modified";
 }
 
+bool is_block_overlay_cow(const fs::path &cow_dir) {
+    return has_block_overlay_file(cow_dir);
+}
+
+bool stage_view_changes_for_restore(const fs::path &base_dir,
+                                    const fs::path &cow_dir,
+                                    const fs::path &stage_dir,
+                                    std::vector<CowChange> *changes_out,
+                                    std::string *err_out) {
+    BlockOverlayContext bctx;
+    if (!resolve_block_overlay_context(cow_dir, &bctx)) {
+        if (changes_out) changes_out->clear();
+        return true;
+    }
+    if (!bctx.mounted) {
+        if (err_out) {
+            *err_out = "block-overlay workspace is not mounted at " + bctx.view_dir.string() +
+                       " (mount it first before restoring)";
+        }
+        return false;
+    }
+    std::vector<CowChange> changes;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) {
+        return false;
+    }
+    std::error_code ec;
+    remove_all_force(stage_dir, ec);
+    fs::create_directories(stage_dir, ec);
+    for (const auto &c : changes) {
+        if (c.kind == ChangeKind::Deleted) continue;
+        if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
+        const fs::path src = bctx.view_dir / c.rel_path;
+        const fs::path dst = stage_dir / c.rel_path;
+        fs::create_directories(dst.parent_path(), ec);
+        const auto st = fs::symlink_status(src, ec);
+        if (fs::is_symlink(st)) {
+            const fs::path target = fs::read_symlink(src, ec);
+            fs::create_symlink(target, dst, ec);
+        } else if (fs::is_regular_file(st)) {
+            fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+        }
+        if (ec) {
+            if (err_out) *err_out = "failed staging " + c.rel_path + " for restore: " + ec.message();
+            return false;
+        }
+    }
+    if (changes_out) *changes_out = std::move(changes);
+    return true;
+}
+
+bool apply_staged_restore_changes(const fs::path &stage_dir,
+                                  const std::vector<CowChange> &changes,
+                                  const fs::path &target_dir,
+                                  std::string *err_out) {
+    std::error_code ec;
+    for (const auto &c : changes) {
+        if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
+        const fs::path dst = target_dir / c.rel_path;
+        if (c.kind == ChangeKind::Deleted) {
+            remove_all_force(dst, ec);
+            if (ec) {
+                if (err_out) *err_out = "failed deleting " + dst.string() + ": " + ec.message();
+                return false;
+            }
+        } else {
+            const fs::path src = stage_dir / c.rel_path;
+            const auto st = fs::symlink_status(src, ec);
+            if (!fs::exists(st)) continue;
+            fs::create_directories(dst.parent_path(), ec);
+            if (fs::is_symlink(st)) {
+                const fs::path target = fs::read_symlink(src, ec);
+                remove_all_force(dst, ec);
+                fs::create_symlink(target, dst, ec);
+            } else {
+                if (fs::exists(dst, ec)) remove_all_force(dst, ec);
+                fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+            }
+            if (ec) {
+                if (err_out) *err_out = "failed replaying staged " + c.rel_path + ": " + ec.message();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
                       std::string *err_out) {
-    (void)err_out;
     if (!out) return false;
     out->clear();
     std::error_code ec;
@@ -410,6 +635,31 @@ bool scan_cow_changes(const fs::path &base_dir,
         return true;
     }
 #endif
+    BlockOverlayContext bctx;
+    if (resolve_block_overlay_context(cow_dir, &bctx)) {
+        if (!bctx.mounted) {
+            if (err_out) {
+                *err_out = "block-overlay workspace is unmounted (" + bctx.view_dir.string() +
+                           "); run `cowgit mount <id>` first before diff/apply";
+            }
+            return false;
+        }
+        if (bctx.kind == EntryKind::Repo || !bctx.include_dirty || base_dir.empty()) {
+            if (!scan_git_porcelain_changes(bctx.view_dir, bctx.git_dir, out, err_out)) {
+                return false;
+            }
+        } else {
+            std::error_code tec;
+            fs::file_time_type t0{};
+            const bool has_t0 = !bctx.state_json.empty() && fs::exists(bctx.state_json, tec);
+            if (has_t0) t0 = fs::last_write_time(bctx.state_json, tec);
+            scan_view_diff_rec(base_dir, bctx.view_dir, {}, has_t0 && !tec, t0, out);
+        }
+        std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
+            return a.rel_path < b.rel_path;
+        });
+        return true;
+    }
     if (!fs::is_directory(cow_dir, ec)) return true;
     scan_dir_rec(base_dir, cow_dir, {}, out);
     std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
@@ -442,8 +692,14 @@ bool format_cow_diff(const fs::path &base_dir,
         if (is_apfs_workspace(cow_dir, &apfs_view, &apfs_base)) {
             src_root = apfs_view;
             old_root = apfs_base;
-        }
+        } else
 #endif
+        {
+            BlockOverlayContext bctx;
+            if (resolve_block_overlay_context(cow_dir, &bctx) && bctx.mounted) {
+                src_root = bctx.view_dir;
+            }
+        }
         os << "\n";
         for (const auto &c : changes) {
             if (c.kind == ChangeKind::Deleted) {
@@ -477,6 +733,37 @@ bool format_cow_diff(const fs::path &base_dir,
     return true;
 }
 
+bool detect_apply_conflicts(const fs::path &base_dir,
+                            const fs::path &cow_dir,
+                            const fs::path &target_dir,
+                            const fs::path &baseline_marker_file,
+                            std::vector<std::string> *conflicts_out,
+                            std::string *err_out) {
+    if (conflicts_out) conflicts_out->clear();
+    std::error_code ec;
+    if (baseline_marker_file.empty() || !fs::exists(baseline_marker_file, ec)) {
+        return true;
+    }
+    const auto baseline_mtime = fs::last_write_time(baseline_marker_file, ec);
+    if (ec) return true;
+
+    std::vector<CowChange> changes;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) {
+        return false;
+    }
+    for (const auto &c : changes) {
+        if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
+        const fs::path dst = target_dir / c.rel_path;
+        std::error_code fec;
+        if (!fs::exists(fs::symlink_status(dst, fec))) continue;
+        const auto dst_mtime = fs::last_write_time(dst, fec);
+        if (!fec && dst_mtime > baseline_mtime) {
+            if (conflicts_out) conflicts_out->push_back(c.rel_path);
+        }
+    }
+    return true;
+}
+
 bool apply_cow_changes(const fs::path &base_dir,
                        const fs::path &cow_dir,
                        const fs::path &target_dir,
@@ -492,8 +779,14 @@ bool apply_cow_changes(const fs::path &base_dir,
     fs::path apfs_view, apfs_base;
     if (is_apfs_workspace(cow_dir, &apfs_view, &apfs_base)) {
         src_root = apfs_view;
-    }
+    } else
 #endif
+    {
+        BlockOverlayContext bctx;
+        if (resolve_block_overlay_context(cow_dir, &bctx) && bctx.mounted) {
+            src_root = bctx.view_dir;
+        }
+    }
     for (const auto &c : changes) {
         if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
         if (dry_run) continue;

@@ -37,6 +37,23 @@ struct SnapshotInfo {
     std::string head_commit;
 };
 
+/// Return true if `cow_dir` holds a block-level overlay image (e.g. `.plyfs-overlay.cowblk`)
+/// rather than loose per-file upper entries, so diff/apply must read through the mounted view.
+bool is_block_overlay_cow(const fs::path &cow_dir);
+
+/// Stage changes from a mounted block-overlay view into `stage_dir` before unmounting for `restore`.
+bool stage_view_changes_for_restore(const fs::path &base_dir,
+                                    const fs::path &cow_dir,
+                                    const fs::path &stage_dir,
+                                    std::vector<CowChange> *changes_out,
+                                    std::string *err_out = nullptr);
+
+/// Replay previously staged restore changes onto `target_dir` after `git checkout -f HEAD`.
+bool apply_staged_restore_changes(const fs::path &stage_dir,
+                                  const std::vector<CowChange> &changes,
+                                  const fs::path &target_dir,
+                                  std::string *err_out = nullptr);
+
 /// Scan `cow_dir` (interpreting `.wh.<name>` and `.wh..opq` whiteouts) against `base_dir`.
 /// Always ignores any accidental `.git` entry.
 bool scan_cow_changes(const fs::path &base_dir,
@@ -51,6 +68,15 @@ bool format_cow_diff(const fs::path &base_dir,
                      std::vector<CowChange> *changes_out,
                      std::string *diff_text_out,
                      std::string *err_out = nullptr);
+
+/// Detect paths in `cow_dir` whose counterpart in `target_dir` was modified after
+/// `baseline_marker_file` (typically `<sandbox>/meta/state.json`) was written.
+bool detect_apply_conflicts(const fs::path &base_dir,
+                            const fs::path &cow_dir,
+                            const fs::path &target_dir,
+                            const fs::path &baseline_marker_file,
+                            std::vector<std::string> *conflicts_out,
+                            std::string *err_out = nullptr);
 
 /// Apply `cow_dir` changes (adds, modifications, whiteout deletions) safely to `target_dir`.
 /// Never modifies `<target_dir>/.git`.

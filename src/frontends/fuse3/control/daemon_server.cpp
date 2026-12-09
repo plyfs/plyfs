@@ -322,6 +322,11 @@ void PlyfsDaemonServer::request_stop() {
     }
 }
 
+void PlyfsDaemonServer::request_detach_stop() {
+    detach_on_stop_.store(true);
+    request_stop();
+}
+
 int PlyfsDaemonServer::run() {
     if (listen_fd_ < 0) return 1;
 
@@ -367,8 +372,15 @@ int PlyfsDaemonServer::run() {
         }
     }
 
-    unmount_all_managed();
-    close_fds_and_unlink_runtime();
+    if (detach_on_stop_.load()) {
+        // Control-plane upgrade/restart: keep live FUSE workers running and persist state.db
+        // so the restarted plyfs-daemon seamlessly adopts them without dropping mounts.
+        save_mount_state_atomic(state_path_, mounts_);
+        close_fds_and_unlink_runtime(/*unlink_state=*/false);
+    } else {
+        unmount_all_managed();
+        close_fds_and_unlink_runtime(/*unlink_state=*/true);
+    }
     return 0;
 }
 
