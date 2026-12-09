@@ -11,9 +11,11 @@
 
 #include "cowgit_engine.h"
 
+#include "runtime/manifest/plugin_manifest.h"
 #include "runtime/plugin/plugin_loader.h"
 #include "runtime/security/dokany_crash_guard.h"
 #include "runtime/security/volume_mount_reparse.h"
+#include "runtime/worker/service_owned_frontend_policy.h"
 #include "vfsbridge/vfsbridge.h"
 
 #include <windows.h>
@@ -109,9 +111,75 @@ bool file_exists_w(const std::wstring &p) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+thread_local std::string g_last_mount_warning;
+
+std::string to_lower_ascii_str(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+bool load_cowgit_plugin_manifest(fastfs::manifest::PluginManifest *out,
+                                 std::string *err_out = nullptr) {
+    const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+    if (plugin_dir.empty()) {
+        if (err_out) *err_out = "unable to locate PlyFS plugins directory";
+        return false;
+    }
+    return fastfs::manifest::load_plugin_manifest(plugin_dir, out, err_out);
+}
+
+std::vector<fastfs::manifest::ManifestPluginEntry> discover_available_external_frontends(
+    const fastfs::manifest::PluginManifest &manifest) {
+    std::vector<fastfs::manifest::ManifestPluginEntry> out;
+    const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
+    if (plugin_dir.empty()) return out;
+    for (const auto &entry : fastfs::manifest::list_external_frontends(manifest)) {
+        if (file_exists_w(plugin_dir + L"\\" + entry.plugin_dll)) {
+            out.push_back(entry);
+        }
+    }
+    return out;
+}
+
+bool find_external_frontend_entry(const std::string &name_lower,
+                                  fastfs::manifest::ManifestPluginEntry *out,
+                                  std::string *manifest_err_out = nullptr) {
+    fastfs::manifest::PluginManifest manifest;
+    if (!load_cowgit_plugin_manifest(&manifest, manifest_err_out)) {
+        return false;
+    }
+    for (const auto &entry : discover_available_external_frontends(manifest)) {
+        if (entry.frontend == name_lower) {
+            if (out) *out = entry;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string configured_preferred_windows_frontend() {
+    const std::string ext = fastfs::worker::resolve_configured_external_frontend_name();
+    if (!ext.empty()) return ext;
+    const uint32_t id = fastfs::worker::resolve_configured_default_frontend_id(true);
+    if (id == FASTFS_FRONTEND_WINFSP) return "winfsp";
+    if (id == FASTFS_FRONTEND_DOKAN) return "dokan";
+    // ProjFS is intentionally never used for writable CowGit mounts.
+    return {};
+}
+
 bool is_dokany_runtime_available() {
     const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
     if (plugin_dir.empty() || !file_exists_w(plugin_dir + L"\\dokany-frontend.dll")) {
+        return false;
+    }
+    fastfs::manifest::PluginManifest manifest;
+    if (!load_cowgit_plugin_manifest(&manifest)) {
+        return false;
+    }
+    const auto *entry = fastfs::manifest::find_plugin(manifest, L"dokany-frontend.dll");
+    if (!entry || !fastfs::manifest::is_license_allowed_for_package(entry->license)) {
         return false;
     }
     return fastfs::security::probe_dokany_runtime().ready();
@@ -120,6 +188,14 @@ bool is_dokany_runtime_available() {
 bool is_winfsp_runtime_available() {
     const std::wstring plugin_dir = fastfs::runtime::PluginLoader::executable_plugin_directory();
     if (plugin_dir.empty() || !file_exists_w(plugin_dir + L"\\winfsp-frontend.dll")) {
+        return false;
+    }
+    fastfs::manifest::PluginManifest manifest;
+    if (!load_cowgit_plugin_manifest(&manifest)) {
+        return false;
+    }
+    const auto *entry = fastfs::manifest::find_plugin(manifest, L"winfsp-frontend.dll");
+    if (!entry || !fastfs::manifest::is_license_allowed_for_package(entry->license)) {
         return false;
     }
     HMODULE h = LoadLibraryW(L"winfsp-x64.dll");
@@ -296,9 +372,10 @@ bool load_worker_plugins(const std::string &frontend,
     }
     auto loader = std::make_unique<fastfs::runtime::PluginLoader>(plugin_dir);
     std::vector<std::wstring> names;
-    if (frontend == "dokan") {
+    const std::string fe_lower = to_lower_ascii_str(frontend);
+    if (fe_lower == "dokan") {
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"dokany-frontend.dll");
-    } else if (frontend == "winfsp") {
+    } else if (fe_lower == "winfsp") {
         // Pre-load winfsp-x64.dll from WinFsp install dir so winfsp-frontend.dll resolves
         // its import even when `C:\Program Files (x86)\WinFsp\bin` is not on PATH.
         if (!GetModuleHandleW(L"winfsp-x64.dll")) {
@@ -318,8 +395,17 @@ bool load_worker_plugins(const std::string &frontend,
         }
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"winfsp-frontend.dll");
     } else {
-        if (err_out) *err_out = "unsupported Windows cowgit frontend: " + frontend;
-        return false;
+        fastfs::manifest::ManifestPluginEntry ext_entry;
+        std::string merr;
+        if (!find_external_frontend_entry(fe_lower, &ext_entry, &merr)) {
+            if (err_out) {
+                *err_out = merr.empty()
+                    ? ("unsupported Windows cowgit frontend: " + frontend)
+                    : ("cannot resolve frontend '" + frontend + "': " + merr);
+            }
+            return false;
+        }
+        names.push_back(ext_entry.plugin_dll);
     }
     if (need_git_backend) {
         fastfs::runtime::PluginLoader::append_allowed_name(&names, L"git-backend.dll");
@@ -343,29 +429,64 @@ bool load_worker_plugins(const std::string &frontend,
 }
 
 std::string resolve_windows_frontend(const std::string &requested, std::string *err_out) {
-    std::string req = requested;
+    std::string req = to_lower_ascii_str(requested);
+    fastfs::manifest::PluginManifest manifest;
+    std::string manifest_err;
+    const bool manifest_ok = load_cowgit_plugin_manifest(&manifest, &manifest_err);
+    const auto ext_frontends = manifest_ok
+        ? discover_available_external_frontends(manifest)
+        : std::vector<fastfs::manifest::ManifestPluginEntry>{};
+
+    auto has_ext = [&](const std::string &name) -> bool {
+        for (const auto &e : ext_frontends) {
+            if (e.frontend == name) return true;
+        }
+        return false;
+    };
+
     if (req.empty() || req == "auto") {
+        const std::string preferred = configured_preferred_windows_frontend();
+        if (!preferred.empty()) {
+            if (preferred == "winfsp" && is_winfsp_runtime_available()) return "winfsp";
+            if (preferred == "dokan" && is_dokany_runtime_available()) return "dokan";
+            if (has_ext(preferred)) return preferred;
+        }
         if (is_winfsp_runtime_available()) return "winfsp";
         if (is_dokany_runtime_available()) return "dokan";
+        if (!ext_frontends.empty()) return ext_frontends.front().frontend;
         if (err_out) {
-            *err_out =
-                "CowGit writable workspaces on Windows require WinFsp (recommended) or Dokany 2.\n"
-                "  Install WinFsp: winget install WinFsp.WinFsp\n"
-                "  Or re-run PlyFS Setup with WinFsp / Dokany 2 enabled.\n"
-                "  (Note: Windows ProjFS is not used for writable CowGit mounts to avoid read-time hydration.)";
+            if (!manifest_ok && !manifest_err.empty()) {
+                *err_out = "PlyFS plugin manifest validation failed: " + manifest_err +
+                           " (reinstall or update cowgit.exe to match plugins/plugins.manifest)";
+            } else {
+                *err_out =
+                    "CowGit writable workspaces on Windows require WinFsp (recommended), Dokany 2, "
+                    "or an installed external frontend plugin.\n"
+                    "  Install WinFsp: winget install WinFsp.WinFsp\n"
+                    "  Or re-run PlyFS Setup with WinFsp / Dokany 2 enabled.\n"
+                    "  (Note: Windows ProjFS is not used for writable CowGit mounts to avoid read-time hydration.)";
+            }
         }
         return {};
     }
     if (req == "dokan" || req == "dokany") {
         if (!is_dokany_runtime_available()) {
-            if (err_out) *err_out = "Dokany 2 runtime (dokan2.dll) or dokany-frontend.dll is not installed";
+            if (err_out) {
+                *err_out = !manifest_ok
+                    ? ("plugins.manifest unreadable: " + manifest_err)
+                    : "Dokany 2 runtime (dokan2.dll) or dokany-frontend.dll is not installed";
+            }
             return {};
         }
         return "dokan";
     }
     if (req == "winfsp") {
         if (!is_winfsp_runtime_available()) {
-            if (err_out) *err_out = "WinFsp runtime (winfsp-x64.dll) or winfsp-frontend.dll is not installed";
+            if (err_out) {
+                *err_out = !manifest_ok
+                    ? ("plugins.manifest unreadable: " + manifest_err)
+                    : "WinFsp runtime (winfsp-x64.dll) or winfsp-frontend.dll is not installed";
+            }
             return {};
         }
         return "winfsp";
@@ -373,11 +494,20 @@ std::string resolve_windows_frontend(const std::string &requested, std::string *
     if (req == "projfs") {
         if (err_out) {
             *err_out = "ProjFS is intentionally not supported for writable CowGit mounts "
-                       "(use --frontend dokan or --frontend winfsp)";
+                       "(use --frontend winfsp, dokan, or an external frontend plugin)";
         }
         return {};
     }
-    if (err_out) *err_out = "unknown Windows frontend: " + req;
+    if (has_ext(req)) {
+        return req;
+    }
+    if (err_out) {
+        if (!manifest_ok && !manifest_err.empty()) {
+            *err_out = "cannot resolve frontend '" + req + "' (plugins.manifest unreadable: " + manifest_err + ")";
+        } else {
+            *err_out = "unknown Windows frontend: " + req;
+        }
+    }
     return {};
 }
 
@@ -388,33 +518,61 @@ std::string make_stop_event_name(const StoreEntry &entry) {
 } // namespace
 
 const char *default_platform_frontend() noexcept {
-    if (is_winfsp_runtime_available()) return "winfsp";
-    if (is_dokany_runtime_available()) return "dokan";
-    return "winfsp";
+    thread_local std::string cached;
+    std::string resolved = resolve_windows_frontend("auto", nullptr);
+    if (resolved.empty()) resolved = "winfsp";
+    cached = std::move(resolved);
+    return cached.c_str();
 }
 
 EngineDoctorInfo engine_doctor() {
     EngineDoctorInfo info;
     info.platform = "windows";
+    fastfs::manifest::PluginManifest manifest;
+    std::string manifest_err;
+    if (!load_cowgit_plugin_manifest(&manifest, &manifest_err)) {
+        info.default_frontend = "winfsp";
+        info.ready = false;
+        info.detail = "Plugin manifest unreadable (" + manifest_err +
+                      ") — cowgit.exe may be out of sync with plugins/plugins.manifest";
+        return info;
+    }
+
     const bool winfsp_ok = is_winfsp_runtime_available();
     const bool dokan_ok = is_dokany_runtime_available();
+    const auto ext_frontends = discover_available_external_frontends(manifest);
     if (winfsp_ok) info.available_frontends.push_back("winfsp");
     if (dokan_ok) info.available_frontends.push_back("dokan");
+    for (const auto &ext : ext_frontends) {
+        info.available_frontends.push_back(ext.frontend);
+    }
+
     info.default_frontend = default_platform_frontend();
-    info.ready = winfsp_ok || dokan_ok;
-    if (winfsp_ok && dokan_ok) {
-        info.detail = "WinFsp (primary) and Dokany 2 (secondary) runtimes ready";
-    } else if (winfsp_ok) {
-        info.detail = "WinFsp runtime ready";
-    } else if (dokan_ok) {
+    info.ready = winfsp_ok || dokan_ok || !ext_frontends.empty();
+
+    std::vector<std::string> parts;
+    if (winfsp_ok) parts.push_back("WinFsp");
+    if (dokan_ok) {
         const auto dp = fastfs::security::probe_dokany_runtime();
-        info.detail = "Dokany 2 runtime ready (secondary fallback; driver_ver=" +
-                      std::to_string(dp.driver_version) +
-                      (dp.driver_version > 0 && dp.driver_version < 230
-                           ? ", OUTDATED <2.3.0; upgrade Dokany or install WinFsp recommended)"
-                           : "; WinFsp recommended)");
+        std::string d = "Dokany 2";
+        if (dp.driver_version > 0 && dp.driver_version < 230) {
+            d += " (OUTDATED <2.3.0)";
+        }
+        parts.push_back(std::move(d));
+    }
+    for (const auto &ext : ext_frontends) {
+        parts.push_back(ext.display_name.empty() ? ext.frontend : ext.display_name);
+    }
+    if (!parts.empty()) {
+        std::ostringstream os;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) os << ", ";
+            os << parts[i];
+        }
+        os << " ready";
+        info.detail = os.str();
     } else {
-        info.detail = "No writable FUSE runtime detected (install WinFsp or Dokany 2 + GPL frontend plugins)";
+        info.detail = "No writable FUSE runtime detected (install WinFsp, Dokany 2, or an external frontend plugin)";
     }
     return info;
 }
@@ -534,16 +692,16 @@ int engine_run_worker(const std::vector<std::string> &args) {
         return 1;
     }
 
-    const FrontendType ft = (frontend_name == "winfsp") ? FrontendType::WinFsp : FrontendType::Dokan;
-    if (!vfsbridge_available(ft)) {
-        signal_ready_file("err:frontend not registered after plugin load: " + frontend_name + "\n");
+    const std::string fe_lower = to_lower_ascii_str(frontend_name);
+    if (!vfsbridge_frontend_name_available(fe_lower.c_str())) {
+        signal_ready_file("err:frontend not registered after plugin load: " + fe_lower + "\n");
         return 1;
     }
 
     std::string fe_err;
-    auto fe = create_vfsbridge(ft, cfg, &fe_err);
+    auto fe = create_vfsbridge_by_name(fe_lower.c_str(), cfg, &fe_err);
     if (!fe) {
-        signal_ready_file("err:create_vfsbridge failed" +
+        signal_ready_file("err:create_vfsbridge_by_name failed" +
                           (fe_err.empty() ? std::string{} : (": " + fe_err)) + "\n");
         return 1;
     }
@@ -625,7 +783,7 @@ int engine_run_worker(const std::vector<std::string> &args) {
         return 1;
     }
 
-    if (ft == FrontendType::Dokan && !dokan_session_file.empty()) {
+    if (fe_lower == "dokan" && !dokan_session_file.empty()) {
         const auto snap = fastfs::security::capture_dokan_boot_snapshot();
         fastfs::security::DokanActiveSessionRecord rec{};
         rec.pid = static_cast<uint64_t>(GetCurrentProcessId());
@@ -660,7 +818,8 @@ int engine_run_worker(const std::vector<std::string> &args) {
     return run_rc.load();
 }
 
-std::string describe_mountpoint_lock_holders(const fs::path &mp) {
+std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &mp) {
+    std::vector<LockHolderInfo> out;
     std::vector<std::wstring> probes;
     std::error_code ec;
     const fs::path sent = mp / kSentinelFileName;
@@ -681,19 +840,18 @@ std::string describe_mountpoint_lock_holders(const fs::path &mp) {
         }
     }
     if (probes.empty()) {
-        return {};
+        return out;
     }
 
     DWORD session = 0;
     WCHAR session_key[CCH_RM_SESSION_KEY + 1]{};
     if (RmStartSession(&session, 0, session_key) != ERROR_SUCCESS) {
-        return {};
+        return out;
     }
     std::vector<LPCWSTR> ptrs;
     ptrs.reserve(probes.size());
     for (const auto &s : probes) ptrs.push_back(s.c_str());
 
-    std::string detail;
     if (RmRegisterResources(session, static_cast<UINT>(ptrs.size()), ptrs.data(),
                             0, nullptr, 0, nullptr) == ERROR_SUCCESS) {
         UINT needed = 0;
@@ -703,25 +861,54 @@ std::string describe_mountpoint_lock_holders(const fs::path &mp) {
             std::vector<RM_PROCESS_INFO> infos(needed);
             count = needed;
             if (RmGetList(session, &needed, &count, infos.data(), &reasons) == ERROR_SUCCESS && count > 0) {
-                std::ostringstream os;
-                os << " (locked by: ";
                 for (UINT i = 0; i < count; ++i) {
-                    if (i > 0) os << ", ";
-                    os << wide_to_utf8(infos[i].strAppName)
-                       << " [PID " << infos[i].Process.dwProcessId << "]";
+                    LockHolderInfo h;
+                    h.pid = static_cast<long long>(infos[i].Process.dwProcessId);
+                    h.app_name = wide_to_utf8(infos[i].strAppName);
+                    out.push_back(std::move(h));
                 }
-                os << "; close or cd out of the mountpoint and retry)";
-                detail = os.str();
             }
         }
     }
     RmEndSession(session);
-    return detail;
+    return out;
+}
+
+std::string engine_last_mount_warning() {
+    return g_last_mount_warning;
+}
+
+std::string describe_mountpoint_lock_holders(const fs::path &mp) {
+    const auto holders = engine_list_lock_holders(mp);
+    if (holders.empty()) return {};
+    std::ostringstream os;
+    os << " (locked by: ";
+    for (size_t i = 0; i < holders.size(); ++i) {
+        if (i > 0) os << ", ";
+        os << holders[i].app_name << " [PID " << holders[i].pid << "]";
+    }
+    os << "; close or cd out of the mountpoint and retry)";
+    return os.str();
+}
+
+bool parent_job_kills_children_on_close() {
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) || !in_job) {
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    DWORD ret_len = 0;
+    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation,
+                                   &info, sizeof(info), &ret_len)) {
+        return true; // conservative: inside an opaque restricted job
+    }
+    return (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
 }
 
 bool engine_mount(const StoreEntry &entry,
                   const MountOptions &opts,
                   std::string *err_out) {
+    g_last_mount_warning.clear();
     const MountStatus st = engine_status(entry);
     if (st.mounted) return true;
 
@@ -784,6 +971,8 @@ bool engine_mount(const StoreEntry &entry,
             wargs.push_back("--need-git");
             wargs.push_back("--lower");
             wargs.push_back(entry.git_dir_abs);
+            wargs.push_back("--lower-backend");
+            wargs.push_back("gitfs");
             if (entry.include_dirty && !opts.base_repo_cow_dir.empty() &&
                 fs::is_directory(opts.base_repo_cow_dir, ec)) {
                 wargs.push_back("--lower");
@@ -804,6 +993,8 @@ bool engine_mount(const StoreEntry &entry,
             wargs.push_back("--need-git");
             wargs.push_back("--lower");
             wargs.push_back(entry.git_dir_abs);
+            wargs.push_back("--lower-backend");
+            wargs.push_back("gitfs");
         }
         wargs.push_back("--gitfile-target");
         wargs.push_back(entry.git_dir_abs);
@@ -811,6 +1002,8 @@ bool engine_mount(const StoreEntry &entry,
         wargs.push_back("--need-git");
         wargs.push_back("--lower");
         wargs.push_back(entry.git_dir_abs);
+        wargs.push_back("--lower-backend");
+        wargs.push_back("gitfs");
         if (!entry.share_ignored.empty()) {
             wargs.push_back("--extra-lower");
             wargs.push_back(entry.base_repo);
@@ -826,6 +1019,8 @@ bool engine_mount(const StoreEntry &entry,
         wargs.push_back("--need-git");
         wargs.push_back("--lower");
         wargs.push_back(entry.git_dir_abs);
+        wargs.push_back("--lower-backend");
+        wargs.push_back("gitfs");
         wargs.push_back("--gitfile-target");
         wargs.push_back(entry.git_dir_abs);
     }
@@ -848,9 +1043,11 @@ bool engine_mount(const StoreEntry &entry,
     cmd_buf.push_back(L'\0');
 
     const DWORD base_flags = DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    bool broke_away = true;
     BOOL ok = CreateProcessW(exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
                              base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
     if (!ok) {
+        broke_away = false;
         // Fallback when parent Job Object disallows CREATE_BREAKAWAY_FROM_JOB
         cmd_buf.assign(cmdline.begin(), cmdline.end());
         cmd_buf.push_back(L'\0');
@@ -861,6 +1058,12 @@ bool engine_mount(const StoreEntry &entry,
         if (err_out) *err_out = "CreateProcessW failed spawning cowgit mount worker (err=" +
                                 std::to_string(GetLastError()) + ")";
         return false;
+    }
+    if (!broke_away && parent_job_kills_children_on_close()) {
+        g_last_mount_warning =
+            "parent Windows Job Object forbids CREATE_BREAKAWAY_FROM_JOB and sets KILL_ON_JOB_CLOSE; "
+            "this mount worker will exit when the current shell/command exits. "
+            "Use `cowgit mcp` (long-lived server) or keep the host shell/daemon alive while using the mount.";
     }
 
     const long long worker_pid = static_cast<long long>(pi.dwProcessId);

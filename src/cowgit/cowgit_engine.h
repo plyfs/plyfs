@@ -45,6 +45,18 @@ struct DokanQuarantineInfo {
     std::string mount_point;
 };
 
+struct LockHolderInfo {
+    long long pid = -1;
+    std::string app_name;
+};
+
+/// List processes currently holding open handles under a mountpoint (Windows Restart Manager; empty elsewhere).
+std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &mount_point);
+
+/// Optional non-fatal diagnostic warning from the most recent `engine_mount()` call in this process
+/// (e.g., Windows parent Job Object forbids breakaway so the mount worker exits when the shell closes).
+std::string engine_last_mount_warning();
+
 /// Inspect entries for unclean-reboot Dokany sessions and return quarantine state.
 DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &cg_root,
                                                   const std::vector<StoreEntry> &entries);

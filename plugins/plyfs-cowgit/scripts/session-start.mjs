@@ -25,11 +25,29 @@ function findUp(startDir, predicate) {
   return null;
 }
 
-function detectEngineLabel() {
-  if (process.platform === "win32") return "Windows Dokany 2 / WinFsp";
+function detectEngineFallbackLabel() {
+  if (process.platform === "win32") return "Windows WinFsp / external frontend / Dokany 2";
   if (process.platform === "darwin") return "macOS APFS clonefile";
   if (process.platform === "linux") return "Linux FUSE3";
   return process.platform;
+}
+
+function probeCowgitDoctor(repoRoot) {
+  const bin = process.env.COWGIT_BIN || "cowgit";
+  const res = spawnSync(bin, ["--json", "doctor"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: 2000,
+    windowsHide: true
+  });
+  if (res.error) return null;
+  const raw = (res.stdout || "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 function detectCowgitVersion() {
@@ -107,7 +125,16 @@ function main() {
       `Linux/macOS: 'curl -fsSL https://plyfs.github.io/install.sh | sh') to enable COW sandboxes and worktrees.`
     );
   } else {
-    const engine = detectEngineLabel();
+    const doc = probeCowgitDoctor(repoRoot);
+    let engine = detectEngineFallbackLabel();
+    if (doc && typeof doc === "object") {
+      const feList = Array.isArray(doc.available_frontends) && doc.available_frontends.length > 0
+        ? doc.available_frontends.join("/")
+        : (doc.default_frontend || "");
+      engine = doc.engine_ready
+        ? `${doc.platform || process.platform} default=${doc.default_frontend || "auto"}${feList ? ` (${feList})` : ""}`
+        : `NOT READY: ${doc.engine_detail || "run cowgit doctor"}`;
+    }
     const cowgitRoot = findUp(repoRoot, (d) => fs.existsSync(path.join(d, ".cowgit")));
     const cowgitDir = cowgitRoot ? path.join(cowgitRoot, ".cowgit") : null;
     const hasConfig = fs.existsSync(path.join(repoRoot, ".cowgit.toml"));
@@ -115,9 +142,13 @@ function main() {
     const sandboxes = entries.filter((e) => e.kind === "sandbox");
     const worktrees = entries.filter((e) => e.kind === "worktree");
 
-    let summary = `[plyfs-cowgit] ${version} ready (${engine}) | base_repo: ${repoRoot}`;
+    const statusTag = (doc && doc.engine_ready === false) ? "DEGRADED" : "ready";
+    let summary = `[plyfs-cowgit] ${version} ${statusTag} (${engine}) | base_repo: ${repoRoot}`;
     if (hasConfig) summary += " | .cowgit.toml detected";
     lines.push(summary);
+    if (doc && doc.dokan_quarantined) {
+      lines.push(`[plyfs-cowgit] WARNING: Dokany quarantine tripped (${doc.dokan_quarantine_reason || "unclean reboot"}). Prefer WinFsp/external frontend or run 'cowgit recover --cleanup-only'.`);
+    }
 
     if (sandboxes.length > 0 || worktrees.length > 0) {
       const items = [];

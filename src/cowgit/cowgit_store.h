@@ -107,6 +107,14 @@ bool find_registry_entry(const fs::path &cowgit_root,
                          const std::string &id_or_path,
                          StoreEntry *out);
 
+/// Machine-wide index of known `.cowgit/` roots for upgrade/uninstall disaster recovery.
+/// Path defaults to `%LOCALAPPDATA%/PlyFS/cowgit-workspaces.v1.tsv` (Windows) or
+/// `$XDG_STATE_HOME/plyfs/cowgit-workspaces.v1.tsv` / `~/.local/state/plyfs/cowgit-workspaces.v1.tsv` (POSIX),
+/// overridable via `COWGIT_GLOBAL_INDEX`.
+fs::path global_workspace_index_path();
+bool register_global_cowgit_root(const fs::path &cowgit_root);
+std::vector<fs::path> load_global_cowgit_roots();
+
 /// Zero-panic unmounted sentinel file helpers.
 bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out = nullptr);
 

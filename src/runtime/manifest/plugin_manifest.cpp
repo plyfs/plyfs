@@ -505,6 +505,32 @@ bool is_license_allowed_for_package(const std::string &license) noexcept
 #endif
 }
 
+bool is_syntactically_safe_dll_filename(const std::wstring &name) noexcept
+{
+    if (name.empty() || name.size() > 64) return false;
+    std::string ascii;
+    ascii.reserve(name.size());
+    for (wchar_t ch : name) {
+        if (ch <= 0x20 || ch >= 0x7f) return false;
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '.')) {
+            return false;
+        }
+        ascii.push_back(c);
+    }
+    if (ascii.size() <= 4 || ascii.compare(ascii.size() - 4, 4, ".dll") != 0) {
+        return false;
+    }
+    if (!((ascii[0] >= 'a' && ascii[0] <= 'z') || (ascii[0] >= '0' && ascii[0] <= '9'))) {
+        return false;
+    }
+    for (size_t i = 0; i < ascii.size() - 4; ++i) {
+        if (ascii[i] == '.') return false;
+    }
+    return true;
+}
+
 bool is_safe_plugin_filename(const std::wstring &name) noexcept
 {
     if (name.empty() || name.size() > 64) return false;
@@ -608,7 +634,8 @@ bool load_plugin_manifest(const std::wstring &plugins_dir,
         }
         const std::string name_utf8 = line.substr(0, t1);
         const std::wstring dll_w = widen_ascii(name_utf8);
-        if (!is_safe_plugin_filename(dll_w)) {
+        const bool known_plugin_suffix = is_safe_plugin_filename(dll_w);
+        if (!known_plugin_suffix && !is_syntactically_safe_dll_filename(dll_w)) {
             if (error) *error = "unsafe plugin filename in plugins.manifest";
             return false;
         }
@@ -639,6 +666,11 @@ bool load_plugin_manifest(const std::wstring &plugins_dir,
             if (!parse_plugin_metadata_json(json_part, &plugin, error)) {
                 return false;
             }
+        }
+        if (!known_plugin_suffix) {
+            // Forward-compatibility: skip syntactically valid future plugin categories
+            // (e.g. a newer extension suffix) instead of invalidating the whole manifest.
+            continue;
         }
         out->plugins.push_back(std::move(plugin));
     }

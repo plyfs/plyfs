@@ -377,6 +377,7 @@ bool ensure_cowgit_root(const fs::path &cowgit_root,
             return false;
         }
     }
+    (void)register_global_cowgit_root(cowgit_root);
     return true;
 }
 
@@ -457,6 +458,7 @@ bool upsert_registry_entry(const fs::path &cowgit_root,
         }
     }
     if (!updated) entries.push_back(entry);
+    (void)register_global_cowgit_root(cowgit_root);
     return save_registry(cowgit_root, entries, err_out);
 }
 
@@ -469,6 +471,108 @@ bool remove_registry_entry(const fs::path &cowgit_root,
                                  [&](const StoreEntry &e) { return e.id == id; }),
                   entries.end());
     return save_registry(cowgit_root, entries, err_out);
+}
+
+fs::path global_workspace_index_path() {
+    if (const char *ov = std::getenv("COWGIT_GLOBAL_INDEX"); ov && *ov) {
+        return fs::path(ov);
+    }
+#ifdef _WIN32
+    if (const char *la = std::getenv("LOCALAPPDATA"); la && *la) {
+        return fs::path(la) / "PlyFS" / "cowgit-workspaces.v1.tsv";
+    }
+    const fs::path home = get_user_home_dir();
+    if (!home.empty()) {
+        return home / "AppData" / "Local" / "PlyFS" / "cowgit-workspaces.v1.tsv";
+    }
+    return {};
+#else
+    if (const char *xdg = std::getenv("XDG_STATE_HOME"); xdg && *xdg) {
+        return fs::path(xdg) / "plyfs" / "cowgit-workspaces.v1.tsv";
+    }
+    const fs::path home = get_user_home_dir();
+    if (!home.empty()) {
+        return home / ".local" / "state" / "plyfs" / "cowgit-workspaces.v1.tsv";
+    }
+    return {};
+#endif
+}
+
+std::vector<fs::path> load_global_cowgit_roots() {
+    std::vector<fs::path> out;
+    const fs::path idx = global_workspace_index_path();
+    if (idx.empty()) return out;
+    std::string raw;
+    if (!read_text_file(idx, &raw)) return out;
+
+    auto key_of = [](const std::string &s) {
+#ifdef _WIN32
+        std::string low = s;
+        for (char &c : low) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return low;
+#else
+        return s;
+#endif
+    };
+
+    std::vector<std::string> seen;
+    std::istringstream iss(raw);
+    std::string line;
+    std::error_code ec;
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        if (line.empty() || line[0] == '#') continue;
+        const fs::path p = normalize_abs_path(fs::path(line));
+        if (!fs::is_directory(p, ec)) continue;
+        const std::string k = key_of(to_generic_string(p));
+        if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
+            seen.push_back(k);
+            out.push_back(p);
+        }
+    }
+    return out;
+}
+
+bool register_global_cowgit_root(const fs::path &cowgit_root) {
+    const fs::path idx = global_workspace_index_path();
+    if (idx.empty()) return false;
+    const fs::path norm = normalize_abs_path(cowgit_root);
+    const std::string norm_s = to_generic_string(norm);
+    if (norm_s.empty()) return false;
+
+    auto key_of = [](const std::string &s) {
+#ifdef _WIN32
+        std::string low = s;
+        for (char &c : low) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return low;
+#else
+        return s;
+#endif
+    };
+
+    std::vector<fs::path> roots = load_global_cowgit_roots();
+    const std::string target_key = key_of(norm_s);
+    bool exists = false;
+    for (const auto &r : roots) {
+        if (key_of(to_generic_string(r)) == target_key) {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) roots.push_back(norm);
+
+    std::ostringstream os;
+    os << "# cowgit global workspace index v1\n";
+    for (const auto &r : roots) {
+        os << to_generic_string(r) << "\n";
+    }
+    return write_text_file_atomic(idx, os.str());
 }
 
 bool find_registry_entry(const fs::path &cowgit_root,

@@ -42,6 +42,10 @@ public:
     /// 请求停止（可从信号处理或测试线程安全调用）。
     void request_stop();
 
+    /// 请求平滑重启停止：释放控制面 socket，但保留活跃 FUSE worker 与 state.db
+    /// 供新实例启动后自动接管（用于包升级 / systemd restart 零中断）。
+    void request_detach_stop();
+
     /// 显式停止并清理所有托管挂载与运行文件。
     void stop_and_cleanup();
 
@@ -81,6 +85,7 @@ private:
     int listen_fd_ = -1;
     int wake_pipe_[2]{-1, -1};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> detach_on_stop_{false};
 
     std::vector<ManagedMountRecord> mounts_;
     uint64_t next_mount_seq_ = 0;

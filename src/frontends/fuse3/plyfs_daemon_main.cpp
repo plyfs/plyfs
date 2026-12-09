@@ -17,11 +17,19 @@
 namespace {
 
 plyfs_fuse::control::PlyfsDaemonServer *g_server = nullptr;
+volatile sig_atomic_t g_unmount_on_sigterm = 0;
 
-void signal_handler(int) {
-    if (g_server) {
-        g_server->request_stop();
+void signal_handler(int sig) {
+    if (!g_server) return;
+    // On SIGTERM (package upgrade / `systemctl --user restart`), detach without
+    // unmounting live FUSE3 workers so active mounts stay uninterrupted and are
+    // adopted by the restarted daemon. Explicit `plyfs-ctl shutdown` or setting
+    // PLYFS_DAEMON_UNMOUNT_ON_SIGTERM=1 still unmounts all managed mounts.
+    if (sig == SIGTERM && !g_unmount_on_sigterm) {
+        g_server->request_detach_stop();
+        return;
     }
+    g_server->request_stop();
 }
 
 std::string default_worker_alongside_self() {
@@ -86,6 +94,10 @@ int main(int argc, char **argv) {
     }
 
     g_server = &server;
+    if (const char *flag = std::getenv("PLYFS_DAEMON_UNMOUNT_ON_SIGTERM");
+        flag && (std::strcmp(flag, "1") == 0 || std::strcmp(flag, "true") == 0)) {
+        g_unmount_on_sigterm = 1;
+    }
     struct sigaction sa{};
     sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);

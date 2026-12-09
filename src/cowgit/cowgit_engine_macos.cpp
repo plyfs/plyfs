@@ -334,6 +334,14 @@ DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &,
     return {};
 }
 
+std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &) {
+    return {};
+}
+
+std::string engine_last_mount_warning() {
+    return {};
+}
+
 void engine_clear_dokan_quarantine(const fs::path &) {}
 
 bool engine_cleanup_dangling_entry(const StoreEntry &entry,

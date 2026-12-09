@@ -320,6 +320,8 @@ target_link_libraries(cowgit_core PUBLIC
     vfsbridge
     unionfs_shared
     fastfs-format-probe
+    fastfs-plugin-manifest
+    plyfs-runtime-config
     rstrtmgr
     advapi32
     shell32
