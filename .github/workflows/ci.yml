@@ -53,15 +53,31 @@ jobs:
             ctest --test-dir build-fuse --output-on-failure
           fi
 
-          # 4. plyfs-sdk (C11 VFS/Mount ABI, 3 Drop-in FUSE3 demos, loopback NFSv3 test)
+          # 4. plyfs-sdk (C11 VFS/Mount ABI, Drop-in FUSE2/FUSE3 HL+LL demos, loopback NFSv3, L2 wire tests)
           SDK_FUSE_FLAG="-DPLYFS_SDK_ENABLE_FUSE3=ON"
           if [ "$(uname -s)" = "Darwin" ]; then
             SDK_FUSE_FLAG="-DPLYFS_SDK_ENABLE_FUSE3=OFF"
           fi
           cmake -G "$GEN" -S cmake/plyfs-sdk-only -B build-sdk -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$STG" \
             "$SDK_FUSE_FLAG" -DPLYFS_SDK_REQUIRE_BACKENDS=ON -DCMAKE_PREFIX_PATH="$STG"
           cmake --build build-sdk --parallel
           ctest --test-dir build-sdk --output-on-failure
+          cmake --install build-sdk
+
+          # 4b. Out-of-tree drop-in FUSE2/FUSE3 consumer verification (find_package + pkg-config)
+          cmake -G "$GEN" -S examples/fuse3-dropin -B build-dropin-oot -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$STG"
+          cmake --build build-dropin-oot --parallel
+          if [ "$(uname -s)" = "Darwin" ]; then
+            DYLD_LIBRARY_PATH="$STG/lib" ctest --test-dir build-dropin-oot --output-on-failure
+          else
+            LD_LIBRARY_PATH="$STG/lib" ctest --test-dir build-dropin-oot --output-on-failure
+          fi
+          if command -v pkg-config >/dev/null 2>&1; then
+            PKG_CONFIG_PATH="$STG/lib/pkgconfig:$STG/lib64/pkgconfig" pkg-config --cflags --libs fuse3
+            PKG_CONFIG_PATH="$STG/lib/pkgconfig:$STG/lib64/pkgconfig" pkg-config --cflags --libs fuse
+          fi
 
           # 5. cowgit CLI + MCP + macOS E2E
           cmake -G "$GEN" -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release \
@@ -133,14 +149,15 @@ jobs:
           cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends"
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs \
-            hello_fuse3 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
-            test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine \
+            hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
+            test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
           ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine)$"
+            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
+          "$PWD/bld-cowgit/hello_fuse2.exe" --version
           "$PWD/bld-cowgit/memfs_fuse3.exe" --version
           "$PWD/bld-cowgit/passthrough_fuse3.exe" --version
           "$PWD/bld-cowgit/tarfs_fuse3.exe" --version

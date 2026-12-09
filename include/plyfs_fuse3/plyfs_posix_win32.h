@@ -105,6 +105,7 @@ struct plyfs_win_dirent {
 };
 
 /* Core Win32-backed POSIX implementations exported by plyfs-sdk.dll */
+PLYFS_SDK_API int plyfs_win_stat(const char *path, struct plyfs_fuse_stat *st);
 PLYFS_SDK_API int plyfs_win_lstat(const char *path, struct plyfs_fuse_stat *st);
 PLYFS_SDK_API int plyfs_win_fstat(int fd, struct plyfs_fuse_stat *st);
 PLYFS_SDK_API int plyfs_win_statvfs(const char *path, struct plyfs_fuse_statvfs *st);
@@ -155,13 +156,12 @@ PLYFS_SDK_API int plyfs_win_unlinkat(int dirfd, const char *path, int flags);
 PLYFS_SDK_API int plyfs_win_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
 PLYFS_SDK_API int plyfs_win_utimensat(int dirfd, const char *path, const struct plyfs_fuse_timespec times[2], int flags);
 
-/* In C (not C++), struct tags and function identifiers occupy separate namespaces,
- * so `statvfs(path, st)` works seamlessly alongside `#define statvfs plyfs_fuse_statvfs`! */
-#ifndef __cplusplus
+/* Both C and C++ allow `struct plyfs_fuse_statvfs` (elaborated type specifier)
+ * to coexist with the function `plyfs_fuse_statvfs(path, st)` alongside
+ * `#define statvfs plyfs_fuse_statvfs`. */
 static inline int plyfs_fuse_statvfs(const char *path, struct plyfs_fuse_statvfs *st) {
     return plyfs_win_statvfs(path, st);
 }
-#endif
 
 /* Transparent drop-in POSIX symbol redirections.
  * Function-like macros ensure struct member names (e.g. `.open`, `.mkdir`, `.readdir`,

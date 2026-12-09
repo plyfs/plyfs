@@ -607,9 +607,8 @@ void FuseWirePosixFs::reader_loop() {
             stats_.responses_received += 1ULL;
         }
 
-        // Ignore kernel-style unsolicited notifications (unique == 0) in PoC;
-        // future enhancement can process FUSE_NOTIFY_INVAL_INODE/ENTRY here.
         if (out_hdr.unique == 0ULL) {
+            handle_unsolicited_notify(out_hdr.error, body);
             continue;
         }
 
@@ -632,6 +631,79 @@ void FuseWirePosixFs::reader_loop() {
     }
     connected_.store(false, std::memory_order_release);
     fail_all_pending(-EIO);
+}
+
+void FuseWirePosixFs::handle_unsolicited_notify(int32_t notify_code,
+                                                const std::vector<uint8_t> &body) {
+    {
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        stats_.notifications_received += 1ULL;
+    }
+
+    auto invalidate_parent_entry = [&](uint64_t parent_id,
+                                       const std::string &name,
+                                       uint64_t child_id_opt) {
+        if (name.empty()) return;
+        std::vector<std::string> targets;
+        {
+            std::lock_guard<std::mutex> lk(dentry_mu_);
+            if (parent_id == kFuseRootId) {
+                targets.push_back(name);
+            }
+            for (const auto &kv : path_to_node_) {
+                if (kv.second == parent_id) {
+                    targets.push_back(kv.first.empty() ? name : (kv.first + "/" + name));
+                }
+            }
+            if (child_id_opt != 0ULL) {
+                auto nit = nodes_.find(child_id_opt);
+                if (nit != nodes_.end()) {
+                    nit->second.attr_expire_ns = 0LL;
+                    nit->second.has_stat = false;
+                }
+            }
+        }
+        for (const auto &t : targets) {
+            invalidate_subtree(t);
+        }
+    };
+
+    if (notify_code == kFuseNotifyInvalInode) {
+        if (body.size() < sizeof(FuseNotifyInvalInodeOut)) return;
+        FuseNotifyInvalInodeOut no{};
+        std::memcpy(&no, body.data(), sizeof(no));
+        std::lock_guard<std::mutex> lk(dentry_mu_);
+        auto nit = nodes_.find(no.ino);
+        if (nit != nodes_.end()) {
+            nit->second.attr_expire_ns = 0LL;
+            nit->second.has_stat = false;
+        }
+        return;
+    }
+
+    if (notify_code == kFuseNotifyInvalEntry) {
+        if (body.size() < sizeof(FuseNotifyInvalEntryOut)) return;
+        FuseNotifyInvalEntryOut ne{};
+        std::memcpy(&ne, body.data(), sizeof(ne));
+        const size_t avail = body.size() - sizeof(ne);
+        const size_t nlen = (std::min<size_t>)(ne.namelen, avail);
+        std::string name(reinterpret_cast<const char *>(body.data() + sizeof(ne)), nlen);
+        while (!name.empty() && name.back() == '\0') name.pop_back();
+        invalidate_parent_entry(ne.parent, name, 0ULL);
+        return;
+    }
+
+    if (notify_code == kFuseNotifyDelete) {
+        if (body.size() < sizeof(FuseNotifyDeleteOut)) return;
+        FuseNotifyDeleteOut nd{};
+        std::memcpy(&nd, body.data(), sizeof(nd));
+        const size_t avail = body.size() - sizeof(nd);
+        const size_t nlen = (std::min<size_t>)(nd.namelen, avail);
+        std::string name(reinterpret_cast<const char *>(body.data() + sizeof(nd)), nlen);
+        while (!name.empty() && name.back() == '\0') name.pop_back();
+        invalidate_parent_entry(nd.parent, name, nd.child);
+        return;
+    }
 }
 
 bool FuseWirePosixFs::send_oneway(uint32_t opcode,

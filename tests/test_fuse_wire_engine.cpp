@@ -157,6 +157,7 @@ public:
         bool disable_modern_ops = false; // forces ENOSYS on READDIRPLUS, RENAME2, CREATE
         bool out_of_order_reads = false; // batches 2 reads and replies in reverse order
         std::string required_token;
+        uint64_t attr_valid_sec = 1ULL;
     };
 
     MockLinuxFuseDaemon() : MockLinuxFuseDaemon(Config{}) {}
@@ -225,6 +226,50 @@ public:
     uint16_t port() const noexcept { return port_; }
     bool saw_destroy() const noexcept { return saw_destroy_.load(); }
     uint64_t total_forgets() const noexcept { return total_forgets_.load(); }
+    uint64_t mutate_root_file(const std::string &name, const std::string &new_body) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto pit = nodes_.find(kFuseRootId);
+        if (pit == nodes_.end()) return 0ULL;
+        auto cit = pit->second.children.find(name);
+        if (cit == pit->second.children.end()) return 0ULL;
+        auto &n = nodes_[cit->second];
+        n.data.assign(new_body.begin(), new_body.end());
+        return n.id;
+    }
+    uint64_t remove_root_file(const std::string &name) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto pit = nodes_.find(kFuseRootId);
+        if (pit == nodes_.end()) return 0ULL;
+        auto cit = pit->second.children.find(name);
+        if (cit == pit->second.children.end()) return 0ULL;
+        const uint64_t id = cit->second;
+        pit->second.children.erase(cit);
+        return id;
+    }
+    bool push_notify_inval_inode(uint64_t ino) {
+        FuseNotifyInvalInodeOut out{};
+        out.ino = ino;
+        return send_notify(kFuseNotifyInvalInode, &out, sizeof(out));
+    }
+    bool push_notify_inval_entry(uint64_t parent, const std::string &name) {
+        FuseNotifyInvalEntryOut hdr{};
+        hdr.parent = parent;
+        hdr.namelen = static_cast<uint32_t>(name.size());
+        std::vector<uint8_t> body(sizeof(hdr) + name.size() + 1u, 0u);
+        std::memcpy(body.data(), &hdr, sizeof(hdr));
+        std::memcpy(body.data() + sizeof(hdr), name.data(), name.size());
+        return send_notify(kFuseNotifyInvalEntry, body.data(), body.size());
+    }
+    bool push_notify_delete(uint64_t parent, uint64_t child, const std::string &name) {
+        FuseNotifyDeleteOut hdr{};
+        hdr.parent = parent;
+        hdr.child = child;
+        hdr.namelen = static_cast<uint32_t>(name.size());
+        std::vector<uint8_t> body(sizeof(hdr) + name.size() + 1u, 0u);
+        std::memcpy(body.data(), &hdr, sizeof(hdr));
+        std::memcpy(body.data() + sizeof(hdr), name.data(), name.size());
+        return send_notify(kFuseNotifyDelete, body.data(), body.size());
+    }
     bool all_nonroot_nlookup_zero() const {
         std::lock_guard<std::mutex> lk(mu_);
         for (const auto &kv : nodes_) {
@@ -269,7 +314,23 @@ private:
         if (body_len > 0 && body) {
             std::memcpy(frame.data() + sizeof(oh), body, body_len);
         }
+        std::lock_guard<std::mutex> lk(send_mu_);
         return s_send(cfd, frame.data(), frame.size());
+    }
+
+    bool send_notify(int32_t notify_code, const void *body, size_t body_len) {
+        std::lock_guard<std::mutex> lk(send_mu_);
+        if (active_cfd_ < 0) return false;
+        std::vector<uint8_t> frame(sizeof(FuseOutHeader) + body_len);
+        FuseOutHeader oh{};
+        oh.len = static_cast<uint32_t>(frame.size());
+        oh.error = notify_code;
+        oh.unique = 0ULL;
+        std::memcpy(frame.data(), &oh, sizeof(oh));
+        if (body_len > 0 && body) {
+            std::memcpy(frame.data() + sizeof(oh), body, body_len);
+        }
+        return s_send(active_cfd_, frame.data(), frame.size());
     }
 
     void accept_loop() {
@@ -307,6 +368,11 @@ private:
                 close_fd(cfd);
                 return;
             }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(send_mu_);
+            active_cfd_ = cfd;
         }
 
         struct DeferredReply {
@@ -388,8 +454,8 @@ private:
                 FuseEntryOut eo{};
                 eo.nodeid = child.id;
                 eo.generation = 1ULL;
-                eo.entry_valid = 1ULL;
-                eo.attr_valid = 1ULL;
+                eo.entry_valid = cfg_.attr_valid_sec;
+                eo.attr_valid = cfg_.attr_valid_sec;
                 eo.attr = make_attr(child);
                 send_reply(cfd, ih.unique, 0, &eo, sizeof(eo));
                 break;
@@ -401,7 +467,7 @@ private:
                     break;
                 }
                 FuseAttrOut ao{};
-                ao.attr_valid = 1ULL;
+                ao.attr_valid = cfg_.attr_valid_sec;
                 ao.attr = make_attr(it->second);
                 send_reply(cfd, ih.unique, 0, &ao, sizeof(ao));
                 break;
@@ -712,12 +778,18 @@ private:
                 break;
             }
         }
+        {
+            std::lock_guard<std::mutex> lk(send_mu_);
+            if (active_cfd_ == cfd) active_cfd_ = -1;
+        }
         close_fd(cfd);
     }
 
     Config cfg_;
     uint16_t port_ = 0;
     int64_t listen_fd_ = -1;
+    int64_t active_cfd_ = -1;
+    std::mutex send_mu_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> saw_destroy_{false};
     std::atomic<uint64_t> total_forgets_{0};
@@ -901,6 +973,49 @@ int main() {
         expect(ok_fs != nullptr && ok_fs->is_readonly(), "S4: valid auth token + ro=1 connected");
         expect(ok_fs->mkdir("nope", 0755u) == EROFS, "S4: write rejected with EROFS when ro=1");
         ok_fs->disconnect();
+    }
+
+    // Scenario 5: Server-pushed FUSE_NOTIFY_INVAL_INODE & FUSE_NOTIFY_DELETE
+    {
+        MockLinuxFuseDaemon::Config cfg;
+        cfg.attr_valid_sec = 60ULL; // long cache TTL so only notify can invalidate immediately
+        MockLinuxFuseDaemon daemon(cfg);
+        expect(daemon.start(), "S5: start notify daemon");
+
+        auto fs = open_fuse_wire_fs("fusewire://127.0.0.1:" + std::to_string(daemon.port()), false);
+        expect(fs != nullptr && fs->is_connected(), "S5: connect");
+
+        plyfs::PosixStat st{};
+        expect(fs->stat("hello.txt", &st) == 0 && st.size == 36, "S5: initial stat caches 36B with 60s TTL");
+
+        const std::string updated = "Updated content pushed before FUSE_NOTIFY_INVAL_INODE!";
+        const uint64_t hello_ino = daemon.mutate_root_file("hello.txt", updated);
+        expect(hello_ino != 0ULL, "S5: server mutated hello.txt");
+
+        // Before notify, cached attr should still return 36 bytes
+        expect(fs->stat("hello.txt", &st) == 0 && st.size == 36, "S5: cached stat still returns 36B before notify");
+
+        expect(daemon.push_notify_inval_inode(hello_ino), "S5: push FUSE_NOTIFY_INVAL_INODE");
+        for (int i = 0; i < 100 && fs->stats().notifications_received < 1; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(fs->stats().notifications_received >= 1, "S5: client received INVAL_INODE notification");
+        expect(fs->stat("hello.txt", &st) == 0 && st.size == updated.size(),
+               "S5: stat after INVAL_INODE immediately sees updated size");
+
+        // Now remove entry on server and push FUSE_NOTIFY_DELETE
+        const uint64_t deleted_ino = daemon.remove_root_file("hello.txt");
+        expect(deleted_ino == hello_ino, "S5: server removed hello.txt");
+        expect(daemon.push_notify_delete(kFuseRootId, deleted_ino, "hello.txt"),
+               "S5: push FUSE_NOTIFY_DELETE");
+        for (int i = 0; i < 100 && fs->stats().notifications_received < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(fs->stats().notifications_received >= 2, "S5: client received NOTIFY_DELETE notification");
+        expect(fs->stat("hello.txt", &st) == ENOENT,
+               "S5: stat after NOTIFY_DELETE immediately returns ENOENT");
+
+        fs->disconnect();
     }
 
     if (g_failures > 0) {

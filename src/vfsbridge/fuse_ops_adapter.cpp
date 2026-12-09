@@ -355,7 +355,7 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
     if (!fh_out) return EINVAL;
     *fh_out = nullptr;
     if (options_.read_only) return EROFS;
-    if (!ops_.create) return ENOTSUP;
+    if (!ops_.create && !ops_.mknod) return ENOTSUP;
 
     std::string fp;
     if (!normalize_fuse_path(path, &fp)) return EINVAL;
@@ -369,8 +369,17 @@ int FuseOpsAdapter::create(const char *path, uint32_t mode, void **fh_out) {
 
     ScopedOptionalLock lk(call_mu_, options_.serialize_calls);
     ScopedFuseContext ctx(options_.uid, options_.gid, pid_, private_data_, options_.umask);
-    const int rc = fuse_rc_to_posix_errno(
-        ops_.create(fp.c_str(), S_IFREG | (mode & 07777u), &handle->fi));
+    int rc = 0;
+    if (ops_.create) {
+        rc = fuse_rc_to_posix_errno(
+            ops_.create(fp.c_str(), S_IFREG | (mode & 07777u), &handle->fi));
+    } else {
+        rc = fuse_rc_to_posix_errno(
+            ops_.mknod(fp.c_str(), S_IFREG | (mode & 07777u), 0));
+        if (rc == 0 && ops_.open) {
+            rc = fuse_rc_to_posix_errno(ops_.open(fp.c_str(), &handle->fi));
+        }
+    }
     if (rc != 0) return rc;
 
     if (options_.deferred_unlink_open_files) {

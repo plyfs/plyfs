@@ -31,6 +31,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/src/sdk/plyfs_sdk.cpp")
     set(UNIONFS_ROOT "${CMAKE_CURRENT_LIST_DIR}")
@@ -109,9 +110,12 @@ else()
     )
 endif()
 
-target_include_directories(plyfs-sdk PRIVATE
-    "${UNIONFS_ROOT}/src"
-    "${UNIONFS_ROOT}/src/frontends/fuse3"
+target_include_directories(plyfs-sdk
+    PUBLIC
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE
+        "${UNIONFS_ROOT}/src"
+        "${UNIONFS_ROOT}/src/frontends/fuse3"
 )
 # Scope drop-in include/plyfs_fuse3 strictly to fuse_lowlevel_bridge.cpp so
 # fuse3_posix_bridge.cpp always includes system <fuse3/fuse.h> on Linux.
@@ -140,15 +144,76 @@ if(PLYFS_SDK_HAVE_NFS3)
     target_compile_definitions(plyfs-sdk PRIVATE PLYFS_SDK_HAS_NFS3=1)
 endif()
 
+# Drop-in Linux FUSE2/FUSE3 interface target for external CMake consumers
+add_library(plyfs-fuse3 INTERFACE)
+target_include_directories(plyfs-fuse3 INTERFACE
+    $<BUILD_INTERFACE:${UNIONFS_ROOT}/include/plyfs_fuse3>
+    $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(plyfs-fuse3 INTERFACE plyfs-sdk plyfs::plyfs)
+
 if(PLYFS_SDK_INSTALL)
-    install(TARGETS plyfs-sdk
+    install(TARGETS plyfs-sdk plyfs-fuse3
+        EXPORT plyfs-sdkTargets
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     )
-    install(FILES "${UNIONFS_ROOT}/src/vfsbridge/plyfs_vfs_c.h"
+    install(EXPORT plyfs-sdkTargets
+        FILE plyfs-sdkTargets.cmake
+        NAMESPACE plyfs::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs-sdk"
+    )
+    configure_package_config_file(
+        "${UNIONFS_ROOT}/cmake/plyfs-sdk-only/plyfs-sdkConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs-sdk"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs-sdk"
+    )
+
+    file(RELATIVE_PATH PLYFS_PC_REL_PREFIX
+        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    string(REGEX REPLACE "/$" "" PLYFS_PC_REL_PREFIX "${PLYFS_PC_REL_PREFIX}")
+    set(PLYFS_PC_CORE_LIBS "-lplyfs -lpthread")
+    configure_file(
+        "${UNIONFS_ROOT}/cmake/plyfs-sdk-only/fuse3.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/fuse3.pc"
+        @ONLY
+    )
+    configure_file(
+        "${UNIONFS_ROOT}/cmake/plyfs-sdk-only/fuse.pc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/fuse.pc"
+        @ONLY
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/fuse3.pc"
+        "${CMAKE_CURRENT_BINARY_DIR}/fuse.pc"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    )
+
+    install(FILES
+        "${UNIONFS_ROOT}/src/vfsbridge/plyfs_vfs_c.h"
+        "${UNIONFS_ROOT}/src/vfsbridge/fuse_compat.h"
+        "${UNIONFS_ROOT}/src/vfsbridge/plyfs_c.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs"
     )
-    install(FILES "${UNIONFS_ROOT}/src/vfsbridge/plyfs_vfs_c.h"
+    install(FILES
+        "${UNIONFS_ROOT}/src/vfsbridge/plyfs_vfs_c.h"
+        "${UNIONFS_ROOT}/src/vfsbridge/fuse_compat.h"
+        "${UNIONFS_ROOT}/src/vfsbridge/plyfs_c.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge"
     )
     install(DIRECTORY "${UNIONFS_ROOT}/include/plyfs_fuse3/"
@@ -183,7 +248,7 @@ if(PLYFS_SDK_BUILD_TESTS)
     add_test(NAME test_plyfs_sdk_c11
         COMMAND test_plyfs_sdk_c11 "${UNIONFS_ROOT}/assets/demo-qcow2-iso.qcow2")
 
-    foreach(_dropin_name hello_fuse3 memfs_fuse3 passthrough_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
+    foreach(_dropin_name hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
         add_executable(${_dropin_name}
             "${UNIONFS_ROOT}/examples/fuse3-dropin/${_dropin_name}.c"
         )
@@ -237,4 +302,12 @@ if(PLYFS_SDK_BUILD_TESTS)
     target_link_libraries(test_fuse_wire_engine PRIVATE plyfs::plyfs Threads::Threads)
     target_compile_options(test_fuse_wire_engine PRIVATE -Wall -Wextra -Wno-unused-parameter)
     add_test(NAME test_fuse_wire_engine COMMAND test_fuse_wire_engine)
+
+    add_executable(test_fuse3_dropin_abi
+        "${UNIONFS_ROOT}/tests/test_fuse3_dropin_abi.cpp"
+    )
+    target_link_libraries(test_fuse3_dropin_abi PRIVATE plyfs-fuse3)
+    target_compile_options(test_fuse3_dropin_abi PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    set_target_properties(test_fuse3_dropin_abi PROPERTIES INSTALL_RPATH "${_SDK_TEST_RPATH}")
+    add_test(NAME test_fuse3_dropin_abi COMMAND test_fuse3_dropin_abi)
 endif()

@@ -60,6 +60,14 @@ inline constexpr uint32_t kFuseBatchForget  = 42u; // no reply
 inline constexpr uint32_t kFuseReaddirplus  = 44u;
 inline constexpr uint32_t kFuseRename2      = 45u;
 
+// Unsolicited server-to-kernel notification codes (out_hdr.unique == 0, out_hdr.error == code)
+inline constexpr int32_t kFuseNotifyPoll       = 1;
+inline constexpr int32_t kFuseNotifyInvalInode = 2;
+inline constexpr int32_t kFuseNotifyInvalEntry = 3;
+inline constexpr int32_t kFuseNotifyStore      = 4;
+inline constexpr int32_t kFuseNotifyRetrieve   = 5;
+inline constexpr int32_t kFuseNotifyDelete     = 6;
+
 // ---------------------------------------------------------------------------
 // FUSE_INIT flags
 // ---------------------------------------------------------------------------
@@ -376,6 +384,30 @@ struct FuseDirentplus {
     // Followed by `dirent.namelen` bytes of name, padded to 8-byte boundary.
 };
 static_assert(sizeof(FuseDirentplus) == 152, "FuseDirentplus must be 152 bytes");
+
+struct FuseNotifyInvalInodeOut {
+    uint64_t ino = 0;
+    int64_t off = 0;
+    int64_t len = 0;
+};
+static_assert(sizeof(FuseNotifyInvalInodeOut) == 24, "FuseNotifyInvalInodeOut must be 24 bytes");
+
+struct FuseNotifyInvalEntryOut {
+    uint64_t parent = 0;
+    uint32_t namelen = 0;
+    uint32_t flags = 0;
+    // Followed by `namelen` bytes of name + NUL.
+};
+static_assert(sizeof(FuseNotifyInvalEntryOut) == 16, "FuseNotifyInvalEntryOut must be 16 bytes");
+
+struct FuseNotifyDeleteOut {
+    uint64_t parent = 0;
+    uint64_t child = 0;
+    uint32_t namelen = 0;
+    uint32_t padding = 0;
+    // Followed by `namelen` bytes of name + NUL.
+};
+static_assert(sizeof(FuseNotifyDeleteOut) == 24, "FuseNotifyDeleteOut must be 24 bytes");
 
 inline constexpr size_t fuse_dirent_align(size_t n) noexcept {
     return (n + 7u) & ~static_cast<size_t>(7u);

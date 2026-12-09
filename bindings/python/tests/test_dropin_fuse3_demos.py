@@ -132,6 +132,37 @@ def test_dropin_hello_fuse3_e2e(tmp_path: Path) -> None:
         _stop_demo(proc, mnt)
 
 
+def test_dropin_hello_fuse2_e2e(tmp_path: Path) -> None:
+    """Verifies FUSE 2.6 drop-in branch (<fuse.h>, FUSE_USE_VERSION=26) + read_buf auto-bridging."""
+    exe = _find_demo_bin("hello_fuse2")
+    if exe is None:
+        pytest.skip("hello_fuse2 demo binary not built")
+    if sys.platform.startswith("linux") and not os.access("/dev/fuse", os.R_OK | os.W_OK):
+        pytest.skip("/dev/fuse not accessible")
+    fe = available_mount_frontends()[0] if sys.platform == "win32" and available_mount_frontends() else None
+    if sys.platform == "win32" and not fe:
+        pytest.skip("No Windows mount frontend available")
+
+    ver = subprocess.run([str(exe), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    assert ver.returncode == 0
+    assert "PlyFS FUSE3" in ver.stdout
+
+    mnt = tmp_path / "mnt_hello_v2"
+    if sys.platform != "win32":
+        mnt.mkdir()
+    ready = tmp_path / "hello_v2.ready"
+
+    proc = _start_demo([str(exe), "-f", "-o", _mount_opt(ready, frontend=fe), str(mnt)])
+    try:
+        _wait_ready(proc, ready)
+        assert sorted(p.name for p in mnt.iterdir()) == ["hello_v2.txt"]
+        assert (mnt / "hello_v2.txt").read_text(encoding="utf-8") == (
+            "Hello from FUSE 2.6 drop-in (<fuse.h>) on PlyFS!\n"
+        )
+    finally:
+        _stop_demo(proc, mnt)
+
+
 def test_dropin_memfs_fuse3_rw_e2e(tmp_path: Path) -> None:
     exe = _find_demo_bin("memfs_fuse3")
     if exe is None:

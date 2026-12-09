@@ -794,6 +794,39 @@ void test_real_pure_c_tarfs_port() {
     }
 }
 
+void test_mknod_fallback_create() {
+    MemFuseState state;
+    fuse_operations ops = make_mem_ops();
+    ops.create = nullptr; // Force FuseOpsAdapter::create() -> ops.mknod + ops.open fallback
+    ops.mknod = [](const char *path, uint32_t mode, uint64_t /*rdev*/) -> int {
+        auto *st = static_cast<MemFuseState *>(fuse_get_context()->private_data);
+        if (st->nodes.count(path)) return -EEXIST;
+        MemNode n;
+        n.mode = S_IFREG | (mode & 0777u);
+        st->nodes[path] = std::move(n);
+        return 0;
+    };
+
+    plyfs::FuseAdapterOptions opts;
+    opts.root_utf8 = "memfuse://mknod";
+    opts.read_only = false;
+    opts.user_data = &state;
+    plyfs::FuseOpsAdapter adapter(ops, opts);
+
+    void *fh = nullptr;
+    CHECK("create falls back to mknod + open when ops.create is NULL",
+          adapter.create("via_mknod.txt", 0644, &fh) == 0 && fh != nullptr);
+    const std::string payload = "created-via-mknod";
+    size_t nw = 0;
+    CHECK("write to mknod-created file succeeds",
+          adapter.write(fh, payload.data(), payload.size(), 0, &nw) == 0 && nw == payload.size());
+    CHECK("close mknod-created file", adapter.close(fh) == 0);
+
+    plyfs::PosixStat st{};
+    CHECK("stat mknod-created file sees written size",
+          adapter.stat("via_mknod.txt", &st) == 0 && !st.is_dir && st.size == payload.size());
+}
+
 } // namespace
 
 int main() {
@@ -802,6 +835,7 @@ int main() {
     test_fuse3_serialize_calls();
     test_fuse2_legacy_callbacks();
     test_real_pure_c_tarfs_port();
+    test_mknod_fallback_create();
     std::printf("test_fuse_ops_adapter: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

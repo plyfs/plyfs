@@ -30,11 +30,23 @@
 
 #ifndef _WIN32
 #include <sys/statvfs.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
+#include "fuse_common.h"
 #include "fuse_opt.h"
 #include "vfsbridge/plyfs_vfs_c.h"
+
+#ifdef _WIN32
+#ifndef PLYFS_IOVEC_DEFINED
+#define PLYFS_IOVEC_DEFINED
+struct iovec {
+    void  *iov_base;
+    size_t iov_len;
+};
+#endif
+#endif
 
 /* Ensure standard POSIX errno / open / mode macros exist on Windows MinGW/MSVC */
 #ifndef ENOTSUP
@@ -208,6 +220,7 @@ struct fuse_cmdline_opts {
 struct fuse_loop_config {
     int clone_fd;
     unsigned int max_idle_threads;
+    unsigned int max_threads;
 };
 
 /* ------------------------------------------------------------------ */
@@ -278,8 +291,13 @@ struct fuse_lowlevel_ops {
 #define fuse_reply_open             plyfs_ll_fuse_reply_open
 #define fuse_reply_write            plyfs_ll_fuse_reply_write
 #define fuse_reply_buf              plyfs_ll_fuse_reply_buf
+#define fuse_reply_iov              plyfs_ll_fuse_reply_iov
+#define fuse_reply_data             plyfs_ll_fuse_reply_data
 #define fuse_reply_statfs           plyfs_ll_fuse_reply_statfs
 #define fuse_reply_xattr            plyfs_ll_fuse_reply_xattr
+#define fuse_lowlevel_notify_inval_inode plyfs_ll_fuse_lowlevel_notify_inval_inode
+#define fuse_lowlevel_notify_inval_entry plyfs_ll_fuse_lowlevel_notify_inval_entry
+#define fuse_lowlevel_notify_delete      plyfs_ll_fuse_lowlevel_notify_delete
 #define fuse_add_direntry           plyfs_ll_fuse_add_direntry
 #define fuse_add_direntry_plus      plyfs_ll_fuse_add_direntry_plus
 #define fuse_req_userdata           plyfs_ll_fuse_req_userdata
@@ -312,8 +330,25 @@ PLYFS_SDK_API int plyfs_ll_fuse_reply_readlink(fuse_req_t req, const char *link)
 PLYFS_SDK_API int plyfs_ll_fuse_reply_open(fuse_req_t req, const struct plyfs_fuse_file_info *fi);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_write(fuse_req_t req, size_t count);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_buf(fuse_req_t req, const char *buf, size_t size);
+PLYFS_SDK_API int plyfs_ll_fuse_reply_iov(fuse_req_t req, const struct iovec *iov, int count);
+PLYFS_SDK_API int plyfs_ll_fuse_reply_data(fuse_req_t req, struct fuse_bufvec *bufv,
+                                           enum fuse_buf_copy_flags flags);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_statfs(fuse_req_t req, const struct plyfs_fuse_statvfs *stbuf);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_xattr(fuse_req_t req, size_t count);
+
+PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_inval_inode(struct fuse_session *se,
+                                                            fuse_ino_t ino,
+                                                            plyfs_fuse_off_t off,
+                                                            plyfs_fuse_off_t len);
+PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_inval_entry(struct fuse_session *se,
+                                                            fuse_ino_t parent,
+                                                            const char *name,
+                                                            size_t namelen);
+PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_delete(struct fuse_session *se,
+                                                       fuse_ino_t parent,
+                                                       fuse_ino_t child,
+                                                       const char *name,
+                                                       size_t namelen);
 
 PLYFS_SDK_API size_t plyfs_ll_fuse_add_direntry(fuse_req_t req, char *buf, size_t bufsize,
                                                 const char *name,

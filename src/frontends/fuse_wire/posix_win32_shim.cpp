@@ -227,7 +227,7 @@ struct plyfs_win_DIR {
 
 extern "C" {
 
-PLYFS_SDK_API int plyfs_win_lstat(const char *path, struct plyfs_fuse_stat *st) {
+static int stat_path_impl(const char *path, struct plyfs_fuse_stat *st, bool follow_symlinks) {
     if (!path || !st) {
         errno = EINVAL;
         return -1;
@@ -235,13 +235,17 @@ PLYFS_SDK_API int plyfs_win_lstat(const char *path, struct plyfs_fuse_stat *st) 
     std::wstring wpath;
     if (!resolve_posix_path_w(path, &wpath)) return -1;
 
+    DWORD open_flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if (!follow_symlinks) {
+        open_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
     HANDLE h = ::CreateFileW(
         wpath.c_str(),
         FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        open_flags,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         // Fallback to GetFileAttributesExW if sharing/open failed on root or system volume
@@ -265,13 +269,21 @@ PLYFS_SDK_API int plyfs_win_lstat(const char *path, struct plyfs_fuse_stat *st) 
 
     BY_HANDLE_FILE_INFORMATION info{};
     const BOOL ok = ::GetFileInformationByHandle(h, &info);
-    const bool sym = ok ? is_reparse_symlink_handle(h, info.dwFileAttributes) : false;
+    const bool sym = (!follow_symlinks && ok) ? is_reparse_symlink_handle(h, info.dwFileAttributes) : false;
     const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
     ::CloseHandle(h);
     if (!ok) return set_win_errno(err);
 
     fill_stat_from_bhfi(info, sym, st);
     return 0;
+}
+
+PLYFS_SDK_API int plyfs_win_stat(const char *path, struct plyfs_fuse_stat *st) {
+    return stat_path_impl(path, st, true);
+}
+
+PLYFS_SDK_API int plyfs_win_lstat(const char *path, struct plyfs_fuse_stat *st) {
+    return stat_path_impl(path, st, false);
 }
 
 PLYFS_SDK_API int plyfs_win_fstat(int fd, struct plyfs_fuse_stat *st) {
@@ -404,9 +416,12 @@ PLYFS_SDK_API int plyfs_win_open(const char *path, int flags, ...) {
     if (!resolve_posix_path_w(path, &wpath)) return -1;
 
     const int acc = flags & (_O_RDONLY | _O_WRONLY | _O_RDWR);
+    // Disambiguate Linux/PLYFS O_* (O_CREAT=0x0040, O_EXCL=0x0080, O_TRUNC=0x0200, O_APPEND=0x0400)
+    // from MinGW CRT _O_* (_O_CREAT=0x0100, _O_TRUNC=0x0200, _O_EXCL=0x0400, _O_APPEND=0x0008).
+    const bool linux_creat = ((flags & 0x0040) != 0) && ((flags & _O_CREAT) == 0);
     const bool want_trunc  = (flags & _O_TRUNC) != 0;
-    const bool want_excl   = (flags & _O_EXCL) != 0;
-    const bool want_append = (flags & _O_APPEND) != 0;
+    const bool want_excl   = linux_creat ? ((flags & 0x0080) != 0) : ((flags & _O_EXCL) != 0);
+    const bool want_append = ((flags & _O_APPEND) != 0) || (linux_creat && ((flags & 0x0400) != 0));
 
     DWORD access = 0;
     int crt_flags = _O_BINARY;
@@ -913,9 +928,16 @@ PLYFS_SDK_API int64_t plyfs_win_fuse_buf_copy(void *dst_void, void *src_void, in
     return static_cast<int64_t>(copied);
 }
 
+PLYFS_SDK_API int64_t plyfs_fuse_buf_copy(struct fuse_bufvec *dst,
+                                          struct fuse_bufvec *src,
+                                          int flags) {
+    return plyfs_win_fuse_buf_copy(dst, src, flags);
+}
+
 namespace {
 
 constexpr int kAtFdcwd = -100;
+constexpr int kAtSymlinkNofollow = 0x100;
 constexpr int kAtRemovedir = 0x200;
 
 bool resolve_at_path_utf8(int dirfd, const char *path, std::string *out_u8) {
@@ -1011,10 +1033,10 @@ PLYFS_SDK_API int plyfs_win_mknodat(int dirfd, const char *path, uint32_t mode, 
 }
 
 PLYFS_SDK_API int plyfs_win_fstatat(int dirfd, const char *path, struct plyfs_fuse_stat *st, int flags) {
-    (void)flags;
     std::string full;
     if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
-    return plyfs_win_lstat(full.c_str(), st);
+    const bool follow_symlinks = (flags & kAtSymlinkNofollow) == 0;
+    return stat_path_impl(full.c_str(), st, follow_symlinks);
 }
 
 PLYFS_SDK_API int plyfs_win_unlinkat(int dirfd, const char *path, int flags) {

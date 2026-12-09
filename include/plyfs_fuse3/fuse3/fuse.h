@@ -19,9 +19,13 @@
  *      with `-o multithreaded`).
  *
  * Supported scope:
- *   Standard C99 High-level `struct fuse_operations` + `fuse_main()`.
- *   Linux-only Low-level inode API (`fuse_lowlevel.h`) and raw Linux `fork()` /
- *   `epoll()` / `ioctl()` are outside this drop-in scope.
+ *   - Standard C99/C++ High-level `struct fuse_operations` + `fuse_main()`
+ *     for both FUSE3 (`FUSE_USE_VERSION >= 30`, default 31) and FUSE2
+ *     (`FUSE_USE_VERSION < 30`, e.g. 26/29).
+ *   - Low-level inode API (`<fuse3/fuse_lowlevel.h>`) backed by PlyFS L2
+ *     userspace `/dev/fuse` 7.31 wire protocol.
+ *   - Out of scope (non-FUSE Linux kernel emulation): raw `fork()` / `epoll()` /
+ *     `inotify()` / `ioctl()` / Linux device nodes / POSIX ACLs.
  */
 
 #ifndef PLYFS_DROPIN_FUSE3_FUSE_H
@@ -49,6 +53,7 @@
 #include <unistd.h>
 #endif
 
+#include "fuse_common.h"
 #include "fuse_opt.h"
 #include "vfsbridge/plyfs_vfs_c.h"
 
@@ -104,6 +109,16 @@ static inline int plyfs_posix_fstat_adapt_(int fd, struct plyfs_fuse_stat *out) 
     plyfs_posix_copy_host_stat_(&hst, out);
     return 0;
 }
+
+#if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(__APPLE__) || defined(__cplusplus)
+static inline int plyfs_posix_fstatat_adapt_(int dirfd, const char *path,
+                                             struct plyfs_fuse_stat *out, int flags) {
+    struct stat hst;
+    if (fstatat(dirfd, path, &hst, flags) != 0) return -1;
+    plyfs_posix_copy_host_stat_(&hst, out);
+    return 0;
+}
+#endif
 
 static inline int plyfs_posix_statvfs_adapt_(const char *path, struct plyfs_fuse_statvfs *out) {
     struct statvfs hsv;
@@ -178,15 +193,6 @@ enum fuse_fill_dir_flags {
     FUSE_FILL_DIR_PLUS = (1 << 1)
 };
 
-#ifndef PLYFS_FUSE_PORTABLE_TYPES_DEFINED
-#define PLYFS_FUSE_PORTABLE_TYPES_DEFINED
-typedef int64_t  plyfs_fuse_off_t;
-typedef uint32_t plyfs_fuse_mode_t;
-typedef uint32_t plyfs_fuse_uid_t;
-typedef uint32_t plyfs_fuse_gid_t;
-typedef int32_t  plyfs_fuse_pid_t;
-#endif
-
 typedef struct plyfs_fuse_file_info  plyfs_dropin_file_info_t;
 typedef struct plyfs_fuse_conn_info  plyfs_dropin_conn_info_t;
 typedef struct plyfs_fuse_config     plyfs_dropin_config_t;
@@ -247,6 +253,77 @@ typedef struct plyfs_fuse_context    plyfs_dropin_context_t;
 #define fuse_context   plyfs_fuse_context
 #define fuse_get_context plyfs_fuse_get_context
 
+/* ------------------------------------------------------------------ */
+/*  High-Level Operations Table (FUSE2 <30 and FUSE3 >=30)            */
+/* ------------------------------------------------------------------ */
+
+#if FUSE_USE_VERSION < 30
+
+/* Standard FUSE2 (2.6 / 2.9) filler callback signature (4 arguments) */
+typedef int (*fuse_fill_dir_t)(
+    void *buf,
+    const char *name,
+    const struct plyfs_fuse_stat *stbuf,
+    plyfs_fuse_off_t off);
+
+/* Standard FUSE2 high-level operations table */
+struct fuse_operations {
+    void *(*init)(struct plyfs_fuse_conn_info *conn);
+    void (*destroy)(void *private_data);
+
+    int (*getattr)(const char *path, struct plyfs_fuse_stat *stbuf);
+    int (*fgetattr)(const char *path, struct plyfs_fuse_stat *stbuf,
+                    struct plyfs_fuse_file_info *fi);
+    int (*readlink)(const char *path, char *buf, size_t size);
+    int (*mknod)(const char *path, plyfs_fuse_mode_t mode, dev_t rdev);
+    int (*readdir)(const char *path, void *buf, fuse_fill_dir_t filler,
+                   plyfs_fuse_off_t offset, struct plyfs_fuse_file_info *fi);
+
+    int (*open)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*create)(const char *path, plyfs_fuse_mode_t mode,
+                  struct plyfs_fuse_file_info *fi);
+    int (*read)(const char *path, char *buf, size_t size, plyfs_fuse_off_t offset,
+                struct plyfs_fuse_file_info *fi);
+    int (*write)(const char *path, const char *buf, size_t size,
+                 plyfs_fuse_off_t offset, struct plyfs_fuse_file_info *fi);
+    int (*release)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*truncate)(const char *path, plyfs_fuse_off_t size);
+    int (*ftruncate)(const char *path, plyfs_fuse_off_t size,
+                     struct plyfs_fuse_file_info *fi);
+
+    int (*mkdir)(const char *path, plyfs_fuse_mode_t mode);
+    int (*unlink)(const char *path);
+    int (*rmdir)(const char *path);
+    int (*rename)(const char *from, const char *to);
+    int (*link)(const char *from, const char *to);
+    int (*symlink)(const char *from, const char *to);
+
+    int (*flush)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*fsync)(const char *path, int datasync, struct plyfs_fuse_file_info *fi);
+    int (*opendir)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*releasedir)(const char *path, struct plyfs_fuse_file_info *fi);
+    int (*chmod)(const char *path, plyfs_fuse_mode_t mode);
+    int (*chown)(const char *path, plyfs_fuse_uid_t uid, plyfs_fuse_gid_t gid);
+    int (*utimens)(const char *path, const struct plyfs_fuse_timespec tv[2]);
+    int (*statfs)(const char *path, struct plyfs_fuse_statvfs *stbuf);
+    int (*access)(const char *path, int mask);
+
+    /* Optional extended FUSE2.9 slots */
+    int (*setxattr)(const char *path, const char *name, const char *value, size_t size, int flags);
+    int (*getxattr)(const char *path, const char *name, char *value, size_t size);
+    int (*listxattr)(const char *path, char *list, size_t size);
+    int (*removexattr)(const char *path, const char *name);
+    int (*read_buf)(const char *path, struct fuse_bufvec **bufp, size_t size,
+                    plyfs_fuse_off_t off, struct plyfs_fuse_file_info *fi);
+    int (*write_buf)(const char *path, struct fuse_bufvec *buf,
+                     plyfs_fuse_off_t off, struct plyfs_fuse_file_info *fi);
+    int (*flock)(const char *path, struct plyfs_fuse_file_info *fi, int op);
+    int (*fallocate)(const char *path, int mode, plyfs_fuse_off_t offset,
+                     plyfs_fuse_off_t length, struct plyfs_fuse_file_info *fi);
+};
+
+#else /* FUSE_USE_VERSION >= 30 */
+
 /* Standard FUSE3 filler callback signature */
 typedef int (*fuse_fill_dir_t)(
     void *buf,
@@ -254,100 +331,6 @@ typedef int (*fuse_fill_dir_t)(
     const struct plyfs_fuse_stat *stbuf,
     plyfs_fuse_off_t off,
     enum fuse_fill_dir_flags flags);
-
-/* ------------------------------------------------------------------ */
-/*  FUSE3 Buffer Vector (struct fuse_buf / fuse_bufvec)               */
-/* ------------------------------------------------------------------ */
-
-enum fuse_buf_flags {
-    FUSE_BUF_IS_FD    = (1 << 1),
-    FUSE_BUF_FD_SEEK  = (1 << 2),
-    FUSE_BUF_FD_RETRY = (1 << 3)
-};
-
-enum fuse_buf_copy_flags {
-    FUSE_BUF_NO_SPLICE       = (1 << 1),
-    FUSE_BUF_FORCE_SPLICE    = (1 << 2),
-    FUSE_BUF_SPLICE_MOVE     = (1 << 3),
-    FUSE_BUF_SPLICE_NONBLOCK = (1 << 4)
-};
-
-struct fuse_buf {
-    size_t size;
-    enum fuse_buf_flags flags;
-    void *mem;
-    int fd;
-    plyfs_fuse_off_t pos;
-};
-
-struct fuse_bufvec {
-    size_t count;
-    size_t idx;
-    size_t off;
-    struct fuse_buf buf[1];
-};
-
-#define FUSE_BUFVEC_INIT(size__) \
-    ((struct fuse_bufvec) { 1, 0, 0, { { (size__), (enum fuse_buf_flags)0, NULL, -1, 0 } } })
-
-static inline size_t fuse_buf_size(const struct fuse_bufvec *bufv) {
-    size_t i, total = 0;
-    if (!bufv) return 0;
-    for (i = 0; i < bufv->count; ++i) {
-        total += bufv->buf[i].size;
-    }
-    return total;
-}
-
-static inline int64_t plyfs_fuse_buf_copy_mem_fd_(struct fuse_bufvec *dst,
-                                                  struct fuse_bufvec *src,
-                                                  enum fuse_buf_copy_flags flags) {
-    (void)flags;
-    if (!dst || !src || dst->count == 0 || src->count == 0) return 0;
-    size_t copied = 0;
-    size_t di = dst->idx, doff = dst->off;
-    size_t si = src->idx, soff = src->off;
-    while (di < dst->count && si < src->count) {
-        const struct fuse_buf *db = &dst->buf[di];
-        const struct fuse_buf *sb = &src->buf[si];
-        size_t drem = (doff < db->size) ? (db->size - doff) : 0;
-        size_t srem = (soff < sb->size) ? (sb->size - soff) : 0;
-        size_t n = drem < srem ? drem : srem;
-        if (n > 0) {
-            if (!(db->flags & FUSE_BUF_IS_FD) && !(sb->flags & FUSE_BUF_IS_FD)) {
-                if (!db->mem || !sb->mem) return -EINVAL;
-                memcpy((char *)db->mem + doff, (const char *)sb->mem + soff, n);
-            } else {
-                return -ENOSYS;
-            }
-            copied += n;
-            doff += n;
-            soff += n;
-        }
-        if (doff >= db->size) { ++di; doff = 0; }
-        if (soff >= sb->size) { ++si; soff = 0; }
-    }
-    dst->idx = di; dst->off = doff;
-    src->idx = si; src->off = soff;
-    return (int64_t)copied;
-}
-
-#ifndef _WIN32
-static inline ssize_t fuse_buf_copy(struct fuse_bufvec *dst,
-                                    struct fuse_bufvec *src,
-                                    enum fuse_buf_copy_flags flags) {
-    return (ssize_t)plyfs_fuse_buf_copy_mem_fd_(dst, src, flags);
-}
-#else
-PLYFS_SDK_API int64_t plyfs_win_fuse_buf_copy(struct fuse_bufvec *dst,
-                                              struct fuse_bufvec *src,
-                                              int flags);
-static inline int64_t fuse_buf_copy(struct fuse_bufvec *dst,
-                                    struct fuse_bufvec *src,
-                                    enum fuse_buf_copy_flags flags) {
-    return plyfs_win_fuse_buf_copy(dst, src, (int)flags);
-}
-#endif
 
 /* Standard FUSE3 high-level operations table */
 struct fuse_operations {
@@ -393,7 +376,9 @@ struct fuse_operations {
     int (*statfs)(const char *path, struct plyfs_fuse_statvfs *stbuf);
     int (*access)(const char *path, int mask);
 
-    /* Optional extended FUSE3 slots for source-level compatibility */
+    /* Extended FUSE3 slots: read_buf & write_buf are bridged automatically via
+     * fuse_bufvec when read/write are NULL; xattr/flock/fallocate/copy_file_range/lseek
+     * are preserved for source compatibility (not dispatched by core PosixFsOps). */
     int (*setxattr)(const char *path, const char *name, const char *value, size_t size, int flags);
     int (*getxattr)(const char *path, const char *name, char *value, size_t size);
     int (*listxattr)(const char *path, char *list, size_t size);
@@ -413,9 +398,257 @@ struct fuse_operations {
                               struct plyfs_fuse_file_info *fi);
 };
 
+#endif /* FUSE_USE_VERSION < 30 */
+
 /* ------------------------------------------------------------------ */
-/*  Zero-UB C99 Readdir Trampoline & Drop-in fuse_main()              */
+/*  Zero-UB C99 Trampolines & Drop-in fuse_main()                     */
 /* ------------------------------------------------------------------ */
+
+typedef int (*plyfs_dropin_mknod_fn_t)(const char *, plyfs_fuse_mode_t, dev_t);
+typedef int (*plyfs_dropin_read_buf_fn_t)(const char *, struct fuse_bufvec **,
+                                          size_t, plyfs_fuse_off_t,
+                                          struct plyfs_fuse_file_info *);
+typedef int (*plyfs_dropin_write_buf_fn_t)(const char *, struct fuse_bufvec *,
+                                           plyfs_fuse_off_t,
+                                           struct plyfs_fuse_file_info *);
+
+static inline plyfs_dropin_mknod_fn_t *plyfs_dropin_mknod_slot_(void) {
+    static plyfs_dropin_mknod_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_mknod_adapt_(const char *path, uint32_t mode, uint64_t rdev) {
+    plyfs_dropin_mknod_fn_t fn = *plyfs_dropin_mknod_slot_();
+    return fn ? fn(path, (plyfs_fuse_mode_t)mode, (dev_t)rdev) : -ENOSYS;
+}
+
+static inline plyfs_dropin_read_buf_fn_t *plyfs_dropin_read_buf_slot_(void) {
+    static plyfs_dropin_read_buf_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_read_buf_adapt_(
+    const char *path, char *buf, size_t size, int64_t offset,
+    struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_read_buf_fn_t fn = *plyfs_dropin_read_buf_slot_();
+    struct fuse_bufvec *src = NULL;
+    struct fuse_bufvec dst;
+    int rc;
+    int64_t copied;
+    if (!fn) return -ENOSYS;
+    rc = fn(path, &src, size, (plyfs_fuse_off_t)offset, fi);
+    if (rc < 0) {
+        if (src) free(src);
+        return rc;
+    }
+    if (!src) return 0;
+    dst = FUSE_BUFVEC_INIT(size);
+    dst.buf[0].mem = buf;
+    copied = fuse_buf_copy(&dst, src, (enum fuse_buf_copy_flags)0);
+    free(src);
+    return (int)copied;
+}
+
+static inline plyfs_dropin_write_buf_fn_t *plyfs_dropin_write_buf_slot_(void) {
+    static plyfs_dropin_write_buf_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_write_buf_adapt_(
+    const char *path, const char *buf, size_t size, int64_t offset,
+    struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_write_buf_fn_t fn = *plyfs_dropin_write_buf_slot_();
+    struct fuse_bufvec src;
+    if (!fn) return -ENOSYS;
+    src = FUSE_BUFVEC_INIT(size);
+    src.buf[0].mem = (void *)(uintptr_t)buf;
+    return fn(path, &src, (plyfs_fuse_off_t)offset, fi);
+}
+
+#if FUSE_USE_VERSION < 30
+
+typedef void *(*plyfs_dropin_v2_init_fn_t)(struct plyfs_fuse_conn_info *);
+typedef int (*plyfs_dropin_v2_getattr_fn_t)(const char *, struct plyfs_fuse_stat *);
+typedef int (*plyfs_dropin_v2_fgetattr_fn_t)(const char *, struct plyfs_fuse_stat *,
+                                             struct plyfs_fuse_file_info *);
+typedef int (*plyfs_dropin_v2_truncate_fn_t)(const char *, plyfs_fuse_off_t);
+typedef int (*plyfs_dropin_v2_ftruncate_fn_t)(const char *, plyfs_fuse_off_t,
+                                              struct plyfs_fuse_file_info *);
+typedef int (*plyfs_dropin_v2_rename_fn_t)(const char *, const char *);
+typedef int (*plyfs_dropin_v2_chmod_fn_t)(const char *, plyfs_fuse_mode_t);
+typedef int (*plyfs_dropin_v2_chown_fn_t)(const char *, plyfs_fuse_uid_t, plyfs_fuse_gid_t);
+typedef int (*plyfs_dropin_v2_utimens_fn_t)(const char *, const struct plyfs_fuse_timespec[2]);
+
+static inline plyfs_dropin_v2_init_fn_t *plyfs_dropin_v2_init_slot_(void) {
+    static plyfs_dropin_v2_init_fn_t fn = NULL;
+    return &fn;
+}
+static inline void *plyfs_dropin_v2_init_adapt_(struct plyfs_fuse_conn_info *conn,
+                                                struct plyfs_fuse_config *cfg) {
+    plyfs_dropin_v2_init_fn_t fn = *plyfs_dropin_v2_init_slot_();
+    (void)cfg;
+    return fn ? fn(conn) : NULL;
+}
+
+static inline plyfs_dropin_v2_getattr_fn_t *plyfs_dropin_v2_getattr_slot_(void) {
+    static plyfs_dropin_v2_getattr_fn_t fn = NULL;
+    return &fn;
+}
+static inline plyfs_dropin_v2_fgetattr_fn_t *plyfs_dropin_v2_fgetattr_slot_(void) {
+    static plyfs_dropin_v2_fgetattr_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_getattr_adapt_(const char *path,
+                                                 struct plyfs_fuse_stat *stbuf,
+                                                 struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_v2_fgetattr_fn_t ffn = *plyfs_dropin_v2_fgetattr_slot_();
+    plyfs_dropin_v2_getattr_fn_t fn = *plyfs_dropin_v2_getattr_slot_();
+    if (fi && ffn) return ffn(path, stbuf, fi);
+    if (fn) return fn(path, stbuf);
+    return -ENOSYS;
+}
+
+static inline plyfs_dropin_v2_truncate_fn_t *plyfs_dropin_v2_truncate_slot_(void) {
+    static plyfs_dropin_v2_truncate_fn_t fn = NULL;
+    return &fn;
+}
+static inline plyfs_dropin_v2_ftruncate_fn_t *plyfs_dropin_v2_ftruncate_slot_(void) {
+    static plyfs_dropin_v2_ftruncate_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_truncate_adapt_(const char *path, int64_t size,
+                                                  struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_v2_ftruncate_fn_t ffn = *plyfs_dropin_v2_ftruncate_slot_();
+    plyfs_dropin_v2_truncate_fn_t fn = *plyfs_dropin_v2_truncate_slot_();
+    if (fi && ffn) return ffn(path, (plyfs_fuse_off_t)size, fi);
+    if (fn) return fn(path, (plyfs_fuse_off_t)size);
+    return -ENOSYS;
+}
+
+static inline plyfs_dropin_v2_rename_fn_t *plyfs_dropin_v2_rename_slot_(void) {
+    static plyfs_dropin_v2_rename_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_rename_adapt_(const char *from, const char *to,
+                                                unsigned int flags) {
+    plyfs_dropin_v2_rename_fn_t fn = *plyfs_dropin_v2_rename_slot_();
+    if (flags != 0) return -EINVAL;
+    return fn ? fn(from, to) : -ENOSYS;
+}
+
+static inline plyfs_dropin_v2_chmod_fn_t *plyfs_dropin_v2_chmod_slot_(void) {
+    static plyfs_dropin_v2_chmod_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_chmod_adapt_(const char *path, uint32_t mode,
+                                               struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_v2_chmod_fn_t fn = *plyfs_dropin_v2_chmod_slot_();
+    (void)fi;
+    return fn ? fn(path, (plyfs_fuse_mode_t)mode) : -ENOSYS;
+}
+
+static inline plyfs_dropin_v2_chown_fn_t *plyfs_dropin_v2_chown_slot_(void) {
+    static plyfs_dropin_v2_chown_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_chown_adapt_(const char *path, uint32_t uid, uint32_t gid,
+                                               struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_v2_chown_fn_t fn = *plyfs_dropin_v2_chown_slot_();
+    (void)fi;
+    return fn ? fn(path, (plyfs_fuse_uid_t)uid, (plyfs_fuse_gid_t)gid) : -ENOSYS;
+}
+
+static inline plyfs_dropin_v2_utimens_fn_t *plyfs_dropin_v2_utimens_slot_(void) {
+    static plyfs_dropin_v2_utimens_fn_t fn = NULL;
+    return &fn;
+}
+static inline int plyfs_dropin_v2_utimens_adapt_(const char *path,
+                                                 const struct plyfs_fuse_timespec tv[2],
+                                                 struct plyfs_fuse_file_info *fi) {
+    plyfs_dropin_v2_utimens_fn_t fn = *plyfs_dropin_v2_utimens_slot_();
+    (void)fi;
+    return fn ? fn(path, tv) : -ENOSYS;
+}
+
+static inline int plyfs_fuse_main_dropin_(
+    int argc,
+    char *argv[],
+    const struct fuse_operations *ops,
+    size_t ops_size,
+    void *user_data) {
+    struct plyfs_fuse_operations core_ops;
+    memset(&core_ops, 0, sizeof(core_ops));
+    if (!ops || ops_size == 0) {
+        return plyfs_fuse_main_real(argc, argv, NULL, 0, user_data);
+    }
+
+    if (ops->init) {
+        *plyfs_dropin_v2_init_slot_() = ops->init;
+        core_ops.init = plyfs_dropin_v2_init_adapt_;
+    }
+    core_ops.destroy = ops->destroy;
+    if (ops->fgetattr) {
+        *plyfs_dropin_v2_getattr_slot_() = ops->getattr;
+        *plyfs_dropin_v2_fgetattr_slot_() = ops->fgetattr;
+        core_ops.getattr = plyfs_dropin_v2_getattr_adapt_;
+    } else {
+        core_ops.getattr_v2 = ops->getattr;
+    }
+    core_ops.readlink = ops->readlink;
+    if (ops->mknod) {
+        *plyfs_dropin_mknod_slot_() = ops->mknod;
+        core_ops.mknod = plyfs_dropin_mknod_adapt_;
+    }
+    core_ops.readdir_v2 = ops->readdir;
+    core_ops.open = ops->open;
+    core_ops.create = ops->create;
+    if (ops->read) {
+        core_ops.read = ops->read;
+    } else if (ops->read_buf) {
+        *plyfs_dropin_read_buf_slot_() = ops->read_buf;
+        core_ops.read = plyfs_dropin_read_buf_adapt_;
+    }
+    if (ops->write) {
+        core_ops.write = ops->write;
+    } else if (ops->write_buf) {
+        *plyfs_dropin_write_buf_slot_() = ops->write_buf;
+        core_ops.write = plyfs_dropin_write_buf_adapt_;
+    }
+    core_ops.release = ops->release;
+    if (ops->truncate || ops->ftruncate) {
+        *plyfs_dropin_v2_truncate_slot_() = ops->truncate;
+        *plyfs_dropin_v2_ftruncate_slot_() = ops->ftruncate;
+        core_ops.truncate = plyfs_dropin_v2_truncate_adapt_;
+    }
+    core_ops.mkdir = ops->mkdir;
+    core_ops.unlink = ops->unlink;
+    core_ops.rmdir = ops->rmdir;
+    if (ops->rename) {
+        *plyfs_dropin_v2_rename_slot_() = ops->rename;
+        core_ops.rename = plyfs_dropin_v2_rename_adapt_;
+    }
+    core_ops.link = ops->link;
+    core_ops.symlink = ops->symlink;
+    core_ops.flush = ops->flush;
+    core_ops.fsync = ops->fsync;
+    core_ops.opendir = ops->opendir;
+    core_ops.releasedir = ops->releasedir;
+    if (ops->chmod) {
+        *plyfs_dropin_v2_chmod_slot_() = ops->chmod;
+        core_ops.chmod = plyfs_dropin_v2_chmod_adapt_;
+    }
+    if (ops->chown) {
+        *plyfs_dropin_v2_chown_slot_() = ops->chown;
+        core_ops.chown = plyfs_dropin_v2_chown_adapt_;
+    }
+    if (ops->utimens) {
+        *plyfs_dropin_v2_utimens_slot_() = ops->utimens;
+        core_ops.utimens = plyfs_dropin_v2_utimens_adapt_;
+    }
+    core_ops.statfs = ops->statfs;
+    core_ops.access = ops->access;
+
+    return plyfs_fuse_main_real(argc, argv, &core_ops, sizeof(core_ops), user_data);
+}
+
+#else /* FUSE_USE_VERSION >= 30 */
 
 struct plyfs_dropin_filler_box_ {
     plyfs_fuse_fill_dir_t inner;
@@ -450,8 +683,8 @@ static inline int plyfs_dropin_readdir_adapt_(
     struct plyfs_fuse_file_info *fi,
     unsigned int flags) {
     plyfs_dropin_readdir_fn_ fn = *plyfs_dropin_readdir_slot_();
-    if (!fn) return -ENOSYS;
     struct plyfs_dropin_filler_box_ box;
+    if (!fn) return -ENOSYS;
     box.inner = filler;
     box.inner_buf = buf;
     return fn(path, &box, plyfs_dropin_filler_adapt_, offset, fi,
@@ -474,14 +707,28 @@ static inline int plyfs_fuse_main_dropin_(
     core_ops.destroy = ops->destroy;
     core_ops.getattr = ops->getattr;
     core_ops.readlink = ops->readlink;
+    if (ops->mknod) {
+        *plyfs_dropin_mknod_slot_() = ops->mknod;
+        core_ops.mknod = plyfs_dropin_mknod_adapt_;
+    }
     if (ops->readdir) {
         *plyfs_dropin_readdir_slot_() = ops->readdir;
         core_ops.readdir = plyfs_dropin_readdir_adapt_;
     }
     core_ops.open = ops->open;
     core_ops.create = ops->create;
-    core_ops.read = ops->read;
-    core_ops.write = ops->write;
+    if (ops->read) {
+        core_ops.read = ops->read;
+    } else if (ops->read_buf) {
+        *plyfs_dropin_read_buf_slot_() = ops->read_buf;
+        core_ops.read = plyfs_dropin_read_buf_adapt_;
+    }
+    if (ops->write) {
+        core_ops.write = ops->write;
+    } else if (ops->write_buf) {
+        *plyfs_dropin_write_buf_slot_() = ops->write_buf;
+        core_ops.write = plyfs_dropin_write_buf_adapt_;
+    }
     core_ops.release = ops->release;
     core_ops.truncate = ops->truncate;
     core_ops.mkdir = ops->mkdir;
@@ -503,6 +750,8 @@ static inline int plyfs_fuse_main_dropin_(
     return plyfs_fuse_main_real(argc, argv, &core_ops, sizeof(core_ops), user_data);
 }
 
+#endif /* FUSE_USE_VERSION < 30 */
+
 #define fuse_main(argc, argv, op, private_data) \
     plyfs_fuse_main_dropin_((argc), (argv), (op), sizeof(*(op)), (private_data))
 
@@ -519,11 +768,14 @@ static inline int plyfs_fuse_main_dropin_(
 #  ifndef fstat
 #    define fstat(fd, s) plyfs_posix_fstat_adapt_((fd), (s))
 #  endif
-#  ifndef __cplusplus
+#  if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(__APPLE__) || defined(__cplusplus)
+#    ifndef fstatat
+#      define fstatat(dfd, p, s, fl) plyfs_posix_fstatat_adapt_((dfd), (p), (s), (fl))
+#    endif
+#  endif
 static inline int plyfs_fuse_statvfs(const char *path, struct plyfs_fuse_statvfs *out) {
     return plyfs_posix_statvfs_adapt_(path, out);
 }
-#  endif
 #endif
 
 #endif /* PLYFS_DROPIN_FUSE3_FUSE_H */

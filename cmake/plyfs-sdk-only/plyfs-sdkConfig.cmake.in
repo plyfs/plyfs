@@ -1,0 +1,16 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(plyfs CONFIG)
+
+include("${CMAKE_CURRENT_LIST_DIR}/plyfs-sdkTargets.cmake")
+
+if(TARGET plyfs::plyfs-sdk AND NOT TARGET plyfs::sdk)
+    add_library(plyfs::sdk ALIAS plyfs::plyfs-sdk)
+endif()
+if(TARGET plyfs::plyfs-fuse3 AND NOT TARGET plyfs::fuse3)
+    add_library(plyfs::fuse3 ALIAS plyfs::plyfs-fuse3)
+endif()
+
+check_required_components(plyfs-sdk)

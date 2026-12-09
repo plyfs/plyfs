@@ -1,0 +1,37 @@
+@PACKAGE_INIT@
+
+set_and_check(_PLYFS_SDK_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set_and_check(_PLYFS_SDK_FUSE3_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@/plyfs_fuse3")
+set_and_check(_PLYFS_SDK_LIB_DIR "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+set_and_check(_PLYFS_SDK_BIN_DIR "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+
+if(NOT TARGET plyfs::plyfs-sdk)
+    add_library(plyfs::plyfs-sdk SHARED IMPORTED)
+    set_target_properties(plyfs::plyfs-sdk PROPERTIES
+        IMPORTED_LOCATION "${_PLYFS_SDK_BIN_DIR}/plyfs-sdk.dll"
+        IMPORTED_IMPLIB "${_PLYFS_SDK_LIB_DIR}/libplyfs-sdk.dll.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${_PLYFS_SDK_INCLUDE_DIR}"
+    )
+    if(EXISTS "${_PLYFS_SDK_LIB_DIR}/@PLYFS_WIN_CORE_IMPLIB@")
+        set_property(TARGET plyfs::plyfs-sdk APPEND PROPERTY
+            INTERFACE_LINK_LIBRARIES "${_PLYFS_SDK_LIB_DIR}/@PLYFS_WIN_CORE_IMPLIB@"
+        )
+    endif()
+endif()
+
+if(NOT TARGET plyfs::plyfs-fuse3)
+    add_library(plyfs::plyfs-fuse3 INTERFACE IMPORTED)
+    set_target_properties(plyfs::plyfs-fuse3 PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_PLYFS_SDK_FUSE3_INCLUDE_DIR};${_PLYFS_SDK_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES "plyfs::plyfs-sdk"
+    )
+endif()
+
+if(NOT TARGET plyfs::sdk)
+    add_library(plyfs::sdk ALIAS plyfs::plyfs-sdk)
+endif()
+if(NOT TARGET plyfs::fuse3)
+    add_library(plyfs::fuse3 ALIAS plyfs::plyfs-fuse3)
+endif()
+
+check_required_components(plyfs-sdk)

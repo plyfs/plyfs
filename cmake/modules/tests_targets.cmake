@@ -3862,7 +3862,7 @@ add_dependencies(test_plyfs_sdk_c11
 unionfs_copy_runtime_dlls(test_plyfs_sdk_c11)
 
 # Phase 3 M2: Drop-in <fuse3/fuse.h> + fuse_main() pure-C99 demo executables
-foreach(_dropin_name hello_fuse3 memfs_fuse3 passthrough_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
+foreach(_dropin_name hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 hello_ll_fuse3 memfs_ll_fuse3)
     add_executable(${_dropin_name}
         examples/fuse3-dropin/${_dropin_name}.c
     )
@@ -3930,5 +3930,19 @@ target_link_libraries(test_fuse_wire_engine PRIVATE
     ws2_32
 )
 unionfs_copy_runtime_dlls(test_fuse_wire_engine)
+
+# Phase 3: C++17 Drop-in FUSE3 ABI / statvfs / fuse_buf_copy / Win32 shim test
+add_executable(test_fuse3_dropin_abi
+    tests/test_fuse3_dropin_abi.cpp
+)
+target_include_directories(test_fuse3_dropin_abi PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_fuse3_dropin_abi PRIVATE
+    plyfs-sdk
+)
+add_dependencies(test_fuse3_dropin_abi plyfs-sdk)
+unionfs_copy_runtime_dlls(test_fuse3_dropin_abi)
 
 

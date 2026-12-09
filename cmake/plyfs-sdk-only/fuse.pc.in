@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/@PLYFS_PC_REL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: fuse
+Description: PlyFS pure-MIT drop-in Linux FUSE2 compatibility layer (FUSE_USE_VERSION < 30)
+Version: 2.9.9
+Libs: -L${libdir} -lplyfs-sdk @PLYFS_PC_CORE_LIBS@
+Cflags: -I${includedir}/plyfs_fuse3 -I${includedir} -DFUSE_USE_VERSION=26

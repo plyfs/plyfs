@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -276,6 +277,19 @@ struct fuse_session {
     bool init_called = false;
     bool destroy_called = false;
 
+    struct WorkItem {
+        FuseInHeader ih{};
+        std::vector<uint8_t> pay;
+    };
+    std::mutex work_mu;
+    std::condition_variable work_cv;
+    std::condition_variable idle_cv;
+    std::deque<WorkItem> work_queue;
+    std::vector<std::thread> workers;
+    size_t active_workers = 0;
+    bool workers_stop = false;
+    std::atomic<bool> mt_enabled{false};
+
     std::thread dispatch_thread;
     plyfs_mount_handle_t *mount_handle = nullptr;
 };
@@ -333,6 +347,25 @@ int send_wire_reply(fuse_req_t req, int32_t wire_err, const void *body, size_t b
 
     std::lock_guard<std::mutex> lk(se->send_mu);
     if (se->client_fd < 0) return -EIO;
+    return ll_send_all(se->client_fd, frame.data(), frame.size()) ? 0 : -EIO;
+}
+
+int send_wire_notify(struct fuse_session *se,
+                     int32_t notify_code,
+                     const void *body,
+                     size_t body_len) {
+    if (!se) return -EINVAL;
+    std::vector<uint8_t> frame(sizeof(FuseOutHeader) + body_len);
+    FuseOutHeader oh{};
+    oh.len = static_cast<uint32_t>(frame.size());
+    oh.error = notify_code;
+    oh.unique = 0ULL;
+    std::memcpy(frame.data(), &oh, sizeof(oh));
+    if (body_len > 0 && body) {
+        std::memcpy(frame.data() + sizeof(oh), body, body_len);
+    }
+    std::lock_guard<std::mutex> lk(se->send_mu);
+    if (se->client_fd < 0) return -ENOTCONN;
     return ll_send_all(se->client_fd, frame.data(), frame.size()) ? 0 : -EIO;
 }
 
@@ -804,6 +837,23 @@ void dispatch_frame(struct fuse_session *se,
         se->ops.releasedir(req, ih.nodeid, &fi);
         return;
     }
+    case kFuseFsyncdir: {
+        fuse_req_t req = make_req();
+        if (!se->ops.fsyncdir) {
+            fuse_reply_err(req, 0);
+            return;
+        }
+        struct plyfs_fuse_file_info fi{};
+        int datasync = 0;
+        if (pay.size() >= sizeof(FuseFsyncIn)) {
+            FuseFsyncIn fsin{};
+            std::memcpy(&fsin, pay.data(), sizeof(fsin));
+            fi.fh = fsin.fh;
+            datasync = (fsin.fsync_flags & 1u) ? 1 : 0;
+        }
+        se->ops.fsyncdir(req, ih.nodeid, datasync, &fi);
+        return;
+    }
     case kFuseStatfs: {
         fuse_req_t req = make_req();
         if (!se->ops.statfs) {
@@ -836,6 +886,70 @@ void dispatch_frame(struct fuse_session *se,
     default:
         fuse_reply_err(make_req(), ENOSYS);
         return;
+    }
+}
+
+void drain_mt_workers(struct fuse_session *se) {
+    if (!se) return;
+    std::unique_lock<std::mutex> lk(se->work_mu);
+    se->idle_cv.wait(lk, [&]() {
+        return se->work_queue.empty() && se->active_workers == 0;
+    });
+}
+
+void start_mt_workers(struct fuse_session *se, unsigned int requested_threads) {
+    if (!se) return;
+    std::lock_guard<std::mutex> lk(se->work_mu);
+    if (!se->workers.empty() || se->workers_stop) {
+        se->mt_enabled.store(!se->workers.empty(), std::memory_order_release);
+        return;
+    }
+    const unsigned int count = (std::max<unsigned int>)(
+        2u, (std::min<unsigned int>)(requested_threads ? requested_threads : 4u, 16u));
+    se->workers.reserve(count);
+    for (unsigned int i = 0; i < count; ++i) {
+        se->workers.emplace_back([se]() {
+            for (;;) {
+                fuse_session::WorkItem item;
+                {
+                    std::unique_lock<std::mutex> ulk(se->work_mu);
+                    se->work_cv.wait(ulk, [&]() {
+                        return se->workers_stop || !se->work_queue.empty();
+                    });
+                    if (se->work_queue.empty()) {
+                        if (se->workers_stop) break;
+                        continue;
+                    }
+                    item = std::move(se->work_queue.front());
+                    se->work_queue.pop_front();
+                    se->active_workers += 1u;
+                }
+                dispatch_frame(se, item.ih, item.pay);
+                {
+                    std::lock_guard<std::mutex> glk(se->work_mu);
+                    se->active_workers -= 1u;
+                    if (se->active_workers == 0 && se->work_queue.empty()) {
+                        se->idle_cv.notify_all();
+                    }
+                }
+            }
+        });
+    }
+    se->mt_enabled.store(true, std::memory_order_release);
+}
+
+void stop_mt_workers(struct fuse_session *se) {
+    if (!se) return;
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(se->work_mu);
+        se->mt_enabled.store(false, std::memory_order_release);
+        se->workers_stop = true;
+        to_join.swap(se->workers);
+    }
+    se->work_cv.notify_all();
+    for (auto &t : to_join) {
+        if (t.joinable()) t.join();
     }
 }
 
@@ -884,10 +998,24 @@ void session_dispatch_loop(struct fuse_session *se) {
             const size_t pay_len = static_cast<size_t>(ih.len) - sizeof(ih);
             std::vector<uint8_t> pay(pay_len);
             if (pay_len > 0 && !ll_recv_all(cfd, pay.data(), pay_len)) break;
+
+            const bool is_barrier = (ih.opcode == kFuseInit || ih.opcode == kFuseDestroy);
+            if (!is_barrier && se->mt_enabled.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(se->work_mu);
+                if (!se->workers_stop && !se->workers.empty()) {
+                    se->work_queue.push_back(fuse_session::WorkItem{ih, std::move(pay)});
+                    se->work_cv.notify_one();
+                    continue;
+                }
+            }
+            if (is_barrier) {
+                drain_mt_workers(se);
+            }
             dispatch_frame(se, ih, pay);
             if (ih.opcode == kFuseDestroy) break;
         }
 
+        drain_mt_workers(se);
         {
             std::lock_guard<std::mutex> lk(se->send_mu);
             if (se->client_fd == cfd) se->client_fd = -1;
@@ -1194,6 +1322,163 @@ PLYFS_SDK_API int fuse_reply_buf(fuse_req_t req, const char *buf, size_t size) {
     return send_wire_reply(req, 0, buf, size);
 }
 
+#ifndef _WIN32
+PLYFS_SDK_API int64_t plyfs_fuse_buf_copy(struct fuse_bufvec *dst,
+                                          struct fuse_bufvec *src,
+                                          int flags) {
+    (void)flags;
+    if (!dst || !src || dst->count == 0 || src->count == 0) return 0;
+    size_t copied = 0;
+    size_t di = dst->idx, doff = dst->off;
+    size_t si = src->idx, soff = src->off;
+    std::vector<char> tmp;
+
+    auto read_fd = [](int fd, void *buf, size_t n, bool seek, off_t pos) -> ssize_t {
+        for (;;) {
+            const ssize_t r = seek ? ::pread(fd, buf, n, pos) : ::read(fd, buf, n);
+            if (r < 0 && errno == EINTR) continue;
+            return r;
+        }
+    };
+    auto write_fd = [](int fd, const void *buf, size_t n, bool seek, off_t pos) -> ssize_t {
+        for (;;) {
+            const ssize_t w = seek ? ::pwrite(fd, buf, n, pos) : ::write(fd, buf, n);
+            if (w < 0 && errno == EINTR) continue;
+            return w;
+        }
+    };
+
+    while (di < dst->count && si < src->count) {
+        const struct fuse_buf &db = dst->buf[di];
+        const struct fuse_buf &sb = src->buf[si];
+        const size_t drem = (doff < db.size) ? (db.size - doff) : 0;
+        const size_t srem = (soff < sb.size) ? (sb.size - soff) : 0;
+        const size_t n = (std::min)(drem, srem);
+        if (n > 0) {
+            const bool d_fd = (db.flags & FUSE_BUF_IS_FD) != 0;
+            const bool s_fd = (sb.flags & FUSE_BUF_IS_FD) != 0;
+            if (!d_fd && !s_fd) {
+                if (!db.mem || !sb.mem) return -EINVAL;
+                std::memcpy(static_cast<char *>(db.mem) + doff,
+                            static_cast<const char *>(sb.mem) + soff, n);
+                copied += n; doff += n; soff += n;
+            } else if (!d_fd && s_fd) {
+                if (!db.mem) return -EINVAL;
+                const ssize_t got = read_fd(sb.fd, static_cast<char *>(db.mem) + doff, n,
+                                            (sb.flags & FUSE_BUF_FD_SEEK) != 0,
+                                            static_cast<off_t>(sb.pos + static_cast<int64_t>(soff)));
+                if (got < 0) return -errno;
+                if (got == 0) break;
+                copied += static_cast<size_t>(got);
+                doff += static_cast<size_t>(got);
+                soff += static_cast<size_t>(got);
+            } else if (d_fd && !s_fd) {
+                if (!sb.mem) return -EINVAL;
+                const ssize_t put = write_fd(db.fd, static_cast<const char *>(sb.mem) + soff, n,
+                                             (db.flags & FUSE_BUF_FD_SEEK) != 0,
+                                             static_cast<off_t>(db.pos + static_cast<int64_t>(doff)));
+                if (put < 0) return -errno;
+                copied += static_cast<size_t>(put);
+                doff += static_cast<size_t>(put);
+                soff += static_cast<size_t>(put);
+            } else {
+                const size_t chunk = (std::min<size_t>)(n, 65536u);
+                if (tmp.size() < chunk) tmp.resize(chunk);
+                const ssize_t got = read_fd(sb.fd, tmp.data(), chunk,
+                                            (sb.flags & FUSE_BUF_FD_SEEK) != 0,
+                                            static_cast<off_t>(sb.pos + static_cast<int64_t>(soff)));
+                if (got < 0) return -errno;
+                if (got == 0) break;
+                const ssize_t put = write_fd(db.fd, tmp.data(), static_cast<size_t>(got),
+                                             (db.flags & FUSE_BUF_FD_SEEK) != 0,
+                                             static_cast<off_t>(db.pos + static_cast<int64_t>(doff)));
+                if (put < 0) return -errno;
+                copied += static_cast<size_t>(put);
+                doff += static_cast<size_t>(put);
+                soff += static_cast<size_t>(put);
+            }
+        }
+        if (doff >= db.size) { ++di; doff = 0; }
+        if (soff >= sb.size) { ++si; soff = 0; }
+    }
+    dst->idx = di; dst->off = doff;
+    src->idx = si; src->off = soff;
+    return static_cast<int64_t>(copied);
+}
+#endif
+
+PLYFS_SDK_API int fuse_reply_iov(fuse_req_t req, const struct iovec *iov, int count) {
+    if (count < 0 || (count > 0 && !iov)) return fuse_reply_err(req, EINVAL);
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        total += iov[i].iov_len;
+    }
+    std::vector<uint8_t> flat(total);
+    size_t off = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len > 0 && iov[i].iov_base) {
+            std::memcpy(flat.data() + off, iov[i].iov_base, iov[i].iov_len);
+            off += iov[i].iov_len;
+        }
+    }
+    return send_wire_reply(req, 0, flat.data(), flat.size());
+}
+
+PLYFS_SDK_API int fuse_reply_data(fuse_req_t req, struct fuse_bufvec *bufv,
+                                  enum fuse_buf_copy_flags flags) {
+    if (!bufv) return fuse_reply_err(req, EINVAL);
+    const size_t total = fuse_buf_size(bufv);
+    std::vector<uint8_t> flat(total);
+    struct fuse_bufvec dst = FUSE_BUFVEC_INIT(total);
+    dst.buf[0].mem = flat.empty() ? nullptr : flat.data();
+    const int64_t copied = plyfs_fuse_buf_copy(&dst, bufv, static_cast<int>(flags));
+    if (copied < 0) {
+        return fuse_reply_err(req, static_cast<int>(-copied));
+    }
+    return send_wire_reply(req, 0, flat.data(), static_cast<size_t>(copied));
+}
+
+PLYFS_SDK_API int fuse_lowlevel_notify_inval_inode(struct fuse_session *se,
+                                                   fuse_ino_t ino,
+                                                   plyfs_fuse_off_t off,
+                                                   plyfs_fuse_off_t len) {
+    FuseNotifyInvalInodeOut out{};
+    out.ino = ino;
+    out.off = off;
+    out.len = len;
+    return send_wire_notify(se, kFuseNotifyInvalInode, &out, sizeof(out));
+}
+
+PLYFS_SDK_API int fuse_lowlevel_notify_inval_entry(struct fuse_session *se,
+                                                   fuse_ino_t parent,
+                                                   const char *name,
+                                                   size_t namelen) {
+    if (!name || namelen == 0) return -EINVAL;
+    FuseNotifyInvalEntryOut hdr{};
+    hdr.parent = parent;
+    hdr.namelen = static_cast<uint32_t>(namelen);
+    std::vector<uint8_t> body(sizeof(hdr) + namelen + 1u, 0u);
+    std::memcpy(body.data(), &hdr, sizeof(hdr));
+    std::memcpy(body.data() + sizeof(hdr), name, namelen);
+    return send_wire_notify(se, kFuseNotifyInvalEntry, body.data(), body.size());
+}
+
+PLYFS_SDK_API int fuse_lowlevel_notify_delete(struct fuse_session *se,
+                                              fuse_ino_t parent,
+                                              fuse_ino_t child,
+                                              const char *name,
+                                              size_t namelen) {
+    if (!name || namelen == 0) return -EINVAL;
+    FuseNotifyDeleteOut hdr{};
+    hdr.parent = parent;
+    hdr.child = child;
+    hdr.namelen = static_cast<uint32_t>(namelen);
+    std::vector<uint8_t> body(sizeof(hdr) + namelen + 1u, 0u);
+    std::memcpy(body.data(), &hdr, sizeof(hdr));
+    std::memcpy(body.data() + sizeof(hdr), name, namelen);
+    return send_wire_notify(se, kFuseNotifyDelete, body.data(), body.size());
+}
+
 PLYFS_SDK_API int fuse_reply_statfs(fuse_req_t req, const struct plyfs_fuse_statvfs *stbuf) {
     FuseStatfsOut so{};
     if (stbuf) {
@@ -1409,7 +1694,8 @@ PLYFS_SDK_API int fuse_session_mount(struct fuse_session *se, const char *mountp
         se->ops.write != nullptr || se->ops.create != nullptr ||
         se->ops.mknod != nullptr || se->ops.mkdir != nullptr ||
         se->ops.unlink != nullptr || se->ops.rmdir != nullptr ||
-        se->ops.rename != nullptr || se->ops.setattr != nullptr;
+        se->ops.rename != nullptr || se->ops.setattr != nullptr ||
+        se->ops.symlink != nullptr || se->ops.link != nullptr;
     const bool read_only = se->explicit_ro ? true : (se->explicit_rw ? false : !has_write_ops);
 
     const std::string uri = "fusewire://127.0.0.1:" + std::to_string(se->port) +
@@ -1459,7 +1745,15 @@ PLYFS_SDK_API int fuse_session_loop(struct fuse_session *se) {
 }
 
 PLYFS_SDK_API int fuse_session_loop_mt(struct fuse_session *se, struct fuse_loop_config *config) {
-    (void)config;
+    if (!se) return -1;
+    if (!se->single_thread) {
+        unsigned int nthreads = 4u;
+        if (config) {
+            if (config->max_threads > 0u) nthreads = config->max_threads;
+            else if (config->max_idle_threads > 0u) nthreads = config->max_idle_threads;
+        }
+        start_mt_workers(se, nthreads);
+    }
     return fuse_session_loop(se);
 }
 
@@ -1495,6 +1789,7 @@ PLYFS_SDK_API void fuse_session_unmount(struct fuse_session *se) {
     if (se->dispatch_thread.joinable()) {
         se->dispatch_thread.join();
     }
+    stop_mt_workers(se);
 }
 
 PLYFS_SDK_API void fuse_session_destroy(struct fuse_session *se) {

@@ -145,7 +145,7 @@ plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS (z
 plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (auto-creates mountpoint & picks #part=1)
 ```
 
-## Developer Guide (3 Ways to Embed or Extend)
+## Developer Guide (5 Ways to Embed or Extend)
 
 ### 1. Custom Read-Only Filesystem in ~50 Lines (C++17)
 
@@ -217,6 +217,20 @@ import plyfs
 
 with plyfs.open("https://example.com/dataset.zip", cache="sparse") as vfs:
     print(vfs.listdir("/"), vfs.read_text("/readme.txt"))
+```
+
+### 5. Drop-in Linux FUSE2/FUSE3 & Userspace `/dev/fuse` 7.31 (`plyfs::fuse3` / `pkg-config fuse3`)
+
+Compile standard C99/C++ Linux FUSE filesystems (High-level FUSE3 `<fuse3/fuse.h>`, legacy FUSE2 `FUSE_USE_VERSION 26`, and Low-level `<fuse3/fuse_lowlevel.h>`) with zero `#ifdef _WIN32` and mount them across Windows (`WinFsp` / `Dokan` / `ProjFS`), Linux (`FUSE3`), and macOS (kext-less loopback `NFSv3`), or attach any external `/dev/fuse` 7.31 wire daemon via `fusewire://host:port`. See [`examples/fuse3-dropin/README.md`](examples/fuse3-dropin/README.md):
+
+```cmake
+find_package(plyfs-sdk REQUIRED CONFIG)
+add_executable(my_fuse_fs main.c)
+target_link_libraries(my_fuse_fs PRIVATE plyfs::fuse3)
+```
+
+```bash
+PKG_CONFIG_PATH="<prefix>/lib/pkgconfig" pkg-config --cflags --libs fuse3   # or `fuse` for FUSE2
 ```
 
 ## Release verification & Code signing policy

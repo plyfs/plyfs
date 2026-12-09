@@ -2657,9 +2657,12 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
 
     const bool has_write_ops =
         safe_ops.write != nullptr || safe_ops.create != nullptr ||
-        safe_ops.mkdir != nullptr || safe_ops.unlink != nullptr ||
-        safe_ops.rmdir != nullptr || safe_ops.rename != nullptr ||
-        safe_ops.truncate != nullptr;
+        safe_ops.mknod != nullptr || safe_ops.mkdir != nullptr ||
+        safe_ops.unlink != nullptr || safe_ops.rmdir != nullptr ||
+        safe_ops.rename != nullptr || safe_ops.truncate != nullptr ||
+        safe_ops.link != nullptr || safe_ops.symlink != nullptr ||
+        safe_ops.chmod != nullptr || safe_ops.chown != nullptr ||
+        safe_ops.utimens != nullptr;
     const bool read_only = explicit_ro ? true : (explicit_rw ? false : !has_write_ops);
 
     auto make_adapted = [&](uint32_t uid, uint32_t gid) -> std::unique_ptr<plyfs::PosixFsOps> {

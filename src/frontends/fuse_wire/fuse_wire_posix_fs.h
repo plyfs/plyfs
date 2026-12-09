@@ -49,6 +49,7 @@ struct FuseWireOptions {
 struct FuseWireStats {
     uint64_t requests_sent = 0;
     uint64_t responses_received = 0;
+    uint64_t notifications_received = 0;
     uint64_t lookups = 0;
     uint64_t forgets_sent = 0;
     uint64_t bytes_read = 0;
@@ -144,6 +145,7 @@ private:
     };
 
     void reader_loop();
+    void handle_unsolicited_notify(int32_t notify_code, const std::vector<uint8_t> &body);
     void fail_all_pending(int32_t wire_err);
     void set_error(const std::string &msg);
 

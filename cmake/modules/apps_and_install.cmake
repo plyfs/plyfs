@@ -218,6 +218,70 @@ set_target_properties(plyfs-sdk PROPERTIES
 unionfs_add_version_resource(plyfs-sdk VFT_DLL "plyfs-sdk.dll" "plyfs-sdk" "PlyFS Unified C11 VFS & Mount SDK")
 install(TARGETS plyfs-sdk
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+set(PLYFS_PC_CORE_LIBS "-lplyfs")
+set(PLYFS_WIN_CORE_IMPLIB "libplyfs.dll.a")
+if(_UNIONFS_EXTERNAL_PLYFS)
+    install(FILES $<TARGET_LINKER_FILE:plyfs::plyfs>
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+else()
+    install(FILES $<TARGET_LINKER_FILE:vfsbridge>
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3/"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/plyfs_vfs_c.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/fuse_compat.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/plyfs_c.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge"
+)
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/plyfs_vfs_c.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/fuse_compat.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/plyfs_c.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs"
+)
+file(RELATIVE_PATH PLYFS_PC_REL_PREFIX
+    "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+)
+string(REGEX REPLACE "/$" "" PLYFS_PC_REL_PREFIX "${PLYFS_PC_REL_PREFIX}")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/plyfs-sdk-only/fuse3.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/fuse3.pc"
+    @ONLY
+)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/plyfs-sdk-only/fuse.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/fuse.pc"
+    @ONLY
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/fuse3.pc"
+    "${CMAKE_CURRENT_BINARY_DIR}/fuse.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+)
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/plyfs-sdk-only/plyfs-sdk-win32Config.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs-sdk"
+    PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_LIBDIR CMAKE_INSTALL_BINDIR
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/plyfs-sdkConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/plyfs-sdk"
 )
 
 # FA06：面向产品的公共 CLI。probe 不触碰 Service/Manager；mount/status/unmount

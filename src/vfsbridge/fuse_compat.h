@@ -277,6 +277,7 @@ struct plyfs_fuse_operations {
                    struct plyfs_fuse_file_info *fi);
     int (*statfs)(const char *path, struct plyfs_fuse_statvfs *stbuf);
     int (*access)(const char *path, int mask);
+    int (*mknod)(const char *path, uint32_t mode, uint64_t rdev);
 };
 
 #ifdef __cplusplus

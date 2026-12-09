@@ -142,7 +142,7 @@ plyfs inspect assets/demo-qcow2-iso.qcow2           # Windows / Linux / macOS（
 plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3（自动建目录并自动选 #part=1）
 ```
 
-## 二次开发指引（3 种接入方式）
+## 二次开发指引（5 种接入方式）
 
 ### 1. 50 行接入自定义只读文件系统（C++17）
 
@@ -214,6 +214,20 @@ import plyfs
 
 with plyfs.open("https://example.com/dataset.zip", cache="sparse") as vfs:
     print(vfs.listdir("/"), vfs.read_text("/readme.txt"))
+```
+
+### 5. Linux FUSE2/FUSE3 无缝源码编译与用户态 `/dev/fuse` 7.31 引擎（`plyfs::fuse3` / `pkg-config fuse3`）
+
+零 `#ifdef _WIN32` 直接编译标准 C99/C++ Linux FUSE 文件系统（High-level FUSE3 `<fuse3/fuse.h>`、FUSE2 `FUSE_USE_VERSION 26` 及 Low-level `<fuse3/fuse_lowlevel.h>`），一套源码直接挂载到 Windows（`WinFsp` / `Dokan` / `ProjFS`）、Linux（`FUSE3`）与 macOS（免 kext 本地 `NFSv3`），并支持通过 `fusewire://host:port` 接入 Go/Rust/Python 外部 `/dev/fuse` 7.31 协议守护进程。详见 [`examples/fuse3-dropin/README.md`](examples/fuse3-dropin/README.md)：
+
+```cmake
+find_package(plyfs-sdk REQUIRED CONFIG)
+add_executable(my_fuse_fs main.c)
+target_link_libraries(my_fuse_fs PRIVATE plyfs::fuse3)
+```
+
+```bash
+PKG_CONFIG_PATH="<prefix>/lib/pkgconfig" pkg-config --cflags --libs fuse3   # FUSE2 项目使用 `fuse`
 ```
 
 ## 发行校验与代码签名策略
