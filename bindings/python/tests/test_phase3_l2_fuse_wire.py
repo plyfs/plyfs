@@ -481,3 +481,54 @@ def test_fuse_wire_1mb_stream_and_200_entries_perf_smoke() -> None:
         assert elapsed < 10.0, f"fusewire 1MB + 200 entries unexpectedly slow: {elapsed:.3f}s"
     finally:
         daemon.stop()
+
+
+def test_fuse_wire_cli_rw_mount(tmp_path: Path) -> None:
+    """Verify `plyfs mount --rw fusewire://127.0.0.1:<port>?token=... <mnt>` end-to-end on Windows CLI."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    if sys.platform != "win32" or not RW_FRONTENDS:
+        pytest.skip("Windows CLI RW mount test requires Windows + WinFsp/Dokan")
+    cli_env = os.environ.get("PLYFS_CLI_BIN")
+    cli_bin = Path(cli_env) if cli_env else (Path(__file__).resolve().parents[3] / "build" / "plyfs.exe")
+    if not cli_bin.is_file():
+        pytest.skip("plyfs.exe not built")
+
+    daemon = _PurePythonLinuxFuseDaemon({"hello.txt": b"cli-wire-ok"}).start()
+    mnt = tmp_path / "mnt_cli_fw"
+    fe = RW_FRONTENDS[0]
+    uri = f"fusewire://127.0.0.1:{daemon.port}"
+    proc = subprocess.Popen(
+        [str(cli_bin), "mount", "--rw", "--frontend", fe, uri, str(mnt)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    try:
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise AssertionError(f"plyfs CLI exited early rc={proc.returncode}\nout={out}\nerr={err}")
+            if (mnt / "hello.txt").is_file():
+                break
+            time.sleep(0.05)
+        assert (mnt / "hello.txt").read_text(encoding="utf-8") == "cli-wire-ok"
+        (mnt / "from_cli.txt").write_text("written-via-plyfs-cli", encoding="utf-8")
+        assert (mnt / "from_cli.txt").read_text(encoding="utf-8") == "written-via-plyfs-cli"
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+                proc.wait(timeout=8)
+            except Exception:
+                proc.terminate()
+                proc.wait(timeout=5)
+        out, _ = proc.communicate(timeout=2)
+        daemon.stop()
+    assert "cli-secret" not in out, f"auth token leaked in CLI stdout: {out}"
+    assert daemon.read_backing_file("from_cli.txt") == b"written-via-plyfs-cli"

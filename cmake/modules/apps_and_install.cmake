@@ -313,6 +313,7 @@ set_target_properties(fastfsctl PROPERTIES
 add_executable(plyfs
     src/cli/fastfsctl_main.cpp
     src/runtime/plugin/plugin_loader.cpp
+    src/frontends/fuse_wire/fuse_wire_posix_fs.cpp
 )
 target_include_directories(plyfs PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -334,6 +335,7 @@ target_link_libraries(plyfs PRIVATE
     fastfs-projfs-preflight
     fastfs-control-sdk-static
     plyfs-runtime-config
+    ws2_32
 )
 target_link_options(plyfs PRIVATE -municode)
 set_target_properties(plyfs PROPERTIES

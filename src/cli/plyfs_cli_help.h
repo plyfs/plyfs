@@ -431,7 +431,8 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  plyfs mount sample.zip D:\\mnt\n"
                 "  plyfs mount --persistent sample.zip D:\\mnt\n"
                 "  plyfs mount -d sample.zip C:\\Temp\\mnt\n"
-                "  plyfs mount https://example.com/data.zip C:\\Temp\\mnt --cow C:\\Temp\\cow --http-cache sparse\n\n"
+                "  plyfs mount https://example.com/data.zip C:\\Temp\\mnt --cow C:\\Temp\\cow --http-cache sparse\n"
+                "  plyfs mount --rw fusewire://127.0.0.1:9000 X:\n\n"
                 "进阶三级帮助:\n"
                 "  plyfs help mount direct         直挂模式与服务模式对比\n"
                 "  plyfs help mount drive-letter   直接挂载 X: 盘符与前端优先级说明\n",
@@ -466,7 +467,8 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "  plyfs mount sample.zip D:\\mnt\n"
                 "  plyfs mount --persistent sample.zip D:\\mnt\n"
                 "  plyfs mount -d sample.zip C:\\Temp\\mnt\n"
-                "  plyfs mount https://example.com/data.zip C:\\Temp\\mnt --cow C:\\Temp\\cow --http-cache sparse\n\n"
+                "  plyfs mount https://example.com/data.zip C:\\Temp\\mnt --cow C:\\Temp\\cow --http-cache sparse\n"
+                "  plyfs mount --rw fusewire://127.0.0.1:9000 X:\n\n"
                 "Subtopics:\n"
                 "  plyfs help mount direct         Direct vs service-managed mount\n"
                 "  plyfs help mount drive-letter   Native drive-letter mounting and frontend priority\n",

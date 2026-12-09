@@ -27,8 +27,11 @@
 #include "runtime/worker/mount_plan_codec.h"
 #include "runtime/worker/service_owned_frontend_policy.h"
 #ifdef PLYFS_CLI_BRAND
+#include "frontends/fuse_wire/fuse_wire_posix_fs.h"
 #include "runtime/plugin/plugin_loader.h"
+#include "vfsbridge/posix_backend_adapter.h"
 #include "vfsbridge/vfsbridge.h"
+#include <mutex>
 #endif
 
 #include "plyfs_cli_help.h"
@@ -323,6 +326,72 @@ BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
 
 bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs);
 
+bool is_fusewire_uri_w(const std::wstring &s) noexcept {
+    if (s.size() < 11u) return false;
+    static constexpr wchar_t kPrefix[] = L"fusewire://";
+    for (size_t i = 0; i < 11u; ++i) {
+        if (std::towlower(s[i]) != kPrefix[i]) return false;
+    }
+    return true;
+}
+
+std::wstring redact_fusewire_uri_w(const std::wstring &s) {
+    const size_t q = s.find(L'?');
+    if (q == std::wstring::npos) return s;
+    std::wstring out = s;
+    size_t pos = q + 1u;
+    while (pos < out.size()) {
+        size_t amp = out.find(L'&', pos);
+        if (amp == std::wstring::npos) amp = out.size();
+        const size_t eq = out.find(L'=', pos);
+        if (eq != std::wstring::npos && eq < amp) {
+            std::wstring key = out.substr(pos, eq - pos);
+            for (auto &ch : key) ch = static_cast<wchar_t>(std::towlower(ch));
+            if (key == L"token") {
+                out.replace(eq + 1u, amp - (eq + 1u), L"***");
+                amp = eq + 4u;
+            }
+        }
+        pos = (amp < out.size()) ? (amp + 1u) : out.size();
+    }
+    return out;
+}
+
+#ifdef PLYFS_CLI_BRAND
+std::string wide_to_utf8_cli(const std::wstring &ws) {
+    if (ws.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                        out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+void ensure_fusewire_backend_registered() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        BackendDescriptor desc;
+        desc.name = "fusewire";
+        desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE;
+        desc.probe_tier = ProbeTier::Transport;
+        desc.creator = [](const std::wstring &uri_w) -> std::unique_ptr<Backend> {
+            const std::string uri_u8 = wide_to_utf8_cli(uri_w);
+            std::string err;
+            auto fs = plyfs_fuse_wire::open_fuse_wire_fs(uri_u8, /*read_only=*/false, &err);
+            if (!fs) {
+                std::fprintf(stderr, "%s: fusewire:// 连接失败: %s\n",
+                             kCliName, err.empty() ? "unknown error" : err.c_str());
+                return nullptr;
+            }
+            return std::make_unique<plyfs::PosixBackendAdapter>(std::move(fs));
+        };
+        vfsbridge_register_backend_desc(desc);
+    });
+}
+#endif
+
 int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &mount_point,
                                FormatProbeOptions probe_options,
@@ -332,6 +401,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
                                const std::wstring &cow_dir = {})
 {
     const bool is_sftp = sftp_backend::is_sftp_uri_w(source);
+    const bool is_fusewire = is_fusewire_uri_w(source);
     const bool has_cow = !cow_dir.empty();
     const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
     std::string effective_custom_frontend = custom_frontend_name;
@@ -381,11 +451,20 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
     BackendPlan plan;
     std::string probe_error;
-    const bool probed_ok = fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error);
-    if (!probed_ok && !use_custom_frontend) {
-        std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
-                     kCliName, probe_error.c_str());
-        return static_cast<int>(ExitCode::SourceRejected);
+    bool probed_ok = false;
+    if (is_fusewire) {
+        probed_ok = true;
+        plan.backend_name = "fusewire";
+        plan.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_WRITABLE;
+        plan.effective_source_path = source;
+        ensure_fusewire_backend_registered();
+    } else {
+        probed_ok = fastfs_resolve_backend_ex(source, probe_options, &plan, &probe_error);
+        if (!probed_ok && !use_custom_frontend) {
+            std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
+                         kCliName, probe_error.c_str());
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
     }
 
     const std::wstring plugin_dir = probe_options.plugins_dir.empty()
@@ -525,7 +604,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
         (void)frontend_ready;
     }
 
-    if (is_sftp && !is_drive_mp &&
+    if ((is_sftp || is_fusewire) && !is_drive_mp &&
         GetFileAttributesW(mount_point.c_str()) == INVALID_FILE_ATTRIBUTES) {
         CreateDirectoryW(mount_point.c_str(), nullptr);
     }
@@ -533,6 +612,11 @@ int run_direct_mount_inprocess(const std::wstring &source,
     std::wstring effective_spec = !plan.effective_source_path.empty()
         ? plan.effective_source_path
         : source;
+    if (is_fusewire && (readonly_mode || has_cow)) {
+        if (effective_spec.find(L"ro=") == std::wstring::npos) {
+            effective_spec += (effective_spec.find(L'?') == std::wstring::npos) ? L"?ro=1" : L"&ro=1";
+        }
+    }
     if (!probe_options.backend_override.empty() &&
         effective_spec.find(L"#backend=") == std::wstring::npos) {
         effective_spec += L"#backend=";
@@ -591,9 +675,22 @@ int run_direct_mount_inprocess(const std::wstring &source,
     } else {
         // 只读模式留空 upper_path（Dokan 走零盘写入 NullReadOnlyUpperBackend，
         // ProjFS 亦要求只读模式 upper_path 为空）
-        cfg.lower_path = effective_spec;
-        if (probed_ok && !plan.backend_name.empty()) {
-            cfg.lower_backend_name = plan.backend_name;
+        if (is_fusewire && requested_type == FrontendType::ProjFs) {
+            std::string fw_err;
+            auto fs = plyfs_fuse_wire::open_fuse_wire_fs(
+                wide_to_utf8_cli(effective_spec), /*read_only=*/true, &fw_err);
+            if (!fs) {
+                std::fprintf(stderr, "%s: fusewire:// 连接失败: %s\n",
+                             kCliName, fw_err.empty() ? "unknown error" : fw_err.c_str());
+                return static_cast<int>(ExitCode::SourceRejected);
+            }
+            cfg.preopened_readonly_lower = std::shared_ptr<Backend>(
+                std::make_unique<plyfs::PosixBackendAdapter>(std::move(fs)));
+        } else {
+            cfg.lower_path = effective_spec;
+            if (probed_ok && !plan.backend_name.empty()) {
+                cfg.lower_backend_name = plan.backend_name;
+            }
         }
         cfg.mount_flags |= FASTFS_MOUNT_FLAG_READ_ONLY;
     }
@@ -618,7 +715,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
     const std::wstring display_source = is_sftp
         ? sftp_backend::redact_sftp_spec_w(source)
-        : source;
+        : (is_fusewire ? redact_fusewire_uri_w(source) : source);
     std::fprintf(stdout, "%s: mounting source=%ls mount=%ls frontend=%s (direct, press Ctrl+C to unmount)\n",
                  kCliName, display_source.c_str(), mount_point.c_str(), frontend->name());
     std::fflush(stdout);
@@ -1885,13 +1982,18 @@ int run_mount(int argc, wchar_t **argv)
         have_mount_point = true;
         mount_point = positional[1];
     }
-    // sftp:// 远程挂载自动路由至进程内直挂（不进入受限本地句柄 Manager/Service 通道）
+    // sftp:// 与 fusewire:// 远程/用户态挂载自动路由至进程内直挂（不进入受限本地句柄 Manager/Service 通道）
     const bool is_sftp_source = sftp_backend::is_sftp_uri_w(source);
-    if (is_sftp_source && kIsPlyfs && !direct) {
+#ifdef PLYFS_CLI_BRAND
+    const bool is_fusewire_source = is_fusewire_uri_w(source);
+#else
+    const bool is_fusewire_source = false;
+#endif
+    if ((is_sftp_source || is_fusewire_source) && kIsPlyfs && !direct) {
         if (persistent || have_reparse_policy || !operation_id_text.empty()) {
             std::fprintf(stderr,
-                         "%s: sftp:// 远程挂载当前以交互直挂模式运行，不支持 --persistent/--reparse-policy/--operation-id\n",
-                         kCliName);
+                         "%s: %s 挂载当前以交互直挂模式运行，不支持 --persistent/--reparse-policy/--operation-id\n",
+                         kCliName, is_fusewire_source ? "fusewire://" : "sftp://");
             return static_cast<int>(ExitCode::Usage);
         }
         direct = true;
