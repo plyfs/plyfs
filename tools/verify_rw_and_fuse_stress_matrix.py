@@ -115,90 +115,132 @@ def create_fat32_raw(path: Path, size_mb: int = 34) -> None:
         f.write(fat0)
 
 
+def wrap_raw_in_dynamic_vhdx(raw_path: Path, vhdx_path: Path) -> None:
+    """Wrap an existing raw filesystem image (size multiple of 1 MiB) in a Dynamic VHDX 1.0 container."""
+    raw_bytes = raw_path.read_bytes()
+    virtual_size = len(raw_bytes)
+    block_size = 1048576  # 1 MiB
+    assert virtual_size > 0 and (virtual_size % block_size) == 0, (
+        f"VHDX raw size must be a positive multiple of 1 MiB, got {virtual_size}"
+    )
+    size_mb = virtual_size // block_size
+    meta_off = 0x100000
+    meta_len = 0x100000
+    bat_off = 0x200000
+    bat_len = 0x100000
+    data_base = 0x300000
+
+    img = bytearray(data_base)
+    img[0:8] = b"vhdxfile"
+
+    def write_hdr(off: int, seq: int) -> None:
+        h = bytearray(4096)
+        h[0:4] = b"head"
+        struct.pack_into("<Q", h, 8, seq)
+        h[16] = 0x11
+        h[32] = 0x22
+        struct.pack_into("<H", h, 66, 1)
+        crc = _crc32c(bytes(h), 4, 4)
+        struct.pack_into("<I", h, 4, crc)
+        img[off : off + 4096] = h
+
+    write_hdr(0x10000, 1)
+    write_hdr(0x20000, 2)
+
+    bat_guid = bytes([0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42,
+                      0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A, 0x08])
+    meta_guid = bytes([0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B,
+                       0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F, 0x88, 0x6E])
+
+    def write_reg(off: int) -> None:
+        r = bytearray(65536)
+        r[0:4] = b"regi"
+        struct.pack_into("<I", r, 8, 2)
+        r[16:32] = bat_guid
+        struct.pack_into("<QII", r, 32, bat_off, bat_len, 1)
+        r[48:64] = meta_guid
+        struct.pack_into("<QII", r, 64, meta_off, meta_len, 1)
+        crc = _crc32c(bytes(r), 4, 4)
+        struct.pack_into("<I", r, 4, crc)
+        img[off : off + 65536] = r
+
+    write_reg(0x30000)
+    write_reg(0x40000)
+
+    fp_guid = bytes([0x37, 0x67, 0xA1, 0xCA, 0x36, 0xFA, 0x43, 0x4D,
+                     0xB3, 0xB6, 0x33, 0xF0, 0xAA, 0x44, 0xE7, 0x6B])
+    vs_guid = bytes([0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48,
+                     0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4, 0xB8])
+    ls_guid = bytes([0x1D, 0xBF, 0x41, 0x81, 0x6F, 0xA9, 0x09, 0x47,
+                     0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA, 0xAB, 0x5F])
+
+    img[meta_off : meta_off + 8] = b"metadata"
+    struct.pack_into("<H", img, meta_off + 10, 3)
+    img[meta_off + 32 : meta_off + 48] = fp_guid
+    struct.pack_into("<II", img, meta_off + 48, 65536, 8)
+    struct.pack_into("<II", img, meta_off + 65536, block_size, 0)
+    img[meta_off + 64 : meta_off + 80] = vs_guid
+    struct.pack_into("<II", img, meta_off + 80, 65544, 8)
+    struct.pack_into("<Q", img, meta_off + 65544, virtual_size)
+    img[meta_off + 96 : meta_off + 112] = ls_guid
+    struct.pack_into("<II", img, meta_off + 112, 65552, 4)
+    struct.pack_into("<I", img, meta_off + 65552, 512)
+
+    chunk_ratio = ((1 << 23) * 512) // block_size
+    next_file_off = data_base
+    for blk_idx in range(size_mb):
+        chunk = raw_bytes[blk_idx * block_size : (blk_idx + 1) * block_size]
+        if any(chunk):
+            bat_idx = blk_idx + (blk_idx // chunk_ratio)
+            entry = ((next_file_off // 1048576) << 20) | 6
+            struct.pack_into("<Q", img, bat_off + bat_idx * 8, entry)
+            img.extend(chunk)
+            next_file_off += block_size
+
+    vhdx_path.write_bytes(img)
+
+
 def create_dynamic_vhdx_with_fat32(vhdx_path: Path, size_mb: int = 34) -> None:
     """Create a valid MS-VHDX 1.0 Dynamic disk pre-populated with a formatted FAT32 volume."""
     raw_tmp = vhdx_path.with_suffix(".seed.fat32")
     create_fat32_raw(raw_tmp, size_mb=size_mb)
     try:
-        virtual_size = size_mb * 1024 * 1024
-        block_size = 1048576  # 1 MiB
-        meta_off = 0x100000
-        meta_len = 0x100000
-        bat_off = 0x200000
-        bat_len = 0x100000
-        data_base = 0x300000
+        wrap_raw_in_dynamic_vhdx(raw_tmp, vhdx_path)
+    finally:
+        raw_tmp.unlink(missing_ok=True)
 
-        # Copy non-zero 1 MiB blocks from raw FAT32 (only first 2 MiB are non-zero!)
-        raw_bytes = raw_tmp.read_bytes()
-        img = bytearray(data_base)
-        img[0:8] = b"vhdxfile"
 
-        def write_hdr(off: int, seq: int) -> None:
-            h = bytearray(4096)
-            h[0:4] = b"head"
-            struct.pack_into("<Q", h, 8, seq)
-            h[16] = 0x11
-            h[32] = 0x22
-            struct.pack_into("<H", h, 66, 1)
-            crc = _crc32c(bytes(h), 4, 4)
-            struct.pack_into("<I", h, 4, crc)
-            img[off : off + 4096] = h
+def find_mke2fs() -> Optional[str]:
+    env_bin = os.environ.get("PLYFS_MKE2FS", "")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("mke2fs", "mkfs.ext4"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    winget_root = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
+    if winget_root.is_dir():
+        for cand in winget_root.glob("*PlatformTools*/platform-tools/mke2fs.exe"):
+            if cand.is_file():
+                return str(cand)
+    return None
 
-        write_hdr(0x10000, 1)
-        write_hdr(0x20000, 2)
 
-        bat_guid = bytes([0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42,
-                          0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A, 0x08])
-        meta_guid = bytes([0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B,
-                           0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F, 0x88, 0x6E])
+def create_ext4_raw(path: Path, mke2fs_bin: str, size_mb: int = 32) -> None:
+    with open(path, "wb") as f:
+        f.truncate(size_mb * 1024 * 1024)
+    r = subprocess.run(
+        [mke2fs_bin, "-t", "ext4", "-F", "-L", "PLYFS_EXT4", str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+    )
+    assert r.returncode == 0, f"mke2fs failed (rc={r.returncode}): {r.stderr}"
 
-        def write_reg(off: int) -> None:
-            r = bytearray(65536)
-            r[0:4] = b"regi"
-            struct.pack_into("<I", r, 8, 2)
-            r[16:32] = bat_guid
-            struct.pack_into("<QII", r, 32, bat_off, bat_len, 1)
-            r[48:64] = meta_guid
-            struct.pack_into("<QII", r, 64, meta_off, meta_len, 1)
-            crc = _crc32c(bytes(r), 4, 4)
-            struct.pack_into("<I", r, 4, crc)
-            img[off : off + 65536] = r
 
-        write_reg(0x30000)
-        write_reg(0x40000)
-
-        fp_guid = bytes([0x37, 0x67, 0xA1, 0xCA, 0x36, 0xFA, 0x43, 0x4D,
-                         0xB3, 0xB6, 0x33, 0xF0, 0xAA, 0x44, 0xE7, 0x6B])
-        vs_guid = bytes([0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48,
-                         0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4, 0xB8])
-        ls_guid = bytes([0x1D, 0xBF, 0x41, 0x81, 0x6F, 0xA9, 0x09, 0x47,
-                         0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA, 0xAB, 0x5F])
-
-        img[meta_off : meta_off + 8] = b"metadata"
-        struct.pack_into("<H", img, meta_off + 10, 3)
-        img[meta_off + 32 : meta_off + 48] = fp_guid
-        struct.pack_into("<II", img, meta_off + 48, 65536, 8)
-        struct.pack_into("<II", img, meta_off + 65536, block_size, 0)
-        img[meta_off + 64 : meta_off + 80] = vs_guid
-        struct.pack_into("<II", img, meta_off + 80, 65544, 8)
-        struct.pack_into("<Q", img, meta_off + 65544, virtual_size)
-        img[meta_off + 96 : meta_off + 112] = ls_guid
-        struct.pack_into("<II", img, meta_off + 112, 65552, 4)
-        struct.pack_into("<I", img, meta_off + 65552, 512)
-
-        # Populate non-zero 1 MiB blocks & BAT entries
-        chunk_ratio = ((1 << 23) * 512) // block_size
-        next_file_off = data_base
-        for blk_idx in range(size_mb):
-            chunk = raw_bytes[blk_idx * block_size : (blk_idx + 1) * block_size]
-            if any(chunk):
-                bat_idx = blk_idx + (blk_idx // chunk_ratio)
-                entry = ((next_file_off // 1048576) << 20) | 6
-                struct.pack_into("<Q", img, bat_off + bat_idx * 8, entry)
-                img.extend(chunk)
-                next_file_off += block_size
-
-        vhdx_path.write_bytes(img)
+def create_dynamic_vhdx_with_ext4(vhdx_path: Path, mke2fs_bin: str, size_mb: int = 32) -> None:
+    raw_tmp = vhdx_path.with_suffix(".seed.ext4")
+    create_ext4_raw(raw_tmp, mke2fs_bin, size_mb=size_mb)
+    try:
+        wrap_raw_in_dynamic_vhdx(raw_tmp, vhdx_path)
     finally:
         raw_tmp.unlink(missing_ok=True)
 
@@ -695,6 +737,279 @@ def main() -> int:
             return f"hello_fuse2 mounted & read across {ok_fes}"
 
         run_case("M3-MATRIX", "hello_fuse2 across [winfsp, dokan, projfs]", case_fuse2_and_projfs_ro)
+
+        # ===================================================================
+        # GROUP 4: Live Writable EXT4 & EXT4-in-VHDX (when fuse2fs + mke2fs available)
+        # ===================================================================
+        has_fuse2fs = (BUILD_DIR / "plugins" / "fuse2fs-backend.dll").is_file() or (
+            BUILD_DIR / "fuse2fs-backend.dll"
+        ).is_file()
+        mke2fs_bin = find_mke2fs()
+        if has_fuse2fs and mke2fs_bin:
+            for fe in ("winfsp", "dokan"):
+                def case_ext4_rw(fe_name: str = fe) -> str:
+                    eimg = root / f"disk_{fe_name}.ext4"
+                    create_ext4_raw(eimg, mke2fs_bin, size_mb=32)
+                    mnt1 = root / f"mnt_ext4_{fe_name}_1"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(eimg), str(mnt1)],
+                        mnt1, lambda: (mnt1 / "lost+found").is_dir(), f"ext4_rw[{fe_name}]"
+                    ):
+                        workload_basic_unicode_and_atomic_replace(mnt1)
+                        sql_info = workload_real_sqlite(mnt1)
+                        git_info = workload_real_git(mnt1)
+                        tp_info = workload_throughput(mnt1, size_mb=4, name="bulk_4m.bin")
+                        persist_sha = hashlib.sha256((mnt1 / "bulk_4m.bin").read_bytes()).hexdigest()
+                    mnt2 = root / f"mnt_ext4_{fe_name}_2"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(eimg), str(mnt2)],
+                        mnt2, lambda: (mnt2 / "bulk_4m.bin").is_file(), f"ext4_rw_remount[{fe_name}]"
+                    ):
+                        assert hashlib.sha256((mnt2 / "bulk_4m.bin").read_bytes()).hexdigest() == persist_sha
+                        conn = sqlite3.connect(str(mnt2 / "app.sqlite3"))
+                        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                        conn.close()
+                    return f"remount ok | {sql_info} | {git_info} | {tp_info}"
+
+                run_case("M4-EXT4", f"ext4_rw[{fe}] (Unicode+SQLite+Git+4MiB+remount)", case_ext4_rw)
+
+                def case_ext4_in_vhdx_rw(fe_name: str = fe) -> str:
+                    vhdx = root / f"ext4_{fe_name}.vhdx"
+                    create_dynamic_vhdx_with_ext4(vhdx, mke2fs_bin, size_mb=32)
+                    mnt1 = root / f"mnt_ext4_vhdx_{fe_name}_1"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(vhdx), str(mnt1)],
+                        mnt1, lambda: (mnt1 / "lost+found").is_dir(), f"ext4_vhdx[{fe_name}]"
+                    ):
+                        tp_info = workload_throughput(mnt1, size_mb=4, name="bulk_4m.bin")
+                        want_sha = hashlib.sha256((mnt1 / "bulk_4m.bin").read_bytes()).hexdigest()
+                    mnt2 = root / f"mnt_ext4_vhdx_{fe_name}_2"
+                    with LiveMount(
+                        [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", fe_name, str(vhdx), str(mnt2)],
+                        mnt2, lambda: (mnt2 / "bulk_4m.bin").is_file(), f"ext4_vhdx_remount[{fe_name}]"
+                    ):
+                        assert hashlib.sha256((mnt2 / "bulk_4m.bin").read_bytes()).hexdigest() == want_sha
+                    return f"VHDX-ext4 persisted across remount | {tp_info}"
+
+                run_case("M4-EXT4", f"ext4_in_vhdx_rw[{fe}] (4MiB+remount)", case_ext4_in_vhdx_rw)
+
+            def case_ext4_ro_cow_isolation() -> str:
+                eimg = root / "ext4_iso.ext4"
+                create_ext4_raw(eimg, mke2fs_bin, size_mb=32)
+                mnt_seed = root / "mnt_ext4_seed"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(eimg), str(mnt_seed)],
+                    mnt_seed, lambda: (mnt_seed / "lost+found").is_dir(), "ext4_seed"
+                ):
+                    (mnt_seed / "base.txt").write_text("immutable-ext4", encoding="utf-8")
+                orig_sha = hashlib.sha256(eimg.read_bytes()).hexdigest()
+
+                mnt_ro = root / "mnt_ext4_ro"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--frontend", "winfsp", str(eimg), str(mnt_ro)],
+                    mnt_ro, lambda: (mnt_ro / "base.txt").is_file(), "ext4_ro"
+                ):
+                    assert (mnt_ro / "base.txt").read_text(encoding="utf-8") == "immutable-ext4"
+                    try:
+                        (mnt_ro / "nope.txt").write_text("no")
+                        raise AssertionError("RO ext4 mount unexpectedly allowed write!")
+                    except OSError:
+                        pass
+                assert hashlib.sha256(eimg.read_bytes()).hexdigest() == orig_sha
+
+                mnt_cow = root / "mnt_ext4_cow"
+                cow_dir = root / "cow_ext4"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--frontend", "winfsp",
+                     "--cow", str(cow_dir), str(eimg), str(mnt_cow)],
+                    mnt_cow, lambda: (mnt_cow / "base.txt").is_file(), "ext4_cow"
+                ):
+                    (mnt_cow / "base.txt").write_text("shadowed-ext4", encoding="utf-8")
+                    (mnt_cow / "cow_only.txt").write_text("cow-ext4", encoding="utf-8")
+                assert hashlib.sha256(eimg.read_bytes()).hexdigest() == orig_sha
+                assert (cow_dir / "cow_only.txt").read_text(encoding="utf-8") == "cow-ext4"
+                return "RO blocked write + COW isolated upper + ext4 SHA-256 unchanged"
+
+            run_case("M4-EXT4", "ext4 RO vs COW isolation [winfsp]", case_ext4_ro_cow_isolation)
+
+        # ===================================================================
+        # GROUP 5: Destructive Crash-Recovery & Scale Resilience
+        # ===================================================================
+        def case_zip_midflight_kill_storm() -> str:
+            zp = root / "crash_storm.zip"
+            base_data = os.urandom(32768)
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("baseline.bin", base_data)
+            total_writes = 0
+            for rnd in range(5):
+                mnt = root / f"mnt_zip_storm_{rnd}"
+                proc = subprocess.Popen(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(zp), str(mnt)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for _ in range(80):
+                    if (mnt / "baseline.bin").is_file():
+                        break
+                    time.sleep(0.05)
+                assert (mnt / "baseline.bin").is_file()
+                stop_ev = threading.Event()
+                wrote = [0]
+
+                def hammer() -> None:
+                    idx = 0
+                    while not stop_ev.is_set():
+                        try:
+                            (mnt / f"r{rnd}_f{idx}.bin").write_bytes(os.urandom(65536))
+                            wrote[0] += 1
+                            idx += 1
+                        except Exception:
+                            break
+
+                th = threading.Thread(target=hammer, daemon=True)
+                th.start()
+                time.sleep(0.15 + rnd * 0.03)
+                proc.kill()
+                proc.wait(timeout=5)
+                stop_ev.set()
+                th.join(timeout=3)
+                time.sleep(0.15)
+                total_writes += wrote[0]
+                with zipfile.ZipFile(zp, "r") as zf:
+                    assert zf.testzip() is None, f"round {rnd} corrupted ZIP!"
+                    assert zf.read("baseline.bin") == base_data
+
+            # Re-open cleanly in --rw mode: ZipFs must auto-sweep all stale .plyfs-tmp.* siblings!
+            mnt_clean = root / "mnt_zip_storm_clean"
+            with LiveMount(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(zp), str(mnt_clean)],
+                mnt_clean, lambda: (mnt_clean / "baseline.bin").is_file(), "zip_storm_clean"
+            ):
+                (mnt_clean / "recovered.txt").write_bytes(b"recovered-ok\n")
+            leftover = [p.name for p in root.iterdir() if p.name.startswith("crash_storm.zip.plyfs-tmp.")]
+            assert not leftover, f"Stale .plyfs-tmp files were not cleaned up: {leftover}"
+            with zipfile.ZipFile(zp, "r") as zf:
+                assert zf.testzip() is None
+                assert zf.read("recovered.txt") == b"recovered-ok\n"
+                n_ent = len(zf.namelist())
+            return f"5x mid-flight kill -9 ({total_writes} writes) -> testzip=OK, entries={n_ent}, stale_tmps=0"
+
+        run_case("M5-CRASH", "zip_rw 5x kill -9 storm + stale tmp sweep", case_zip_midflight_kill_storm)
+
+        def case_zip_1000_small_files() -> str:
+            zp = root / "many1000.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("seed.txt", b"seed")
+            mnt = root / "mnt_zip_1000"
+            t0 = time.perf_counter()
+            with LiveMount(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(zp), str(mnt)],
+                mnt, lambda: (mnt / "seed.txt").is_file(), "zip_1000"
+            ):
+                for d in range(20):
+                    sub = mnt / f"dir_{d:02d}"
+                    sub.mkdir()
+                    for j in range(50):
+                        (sub / f"f_{j:03d}.txt").write_bytes(f"d={d},j={j}\n".encode("ascii"))
+            dt = time.perf_counter() - t0
+            with zipfile.ZipFile(zp, "r") as zf:
+                assert zf.testzip() is None
+                files = [n for n in zf.namelist() if not n.endswith("/")]
+                assert len(files) == 1001, f"expected 1001 files, got {len(files)}"
+                assert zf.read("dir_19/f_049.txt") == b"d=19,j=49\n"
+            return f"1000 files / 20 dirs committed in {dt:.2f}s | testzip=OK"
+
+        run_case("M5-CRASH", "zip_rw 1000 small files stress [winfsp]", case_zip_1000_small_files)
+
+        def case_fat32_vhdx_kill_recovery() -> str:
+            vhdx = root / "fat_crash.vhdx"
+            create_dynamic_vhdx_with_fat32(vhdx, size_mb=34)
+            committed = os.urandom(1024 * 1024)
+            c_sha = hashlib.sha256(committed).hexdigest()
+            mnt1 = root / "mnt_fat_kill_1"
+            with LiveMount(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(vhdx), str(mnt1)],
+                mnt1, lambda: mnt1.exists(), "fat_kill_1"
+            ):
+                (mnt1 / "committed.bin").write_bytes(committed)
+
+            mnt2 = root / "mnt_fat_kill_2"
+            proc = subprocess.Popen(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(vhdx), str(mnt2)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            for _ in range(80):
+                if (mnt2 / "committed.bin").is_file():
+                    break
+                time.sleep(0.05)
+            assert (mnt2 / "committed.bin").is_file()
+            (mnt2 / "inflight.bin").write_bytes(os.urandom(2 * 1024 * 1024))
+            proc.kill()
+            proc.wait(timeout=5)
+            time.sleep(0.25)
+
+            mnt3 = root / "mnt_fat_kill_3"
+            with LiveMount(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(vhdx), str(mnt3)],
+                mnt3, lambda: (mnt3 / "committed.bin").is_file(), "fat_kill_3"
+            ):
+                assert hashlib.sha256((mnt3 / "committed.bin").read_bytes()).hexdigest() == c_sha
+                (mnt3 / "post_crash.txt").write_bytes(b"fat-vhdx-alive\n")
+            mnt4 = root / "mnt_fat_kill_4"
+            with LiveMount(
+                [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(vhdx), str(mnt4)],
+                mnt4, lambda: (mnt4 / "post_crash.txt").is_file(), "fat_kill_4"
+            ):
+                assert (mnt4 / "post_crash.txt").read_bytes() == b"fat-vhdx-alive\n"
+            return "1MiB committed intact after mid-2MiB kill -9 + post-crash write persisted"
+
+        run_case("M5-CRASH", "fat32_in_vhdx_rw mid-write kill -9 recovery", case_fat32_vhdx_kill_recovery)
+
+        if has_fuse2fs and mke2fs_bin:
+            def case_ext4_kill_recovery() -> str:
+                eimg = root / "ext4_crash.ext4"
+                create_ext4_raw(eimg, mke2fs_bin, size_mb=32)
+                committed = os.urandom(1024 * 1024)
+                c_sha = hashlib.sha256(committed).hexdigest()
+                mnt1 = root / "mnt_ext4_kill_1"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(eimg), str(mnt1)],
+                    mnt1, lambda: (mnt1 / "lost+found").is_dir(), "ext4_kill_1"
+                ):
+                    (mnt1 / "committed.bin").write_bytes(committed)
+
+                mnt2 = root / "mnt_ext4_kill_2"
+                proc = subprocess.Popen(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(eimg), str(mnt2)],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for _ in range(80):
+                    if (mnt2 / "committed.bin").is_file():
+                        break
+                    time.sleep(0.05)
+                assert (mnt2 / "committed.bin").is_file()
+                (mnt2 / "inflight.bin").write_bytes(os.urandom(2 * 1024 * 1024))
+                for i in range(30):
+                    (mnt2 / f"f_{i}.txt").write_bytes(f"line {i}\n".encode("ascii"))
+                proc.kill()
+                proc.wait(timeout=5)
+                time.sleep(0.25)
+
+                mnt3 = root / "mnt_ext4_kill_3"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(eimg), str(mnt3)],
+                    mnt3, lambda: (mnt3 / "committed.bin").is_file(), "ext4_kill_3"
+                ):
+                    assert hashlib.sha256((mnt3 / "committed.bin").read_bytes()).hexdigest() == c_sha
+                    (mnt3 / "post_crash.txt").write_bytes(b"ext4-alive\n")
+                mnt4 = root / "mnt_ext4_kill_4"
+                with LiveMount(
+                    [str(PLYFS_EXE), "mount", "--direct", "--rw", "--frontend", "winfsp", str(eimg), str(mnt4)],
+                    mnt4, lambda: (mnt4 / "post_crash.txt").is_file(), "ext4_kill_4"
+                ):
+                    assert (mnt4 / "post_crash.txt").read_bytes() == b"ext4-alive\n"
+                return "1MiB committed intact after mid-2MiB+30-file kill -9 + post-crash write persisted"
+
+            run_case("M5-CRASH", "ext4_rw mid-write kill -9 recovery", case_ext4_kill_recovery)
 
     # Summary
     passed = sum(1 for r in results if r.passed)

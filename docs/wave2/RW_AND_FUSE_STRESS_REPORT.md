@@ -1,8 +1,8 @@
 # PlyFS 可写后端与虚拟 Linux FUSE 实机压测与场景组合报告
 
-> 测试环境：Windows x64（WinFsp + Dokany 2 + Windows ProjFS 实机驱动同时可用）  
+> 测试环境：Windows x64（WinFsp + Dokany 2 + Windows ProjFS 实机驱动同时可用；Full 模式启用 `fuse2fs-backend.dll`）  
 > 测试脚本：[`tools/verify_rw_and_fuse_stress_matrix.py`](../../tools/verify_rw_and_fuse_stress_matrix.py)  
-> 结论：**16 / 16 实机压测与排列组合场景全部通过**，并在首轮压测中暴露并根因修复了 **3 个单元测试未覆盖的真实生产缺陷**。
+> 结论：**25 / 25 实机压测、ext4 可写镜像、崩溃恢复与排列组合场景全部通过**，累计在实机压测与强杀恢复中捕获并根因修复 **4 个真实生产缺陷**。
 
 ---
 
@@ -29,7 +29,7 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 1. **Windows 挂载前端**：`winfsp`、`dokan`（Dokany 2）、`projfs`（Windows Projected File System）
 2. **后端与协议**：
    - 可写归档：纯 MIT 可写 `ZipFs`（含已有条目读写、0 条目空 ZIP 创建与写回、ZIP 完整性校验）
-   - 可写虚拟磁盘 + 文件系统：动态 VHDX 1.0 容器内嵌 FAT32（`fat32_in_vhdx_rw`，含卸载后二次挂载持久化验证）
+   - 可写虚拟磁盘 + 文件系统：动态 VHDX 1.0 容器内嵌 FAT32（`fat32_in_vhdx_rw`）、原生可写 ext4（`ext4_rw`，基于 `fuse2fs-backend.dll`）及动态 VHDX 1.0 容器内嵌 ext4（`ext4_in_vhdx_rw`），均含卸载后二次挂载持久化验证
    - Drop-in Linux FUSE 3 / FUSE 2：`passthrough_fuse3`（高阶 API）、`memfs_ll_fuse3`（低阶多线程 API）、`hello_fuse2`（FUSE2 兼容层）
    - 跨进程 FUSE Wire 协议：`plyfs mount --direct --rw fusewire://...` 驱动纯 Python Linux FUSE 守护进程
 3. **挂载模式与护栏**：`--rw`（直接落盘）、`--cow`（下层隔离、上层写）、默认只读（阻断写入）、只读容器 `qcow2` 的 `--rw` 快速拒绝护栏
@@ -40,9 +40,13 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
    - **多线程并发 I/O**：4 线程 / 6 线程混合创建、写入、读取、删除
    - **大文件吞吐与完整性**：2 MiB / 4 MiB / 8 MiB 连续读写测速 + SHA-256 端到端校验
 
+   - **破坏性崩溃恢复与规模压测**：写入风暴中途 `TerminateProcess`（`kill -9`）强杀（ZIP 5 轮连杀 + 残留临时文件自清理、VHDX+FAT32 写 2 MiB 中途强杀、ext4 写 2 MiB + 30 文件中途强杀），以及 `zip_rw` 1,000 小文件 / 20 目录提交压测
+
 ---
 
-## 3. 16 组实机测试结果明细
+## 3. 25 组实机测试结果明细
+
+### 3.1 基础读写、虚拟 FUSE 与隔离矩阵（M1–M3，16 / 16 通过）
 
 | 分组 | 测试场景 | 耗时 | 实测数据与验证结果 | 状态 |
 | :--- | :--- | ---: | :--- | :---: |
@@ -63,9 +67,28 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 | M3-MATRIX | `qcow2 --rw guard vs --cow [winfsp]` | 0.11s | `--rw` 快速拒绝；`--cow` 正常挂载与隔离 | PASS |
 | M3-MATRIX | `hello_fuse2` across `[winfsp, dokan, projfs]` | 5.67s | 同一 FUSE2 可执行程序跨三前端挂载读取全通过 | PASS |
 
+### 3.2 原生 ext4 与 VHDX 内嵌 ext4 实机可写验证（M4-EXT4，5 / 5 通过）
+
+| 分组 | 测试场景 | 耗时 | 实测数据与验证结果 | 状态 |
+| :--- | :--- | ---: | :--- | :---: |
+| M4-EXT4 | `ext4_rw[winfsp]` (Unicode+SQLite+Git+4MiB+remount) | 3.11s | 卸载重挂持久化 + SQLite 复检 `ok`；Git 2 commits + diff；4MiB 写 `48.4 MB/s` / 读 `107.8 MB/s` | PASS |
+| M4-EXT4 | `ext4_in_vhdx_rw[winfsp]` (4MiB+remount) | 1.17s | 动态 VHDX+ext4 重挂持久化 + SHA-256 一致；4MiB 写 `49.6 MB/s` / 读 `90.8 MB/s` | PASS |
+| M4-EXT4 | `ext4_rw[dokan]` (Unicode+SQLite+Git+4MiB+remount) | 13.40s | 卸载重挂持久化 + SQLite 复检 `ok`；Git 2 commits + diff；4MiB 写 `35.5 MB/s` / 读 `71.7 MB/s` | PASS |
+| M4-EXT4 | `ext4_in_vhdx_rw[dokan]` (4MiB+remount) | 12.25s | 动态 VHDX+ext4 重挂持久化 + SHA-256 一致；4MiB 写 `51.6 MB/s` / 读 `87.5 MB/s` | PASS |
+| M4-EXT4 | `ext4 RO vs COW isolation [winfsp]` | 3.19s | RO 阻断写入；COW 隔离到 upper；原 `.ext4` 镜像 SHA-256 零变动 | PASS |
+
+### 3.3 破坏性崩溃恢复与千文件压测（M5-CRASH，4 / 4 通过）
+
+| 分组 | 测试场景 | 耗时 | 实测数据与验证结果 | 状态 |
+| :--- | :--- | ---: | :--- | :---: |
+| M5-CRASH | `zip_rw 5x kill -9 storm + stale tmp sweep` | 2.70s | 5 轮并发写入中途 `TerminateProcess`（79 次写入），每轮 `testzip=OK` 且基线完好；重挂后自动清理残留 `.plyfs-tmp.*` 至 `0` | PASS |
+| M5-CRASH | `zip_rw 1000 small files stress [winfsp]` | 27.85s | 1,000 个小文件 / 20 目录提交 `testzip=OK`（逐关闭立即落盘保障强一致，批量写入后续可按需加防抖提交） | PASS |
+| M5-CRASH | `fat32_in_vhdx_rw mid-write kill -9 recovery` | 2.10s | 写 2 MiB 中途 `kill -9` 后重挂：已提交 1 MiB SHA-256 完好，崩溃后新写入可正常持久化 | PASS |
+| M5-CRASH | `ext4_rw mid-write kill -9 recovery` | 0.97s | 写 2 MiB + 30 文件中途 `kill -9` 后重挂：已提交 1 MiB SHA-256 完好，崩溃后新写入可正常持久化 | PASS |
+
 ---
 
-## 4. 压测捕获并修复的 3 个生产缺陷
+## 4. 压测捕获并修复的 4 个生产缺陷
 
 首轮压测结果为 `12 / 16`，直接暴露出 3 个隐藏在真实驱动交互中的高价值缺陷，全部完成根因定位与修复后达到 `16 / 16`：
 
@@ -83,3 +106,7 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 - **现象**：在 `zip_rw[winfsp]` 的小写子目录 `repo/` 内执行 `git status` 报错 `fatal: unknown error occurred while reading the configuration files`、`cmd /c type .git\config` 与 `os.stat(".git")` 均报找不到文件，但在挂载根或全大写目录 `REPO/` 内正常。
 - **根因**：WinFsp 驱动在 `CaseSensitiveSearch=0` 卷上会将进程 CWD（`RelatedFileObject`）拼出的路径前缀大写化（如 `\REPO\.git\config`），而 `ZipFs` / `TarFs` / `Ext4` / `MemFs` 等大小写敏感后端无法命中 `REPO`，且 RO 模式下还会污染 `OverlayMetaCache` 负缓存。
 - **修复仓库**：`plyfs-plugins-gpl`（`src/frontends/common/overlay_meta_cache.h`、`src/frontends/winfsp/winfsp_adapter.h`、`src/frontends/winfsp/winfsp_adapter.cpp`），为存在非 NTFS 后端的挂载实例增加带 `dir_case_cache` O(1) 前缀缓存的大小写无关路径还原（纯 NTFS 卷零额外开销）。
+
+### 缺陷 4：可写 `ZipFs` 崩溃后遗留 `.plyfs-tmp.*` 临时大文件 + Windows 替换瞬态共享冲突
+- **现象**：在 5 轮并发写入中途 `kill -9` 压测中，虽然目标 `.zip` 始终保持原子完整（`testzip=OK`），但进程被强杀在临时包写入阶段时，会永久遗留与整个压缩包等大的 `<name>.zip.plyfs-tmp.<seq>` 孤儿文件；同时纯序数命名存在跨进程碰撞风险，Windows 下 `MoveFileExW` 若遇杀软/索引器瞬态占用也会直接失败。
+- **修复仓库**：`plyfs-backends`（`src/backends/zip/zip_fs.cpp`），改为 `.<pid>.<seq>` 命名隔离、可写打开时自动清扫上一次崩溃遗留的可删除 `.plyfs-tmp.*` 孤儿文件，并为 Windows `MoveFileExW` 增加针对 `ERROR_SHARING_VIOLATION` / `ERROR_ACCESS_DENIED` 的有界退避重试。
