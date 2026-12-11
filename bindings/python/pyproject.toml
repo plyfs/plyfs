@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "plyfs"
-version = "0.3.5a0"
+dynamic = ["version"]
 description = "Zero-driver archive & disk image VFS reader, cross-platform mounter, SimpleFS, and fusepy bindings for PlyFS"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -16,6 +16,9 @@ dev = ["pytest>=7.0"]
 
 [tool.setuptools.packages.find]
 include = ["plyfs*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "plyfs._version.__version__"}
 
 [tool.setuptools.package-data]
 plyfs = ["_libs/*", "_libs/**/*"]

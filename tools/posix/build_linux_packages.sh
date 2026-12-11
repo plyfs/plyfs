@@ -49,6 +49,7 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/plyfs-daemon
+KillMode=process
 Restart=on-failure
 
 [Install]
@@ -56,65 +57,6 @@ WantedBy=default.target
 EOF
 fi
 
-cat > "$WORK/prerm.sh" <<'EOF'
-#!/bin/sh
-set -e
-
-# Never disrupt live FUSE3 mounts during package upgrade (POSIX unlink-while-open
-# keeps running workers alive until user unmount or reboot).
-# Guard ONLY on actual package removal:
-#   - Debian/Ubuntu: $1 = remove | purge
-#   - RPM: $1 = 0 (upgrade passes $1 >= 1)
-#   - Alpine apk: pre-deinstall has no upgrade arg
-is_removal=0
-case "${1:-remove}" in
-    remove|purge|0) is_removal=1 ;;
-    *) is_removal=0 ;;
-esac
-
-if [ "$is_removal" -ne 1 ] || [ "${PLYFS_FORCE_UNINSTALL:-0}" = "1" ]; then
-    exit 0
-fi
-
-active_fuse=""
-if [ -r /proc/mounts ]; then
-    active_fuse=$(awk '$3 ~ /^fuse\.plyfs/ { print $2 }' /proc/mounts 2>/dev/null || true)
-fi
-
-cowgit_mounts=""
-cowgit_managed=""
-if command -v cowgit >/dev/null 2>&1; then
-    cg_tsv=$(cowgit list --global --tsv 2>/dev/null || true)
-    if [ -n "$cg_tsv" ]; then
-        cowgit_mounts=$(printf '%s\n' "$cg_tsv" | awk -F '\t' '$2 == "1" { print $6 " (" $1 "/" $3 ")" }')
-        cowgit_managed=$(printf '%s\n' "$cg_tsv" | awk -F '\t' '$1 == "repo" { print $6 }')
-    fi
-fi
-
-if [ -n "$active_fuse" ] || [ -n "$cowgit_mounts" ] || [ -n "$cowgit_managed" ]; then
-    echo "================================================================" >&2
-    echo "PlyFS / CowGit uninstall blocked to protect active workspaces:" >&2
-    if [ -n "$active_fuse" ]; then
-        echo "  Active FUSE3 mounts:" >&2
-        printf '%s\n' "$active_fuse" | sed 's/^/    - /' >&2
-    fi
-    if [ -n "$cowgit_mounts" ]; then
-        echo "  Active CowGit mounts:" >&2
-        printf '%s\n' "$cowgit_mounts" | sed 's/^/    - /' >&2
-    fi
-    if [ -n "$cowgit_managed" ]; then
-        echo "  Managed CowGit repositories (recommend restoring to standard Git first):" >&2
-        printf '%s\n' "$cowgit_managed" | sed 's/^/    - /' >&2
-    fi
-    echo "" >&2
-    echo "Recommended steps before uninstalling:" >&2
-    echo "  1. Run 'cowgit unmount --all' (and 'cowgit restore <repo>' for managed repos)." >&2
-    echo "  2. Retry package removal (your .cowgit/ data is never deleted automatically)." >&2
-    echo "  Or set PLYFS_FORCE_UNINSTALL=1 to bypass this guard." >&2
-    echo "================================================================" >&2
-    exit 1
-fi
-EOF
 cat > "$WORK/postinst.sh" <<'EOF'
 #!/bin/sh
 set -e
@@ -129,7 +71,7 @@ if command -v ldconfig >/dev/null 2>&1; then
     ldconfig
 fi
 EOF
-chmod 0755 "$WORK/prerm.sh" "$WORK/postinst.sh" "$WORK/postrm.sh"
+chmod 0755 "$WORK/postinst.sh" "$WORK/postrm.sh"
 
 render_and_build() {
     fmt="$1"
@@ -193,6 +135,22 @@ if [ "$HAS_SHARED_LIB" -eq 1 ]; then
     lib_block=$(printf '  - src: "%s/lib/libplyfs.so*"\n    dst: "/usr/lib/"' "$STAGE_DIR")
 fi
 
+# The glibc SDK is installed for CMake discovery. Keep the drop-in fuse*.pc
+# files out of the host libfuse search path unless the consumer opts in.
+if [ -f "$STAGE_DIR/lib/libplyfs-sdk.so" ]; then
+    lib_block=$(cat <<EOF
+$lib_block
+  - src: "$STAGE_DIR/lib/libplyfs-sdk.so"
+    dst: "/usr/lib/libplyfs-sdk.so"
+  - src: "$STAGE_DIR/lib/pkgconfig/fuse*.pc"
+    dst: "/usr/lib/plyfs-pkgconfig/"
+EOF
+)
+    for sdk_dir in lib/cmake/plyfs lib/cmake/plyfs-sdk include/plyfs include/vfsbridge include/plyfs_fuse3 share/plyfs/examples; do
+        lib_block=$(printf '%s\n  - src: "%s/%s"\n    dst: "/usr/%s"\n    type: tree' "$lib_block" "$STAGE_DIR" "$sdk_dir" "$sdk_dir")
+    done
+fi
+
 NEEDS_ZSTD_SO=0
 if [ "$HAS_SHARED_LIB" -eq 1 ] && command -v readelf >/dev/null 2>&1; then
     if readelf -d "$STAGE_DIR/bin/plyfs-fuse-overlay" 2>/dev/null | grep -q "libzstd\.so"; then
@@ -207,7 +165,7 @@ if [ "$LIBC" = "glibc" ]; then
         DEB_ARCH="arm64"
         RPM_ARCH="aarch64"
     fi
-    SCRIPTS_GLIBC=$(printf "scripts:\n  preremove: \"%s\"\n  postinstall: \"%s\"\n  postremove: \"%s\"" "$WORK/prerm.sh" "$WORK/postinst.sh" "$WORK/postrm.sh")
+    SCRIPTS_GLIBC=$(printf "scripts:\n  preremove: \"%s\"\n  postinstall: \"%s\"\n  postremove: \"%s\"" "$SELF_DIR/plyfs-preremove.sh" "$WORK/postinst.sh" "$WORK/postrm.sh")
     DEB_DEPS=$(printf "depends:\n  - \"libc6\"\n  - \"libstdc++6\"\n  - \"libgcc-s1\"\n  - \"fuse3\"\n  - \"libfuse3-3 | libfuse3-4\"\n  - \"zlib1g\"")
     RPM_DEPS=$(printf "depends:\n  - \"fuse3\"\n  - \"fuse3-libs\"\n  - \"libstdc++\"\n  - \"zlib\"")
     if [ "$NEEDS_ZSTD_SO" -eq 1 ]; then
@@ -230,7 +188,7 @@ elif [ "$LIBC" = "musl" ]; then
         APK_DEPS=$(printf "depends:\n  - \"fuse3\"")
     fi
 
-    SCRIPTS_MUSL=$(printf "scripts:\n  preremove: \"%s\"" "$WORK/prerm.sh")
+    SCRIPTS_MUSL=$(printf "scripts:\n  preremove: \"%s\"" "$SELF_DIR/plyfs-preremove.sh")
     render_and_build "apk" "$APK_ARCH" "$APK_VER" "plyfs-${RAW_VER}-${APK_OUT_ARCH}.apk" "$APK_DEPS" "$SCRIPTS_MUSL"
 else
     echo "Unsupported libc '$LIBC' (expected glibc or musl)" >&2

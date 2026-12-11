@@ -225,6 +225,7 @@ endif()
 # 5. 可选 dwarfs.dll 外部 reader 闭包盘点（超出已知自有/14个常规运行时 DLL 的项）
 set(_rel4_known_bin_dlls
     "plyfs-control-sdk.dll"
+    "plyfs-sdk.dll"
     "plyfs.dll"
     "plyfs-overlay.dll"
     "plyfs-shell-command.dll"
@@ -458,7 +459,7 @@ formal legal review prior to public or commercial distribution.
   Scope  : bin/plyfs.exe, bin/plyfs-sshfs.exe, bin/cowgit.exe, bin/git-cow.exe,
            bin/plyfs-service.exe, bin/plyfs-manager.exe, bin/plyfs-worker.exe,
            bin/plyfs-shell-open.exe, bin/plyfs-shell-register.exe,
-           bin/plyfs-control-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
+           bin/plyfs-control-sdk.dll, bin/plyfs-sdk.dll, bin/plyfs.dll, bin/plyfs-overlay.dll,
            bin/plugins/projfs-frontend.dll, bin/plugins/archive-backend.dll,
            bin/plugins/squashfs-backend.dll, bin/plugins/git-backend.dll,
            bin/plugins/sftp-backend.dll and standard MIT filesystem plugins

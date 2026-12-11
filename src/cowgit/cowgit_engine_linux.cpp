@@ -56,13 +56,13 @@ bool is_mounted_in_proc(const fs::path &mount_point) {
     return false;
 }
 
-bool read_mounted_pid(const fs::path &meta_dir, long long *pid_out) {
+bool read_mounted_pid(const fs::path &meta_dir, std::int64_t *pid_out) {
     std::string txt;
     if (!read_text_file(meta_dir / "mounted.json", &txt)) return false;
     return json::get_int64(txt, "pid", pid_out) && *pid_out > 0;
 }
 
-bool pid_alive(long long pid) {
+bool pid_alive(std::int64_t pid) {
     if (pid <= 0) return false;
     return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
 }
@@ -108,7 +108,7 @@ MountStatus engine_status(const StoreEntry &entry) {
     st.frontend = "fuse3";
     const fs::path meta(entry.meta_dir_abs);
     const fs::path mp(entry.mount_point_abs);
-    long long pid = -1;
+    std::int64_t pid = -1;
     const bool has_pid = read_mounted_pid(meta, &pid);
     const bool alive = has_pid && pid_alive(pid);
     const bool proc_m = is_mounted_in_proc(mp);
@@ -298,7 +298,7 @@ bool engine_unmount(const StoreEntry &entry,
     const fs::path mp(entry.mount_point_abs);
     const fs::path meta(entry.meta_dir_abs);
 
-    long long pid = -1;
+    std::int64_t pid = -1;
     const bool has_pid = read_mounted_pid(meta, &pid);
 
     if (is_mounted_in_proc(mp)) {

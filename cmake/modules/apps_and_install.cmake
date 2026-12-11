@@ -231,6 +231,10 @@ else()
         DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
 endif()
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/examples/fuse3-dropin/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/examples/fuse3-dropin"
+    FILES_MATCHING PATTERN "CMakeLists.txt" PATTERN "*.c" PATTERN "tarfs_fuse3_main.c" EXCLUDE
+)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
 )

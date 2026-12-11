@@ -1,8 +1,8 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.4"
+  #define MyAppVersion "0.3.5"
 #endif
 #ifndef MyPeVersion
-  #define MyPeVersion "0.3.4.0"
+  #define MyPeVersion "0.3.5.0"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "stage-mit"
@@ -249,14 +249,20 @@ english.UninstallConfirm2=Second confirmation: Active mounts or CowGit managed r
 chinesesimplified.UninstallConfirm2=二次确认：当前仍存在活跃挂载或未还原的 CowGit 托管仓库。%n%n确定要立即卸载上述挂载并继续卸载 PlyFS 吗？
 english.UpgradeActiveMountsHeader=This upgrade requires stopping the service or updating a kernel driver, which will disconnect the following active mounted directories:
 chinesesimplified.UpgradeActiveMountsHeader=本次升级需要重启服务或更新内核驱动，将导致以下正在使用的挂载目录暂时断开：
-english.UpgradeActiveMountsChoice=Choose how you want to proceed:%n  • YES (Recommended): Keep all active mounts running undisturbed and automatically apply this upgrade on next Windows reboot.%n  • NO: Gracefully unmount the listed directories now and upgrade immediately (requires second confirmation).%n  • CANCEL: Go back without making changes.
-chinesesimplified.UpgradeActiveMountsChoice=请选择升级方式：%n  • 是（推荐）：保持当前正在读写的挂载不断线，在下次重启电脑后自动实装本次升级。%n  • 否：立即优雅卸载上述挂载并立刻升级（需二次确认）。%n  • 取消：返回上一页，不做任何更改。
+english.UpgradeActiveMountsChoice=Choose how you want to proceed:%n  • YES (Recommended): Keep all active mounts running undisturbed and reopen Setup at the next eligible sign-in.%n  • NO: Continue now. Unmount any CowGit workspaces first; service mounts require confirmation.%n  • CANCEL: Go back without making changes.
+chinesesimplified.UpgradeActiveMountsChoice=请选择升级方式：%n  • 是（推荐）：保持当前正在读写的挂载不断线，在下次重启登录后重新打开安装程序。%n  • 否：处理上述挂载并继续升级（需二次确认）。%n  • 取消：返回上一页，不做任何更改。
 english.UpgradeUnmountConfirm2=Second confirmation: Proceeding now will gracefully unmount the listed active directories before upgrading.%nPlease save open files and close terminals/editors inside those paths.%n%nContinue with immediate unmount and upgrade?
 chinesesimplified.UpgradeUnmountConfirm2=二次确认：立即升级将先优雅卸载上述活跃挂载目录。%n请确认已保存文件并退出位于挂载目录内的终端或编辑器。%n%n确定立即卸载并开始升级吗？
-english.UpgradeStagedOnRebootDone=Upgrade scheduled for next Windows reboot.%n%nAll current mounted directories remain active and untouched. After rebooting, the staged installer will run automatically before mounts resume.
-chinesesimplified.UpgradeStagedOnRebootDone=已将本次升级暂存为「重启后自动实装」。%n%n您当前正在使用的挂载目录完全不受影响。下次重启 Windows 后，安装程序将自动启动并完成升级。
-english.UpgradeUnmountBlockedError=Could not gracefully unmount one or more active CowGit directories (files or shells are still open inside them).%n%nUpgrade was aborted safely without touching your files. Please close the occupying apps or choose "Schedule on next reboot".
-chinesesimplified.UpgradeUnmountBlockedError=无法优雅卸载部分活跃 CowGit 目录（仍有程序或终端占用目录句柄）。%n%n为保护数据，本次升级已安全中止且未修改任何文件。请关闭占用程序后重试，或选择「重启后自动实装」。
+english.UpgradeStagedOnRebootDone=Exit Setup. After restarting Windows, Setup will open again at the next eligible sign-in. Current mounts are unchanged.
+chinesesimplified.UpgradeStagedOnRebootDone=请退出安装程序。重启 Windows 并登录后，安装程序将再次打开。当前挂载未变动。
+english.UpgradeUnmountBlockedError=Setup could not gracefully unmount temporary service mounts. Close files in use, check the mount list and retry.
+chinesesimplified.UpgradeUnmountBlockedError=无法优雅卸载临时服务挂载。请关闭正在使用的文件，检查挂载列表后重试。
+english.UpgradeStagingFailed=Setup could not schedule the upgrade. Current mounts are unchanged. Rerun Setup after restarting Windows.
+chinesesimplified.UpgradeStagingFailed=未能安排延后升级。当前挂载未变动。请在重启 Windows 后重新运行安装程序。
+english.MountInventoryError=Setup could not read the current mount or workspace list. Check the installer log and retry.
+chinesesimplified.MountInventoryError=无法读取当前挂载或工作区列表。请检查安装日志后重试。
+english.UnmountCowgitFirst=Close open files and unmount the active CowGit workspaces from their repositories, then retry. Setup will not terminate a mount worker.
+chinesesimplified.UnmountCowgitFirst=请关闭打开的文件，在仓库中卸载活跃的 CowGit 工作区后重试。安装程序不会强制结束挂载进程。
 english.MountTagTemp=temporary
 chinesesimplified.MountTagTemp=临时
 english.MountTagPersistent=persistent
@@ -1281,8 +1287,6 @@ begin
     RefreshDriverTaskItems();
 end;
 
-function CheckUpgradeMountSafety(): Boolean; forward;
-
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   BadPath: string;
@@ -1299,10 +1303,6 @@ begin
       Exit;
     end;
   end else if CurPageID = wpReady then begin
-    if not CheckUpgradeMountSafety() then begin
-      Result := False;
-      Exit;
-    end;
     Result := RunOnlineDownloadsBeforeInstall();
   end;
 end;
@@ -1641,9 +1641,10 @@ var
   DummyCode: Integer;
 begin
   SysDir := ExpandConstant('{sys}');
-  // Only terminate PlyFS user-session processes; never close or restart explorer.exe.
+  // The service supervises its workers. Do not kill all workers by image
+  // name: another session's mount must not be torn down during file cleanup.
   Exec(SysDir + '\taskkill.exe',
-    '/F /IM plyfs-manager.exe /IM plyfs-shell-open.exe /IM plyfs-worker.exe',
+    '/F /IM plyfs-manager.exe /IM plyfs-shell-open.exe',
     '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
   Sleep(300);
 end;
@@ -1721,35 +1722,24 @@ begin
   end;
 end;
 
+function CheckUpgradeMountSafety(): String; forward;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  BinDir, PlyfsExe, CowgitExe: string;
+  BinDir, PlyfsExe: string;
   DummyCode: Integer;
 begin
-  Result := '';
+  Result := CheckUpgradeMountSafety();
+  if Result <> '' then Exit;
   GInstallReplacedLockedShell := False;
   BinDir := ExpandConstant('{app}\bin');
   PlyfsExe := BinDir + '\plyfs.exe';
-  CowgitExe := BinDir + '\cowgit.exe';
-  // If a destructive/driver upgrade was explicitly confirmed for immediate unmount,
-  // gracefully unmount active CowGit mounts BEFORE touching services or drivers.
-  // Abort safely if any mountpoint is still locked by an open handle.
-  if GUpgradeImmediateUnmount and FileExists(CowgitExe) then begin
-    DummyCode := 0;
-    if not ExecAsOriginalUser(CowgitExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode) then
-      Exec(CowgitExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
-    if DummyCode <> 0 then begin
+  if GUpgradeImmediateUnmount then begin
+    // Preserve persistent registrations for adoption when the service restarts.
+    if not ExecAsOriginalUser(PlyfsExe, 'unmount --all --temporary-only', BinDir,
+        SW_HIDE, ewWaitUntilTerminated, DummyCode) or (DummyCode <> 0) then begin
       Result := CustomMessage('UpgradeUnmountBlockedError');
       Exit;
-    end;
-  end;
-  // During upgrade, only unmount temporary mounts gracefully so pinned persistent mounts
-  // remain registered and auto-restore once the upgraded service/manager starts.
-  if FileExists(PlyfsExe) then begin
-    try
-      ExecAsOriginalUser(PlyfsExe, 'unmount --all --temporary-only', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
-    except
-      Exec(PlyfsExe, 'unmount --all --temporary-only', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
     end;
   end;
   StopExistingPlyFsService();
@@ -1782,6 +1772,7 @@ var
 begin
   Result := '';
   Cur := 1;
+  Col := 0;
   Col := 0;
   while Cur <= Length(Line) do begin
     NextTab := Pos(#9, Copy(Line, Cur, Length(Line) - Cur + 1));
@@ -1871,15 +1862,17 @@ begin
   DisplayItems.Add('  • ' + LabelText + '  (' + TagText + ')');
 end;
 
-procedure CollectManagedMountsFromTsv(const FilePath: string; IsPersistentFile: Boolean; SeenPaths, DisplayItems: TStringList);
+function CollectManagedMountsFromTsv(const FilePath: string; IsPersistentFile: Boolean; SeenPaths, DisplayItems: TStringList): Boolean;
 var
   Raw: AnsiString;
   Text, Line, Lifetime, SourcePath, MountPath, TagText: string;
   Lines: TStringList;
   I: Integer;
 begin
+  Result := True;
   if not FileExists(FilePath) then
     Exit;
+  Result := False;
   if not LoadStringFromFile(FilePath, Raw) then
     Exit;
   Text := Utf8BytesToString(Raw);
@@ -1894,6 +1887,7 @@ begin
       MountPath := GetTsvColumn(Line, 5);
       if MountPath = '' then
         MountPath := SourcePath;
+      if MountPath = '' then Exit;
       if IsPersistentFile then begin
         TagText := CustomMessage('MountTagPersistent');
       end else begin
@@ -1905,117 +1899,134 @@ begin
       end;
       AddMountDisplayEntry(SeenPaths, DisplayItems, SourcePath, MountPath, TagText);
     end;
+    Result := True;
   finally
     Lines.Free;
   end;
 end;
 
-procedure CollectCowgitGlobalItems(const CowgitExe: string; SeenPaths, ActiveMountItems, ManagedRepoItems: TStringList);
+// At uninstall time ExecAsOriginalUser is unavailable. Invoke the matching
+// installed CLI directly; there is no shell or user-writable output file.
+function InspectCowgitForUninstall(const CowgitExe: string; Repos: TStringList): string;
 var
-  TmpOut, CmdParams, Text, Line, Kind, MountedFlag, Frontend, MountPath, BaseRepo, TagText: string;
-  Raw: AnsiString;
-  Lines: TStringList;
-  I, DummyCode: Integer;
+  Output: TExecOutput;
+  I, Code: Integer;
+  Line, MountPath: string;
 begin
-  if not FileExists(CowgitExe) then
-    Exit;
-  TmpOut := ExpandConstant('{tmp}\plyfs-cowgit-global.tsv');
-  DeleteFile(TmpOut);
-  CmdParams := '/C ""' + CowgitExe + '" list --global --tsv > "' + TmpOut + '" 2>nul"';
-  if not ExecAsOriginalUser(ExpandConstant('{cmd}'), CmdParams, '', SW_HIDE, ewWaitUntilTerminated, DummyCode) then
-    Exec(ExpandConstant('{cmd}'), CmdParams, '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
-  if not FileExists(TmpOut) then
-    Exit;
-  if not LoadStringFromFile(TmpOut, Raw) then begin
-    DeleteFile(TmpOut);
-    Exit;
-  end;
-  DeleteFile(TmpOut);
-  Text := Utf8BytesToString(Raw);
-  Lines := TStringList.Create;
-  try
-    SplitLinesToList(Text, Lines);
-    for I := 0 to Lines.Count - 1 do begin
-      Line := Trim(Lines.Strings[I]);
-      if (Line = '') or (Line[1] = '#') then
-        Continue;
-      Kind := Lowercase(Trim(GetTsvColumn(Line, 0)));
-      MountedFlag := Trim(GetTsvColumn(Line, 1));
-      Frontend := Trim(GetTsvColumn(Line, 2));
-      MountPath := Trim(GetTsvColumn(Line, 5));
-      BaseRepo := Trim(GetTsvColumn(Line, 6));
-      if MountPath = '' then
-        Continue;
-      if MountedFlag = '1' then begin
-        TagText := 'cowgit ' + Kind;
-        if Frontend <> '' then
-          TagText := TagText + ' / ' + Frontend;
-        AddMountDisplayEntry(SeenPaths, ActiveMountItems, BaseRepo, MountPath, TagText);
+  Result := '';
+  if not FileExists(CowgitExe) then Exit;
+  Result := CustomMessage('MountInventoryError');
+  if not ExecAndCaptureOutput(CowgitExe, 'list --global --tsv', ExtractFileDir(CowgitExe),
+      SW_HIDE, ewWaitUntilTerminated, Code, Output) then Exit;
+  if (Code <> 0) or Output.Error then Exit;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do begin
+    Line := Output.StdOut[I];
+    if Line <> '' then begin
+      MountPath := GetTsvColumn(Line, 5);
+      if MountPath = '' then Exit;
+      if GetTsvColumn(Line, 1) = '1' then begin
+        Result := CustomMessage('UnmountCowgitFirst') + #13#10 + MountPath;
+        Exit;
       end;
-      if (Kind = 'repo') and (ManagedRepoItems <> nil) then begin
-        ManagedRepoItems.Add('  • ' + MountPath + '  (cowgit repo)');
+      if GetTsvColumn(Line, 0) = 'repo' then Repos.Add('  ' + MountPath);
+    end;
+  end;
+  Result := '';
+end;
+
+// v0.3.4 has no global store index. Query live processes before updating a
+// shared driver; a normal long-lived MCP process is not a mount worker.
+function CollectCowgitWorkers(Items: TStringList): Boolean;
+var
+  Locator, Services, Processes, Proc: Variant;
+  I, Pid: Integer;
+  Cmd: string;
+begin
+  Result := False;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\cimv2');
+    Processes := Services.ExecQuery('SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = ''cowgit.exe'' OR Name = ''git-cow.exe''');
+    for I := 0 to Processes.Count - 1 do begin
+      Proc := Processes.ItemIndex(I);
+      if VarIsNull(Proc.CommandLine) then Exit;
+      Cmd := Proc.CommandLine;
+      Cmd := Lowercase(Cmd);
+      if Cmd = '' then Exit;
+      if (Pos(' _mount-worker ', Cmd) > 0) or (Pos(' "_mount-worker" ', Cmd) > 0) then begin
+        Pid := Proc.ProcessId;
+        Items.Add('  CowGit (PID ' + IntToStr(Pid) + ')');
       end;
     end;
-  finally
-    Lines.Free;
+    Result := True;
+  except
+    Log('CowGit worker inventory: ' + GetExceptionMessage);
   end;
 end;
 
 function ScheduleStagedUpgradeOnReboot(): Boolean;
 var
-  StageDir, StagedExe, SrcExe, SubKey: string;
+  StageDir, StagedExe, SrcExe, SubKey, BadPath, Params: string;
   RootKey: Integer;
 begin
   Result := False;
   SrcExe := ExpandConstant('{srcexe}');
   if not FileExists(SrcExe) then
     Exit;
-  StageDir := ExpandConstant('{localappdata}\PlyFS\staged-upgrade');
+  if IsAdmin then begin
+    StageDir := ExpandConstant('{commonpf64}\PlyFS Staged Upgrade');
+  end else begin
+    StageDir := ExpandConstant('{localappdata}\PlyFS\staged-upgrade');
+  end;
+  if IsAdminInstallMode then RootKey := HKLM else RootKey := HKCU;
+  StagedExe := StageDir + '\plyfs-setup-staged.exe';
+  if HasReparsePointAncestor(StagedExe, BadPath) then Exit;
   if not ForceDirectories(StageDir) then
     Exit;
-  StagedExe := StageDir + '\plyfs-setup-staged.exe';
-  if not FileCopy(SrcExe, StagedExe, False) then
-    Exit;
-  if IsAdminInstallMode then
-    RootKey := HKLM
-  else
-    RootKey := HKCU;
+  if CompareText(SrcExe, StagedExe) <> 0 then
+    if not FileCopy(SrcExe, StagedExe, False) then Exit;
+  if IsAdminInstallMode then Params := '/ALLUSERS' else Params := '/CURRENTUSER';
+  Params := Params + ' /DIR="' + ExpandConstant('{app}') + '"';
   SubKey := 'Software\Microsoft\Windows\CurrentVersion\RunOnce';
-  Result := RegWriteStringValue(RootKey, SubKey, 'PlyFSStagedUpgrade', '"' + StagedExe + '"');
+  Result := RegWriteStringValue(RootKey, SubKey, 'PlyFSStagedUpgrade', '"' + StagedExe + '" ' + Params);
 end;
 
-function CheckUpgradeMountSafety(): Boolean;
+function CheckUpgradeMountSafety(): String;
 var
-  BinDir, RuntimeDir, CowgitExe, Listing, MsgText: string;
-  SeenPaths, DisruptedItems, UnusedRepos: TStringList;
+  BinDir, RuntimeDir, Listing, MsgText: string;
+  SeenPaths, DisruptedItems, Workers: TStringList;
   WillChangeDriver: Boolean;
   I, MaxShow, Choice: Integer;
 begin
-  Result := True;
+  Result := '';
   GUpgradeImmediateUnmount := False;
-  if WizardSilent then
-    Exit;
 
   BinDir := ExpandConstant('{app}\bin');
-  if (not FileExists(BinDir + '\plyfs.exe')) and (not FileExists(BinDir + '\cowgit.exe')) then
-    Exit;
 
   WillChangeDriver :=
-    (NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp')) or
-    (NeedDokanyDriver() and WizardIsTaskSelected('installdokany'));
+    (IsWinFspInstalled() and NeedWinFspDriver() and WizardIsTaskSelected('installwinfsp')) or
+    (IsDokanyInstalled() and NeedDokanyDriver() and WizardIsTaskSelected('installdokany'));
 
   RuntimeDir := ExpandConstant('{localappdata}\PlyFS\runtime');
-  CowgitExe := BinDir + '\cowgit.exe';
   SeenPaths := TStringList.Create;
   DisruptedItems := TStringList.Create;
-  UnusedRepos := TStringList.Create;
+  Workers := TStringList.Create;
   try
     // Active PlyFS service mounts are always restarted during upgrade.
-    CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisruptedItems);
+    if FileExists(BinDir + '\plyfs.exe') then
+      if not CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisruptedItems) then begin
+        Result := CustomMessage('MountInventoryError');
+        Exit;
+      end;
     // CowGit workers survive pure user-space upgrades via SweepAndRenameLockedDir,
     // so only flag active CowGit mounts when a kernel driver upgrade is selected.
-    if WillChangeDriver then
-      CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisruptedItems, UnusedRepos);
+    if WillChangeDriver then begin
+      if not CollectCowgitWorkers(Workers) then begin
+        Result := CustomMessage('MountInventoryError');
+        Exit;
+      end;
+      DisruptedItems.AddStrings(Workers);
+    end;
 
     if DisruptedItems.Count = 0 then
       Exit;
@@ -2029,6 +2040,8 @@ begin
     if DisruptedItems.Count > MaxShow then
       Listing := Listing + FmtMessage(CustomMessage('UninstallActiveMountsMore'), [IntToStr(DisruptedItems.Count - MaxShow)]) + #13#10;
 
+    Result := CustomMessage('UpgradeActiveMountsHeader') + #13#10 + Listing;
+    if WizardSilent then Exit;
     MsgText :=
       CustomMessage('UpgradeActiveMountsHeader') + #13#10 + #13#10 +
       Listing + #13#10 +
@@ -2036,28 +2049,26 @@ begin
 
     Choice := MsgBox(MsgText, mbConfirmation, MB_YESNOCANCEL);
     if Choice = IDYES then begin
-      if ScheduleStagedUpgradeOnReboot() then begin
-        MsgBox(CustomMessage('UpgradeStagedOnRebootDone'), mbInformation, MB_OK);
-        WizardForm.Close;
-      end;
-      Result := False;
+      if ScheduleStagedUpgradeOnReboot() then Result := CustomMessage('UpgradeStagedOnRebootDone')
+      else Result := CustomMessage('UpgradeStagingFailed');
       Exit;
     end else if Choice = IDNO then begin
+      if Workers.Count <> 0 then begin
+        Result := CustomMessage('UnmountCowgitFirst') + #13#10 + Workers.Text;
+        Exit;
+      end;
       if MsgBox(CustomMessage('UpgradeUnmountConfirm2'), mbConfirmation, MB_YESNO) = IDYES then begin
         GUpgradeImmediateUnmount := True;
-        Result := True;
-      end else begin
-        Result := False;
+        Result := '';
       end;
       Exit;
     end else begin
-      Result := False;
       Exit;
     end;
   finally
     SeenPaths.Free;
     DisruptedItems.Free;
-    UnusedRepos.Free;
+    Workers.Free;
   end;
 end;
 
@@ -2068,22 +2079,29 @@ var
   I, MaxShow: Integer;
 begin
   Result := True;
-  if UninstallSilent then
-    Exit;
-
   RuntimeDir := ExpandConstant('{localappdata}\PlyFS\runtime');
   CowgitExe := ExpandConstant('{app}\bin\cowgit.exe');
   SeenPaths := TStringList.Create;
   DisplayItems := TStringList.Create;
   ManagedRepos := TStringList.Create;
   try
-    CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisplayItems);
-    CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems);
-    CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisplayItems, ManagedRepos);
-
-    if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) then
+    if not CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisplayItems) or
+       not CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems) then
+      MsgText := CustomMessage('MountInventoryError')
+    else
+      MsgText := InspectCowgitForUninstall(CowgitExe, ManagedRepos);
+    if MsgText <> '' then begin
+      Log(MsgText);
+      SuppressibleMsgBox(MsgText, mbError, MB_OK, IDOK);
+      Result := False;
       Exit;
-
+    end;
+    if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) then Exit;
+    if UninstallSilent then begin
+      Log('Uninstall blocked: active mounts or managed workspaces');
+      Result := False;
+      Exit;
+    end;
     MsgText := '';
     if DisplayItems.Count > 0 then begin
       Listing := '';
@@ -2333,10 +2351,6 @@ begin
     if FileExists(PlyfsExe) then begin
       Exec(PlyfsExe, 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
       Sleep(400);
-    end;
-    if FileExists(BinDir + '\cowgit.exe') then begin
-      Exec(BinDir + '\cowgit.exe', 'unmount --all', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
-      Exec(BinDir + '\cowgit.exe', 'shim disable', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
     end;
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PlyFSManager');
     ShellExe := BinDir + '\plyfs-shell-register.exe';

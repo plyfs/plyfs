@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -130,7 +131,7 @@ inline bool get_bool(const std::string &obj, const std::string &key, bool *out) 
     return false;
 }
 
-inline bool get_int64(const std::string &obj, const std::string &key, long long *out) {
+inline bool get_int64(const std::string &obj, const std::string &key, std::int64_t *out) {
     std::size_t vp = 0;
     if (!find_key_value_pos(obj, key, &vp)) return false;
     std::size_t end = vp;

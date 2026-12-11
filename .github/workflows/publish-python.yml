@@ -1,0 +1,31 @@
+name: Publish released wheels to PyPI
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag (e.g. v0.3.5)
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the tested wheels from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq '[.isDraft,.isPrerelease]|any' | grep -qx false
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist -p "plyfs-${TAG#v}-py3-none-*.whl"
+          for platform in win_amd64 macosx_13_0_universal2 manylinux_2_28_x86_64 manylinux_2_28_aarch64; do
+            compgen -G "dist/plyfs-${TAG#v}-py3-none-*${platform}*.whl" >/dev/null
+          done
+      - uses: pypa/gh-action-pypi-publish@release/v1

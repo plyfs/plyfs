@@ -2,9 +2,12 @@
 
 All notable changes for the Wave-1 open-source release and core VFS runtime are documented here.
 
-## [Unreleased]
+## [0.3.5] - Release candidate
 
 ### Added
+- **Writable mounts on Windows**: ZIP, FAT32 in VHDX, and (with Full plugins) ext4 and NTFS images support direct writes. Read-only containers such as QCOW2 reject direct writes; use an isolated COW upper instead.
+- **C and Python SDK**: Open nested disk images without mounting, serve a custom filesystem, and read remote ZIPs through the HTTP range cache. Native SDK packages provide CMake and pkg-config entry points for out-of-tree consumers.
+- **CowGit MCP**: Added `sandbox_exec` and `cowgit_doctor` (13 tools). Diff and apply understand mounted block-overlay views; `cowgit list --global` reports registered workspaces across repositories.
 - **Virtual Linux `/dev/fuse` 7.31 Wire Engine & Drop-in FUSE2/FUSE3 Compatibility Layer**:
   - **L2 Userspace Linux `/dev/fuse` 7.31 Wire-Protocol Engine (`fusewire://`)**: Pure-MIT binary wire-protocol initiator ([`src/frontends/fuse_wire/fuse_wire_protocol.h`](src/frontends/fuse_wire/fuse_wire_protocol.h), [`src/frontends/fuse_wire/fuse_wire_posix_fs.cpp`](src/frontends/fuse_wire/fuse_wire_posix_fs.cpp)) supporting async multiplexed RPC, `READDIRPLUS`/`RENAME2` auto-fallback, exact `FORGET`/`BATCH_FORGET` accounting, token auth, and unsolicited server-to-kernel cache invalidation (`FUSE_NOTIFY_INVAL_INODE`, `FUSE_NOTIFY_INVAL_ENTRY`, `FUSE_NOTIFY_DELETE`), covered by [`tests/test_fuse_wire_engine.cpp`](tests/test_fuse_wire_engine.cpp).
   - **Drop-in High-level FUSE3 & FUSE2 (`<fuse3/fuse.h>`, `<fuse.h>`, `<fuse3/fuse_common.h>`, `<fuse3/fuse_opt.h>`)**: Zero-`#ifdef _WIN32` C99/C++ drop-in headers ([`include/plyfs_fuse3/`](include/plyfs_fuse3/)) supporting both `FUSE_USE_VERSION >= 30` (FUSE3) and `FUSE_USE_VERSION < 30` (FUSE 2.6/2.9), `fuse_bufvec` / cross-platform `fuse_buf_copy` (mem & FD), automatic `read_buf`/`write_buf` and `mknod` create-fallback bridging, and `statvfs()` C/C++ compatibility.
@@ -13,6 +16,8 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
   - **Out-of-Tree Build Discovery & 7 Zero-`#ifdef _WIN32` Demos**: Added relocatable `fuse3.pc` & `fuse.pc` (`pkg-config`), `plyfs-sdkConfig.cmake` (`find_package(plyfs-sdk)` exporting `plyfs::fuse3` & `plyfs::sdk`), Windows SDK headers/import-lib install rules, standalone [`examples/fuse3-dropin/CMakeLists.txt`](examples/fuse3-dropin/CMakeLists.txt), 7 C99 demos (`hello_fuse3`, `hello_fuse2`, `memfs_fuse3`, `passthrough_fuse3`, `tarfs_fuse3`, `hello_ll_fuse3`, `memfs_ll_fuse3`), and [`tests/test_fuse3_dropin_abi.cpp`](tests/test_fuse3_dropin_abi.cpp).
 
 ### Fixed
+- **CowGit sandbox isolation**: Diff, apply and conflict checks exclude attached environment directories and reject changes that would replace or delete their parent.
+- **Upgrades and removal**: Windows Setup checks for active CowGit workers before changing drivers. Linux DEB and RPM upgrades preserve running mounts; removal checks for active mounts and managed repositories before proceeding.
 - **Drop-in FUSE3 Edge Cases**: Fixed C++ `statvfs()` macro/function visibility, non-Windows `fuse_buf_copy()` `FUSE_BUF_IS_FD` handling, Windows `plyfs_win_fstatat()` `AT_SYMLINK_NOFOLLOW` flag handling, `plyfs_win_open()` Linux vs MinGW CRT `O_EXCL`/`O_APPEND` disambiguation, and `has_write_ops` auto-RW detection for `symlink`/`link`/`chmod`/`chown`/`utimens`/`mknod`.
 
 ## [0.3.4] - 2026-12-08 (Windows UX & Reliability: WinFsp Primary Engine, Native Settings UI, Mount Next to File & Installer Hardening)

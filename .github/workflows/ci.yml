@@ -12,6 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
+          ref: ${{ (startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && github.ref || '' }}
           path: _ci-backends
       - name: Install Linux build and FUSE3 dependencies
         if: runner.os == 'Linux'
@@ -120,6 +121,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
+          ref: ${{ (startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) && github.ref || '' }}
           path: _ci-backends
       - uses: msys2/setup-msys2@v2
         with:
@@ -133,6 +135,10 @@ jobs:
             mingw-w64-x86_64-lz4
             mingw-w64-x86_64-xz
             mingw-w64-x86_64-bzip2
+      - name: Expose MSYS2 runtime DLLs to native Windows tools
+        shell: msys2 {0}
+        run: |
+          printf 'PLYFS_MINGW_BIN=%s\n' "$(cygpath -w /mingw64/bin)" >> "$GITHUB_ENV"
       - name: Build and test core, runtime SDK, M2/M3 CTests, and CowGit
         shell: msys2 {0}
         run: |
@@ -174,11 +180,16 @@ jobs:
         run: |
           python -m pip install --quiet pytest
           $env:PYTHONDONTWRITEBYTECODE = "1"
+          $env:PATH = "$PWD\bld-cowgit;$env:PLYFS_MINGW_BIN;$env:PATH"
           $env:PYTHONPATH = "$PWD\bindings\python"
           $env:PLYFS_SDK_LIB = "$PWD\bld-cowgit\plyfs-sdk.dll"
           $env:PLYFS_CLI_BIN = "$PWD\bld-cowgit\plyfs.exe"
           $env:PLYFS_FUSE3_DEMOS_DIR = "$PWD\bld-cowgit"
           $env:PLYFS_COWGIT_BIN = "$PWD\bld-cowgit\cowgit.exe"
+          python tests/test_cowgit_env_submount_isolation.py $env:PLYFS_COWGIT_BIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_cowgit_convert_failure_recovery.py $env:PLYFS_COWGIT_BIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pytest -v -o "cache_dir=$env:RUNNER_TEMP\plyfs_pytest_cache" `
             bindings/python/tests/test_abi_layout.py `
             bindings/python/tests/test_vfs_open.py `

@@ -30,7 +30,13 @@ add_executable(my_fuse_fs main.c)
 target_link_libraries(my_fuse_fs PRIVATE plyfs::fuse3)
 ```
 
+The shared SDK packages also install these standalone CMake examples in
+`share/plyfs/examples/fuse3-dropin`. The Linux static CLI does not include the SDK.
+
 ### Option B: `pkg-config` (`fuse3.pc` / `fuse.pc` for Make, Meson, Autotools)
+
+For the Linux .deb/.rpm use `PKG_CONFIG_PATH=/usr/lib/plyfs-pkgconfig` in the
+commands below; the system libfuse metadata is left untouched.
 
 ```bash
 # FUSE3 project (#include <fuse3/fuse.h> or <fuse3/fuse_lowlevel.h>)

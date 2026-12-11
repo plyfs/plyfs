@@ -74,7 +74,7 @@ function Get-DynamicMirrorPrefixes([string]$JsonUrl) {
         $req.Method = 'GET'
         $req.Timeout = 2500
         $req.ReadWriteTimeout = 2500
-        $req.UserAgent = 'PlyFS-Setup/0.3.4'
+        $req.UserAgent = 'PlyFS-Setup/0.3.5'
         $resp = $req.GetResponse()
         try {
             $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
@@ -156,7 +156,7 @@ function Download-FileFast {
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = 30000
     $req.AllowAutoRedirect = $true
-    $req.UserAgent = 'PlyFS-Setup/0.3.4'
+    $req.UserAgent = 'PlyFS-Setup/0.3.5'
     $resp = $req.GetResponse()
     try {
         $inStream = $resp.GetResponseStream()

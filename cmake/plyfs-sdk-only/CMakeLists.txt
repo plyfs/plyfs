@@ -216,6 +216,10 @@ if(PLYFS_SDK_INSTALL)
         "${UNIONFS_ROOT}/src/vfsbridge/plyfs_c.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge"
     )
+    install(DIRECTORY "${UNIONFS_ROOT}/examples/fuse3-dropin/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/examples/fuse3-dropin"
+        FILES_MATCHING PATTERN "CMakeLists.txt" PATTERN "*.c" PATTERN "tarfs_fuse3_main.c" EXCLUDE
+    )
     install(DIRECTORY "${UNIONFS_ROOT}/include/plyfs_fuse3/"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
     )

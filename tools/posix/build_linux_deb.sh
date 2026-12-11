@@ -109,6 +109,7 @@ Description: Unified FUSE3 virtual filesystem & universal image mounter (MIT)
  Excludes copyleft DwarFS/ntfs-3g/WinFsp components.
 EOF
 
+install -m 0755 "$(dirname "$0")/plyfs-preremove.sh" "$ROOT/DEBIAN/prerm"
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e

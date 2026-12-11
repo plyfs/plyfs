@@ -25,7 +25,7 @@
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
-#define COWGIT_VERSION_STRING "0.3.4"
+#define COWGIT_VERSION_STRING "0.3.5"
 #endif
 
 namespace cowgit {
@@ -518,8 +518,10 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::string err_s = truncate_output_bounded(proc.stderr_str, max_out, &err_trunc);
 
         std::vector<CowChange> changes;
+        std::size_t ignored_env_changes = 0;
         if (include_diff) {
-            scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes);
+            scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, nullptr,
+                             &ignored_env_changes);
         }
 
         bool destroyed = false;
@@ -550,7 +552,8 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
         }
         if (include_diff) {
-            os << ",\"changes_count\":" << changes.size() << ",\"changes\":[";
+            os << ",\"changes_count\":" << changes.size()
+               << ",\"env_paths_count\":" << ignored_env_changes << ",\"changes\":[";
             const std::size_t cap = std::min<std::size_t>(changes.size(), 64);
             for (std::size_t i = 0; i < cap; ++i) {
                 if (i > 0) os << ",";
@@ -888,13 +891,16 @@ std::string handle_tool_call(const std::string &tool_name,
         json::get_bool(args_json, "stat_only", &stat_only);
         json::get_bool(args_json, "include_patch", &include_patch);
         std::vector<CowChange> changes;
+        std::size_t ignored_env_changes = 0;
         std::string diff_text;
         if (include_patch && !stat_only) {
-            if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text, &err)) {
+            if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text,
+                                 &err, &ignored_env_changes)) {
                 return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
             }
         } else {
-            if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err)) {
+            if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err,
+                                  &ignored_env_changes)) {
                 return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
             }
         }
@@ -906,7 +912,8 @@ std::string handle_tool_call(const std::string &tool_name,
         }
         std::ostringstream os;
         os << "{\"ok\":true,\"id\":" << json::quote(entry.id)
-           << ",\"added\":" << added << ",\"modified\":" << modified << ",\"deleted\":" << deleted;
+           << ",\"added\":" << added << ",\"modified\":" << modified << ",\"deleted\":" << deleted
+           << ",\"env_paths_count\":" << ignored_env_changes;
         if (!stat_only) {
             os << ",\"changes\":[";
             for (std::size_t i = 0; i < changes.size(); ++i) {
@@ -951,7 +958,9 @@ std::string handle_tool_call(const std::string &tool_name,
         }
 
         std::vector<CowChange> applied;
-        if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run, &applied, &err)) {
+        std::size_t ignored_env_changes = 0;
+        if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run,
+                               &applied, &err, &ignored_env_changes)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
 
@@ -972,6 +981,7 @@ std::string handle_tool_call(const std::string &tool_name,
         std::ostringstream os;
         os << "{\"ok\":true,\"dry_run\":" << (dry_run ? "true" : "false")
            << ",\"applied_count\":" << applied.size()
+           << ",\"env_paths_count\":" << ignored_env_changes
            << ",\"conflicts\":" << json::string_array(conflicts)
            << ",\"destroyed\":" << (destroyed ? "true" : "false");
         if (!destroy_warn.empty()) os << ",\"warning\":" << json::quote(destroy_warn);
@@ -988,7 +998,9 @@ std::string handle_tool_call(const std::string &tool_name,
             return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: branch\"}", true);
         }
         std::vector<CowChange> cow_changes;
-        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes);
+        std::size_t ignored_env_changes = 0;
+        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes, nullptr,
+                         &ignored_env_changes);
         auto sb_head_res = run_process({"git", "--git-dir", entry.git_dir_abs, "rev-parse", "HEAD"});
         std::string sb_head = sb_head_res.exit_code == 0 ? sb_head_res.stdout_str : "";
         while (!sb_head.empty() && (sb_head.back() == '\n' || sb_head.back() == '\r' || sb_head.back() == ' ')) {
@@ -1016,6 +1028,7 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"base_repo\":" << json::quote(entry.base_repo)
            << ",\"head_commit\":" << json::quote(sb_head)
            << ",\"uncommitted_changes\":" << cow_changes.size()
+           << ",\"env_paths_count\":" << ignored_env_changes
            << ",\"destroyed\":" << (destroyed ? "true" : "false");
         if (!cow_changes.empty() && !entry.base_commit.empty() && sb_head == entry.base_commit) {
             os << ",\"warning\":"

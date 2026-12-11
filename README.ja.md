@@ -6,6 +6,8 @@
 
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
+現在の配布版は [v0.3.4](https://github.com/plyfs/plyfs/releases/latest) です。0.3.5 候補版には、ディスクイメージへの書き込み、C/Python SDK、13 個のツールを備えた CowGit MCP サーバーが含まれます。
+
 > **10 秒インストール**（[**Releases**](https://github.com/plyfs/plyfs/releases) に **MIT 版** と **Full-GPLv3 版** を同ページで公開しています）：
 > - Windows 10 1809+ / 11 (フル版・UAC グローバル導入 + WinFsp 2.2 優先エンジン & GPL プラグイン + 設定 UI / 右クリック「同階層マウント」): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (純 MIT CLI・UAC 不要): `irm https://plyfs.github.io/install.ps1 | iex`

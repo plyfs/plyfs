@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -56,10 +57,13 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
 
 /// Scan `cow_dir` (interpreting `.wh.<name>` and `.wh..opq` whiteouts) against `base_dir`.
 /// Always ignores any accidental `.git` entry.
+/// `ignored_env_changes_out`, when supplied, counts ignored env path roots;
+/// it is not a recursive file count.
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
-                      std::string *err_out = nullptr);
+                      std::string *err_out = nullptr,
+                      std::size_t *ignored_env_changes_out = nullptr);
 
 /// Format human-readable stat summary and (when `!stat_only`) unified diff text.
 bool format_cow_diff(const fs::path &base_dir,
@@ -67,7 +71,8 @@ bool format_cow_diff(const fs::path &base_dir,
                      bool stat_only,
                      std::vector<CowChange> *changes_out,
                      std::string *diff_text_out,
-                     std::string *err_out = nullptr);
+                     std::string *err_out = nullptr,
+                     std::size_t *ignored_env_changes_out = nullptr);
 
 /// Detect paths in `cow_dir` whose counterpart in `target_dir` was modified after
 /// `baseline_marker_file` (typically `<sandbox>/meta/state.json`) was written.
@@ -85,7 +90,8 @@ bool apply_cow_changes(const fs::path &base_dir,
                        const fs::path &target_dir,
                        bool dry_run,
                        std::vector<CowChange> *applied_out,
-                       std::string *err_out = nullptr);
+                       std::string *err_out = nullptr,
+                       std::size_t *ignored_env_changes_out = nullptr);
 
 /// Create an instant point-in-time snapshot of `cow_dir` (and current `HEAD` commit).
 bool create_cow_snapshot(const fs::path &cow_dir,

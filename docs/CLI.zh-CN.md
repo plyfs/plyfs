@@ -185,6 +185,10 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
+**带挂载升级。** DEB/RPM 换包不会重启正在运行的 daemon。从 0.3.4 升级时，先让旧 daemon 继续运行，等可以卸载其文件系统时再重启。从 0.3.5 起，重启用户级 daemon 会保留 worker，由新进程接管挂载；要同时卸载这些挂载，请用 `plyfs ctl shutdown`。
+
+**卸载软件包。** 仍有活动挂载或登记在册的 CowGit 托管仓库时，DEB/RPM 会拒绝移除。用工作区所属账号运行 `cowgit list --global`，卸载挂载并还原托管仓库，再重试。卸载脚本检查各账号的默认索引；如果用了自定义索引，请在包操作中传入 `COWGIT_GLOBAL_INDEX`。Alpine 的 APK 钩子不能阻止移除，请在 `apk del` 前自行完成上述检查。
+
 直接调用 FUSE3 二进制（`plyfs-fuse-ro` / `plyfs-fuse-overlay`）时，可按需调整内核元数据缓存与只读镜像数据缓存：
 - `--cache-timeout <秒>`（`plyfs-fuse-ro`）或环境变量 `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<秒>`（默认 `0`，保证底层目录外部变更立即可见；挂载静态只读树时可设为如 `60`）。
 - `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>`（0–2048 MiB），用于控制只读镜像底层有界 LRU 数据缓存容量。

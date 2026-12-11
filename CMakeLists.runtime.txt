@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(dwarfs-union
-    VERSION 0.3.4
+    VERSION 0.3.5
     DESCRIPTION "PlyFS / Windows Overlay Filesystem (vfsbridge + unionfs-win + plyfs)"
     LANGUAGES CXX C
 )

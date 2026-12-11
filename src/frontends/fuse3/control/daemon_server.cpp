@@ -764,7 +764,7 @@ void PlyfsDaemonServer::close_fds_and_unlink_runtime(bool unlink_state) noexcept
             ::unlink(sock_path_.c_str());
         }
     }
-    if (!ready_path_.empty()) {
+    if (lock_fd_ >= 0 && !ready_path_.empty()) {
         ::unlink(ready_path_.c_str());
     }
     if (unlink_state && !state_path_.empty() && lock_fd_ >= 0) {

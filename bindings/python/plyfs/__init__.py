@@ -28,7 +28,7 @@ from .mount import MountHandle, mount
 from .simplefs import SimpleFS
 from .vfs import DirEntry, StatResult, Vfs, VfsFile, open
 
-__version__ = "0.3.5a0"
+from ._version import __version__
 
 __all__ = [
     "__version__",

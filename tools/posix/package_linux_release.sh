@@ -11,7 +11,7 @@ MIT_ONLY=0
 STATIC_BUILD=0
 MAX_GLIBC=""
 BUILD_DEB=0
-PKG_VER="0.3.4"
+PKG_VER="0.3.5"
 OUT_DIR=""
 REPO=""
 
@@ -60,11 +60,13 @@ SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 if [ -z "$REPO" ]; then
     REPO=$(CDPATH= cd -- "$SELF_DIR/../.." && pwd)
 fi
-WORK="${OUT_DIR:-${FA12_PKG_WORK:-/tmp/fa12-linux-pkg}}"
-case "$WORK" in
+OUT_DIR="${OUT_DIR:-${FA12_PKG_WORK:-/tmp/fa12-linux-pkg}}"
+case "$OUT_DIR" in
     /*) ;;
-    *) WORK="$PWD/$WORK" ;;
+    *) OUT_DIR="$PWD/$OUT_DIR" ;;
 esac
+mkdir -p "$OUT_DIR"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/plyfs-release.XXXXXX")
 
 if [ -z "${GENERATOR:-}" ]; then
     if command -v ninja >/dev/null 2>&1; then
@@ -97,13 +99,20 @@ TARBALL="$WORK/${PKG_NAME}.tar.gz"
 SHAFILE="${TARBALL}.sha256"
 
 cleanup() {
-    fusermount3 -u "$WORK/pkg-smoke/repo" >/dev/null 2>&1 || true
-    umount -l "$WORK/pkg-smoke/repo" >/dev/null 2>&1 || true
+    if [ -d "$WORK/pkg-smoke/repo" ]; then
+        fusermount3 -u "$WORK/pkg-smoke/repo" >/dev/null 2>&1 || true
+        umount -l "$WORK/pkg-smoke/repo" >/dev/null 2>&1 || true
+        if ! command -v mountpoint >/dev/null || mountpoint -q "$WORK/pkg-smoke/repo"; then
+            echo "Cannot confirm unmount; leaving packaging workspace $WORK" >&2
+            return
+        fi
+    fi
+    rm -rf "$WORK"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
-rm -rf "$WORK"
-mkdir -p "$WORK" "$STAGE"
+mkdir -p "$STAGE"
 
 ver_gt() {
     # returns 0 (true) if $1 > $2 (dot-separated numeric version)
@@ -201,6 +210,16 @@ cmake -G "$GENERATOR" \
 cmake --build "$WORK/bld-fuse" --parallel
 cmake --install "$WORK/bld-fuse"
 
+# Install the drop-in fuse3.pc only after building with system libfuse.
+# The static CLI remains standalone; ctypes and out-of-tree C consumers use the shared SDK.
+if [ "$STATIC_BUILD" -eq 0 ]; then
+    cmake -G "$GENERATOR" -S "$REPO/cmake/plyfs-sdk-only" -B "$WORK/bld-sdk" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$STAGE" -DCMAKE_INSTALL_PREFIX="$STAGE" \
+        -DCMAKE_INSTALL_LIBDIR=lib -DPLYFS_SDK_REQUIRE_BACKENDS=ON -DPLYFS_SDK_BUILD_TESTS=OFF
+    cmake --build "$WORK/bld-sdk" --parallel
+    cmake --install "$WORK/bld-sdk"
+fi
+
 echo
 echo "=== P3) ELF 依赖闭包、静态门禁与 GLIBC 符号上限校验 ==="
 for b in $LINUX_BINS; do
@@ -256,7 +275,7 @@ if [ -n "$MAX_GLIBC" ]; then
     for b in $LINUX_BINS; do
         ELF_TARGETS="$ELF_TARGETS $STAGE/bin/$b"
     done
-    for libf in "$STAGE"/lib/libplyfs.so*; do
+    for libf in "$STAGE"/lib/libplyfs.so* "$STAGE"/lib/libplyfs-sdk.so; do
         if [ -f "$libf" ] && [ ! -L "$libf" ]; then
             ELF_TARGETS="$ELF_TARGETS $libf"
         fi
@@ -336,8 +355,6 @@ tar -C "$WORK" -czf "$TARBALL" "$PKG_NAME"
     cd "$WORK"
     sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
 )
-echo "Packaged: $TARBALL"
-cat "$SHAFILE"
 
 if [ "$BUILD_DEB" -eq 1 ]; then
     DEB_ARCH="$PKG_ARCH"
@@ -372,6 +389,9 @@ grep '"path":' "$UNPACKED/release-manifest.json" | while IFS= read -r line; do
     fi
 done
 echo "Manifest SHA-256 verification passed."
+if [ "$STATIC_BUILD" -eq 0 ]; then
+    env -u LD_LIBRARY_PATH sh "$REPO/tools/release/verify-sdk-consumer.sh" "$UNPACKED" "$WORK/bld-external"
+fi
 
 for b in plyfs $LINUX_BINS; do
     env -u LD_LIBRARY_PATH "$UNPACKED/bin/$b" --help >/dev/null 2>&1
@@ -413,5 +433,9 @@ if [ "$NO_FUSE_MOUNT" -eq 0 ]; then
     echo "Relocated package live FastGit smoke passed."
 fi
 
-echo
+mv "$TARBALL" "$SHAFILE" "$OUT_DIR/"
+if [ "$BUILD_DEB" -eq 1 ]; then
+    mv "$DEB_OUT" "$DEB_OUT.sha256" "$OUT_DIR/"
+fi
+echo "Packaged: $OUT_DIR/${PKG_NAME}.tar.gz"
 echo "FA12 LINUX RELEASE PACKAGING VERIFICATION PASSED."

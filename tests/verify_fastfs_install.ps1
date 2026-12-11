@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Prefix,
     [string]$ProbeSource,
-    [string]$ExpectedVersion = '0.3.4.0',
+    [string]$ExpectedVersion = '0.3.5.0',
     [switch]$ExpectWinFsp,
     [switch]$ExpectDokan,
     [switch]$ExpectDwarfs,
@@ -66,6 +66,7 @@ $expectedFiles = @(
     'plyfs-shell-open.exe',
     'plyfs-shell-register.exe',
     'plyfs-control-sdk.dll',
+    'plyfs-sdk.dll',
     'plyfs.dll',
     'plyfs-overlay.dll',
     'libgcc_s_seh-1.dll',
@@ -107,6 +108,7 @@ $versionedFiles = @(
     'plyfs-shell-open.exe',
     'plyfs-shell-register.exe',
     'plyfs-control-sdk.dll',
+    'plyfs-sdk.dll',
     'plyfs.dll',
     'plyfs-overlay.dll'
 )

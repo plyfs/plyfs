@@ -1,0 +1,73 @@
+name: Package Python from release archives
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+jobs:
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, native: windows-mit, archive: 'plyfs-windows-x64-mit-*.zip'}
+          - {os: macos-latest, native: macos-universal, archive: 'plyfs-macos-mit-*-universal.tar.gz'}
+          - {os: ubuntu-24.04, native: linux-glibc-x86_64, archive: 'plyfs-linux-mit-*-glibc.tar.gz'}
+          - {os: ubuntu-24.04-arm, native: linux-glibc-aarch64, archive: 'plyfs-linux-mit-*-glibc.tar.gz'}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ matrix.native }}
+          path: archives
+      - name: Unpack the native release
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          mkdir prefix wheels
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e archives/$ARCHIVE prefix
+          else
+            tar -xf archives/$ARCHIVE --strip-components=1 -C prefix
+          fi
+          echo "VERSION=${INPUT_VERSION#v}" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        run: python tools/release/build_python_wheel.py prefix wheels --version "$env:VERSION"
+      - if: runner.os == 'macOS'
+        run: |
+          python -m pip install delocate
+          python tools/release/build_python_wheel.py prefix raw --version "$VERSION"
+          DYLD_LIBRARY_PATH="$PWD/prefix/lib" delocate-wheel --require-archs x86_64,arm64 -w wheels raw/*.whl
+      - if: runner.os == 'Linux'
+        run: |
+          docker run --rm -e VERSION -v "$PWD:/work" -w /work "quay.io/pypa/manylinux_2_28_$(uname -m)" bash -euc '
+            dnf install -y fuse3-libs libzstd
+            export PATH="/opt/python/cp312-cp312/bin:$PATH" LD_LIBRARY_PATH=/work/prefix/lib
+            mkdir -p /tmp/notices
+            for path in $(ldd prefix/lib/libplyfs-sdk.so | awk "/=> \\// {print \$3}"); do
+              rpm -qf "$path" >/dev/null 2>&1 || continue
+              pkg=$(rpm -qf --qf "%{NAME}" "$path")
+              mkdir -p "/tmp/notices/$pkg"
+              rpm -q --licensefiles "$pkg" | while IFS= read -r f; do
+                if [ -f "$f" ]; then cp "$f" "/tmp/notices/$pkg/"; fi
+              done
+            done
+            python tools/release/build_python_wheel.py prefix raw --version "$VERSION" --extra-notices /tmp/notices
+            auditwheel repair --plat "manylinux_2_28_$(uname -m)" -w wheels raw/*.whl
+          '
+      - name: Read the sample from a clean wheel installation
+        run: python tools/release/verify_python_wheel.py wheels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel-${{ matrix.native }}
+          path: wheels/*.whl
+          if-no-files-found: error

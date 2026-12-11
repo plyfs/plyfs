@@ -30,7 +30,7 @@
 #ifdef PLYFS_VERSION_STRING
 #define COWGIT_VERSION_STRING PLYFS_VERSION_STRING
 #else
-#define COWGIT_VERSION_STRING "0.3.4"
+#define COWGIT_VERSION_STRING "0.3.5"
 #endif
 #endif
 
@@ -520,14 +520,16 @@ int cmd_sandbox(const std::vector<std::string> &args,
             if (args[i] == "--stat") stat_only = true;
         }
         std::vector<CowChange> changes;
+        std::size_t ignored_env_changes = 0;
         std::string diff_text;
         if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, stat_only,
-                             &changes, &diff_text, &err)) {
+                             &changes, &diff_text, &err, &ignored_env_changes)) {
             print_error(as_json, err);
             return 1;
         }
         if (as_json) {
-            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"changes\": [", json::quote(entry.id).c_str());
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"env_paths_count\": %zu, \"changes\": [",
+                        json::quote(entry.id).c_str(), ignored_env_changes);
             for (std::size_t i = 0; i < changes.size(); ++i) {
                 if (i > 0) std::printf(", ");
                 std::printf("{\"path\": %s, \"kind\": %s, \"size\": %llu}",
@@ -542,6 +544,9 @@ int cmd_sandbox(const std::vector<std::string> &args,
             } else {
                 std::fwrite(diff_text.data(), 1, diff_text.size(), stdout);
             }
+            if (ignored_env_changes > 0) {
+                std::printf("Ignored %zu env path(s) under env submounts\n", ignored_env_changes);
+            }
         }
         return 0;
     }
@@ -552,21 +557,25 @@ int cmd_sandbox(const std::vector<std::string> &args,
             if (args[i] == "--dry-run") dry_run = true;
         }
         std::vector<CowChange> applied;
+        std::size_t ignored_env_changes = 0;
         if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
-                               dry_run, &applied, &err)) {
+                               dry_run, &applied, &err, &ignored_env_changes)) {
             print_error(as_json, err);
             return 1;
         }
         if (as_json) {
-            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"target\": %s, \"dry_run\": %s, \"applied_count\": %zu}\n",
+            std::printf("{\"ok\": true, \"sandbox_id\": %s, \"target\": %s, \"dry_run\": %s, \"applied_count\": %zu, \"env_paths_count\": %zu}\n",
                         json::quote(entry.id).c_str(),
                         json::quote(entry.base_repo).c_str(),
                         dry_run ? "true" : "false",
-                        applied.size());
+                        applied.size(), ignored_env_changes);
         } else {
             std::printf("%s %zu change(s) from %s -> %s\n",
                         dry_run ? "Would apply" : "Applied",
                         applied.size(), entry.id.c_str(), entry.base_repo.c_str());
+            if (ignored_env_changes > 0) {
+                std::printf("Ignored %zu env path(s) under env submounts\n", ignored_env_changes);
+            }
         }
         return 0;
     }
@@ -2006,6 +2015,49 @@ int main(int argc, char **argv) {
             print_error(as_json, "repository is already managed by CowGit: " + base.repo_root.string());
             return 1;
         }
+        // A store inside the repository would be removed by the working-tree
+        // cleanup.  Check both lexical paths (to catch an in-repo junction)
+        // and weakly-canonical paths (to catch aliases and case variants)
+        // before ensure_cowgit_root creates or touches anything.
+        std::string configured_store = explicit_store_dir;
+        if (configured_store.empty()) {
+            if (const char *env_store = std::getenv("COWGIT_STORE_DIR"); env_store && *env_store) {
+                configured_store = env_store;
+            }
+        }
+        auto lexical_abs = [](const fs::path &p) {
+            std::error_code path_ec;
+            const fs::path abs = fs::absolute(p, path_ec);
+            return (path_ec ? p : abs).lexically_normal();
+        };
+        auto path_key = [](fs::path p) {
+            std::string value = to_generic_string(p.lexically_normal());
+            while (value.size() > 1 && (value.back() == '/' || value.back() == '\\')) value.pop_back();
+#ifdef _WIN32
+            for (char &c : value) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+#endif
+            return value;
+        };
+        auto same_or_below = [&](const fs::path &candidate, const fs::path &parent) {
+            const std::string c = path_key(candidate);
+            const std::string p = path_key(parent);
+            return c == p || (c.size() > p.size() && c.compare(0, p.size(), p) == 0 &&
+                              c[p.size()] == '/');
+        };
+        const fs::path repo_lex = lexical_abs(base.repo_root);
+        const fs::path store_real = normalize_abs_path(base.cowgit_root);
+        if (same_or_below(lexical_abs(base.cowgit_root), repo_lex) ||
+            same_or_below(store_real, normalize_abs_path(base.repo_root)) ||
+            (!configured_store.empty() &&
+             (same_or_below(lexical_abs(configured_store), repo_lex) ||
+              same_or_below(normalize_abs_path(fs::path(configured_store)),
+                            normalize_abs_path(base.repo_root))))) {
+            print_error(as_json, "refusing in-place conversion: store must be outside the repository tree (" +
+                                  base.cowgit_root.string() + ")");
+            return 1;
+        }
         if (!yes) {
             std::fprintf(stderr,
                          "WARNING: In-place conversion moves .git into .cowgit/repos/ and mounts %s as a COW view.\n"
@@ -2033,49 +2085,32 @@ int main(int argc, char **argv) {
         const fs::path snaps_dir = repo_store / "snapshots";
         const fs::path meta_dir = repo_store / "meta";
         std::error_code ec;
-        fs::create_directories(cow_dir, ec);
-        fs::create_directories(snaps_dir, ec);
-        fs::create_directories(meta_dir, ec);
-
-        // Preserve dirty, untracked, and gitignored files/dirs (e.g. .env, node_modules) in cow/
-        auto st_r = run_process({"git", "status", "--porcelain", "--ignored=matching", "-z"}, base.repo_root);
-        if (st_r.exit_code == 0 && !st_r.stdout_str.empty()) {
-            const std::string &s = st_r.stdout_str;
-            std::size_t p = 0;
-            while (p + 3 < s.size()) {
-                const std::size_t nul = s.find('\0', p);
-                if (nul == std::string::npos) break;
-                const std::string rec = s.substr(p, nul - p);
-                p = nul + 1;
-                if (rec.size() > 3) {
-                    const std::string xy = rec.substr(0, 2);
-                    std::string rel = rec.substr(3);
-                    while (!rel.empty() && (rel.back() == '/' || rel.back() == '\\')) rel.pop_back();
-                    if (rel.empty() || rel == ".git") continue;
-                    const fs::path src_f = base.repo_root / rel;
-                    const fs::path dst_f = cow_dir / rel;
-                    if (xy == "!!" || xy == "??") {
-                        // O(1) same-volume move preserves untracked/ignored files and large dirs (node_modules)
-                        fs::create_directories(dst_f.parent_path(), ec);
-                        fs::rename(src_f, dst_f, ec);
-                    } else if (fs::is_regular_file(src_f, ec)) {
-                        fs::create_directories(dst_f.parent_path(), ec);
-                        fs::copy_file(src_f, dst_f, fs::copy_options::overwrite_existing, ec);
-                    }
-                }
-            }
-        }
-
-        // Move .git atomically into store
-        fs::rename(base.repo_root / ".git", git_dir, ec);
-        if (ec) {
-            fs::remove_all(repo_store, ec);
-            print_error(as_json, "failed moving .git (is another process holding it?): " + ec.message());
+        if (fs::exists(repo_store, ec)) {
+            print_error(as_json, "conversion store already exists; refusing to overwrite: " + repo_store.string());
             return 1;
         }
-        // Remove working tree files now that .git and dirty edits are secured in store
-        for (const auto &it : fs::directory_iterator(base.repo_root, ec)) {
-            remove_all_force(it.path(), ec);
+        if (ec) {
+            print_error(as_json, "failed checking conversion store: " + ec.message());
+            return 1;
+        }
+        fs::create_directories(cow_dir, ec);
+        if (ec) {
+            print_error(as_json, "failed creating conversion store: " + ec.message());
+            return 1;
+        }
+        fs::create_directories(snaps_dir, ec);
+        if (ec) {
+            const std::string create_err = ec.message();
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed creating conversion snapshots directory: " + create_err);
+            return 1;
+        }
+        fs::create_directories(meta_dir, ec);
+        if (ec) {
+            const std::string create_err = ec.message();
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed creating conversion metadata directory: " + create_err);
+            return 1;
         }
 
         StoreEntry e;
@@ -2084,28 +2119,335 @@ int main(int argc, char **argv) {
         e.name = repo_name;
         e.base_repo = to_generic_string(base.repo_root);
         e.store_dir_abs = to_generic_string(repo_store);
+        ec.clear();
         e.store_dir_rel = to_generic_string(fs::relative(repo_store, base.cowgit_root, ec));
+        if (ec) {
+            const std::string path_err = ec.message();
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed resolving conversion store path: " + path_err);
+            return 1;
+        }
+        ec.clear();
         e.mount_point_abs = to_generic_string(base.repo_root);
         e.mount_point_rel = to_generic_string(fs::relative(base.repo_root, base.cowgit_root, ec));
+        if (ec) {
+            const std::string path_err = ec.message();
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed resolving conversion mount path: " + path_err);
+            return 1;
+        }
         e.git_dir_abs = to_generic_string(git_dir);
         e.cow_dir_abs = to_generic_string(cow_dir);
         e.snapshots_dir_abs = to_generic_string(snaps_dir);
         e.meta_dir_abs = to_generic_string(meta_dir);
         e.frontend = (frontend == "auto") ? default_platform_frontend() : frontend;
 
-        write_entry_state(e);
+        // Persist the recovery metadata before moving any unique user data.
+        if (!write_entry_state(e, &err)) {
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed writing conversion state before moving data: " + err);
+            return 1;
+        }
+        // Keep a discoverable recovery entry until the transaction is fully
+        // rolled back or the mount has been registered successfully.
+        if (!upsert_registry_entry(base.cowgit_root, e, &err)) {
+            fs::remove_all(repo_store, ec);
+            print_error(as_json, "failed recording conversion recovery entry: " + err);
+            return 1;
+        }
+
+        std::vector<std::pair<fs::path, fs::path>> moved_dirty;
+        std::vector<std::pair<fs::path, fs::path>> copied_dirty;
+        auto restore_moved_dirty = [&](std::string *restore_err) {
+            bool ok = true;
+            for (auto it = moved_dirty.rbegin(); it != moved_dirty.rend(); ++it) {
+                const fs::path &src = it->first;
+                const fs::path &dst = it->second;
+                std::error_code rec;
+                const auto src_st = fs::symlink_status(src, rec);
+                const bool src_exists = !rec && src_st.type() != fs::file_type::not_found;
+                rec.clear();
+                const auto dst_st = fs::symlink_status(dst, rec);
+                const bool dst_exists = !rec && dst_st.type() != fs::file_type::not_found;
+                if (rec) {
+                    // Keep the status error; do not guess that either copy is absent.
+                } else if (src_exists && dst_exists) {
+                    if (restore_err && restore_err->empty()) {
+                        *restore_err = "restore collision: both source and secured copy exist (" +
+                                       src.string() + " and " + dst.string() + "); both were retained";
+                    }
+                    ok = false;
+                } else if (!src_exists && dst_exists) {
+                    fs::create_directories(src.parent_path(), rec);
+                    if (!rec) fs::rename(dst, src, rec);
+                } else if (!src_exists && !dst_exists) {
+                    rec = std::make_error_code(std::errc::no_such_file_or_directory);
+                }
+                if (rec) {
+                    ok = false;
+                    if (restore_err && restore_err->empty()) {
+                        *restore_err = "failed restoring " + src.string() + ": " + rec.message();
+                    }
+                }
+            }
+            return ok;
+        };
+        auto restore_copied_dirty = [&](std::string *restore_err) {
+            for (const auto &pair : copied_dirty) {
+                const fs::path &src = pair.first;
+                const fs::path &dst = pair.second;
+                std::error_code rec;
+                const auto st = fs::symlink_status(dst, rec);
+                if (rec || !fs::exists(st)) {
+                    if (restore_err && restore_err->empty()) {
+                        *restore_err = "secured copy missing: " + dst.string();
+                    }
+                    return false;
+                }
+                fs::create_directories(src.parent_path(), rec);
+                if (rec) {
+                    if (restore_err && restore_err->empty()) *restore_err = rec.message();
+                    return false;
+                }
+                if (fs::is_symlink(st)) {
+                    const fs::path target = fs::read_symlink(dst, rec);
+                    if (!rec) {
+                        remove_all_force(src, rec);
+                        if (!rec) fs::create_symlink(target, src, rec);
+                    }
+                } else if (fs::is_regular_file(st)) {
+                    fs::copy_file(dst, src, fs::copy_options::overwrite_existing, rec);
+                } else {
+                    rec = std::make_error_code(std::errc::operation_not_supported);
+                }
+                if (rec) {
+                    if (restore_err && restore_err->empty()) {
+                        *restore_err = "failed restoring secured copy " + src.string() + ": " + rec.message();
+                    }
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto rollback_after_git_move = [&](std::string *rollback_err) {
+            fs::rename(git_dir, base.repo_root / ".git", ec);
+            if (ec) {
+                if (rollback_err) *rollback_err = "failed restoring .git: " + ec.message();
+                return false;
+            }
+            auto restore_r = run_process({"git", "restore", "--worktree", "--source=HEAD", "--", "."},
+                                         base.repo_root);
+            if (restore_r.exit_code != 0) {
+                if (rollback_err) *rollback_err = "failed restoring worktree while preserving index: " +
+                                                  restore_r.stderr_str;
+                return false;
+            }
+            std::string restore_err;
+            if (!restore_moved_dirty(&restore_err) || !restore_copied_dirty(&restore_err)) {
+                if (rollback_err) *rollback_err = restore_err;
+                return false;
+            }
+            return true;
+        };
+        auto discard_unmoved_store = [&](std::string *cleanup_err) {
+            std::error_code cleanup_ec;
+            fs::remove_all(repo_store, cleanup_ec);
+            if (cleanup_ec) {
+                if (cleanup_err) *cleanup_err = "conversion store retained at " + repo_store.string() +
+                                                " (cleanup failed: " + cleanup_ec.message() + ")";
+                return false;
+            }
+            std::string registry_err;
+            if (!remove_registry_entry(base.cowgit_root, entry_id, &registry_err)) {
+                if (cleanup_err) *cleanup_err = "conversion store removed, but recovery registry cleanup failed: " +
+                                                registry_err;
+                return false;
+            }
+            return true;
+        };
+
+        // Preserve dirty, untracked, and gitignored files/dirs (e.g. .env, node_modules) in cow/
+        auto st_r = run_process({"git", "status", "--porcelain", "--untracked-files=normal",
+                                 "--ignored=matching", "-z"}, base.repo_root);
+        if (st_r.exit_code != 0) {
+            std::string cleanup_err;
+            discard_unmoved_store(&cleanup_err);
+            print_error(as_json, "failed reading repository status; no data was moved: " +
+                                  st_r.stderr_str + (cleanup_err.empty() ? "" : " (" + cleanup_err + ")"));
+            return 1;
+        }
+        struct ConvertStatus {
+            std::string xy;
+            std::string rel;
+            std::string original_rel;
+        };
+        std::vector<ConvertStatus> statuses;
+        if (!st_r.stdout_str.empty()) {
+            const std::string &s = st_r.stdout_str;
+            std::size_t p = 0;
+            while (p < s.size()) {
+                const std::size_t nul = s.find('\0', p);
+                if (nul == std::string::npos) {
+                    ec = std::make_error_code(std::errc::invalid_argument);
+                    break;
+                }
+                const std::string rec = s.substr(p, nul - p);
+                p = nul + 1;
+                if (rec.size() < 3 || rec[2] != ' ') {
+                    ec = std::make_error_code(std::errc::invalid_argument);
+                    break;
+                }
+                ConvertStatus status;
+                status.xy = rec.substr(0, 2);
+                status.rel = rec.substr(3);
+                while (!status.rel.empty() && (status.rel.back() == '/' || status.rel.back() == '\\')) {
+                    status.rel.pop_back();
+                }
+                if (status.rel.empty() || status.rel == ".git") continue;
+                if (status.xy[0] == 'R' || status.xy[1] == 'R' ||
+                    status.xy[0] == 'C' || status.xy[1] == 'C') {
+                    const std::size_t nul2 = s.find('\0', p);
+                    if (nul2 == std::string::npos) {
+                        ec = std::make_error_code(std::errc::invalid_argument);
+                        break;
+                    }
+                    status.original_rel = s.substr(p, nul2 - p);
+                    p = nul2 + 1;
+                }
+                statuses.push_back(std::move(status));
+            }
+        }
+        if (ec) {
+            std::string cleanup_err;
+            discard_unmoved_store(&cleanup_err);
+            print_error(as_json, "failed parsing repository status; no data was moved: " + ec.message() +
+                                  (cleanup_err.empty() ? "" : " (" + cleanup_err + ")"));
+            return 1;
+        }
+        // Deletions, renames/copies, and conflict/type-change records cannot
+        // be reconstructed without changing the index.  Reject them before
+        // moving any user data; ordinary M/A statuses remain supported,
+        // including staged A plus a different unstaged worktree value.
+        for (const auto &status : statuses) {
+            for (char code : status.xy) {
+                if (code == 'D' || code == 'R' || code == 'C' || code == 'U' || code == 'T') {
+                    std::string cleanup_err;
+                    discard_unmoved_store(&cleanup_err);
+                    print_error(as_json, "in-place conversion refuses status '" + status.xy +
+                                          "' for " + status.rel +
+                                          "; preserve the original index/worktree first" +
+                                          (cleanup_err.empty() ? "" : " (" + cleanup_err + ")"));
+                    return 1;
+                }
+            }
+        }
+        for (const auto &status : statuses) {
+            const fs::path src_f = base.repo_root / status.rel;
+            const fs::path dst_f = cow_dir / status.rel;
+            const auto src_st = fs::symlink_status(src_f, ec);
+            if (status.xy == "!!" || status.xy == "??") {
+                // O(1) same-volume move preserves untracked/ignored files and large dirs (node_modules).
+                fs::create_directories(dst_f.parent_path(), ec);
+                if (!ec) fs::rename(src_f, dst_f, ec);
+                if (ec) break;
+                moved_dirty.emplace_back(src_f, dst_f);
+            } else if (fs::is_regular_file(src_st)) {
+                fs::create_directories(dst_f.parent_path(), ec);
+                if (!ec) fs::copy_file(src_f, dst_f, fs::copy_options::overwrite_existing, ec);
+                if (ec) break;
+                copied_dirty.emplace_back(src_f, dst_f);
+            } else if (fs::is_symlink(src_st)) {
+                fs::create_directories(dst_f.parent_path(), ec);
+                if (!ec) {
+                    const fs::path target_f = fs::read_symlink(src_f, ec);
+                    if (!ec) fs::create_symlink(target_f, dst_f, ec);
+                }
+                if (ec) break;
+                copied_dirty.emplace_back(src_f, dst_f);
+            } else {
+                ec = std::make_error_code(std::errc::operation_not_supported);
+                break;
+            }
+        }
+        if (ec) {
+            std::string restore_err;
+            const bool restored = restore_moved_dirty(&restore_err);
+            std::string cleanup_err;
+            if (restored) discard_unmoved_store(&cleanup_err);
+            print_error(as_json, "failed securing dirty files; " +
+                                  (restored ? std::string("source data was restored") :
+                                   std::string("conversion store retained at ") + repo_store.string()) +
+                                  ": " + ec.message() +
+                                  (restore_err.empty() ? "" : " (" + restore_err + ")") +
+                                  (cleanup_err.empty() ? "" : " (" + cleanup_err + ")"));
+            return 1;
+        }
+
+        // Move .git atomically into store
+        fs::rename(base.repo_root / ".git", git_dir, ec);
+        if (ec) {
+            std::string restore_err;
+            const bool restored = restore_moved_dirty(&restore_err);
+            std::string cleanup_err;
+            if (restored) discard_unmoved_store(&cleanup_err);
+            print_error(as_json, "failed moving .git; " +
+                                  (restored ? std::string("source data was restored") :
+                                   std::string("conversion store retained at ") + repo_store.string()) +
+                                  ": " + ec.message() +
+                                  (restore_err.empty() ? "" : " (" + restore_err + ")") +
+                                  (cleanup_err.empty() ? "" : " (" + cleanup_err + ")"));
+            return 1;
+        }
+        // Remove working tree files now that .git and dirty edits are secured in store
+        for (const auto &it : fs::directory_iterator(base.repo_root, ec)) {
+            if (ec) break;
+            if (normalize_abs_path(it.path()) == normalize_abs_path(base.cowgit_root)) continue;
+            remove_all_force(it.path(), ec);
+            if (ec) break;
+        }
+        if (ec) {
+            std::string rollback_err;
+            rollback_after_git_move(&rollback_err);
+            if (rollback_err.empty()) {
+                std::string cleanup_err;
+                discard_unmoved_store(&cleanup_err);
+                if (!cleanup_err.empty()) rollback_err = cleanup_err;
+            }
+            print_error(as_json, "conversion cleanup failed; repository recovery was " +
+                                  (rollback_err.empty() ? std::string("completed") :
+                                   std::string("not completed; preserve store ") + repo_store.string() +
+                                   " and retry recovery: " + rollback_err));
+            return 1;
+        }
         MountOptions mopts;
         mopts.frontend = frontend;
         if (!engine_mount(e, mopts, &err)) {
-            // Transactional rollback: restore .git & checkout HEAD
-            fs::rename(git_dir, base.repo_root / ".git", ec);
-            run_process({"git", "checkout", "-f", "HEAD"}, base.repo_root);
-            apply_cow_changes(base.repo_root, cow_dir, base.repo_root, false, nullptr);
-            fs::remove_all(repo_store, ec);
-            print_error(as_json, "mount failed (rolled back cleanly): " + err);
+            // Transactional rollback: every step is checked.  If any recovery
+            // step fails, retain repo_store and its registry entry so the
+            // secured COW data remains available for manual recovery.
+            std::string rollback_err;
+            rollback_after_git_move(&rollback_err);
+            if (rollback_err.empty()) {
+                std::string cleanup_err;
+                discard_unmoved_store(&cleanup_err);
+                if (!cleanup_err.empty()) rollback_err = cleanup_err;
+            }
+            if (rollback_err.empty()) {
+                print_error(as_json, "mount failed; repository and dirty data were restored: " + err);
+            } else {
+                print_error(as_json, "mount failed; recovery incomplete, preserve conversion store " +
+                                      repo_store.string() + " and retry recovery: " + rollback_err +
+                                      " (original mount error: " + err + ")");
+            }
             return 1;
         }
-        upsert_registry_entry(base.cowgit_root, e);
+        if (!upsert_registry_entry(base.cowgit_root, e, &err)) {
+            // The mount is live and the preflight recovery entry is still in
+            // place; never destroy the working store on a registry write error.
+            print_error(as_json, "mounted conversion, but failed refreshing registry entry; store retained at " +
+                                  repo_store.string() + ": " + err);
+            return 1;
+        }
         if (as_json) {
             std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"restore_cmd\": %s}\n",
                         json::quote(e.id).c_str(),

@@ -83,6 +83,14 @@ static inline void plyfs_posix_copy_host_stat_(const struct stat *src,
     dst->st_mtim.tv_nsec = (int64_t)src->st_mtimespec.tv_nsec;
     dst->st_ctim.tv_sec = (int64_t)src->st_ctimespec.tv_sec;
     dst->st_ctim.tv_nsec = (int64_t)src->st_ctimespec.tv_nsec;
+#elif defined(__GLIBC__) && !defined(__USE_XOPEN2K8)
+    /* glibc exposes separate seconds and nanoseconds in strict C99 mode. */
+    dst->st_atim.tv_sec = (int64_t)src->st_atime;
+    dst->st_atim.tv_nsec = (int64_t)src->st_atimensec;
+    dst->st_mtim.tv_sec = (int64_t)src->st_mtime;
+    dst->st_mtim.tv_nsec = (int64_t)src->st_mtimensec;
+    dst->st_ctim.tv_sec = (int64_t)src->st_ctime;
+    dst->st_ctim.tv_nsec = (int64_t)src->st_ctimensec;
 #else
     dst->st_atim.tv_sec = (int64_t)src->st_atim.tv_sec;
     dst->st_atim.tv_nsec = (int64_t)src->st_atim.tv_nsec;

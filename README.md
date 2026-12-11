@@ -6,6 +6,8 @@
 
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
+The current release is [v0.3.4](https://github.com/plyfs/plyfs/releases/latest). The 0.3.5 candidate adds writable image paths, a C/Python SDK and a 13-tool CowGit MCP server.
+
 > **Install in 10 seconds** (or download MIT / Full-GPLv3 builds from [**Releases**](https://github.com/plyfs/plyfs/releases)):
 > - Windows 10 1809+ / 11 (Full Desktop — UAC global setup, WinFsp 2.2 primary engine + optional Dokany 2 & DwarFS/NTFS/Ext4 GPL plugins + Explorer menu & Native Settings UI): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (Pure-MIT user-space CLI, no UAC): `irm https://plyfs.github.io/install.ps1 | iex`
@@ -23,12 +25,12 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 
 | Use Case | Status | One-Line Example | Dedicated Guide |
 |---|---|---|---|
-| **Large Games & Modpack Zero-Extract Mount** (local or remote HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`, 3-tier sparse cache + COW saves) | **Ready (`v0.3.5`)** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**Gaming Guide**](https://plyfs.github.io/gaming/) |
+| **Large Games & Modpack Zero-Extract Mount** (local or remote HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`, 3-tier sparse cache + COW saves) | **0.3.5 candidate** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**Gaming Guide**](https://plyfs.github.io/gaming/) |
 | **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.3.4`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
-| **Archives & Chained Disk Images** (`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`) | **Ready (`v0.3.5`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
+| **Archives & Chained Disk Images** (`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`) | **0.3.5 candidate** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
 | **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, WinFsp / Dokany + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.3.4`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
 | **CowGit & AI Agent CoW Sandboxes / Worktrees** (`cowgit` / `git-cow`, instant COW `node_modules`/`.venv` sharing across Win / Linux FUSE3 / macOS APFS + snapshots + 11-tool MCP + `plyfs-cowgit` plugin) | **Ready (`v0.3.4`)** | `cowgit run -- npm test` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**Agent Plugin**](plugins/plyfs-cowgit/README.md) |
-| **Cross-Platform VFS / FUSE SDK & Python Bindings** (C11 `plyfs_vfs_c.h`, Linux `PosixFsOps -> FUSE3`, zero-compiler `bindings/python`: `plyfs.open` / `mount` / `SimpleFS` / `fusepy`) | **Ready (`v0.3.5`)** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK Guide**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
+| **Cross-Platform VFS / FUSE SDK & Python Bindings** (C11 `plyfs_vfs_c.h`, Linux `PosixFsOps -> FUSE3`, zero-compiler `bindings/python`: `plyfs.open` / `mount` / `SimpleFS` / `fusepy`) | **0.3.5 candidate** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK Guide**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
 > **v0.3.4 OS Support Matrix & Platform Readiness**:
 > - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer with smart driver detection, Native Win32 Settings UI `plyfs settings` / `plyfs config`, Explorer context menu with **Mount Next to File**, unified **`WinFsp 2.2 > Dokany 2 > ProjFS`** priority with trusted driver DLL verification, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*

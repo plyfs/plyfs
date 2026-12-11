@@ -18,6 +18,7 @@
     "plyfs-shell-open.exe",
     "plyfs-shell-register.exe",
     "plyfs-control-sdk.dll",
+    "plyfs-sdk.dll",
     "plyfs-overlay.dll",
     "plyfs.dll"
   ],

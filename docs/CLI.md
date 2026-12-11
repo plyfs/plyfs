@@ -186,6 +186,10 @@ plyfs mount ./game-dir /tmp/game-mnt --ro
 plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 ```
 
+**Upgrading with live mounts.** A DEB/RPM upgrade does not restart the running daemon. Leave a 0.3.4 daemon running until you can unmount its filesystems before restarting it. Starting with 0.3.5, restarting the per-user daemon detaches its workers; the replacement adopts their mounts. Use `plyfs ctl shutdown` when you intend to unmount them.
+
+**Removing the package.** DEB/RPM removal stops if an active PlyFS mount or a registered managed CowGit repository remains. Run `cowgit list --global` as the workspace owner, unmount and restore the listed repositories, then retry. The guard checks each account's default index; for a custom index, pass `COWGIT_GLOBAL_INDEX` to the package operation. On Alpine, perform this check before running `apk del`: APK hooks cannot veto removal.
+
 For direct FUSE3 binaries (`plyfs-fuse-ro` / `plyfs-fuse-overlay`), kernel metadata caching and read-only image data caching can be tuned via:
 - `--cache-timeout <sec>` (on `plyfs-fuse-ro`) or `PLYFS_FUSE_CACHE_TIMEOUT_SEC=<sec>` (default `0`, keeping external lower changes immediately visible; set e.g. `60` for static read-only trees).
 - `PLYFS_FUSE_IMAGE_DATA_CACHE_MB=<MiB>` (0–2048 MiB) to size the bounded LRU data cache for read-only image lower layers.

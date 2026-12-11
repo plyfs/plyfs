@@ -6,6 +6,8 @@
 
 [Website](https://plyfs.github.io) | [CLI Guide](docs/CLI.md) | [Security](SECURITY.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
+현재 배포 버전은 [v0.3.4](https://github.com/plyfs/plyfs/releases/latest)입니다. 0.3.5 후보 버전에는 디스크 이미지 쓰기, C/Python SDK, 도구 13개를 제공하는 CowGit MCP 서버가 포함됩니다.
+
 > **10초 빠른 설치** ([**Releases**](https://github.com/plyfs/plyfs/releases)에서 **MIT 순수 버전**과 **Full-GPLv3 버전**을 함께 제공합니다):
 > - Windows 10 1809+ / 11 (풀 데스크톱 — UAC 전역 설치 + WinFsp 2.2 기본 엔진 & GPL 플러그인 + 네이티브 설정 UI / 탐색기 인접 마운트): `irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11 (순수 MIT CLI, UAC 불필요): `irm https://plyfs.github.io/install.ps1 | iex`

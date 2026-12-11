@@ -1,6 +1,18 @@
 # PlyFS Python Bindings (`plyfs`)
 
-Zero-compiler Python bindings (`ctypes` over `plyfs-sdk`) providing:
+With Python 3.9 or later, install the candidate wheel for your platform from the
+release artifacts, for example on Windows x64:
+
+```powershell
+python -m pip install ./plyfs-0.3.5-py3-none-win_amd64.whl
+```
+
+The wheel includes the native reader: `plyfs.open` needs neither a compiler
+nor a mount driver. Mounting uses an available OS frontend; the Windows MIT
+wheel includes the ProjFS plugin. The `plyfs.cowgit` helper also needs the
+`cowgit` executable on PATH.
+
+Examples:
 
 1. **Zero-driver VFS reading** (`plyfs.open`) across Windows, Linux, and macOS for 28+ filesystem/container formats (`QCOW2`, `VHDX`, `VHD`, `DMG`, `GPT`/`MBR`/`super.img`, `ISO9660`, `UDF`, `Ext2/3/4`, `exFAT`, `APFS`, `Btrfs`, `XFS`, `EROFS`, `F2FS`, `WIM`, `ASAR`, etc.):
    ```python

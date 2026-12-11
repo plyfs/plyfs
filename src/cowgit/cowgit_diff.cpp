@@ -32,6 +32,100 @@ constexpr const char *kWhiteoutSuffix = ".wh";
 constexpr const char *kOpaqueWhiteout = ".wh..opq";
 constexpr uint64_t kSparseCowBlockSize = 65536u;
 
+std::vector<std::string> env_submount_prefixes(const std::vector<std::string> &specs) {
+    std::vector<std::string> prefixes;
+    for (const auto &spec : specs) {
+        const std::size_t eq = spec.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        std::string prefix = spec.substr(0, eq);
+        for (char &c : prefix) {
+            if (c == '\\') c = '/';
+        }
+        while (!prefix.empty() && prefix.front() == '/') prefix.erase(prefix.begin());
+        while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+        if (prefix.empty() || prefix == "." || prefix == ".git" || prefix.rfind(".git/", 0) == 0) continue;
+        if (std::find(prefixes.begin(), prefixes.end(), prefix) == prefixes.end()) {
+            prefixes.push_back(std::move(prefix));
+        }
+    }
+    return prefixes;
+}
+
+enum class EnvPathRelation {
+    None,
+    Submount,
+    Ancestor,
+};
+
+std::string env_compare_path(std::string path) {
+    for (char &c : path) {
+        if (c == '\\') c = '/';
+#ifdef _WIN32
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+#endif
+    }
+    while (!path.empty() && path.front() == '/') path.erase(path.begin());
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    return path;
+}
+
+EnvPathRelation classify_env_submount_path(const fs::path &rel_path,
+                                           const std::vector<std::string> &prefixes,
+                                           std::string *matched_prefix_out = nullptr) {
+    if (prefixes.empty()) return EnvPathRelation::None;
+    const std::string rel = env_compare_path(rel_path.generic_string());
+    for (const auto &prefix : prefixes) {
+        const std::string comparable_prefix = env_compare_path(prefix);
+        const bool rel_is_prefix = rel == comparable_prefix ||
+            (rel.size() > comparable_prefix.size() &&
+             rel.compare(0, comparable_prefix.size(), comparable_prefix) == 0 &&
+             rel[comparable_prefix.size()] == '/');
+        const bool path_is_prefix = !rel.empty() &&
+            comparable_prefix.size() > rel.size() &&
+            comparable_prefix.compare(0, rel.size(), rel) == 0 &&
+            comparable_prefix[rel.size()] == '/';
+        if (rel_is_prefix || path_is_prefix) {
+            if (matched_prefix_out) *matched_prefix_out = prefix;
+            return rel_is_prefix ? EnvPathRelation::Submount : EnvPathRelation::Ancestor;
+        }
+    }
+    return EnvPathRelation::None;
+}
+
+bool is_env_submount_path(const fs::path &rel_path,
+                          const std::vector<std::string> &prefixes) {
+    return classify_env_submount_path(rel_path, prefixes) == EnvPathRelation::Submount;
+}
+
+bool is_env_submount_ancestor(const fs::path &rel_path,
+                              const std::vector<std::string> &prefixes,
+                              std::string *matched_prefix_out = nullptr) {
+    return classify_env_submount_path(rel_path, prefixes, matched_prefix_out) ==
+           EnvPathRelation::Ancestor;
+}
+
+std::vector<std::string> load_env_submount_prefixes(const fs::path &cow_dir,
+                                                    bool *state_readable_out = nullptr) {
+    StoreEntry entry;
+    const fs::path state = cow_dir.parent_path() / "meta" / "state.json";
+    const bool readable = read_entry_state(state, &entry);
+    if (state_readable_out) *state_readable_out = readable;
+    if (!readable) return {};
+    return env_submount_prefixes(entry.env_submounts);
+}
+
+void report_unsafe_env_ancestor(const fs::path &path,
+                                const std::vector<std::string> &prefixes,
+                                std::string *err_out) {
+    if (!err_out || !err_out->empty()) return;
+    std::string prefix;
+    if (is_env_submount_ancestor(path, prefixes, &prefix)) {
+        *err_out = "refusing change at '" + to_generic_string(path) +
+                   "': it is an ancestor of env submount '" + prefix +
+                   "'; unmount or change the env submount explicitly first";
+    }
+}
+
 bool has_cowmap_sidecar(const fs::path &cow_file, fs::path *cowmap_out = nullptr) {
     std::error_code ec;
     fs::path cm = cow_file;
@@ -217,7 +311,10 @@ bool clear_directory_contents(const fs::path &dir, std::string *err_out) {
 void scan_dir_rec(const fs::path &base_dir,
                   const fs::path &cow_dir,
                   const fs::path &rel_dir,
-                  std::vector<CowChange> *out) {
+                  const std::vector<std::string> &env_prefixes,
+                  std::vector<CowChange> *out,
+                  std::size_t *ignored_env_changes_out,
+                  std::string *err_out) {
     std::error_code ec;
     const fs::path cur_cow = rel_dir.empty() ? cow_dir : (cow_dir / rel_dir);
     if (!fs::is_directory(cur_cow, ec)) return;
@@ -247,6 +344,11 @@ void scan_dir_rec(const fs::path &base_dir,
         }
         if (!wh_target.empty()) {
             const fs::path target_rel = rel_dir.empty() ? fs::path(wh_target) : (rel_dir / wh_target);
+            report_unsafe_env_ancestor(target_rel, env_prefixes, err_out);
+            if (is_env_submount_path(target_rel, env_prefixes)) {
+                if (ignored_env_changes_out) ++*ignored_env_changes_out;
+                continue;
+            }
             if (!base_dir.empty() && fs::exists(fs::symlink_status(base_dir / target_rel, ec))) {
                 out->push_back({to_generic_string(target_rel), ChangeKind::Deleted, 0});
             }
@@ -255,8 +357,18 @@ void scan_dir_rec(const fs::path &base_dir,
         present_names.insert(name);
         const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
         const auto st = fs::symlink_status(e.path(), ec);
+        const bool child_is_env_ancestor = is_env_submount_ancestor(child_rel, env_prefixes);
+        if (child_is_env_ancestor && !fs::is_directory(st)) {
+            report_unsafe_env_ancestor(child_rel, env_prefixes, err_out);
+            continue;
+        }
+        if (is_env_submount_path(child_rel, env_prefixes)) {
+            if (ignored_env_changes_out) ++*ignored_env_changes_out;
+            continue;
+        }
         if (fs::is_directory(st)) {
-            scan_dir_rec(base_dir, cow_dir, child_rel, out);
+            scan_dir_rec(base_dir, cow_dir, child_rel, env_prefixes, out,
+                         ignored_env_changes_out, err_out);
         } else {
             const bool existed = !base_dir.empty() && fs::exists(base_dir / child_rel, ec);
             uint64_t sz = 0;
@@ -267,6 +379,9 @@ void scan_dir_rec(const fs::path &base_dir,
         }
     }
 
+    if (is_opaque && is_env_submount_ancestor(rel_dir, env_prefixes)) {
+        report_unsafe_env_ancestor(rel_dir, env_prefixes, err_out);
+    }
     if (is_opaque && !base_dir.empty()) {
         const fs::path cur_base = rel_dir.empty() ? base_dir : (base_dir / rel_dir);
         if (fs::is_directory(cur_base, ec)) {
@@ -275,6 +390,8 @@ void scan_dir_rec(const fs::path &base_dir,
                 if (rel_dir.empty() && bname == ".git") continue;
                 if (present_names.count(bname) == 0) {
                     const fs::path target_rel = rel_dir.empty() ? fs::path(bname) : (rel_dir / bname);
+                    report_unsafe_env_ancestor(target_rel, env_prefixes, err_out);
+                    if (is_env_submount_path(target_rel, env_prefixes)) continue;
                     out->push_back({to_generic_string(target_rel), ChangeKind::Deleted, 0});
                 }
             }
@@ -324,9 +441,11 @@ struct BlockOverlayContext {
     fs::path view_dir;
     fs::path git_dir;
     fs::path state_json;
+    std::vector<std::string> env_prefixes;
     EntryKind kind = EntryKind::Sandbox;
     bool include_dirty = true;
     bool mounted = false;
+    bool state_readable = false;
 };
 
 bool resolve_block_overlay_context(const fs::path &cow_dir, BlockOverlayContext *out) {
@@ -337,8 +456,10 @@ bool resolve_block_overlay_context(const fs::path &cow_dir, BlockOverlayContext 
     out->state_json = store / "meta" / "state.json";
     StoreEntry entry;
     if (read_entry_state(out->state_json, &entry)) {
+        out->state_readable = true;
         out->view_dir = fs::path(entry.mount_point_abs);
         out->git_dir = fs::path(entry.git_dir_abs);
+        out->env_prefixes = env_submount_prefixes(entry.env_submounts);
         out->kind = entry.kind;
         out->include_dirty = entry.include_dirty;
     } else {
@@ -354,8 +475,10 @@ bool resolve_block_overlay_context(const fs::path &cow_dir, BlockOverlayContext 
 
 bool scan_git_porcelain_changes(const fs::path &view_dir,
                                 const fs::path &git_dir,
+                                const std::vector<std::string> &env_prefixes,
                                 std::vector<CowChange> *out,
-                                std::string *err_out) {
+                                std::string *err_out,
+                                std::size_t *ignored_env_changes_out) {
     std::vector<std::string> argv = {"git"};
     if (!git_dir.empty()) {
         argv.push_back("--git-dir");
@@ -391,12 +514,28 @@ bool scan_git_porcelain_changes(const fs::path &view_dir,
             orig_path = buf.substr(pos, nul2 - pos);
             pos = (nul2 < buf.size()) ? (nul2 + 1) : buf.size();
         }
+        const bool path_is_env = is_env_submount_path(fs::path(path_str), env_prefixes);
+        const bool orig_is_env = !orig_path.empty() &&
+                                  is_env_submount_path(fs::path(orig_path), env_prefixes);
+        const bool path_is_env_ancestor = is_env_submount_ancestor(fs::path(path_str), env_prefixes);
+        const bool orig_is_env_ancestor = !orig_path.empty() &&
+                                          is_env_submount_ancestor(fs::path(orig_path), env_prefixes);
+        report_unsafe_env_ancestor(fs::path(path_str), env_prefixes, err_out);
+        if (!orig_path.empty()) {
+            report_unsafe_env_ancestor(fs::path(orig_path), env_prefixes, err_out);
+        }
+        if (orig_is_env && ignored_env_changes_out) ++*ignored_env_changes_out;
         if (path_str.empty() || path_str == ".git" || path_str.rfind(".git/", 0) == 0 ||
             path_str == kSentinelFileName || path_str.rfind(".plyfs-overlay.", 0) == 0) {
             continue;
         }
-        if ((x == 'R' || y == 'R') && !orig_path.empty()) {
+        if (path_is_env_ancestor || orig_is_env_ancestor) continue;
+        if ((x == 'R' || y == 'R') && !orig_path.empty() && !orig_is_env) {
             out->push_back({orig_path, ChangeKind::Deleted, 0});
+        }
+        if (path_is_env) {
+            if (ignored_env_changes_out) ++*ignored_env_changes_out;
+            continue;
         }
         if (x == 'D' || y == 'D') {
             out->push_back({path_str, ChangeKind::Deleted, 0});
@@ -418,9 +557,12 @@ bool scan_git_porcelain_changes(const fs::path &view_dir,
 void scan_view_diff_rec(const fs::path &baseline_dir,
                         const fs::path &view_dir,
                         const fs::path &rel_dir,
+                        const std::vector<std::string> &env_prefixes,
                         bool has_t0,
                         fs::file_time_type t0,
-                        std::vector<CowChange> *out) {
+                        std::vector<CowChange> *out,
+                        std::size_t *ignored_env_changes_out,
+                        std::string *err_out) {
     std::error_code ec;
     const fs::path cur_v = rel_dir.empty() ? view_dir : (view_dir / rel_dir);
     const fs::path cur_b = rel_dir.empty() ? baseline_dir : (baseline_dir / rel_dir);
@@ -436,10 +578,19 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
             }
             seen.insert(name);
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
-            const fs::path base_p = baseline_dir / child_rel;
             const auto vst = fs::symlink_status(it.path(), ec);
+            if (is_env_submount_ancestor(child_rel, env_prefixes) && !fs::is_directory(vst)) {
+                report_unsafe_env_ancestor(child_rel, env_prefixes, err_out);
+                continue;
+            }
+            if (is_env_submount_path(child_rel, env_prefixes)) {
+                if (ignored_env_changes_out) ++*ignored_env_changes_out;
+                continue;
+            }
+            const fs::path base_p = baseline_dir / child_rel;
             if (fs::is_directory(vst)) {
-                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, env_prefixes,
+                                   has_t0, t0, out, ignored_env_changes_out, err_out);
             } else {
                 const auto bst = fs::symlink_status(base_p, ec);
                 const bool base_exists = fs::exists(bst);
@@ -475,9 +626,13 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
             }
             if (seen.count(name) > 0) continue;
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
+            report_unsafe_env_ancestor(child_rel, env_prefixes, err_out);
+            if (is_env_submount_ancestor(child_rel, env_prefixes)) continue;
+            if (is_env_submount_path(child_rel, env_prefixes)) continue;
             const auto bst = fs::symlink_status(it.path(), ec);
             if (fs::is_directory(bst)) {
-                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, env_prefixes,
+                                   has_t0, t0, out, ignored_env_changes_out, err_out);
             } else {
                 out->push_back({to_generic_string(child_rel), ChangeKind::Deleted, 0});
             }
@@ -502,8 +657,12 @@ bool is_apfs_workspace(const fs::path &cow_dir, fs::path *view_out, fs::path *ba
 void scan_apfs_diff_rec(const fs::path &baseline_dir,
                         const fs::path &view_dir,
                         const fs::path &rel_dir,
-                        std::vector<CowChange> *out) {
-    scan_view_diff_rec(baseline_dir, view_dir, rel_dir, false, fs::file_time_type{}, out);
+                        const std::vector<std::string> &env_prefixes,
+                        std::vector<CowChange> *out,
+                        std::size_t *ignored_env_changes_out,
+                        std::string *err_out) {
+    scan_view_diff_rec(baseline_dir, view_dir, rel_dir, env_prefixes,
+                       false, fs::file_time_type{}, out, ignored_env_changes_out, err_out);
 }
 
 bool apfs_clone_or_copy(const fs::path &src, const fs::path &dst, std::string *err_out) {
@@ -621,14 +780,28 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
-                      std::string *err_out) {
+                      std::string *err_out,
+                      std::size_t *ignored_env_changes_out) {
     if (!out) return false;
     out->clear();
+    std::string local_err;
+    std::string *scan_err_out = err_out ? err_out : &local_err;
+    scan_err_out->clear();
+    if (ignored_env_changes_out) *ignored_env_changes_out = 0;
     std::error_code ec;
 #ifdef __APPLE__
     fs::path apfs_view, apfs_base;
     if (is_apfs_workspace(cow_dir, &apfs_view, &apfs_base)) {
-        scan_apfs_diff_rec(apfs_base, apfs_view, {}, out);
+        bool state_readable = false;
+        const auto env_prefixes = load_env_submount_prefixes(cow_dir, &state_readable);
+        scan_apfs_diff_rec(apfs_base, apfs_view, {}, env_prefixes, out,
+                           ignored_env_changes_out, scan_err_out);
+        if (!state_readable) {
+            *scan_err_out = "cannot verify env submounts: failed reading " +
+                            (cow_dir.parent_path() / "meta" / "state.json").string();
+            return false;
+        }
+        if (!scan_err_out->empty()) return false;
         std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
             return a.rel_path < b.rel_path;
         });
@@ -637,15 +810,18 @@ bool scan_cow_changes(const fs::path &base_dir,
 #endif
     BlockOverlayContext bctx;
     if (resolve_block_overlay_context(cow_dir, &bctx)) {
+        if (!bctx.state_readable) {
+            *scan_err_out = "cannot verify env submounts: failed reading " + bctx.state_json.string();
+            return false;
+        }
         if (!bctx.mounted) {
-            if (err_out) {
-                *err_out = "block-overlay workspace is unmounted (" + bctx.view_dir.string() +
-                           "); run `cowgit mount <id>` first before diff/apply";
-            }
+            *scan_err_out = "block-overlay workspace is unmounted (" + bctx.view_dir.string() +
+                            "); run `cowgit mount <id>` first before diff/apply";
             return false;
         }
         if (bctx.kind == EntryKind::Repo || !bctx.include_dirty || base_dir.empty()) {
-            if (!scan_git_porcelain_changes(bctx.view_dir, bctx.git_dir, out, err_out)) {
+            if (!scan_git_porcelain_changes(bctx.view_dir, bctx.git_dir, bctx.env_prefixes,
+                                             out, scan_err_out, ignored_env_changes_out)) {
                 return false;
             }
         } else {
@@ -653,15 +829,25 @@ bool scan_cow_changes(const fs::path &base_dir,
             fs::file_time_type t0{};
             const bool has_t0 = !bctx.state_json.empty() && fs::exists(bctx.state_json, tec);
             if (has_t0) t0 = fs::last_write_time(bctx.state_json, tec);
-            scan_view_diff_rec(base_dir, bctx.view_dir, {}, has_t0 && !tec, t0, out);
+            scan_view_diff_rec(base_dir, bctx.view_dir, {}, bctx.env_prefixes,
+                               has_t0 && !tec, t0, out, ignored_env_changes_out, scan_err_out);
         }
+        if (!scan_err_out->empty()) return false;
         std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
             return a.rel_path < b.rel_path;
         });
         return true;
     }
     if (!fs::is_directory(cow_dir, ec)) return true;
-    scan_dir_rec(base_dir, cow_dir, {}, out);
+    bool state_readable = false;
+    const auto env_prefixes = load_env_submount_prefixes(cow_dir, &state_readable);
+    if (!state_readable) {
+        *scan_err_out = "cannot verify env submounts: failed reading " +
+                        (cow_dir.parent_path() / "meta" / "state.json").string();
+        return false;
+    }
+    scan_dir_rec(base_dir, cow_dir, {}, env_prefixes, out, ignored_env_changes_out, scan_err_out);
+    if (!scan_err_out->empty()) return false;
     std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
         return a.rel_path < b.rel_path;
     });
@@ -673,9 +859,10 @@ bool format_cow_diff(const fs::path &base_dir,
                      bool stat_only,
                      std::vector<CowChange> *changes_out,
                      std::string *diff_text_out,
-                     std::string *err_out) {
+                     std::string *err_out,
+                     std::size_t *ignored_env_changes_out) {
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) return false;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, ignored_env_changes_out)) return false;
 
     std::ostringstream os;
     for (const auto &c : changes) {
@@ -769,9 +956,10 @@ bool apply_cow_changes(const fs::path &base_dir,
                        const fs::path &target_dir,
                        bool dry_run,
                        std::vector<CowChange> *applied_out,
-                       std::string *err_out) {
+                       std::string *err_out,
+                       std::size_t *ignored_env_changes_out) {
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) return false;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, ignored_env_changes_out)) return false;
 
     std::error_code ec;
     fs::path src_root = cow_dir;

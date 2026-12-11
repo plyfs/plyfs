@@ -200,6 +200,12 @@ int main() {
         st.check("启动宽松 socket 测试模式 PlyfsDaemonServer 成功", started);
 
         if (started) {
+            {
+                plyfs_fuse::control::PlyfsDaemonServer contender(cfg);
+                st.check("第二实例不能接管活动 daemon", !contender.start(&err, &eno) && eno == EAGAIN);
+            }
+            st.check("竞争实例退出后原 daemon 的就绪标记仍在",
+                     ::access((peer_run + "/daemon.ready").c_str(), F_OK) == 0);
             std::thread srv_thread([&]() { server.run(); });
 
             // 临时开放目录执行位仅用于让 nobody(65534) 穿越到 0666 socket，验证应用层 SO_PEERCRED 拦截

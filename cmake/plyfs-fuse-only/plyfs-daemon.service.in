@@ -5,6 +5,8 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/plyfs-daemon --runtime-dir %t/plyfs
+# SIGTERM detaches the controller; keep mounted workers alive for its successor.
+KillMode=process
 Restart=on-failure
 RestartSec=2
 

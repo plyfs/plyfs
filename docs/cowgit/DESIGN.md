@@ -62,7 +62,7 @@ Starting from the **parent directory** of the target repository/workspace, searc
   - On unexpected crashes on Windows, `plyfs-service` monitors workers to clean up stale Reparse Points and remount/restore the sentinel; `cowgit mount` also auto-repairs dangling mountpoint junctions.
 - **Explicit Escape Hatches**:
   - `cowgit clone` and `cowgit import` print `cowgit restore <path>` on initial creation.
-  - `cowgit convert --in-place <repo>` is opt-in only, performs fail-fast CWD & Windows open-handle preflight checks before touching any file, requires interactive `y` confirmation (or `--yes`), executes transactionally with rollback on error, and prints `cowgit restore <repo>`.
+  - `cowgit convert --in-place <repo>` is opt-in only, requires its configured store to be outside the repository tree, performs fail-fast CWD & Windows open-handle preflight checks before touching any file, and requires interactive `y` confirmation (or `--yes`). It preserves ordinary modified/added states, including staged `A` plus a different unstaged worktree value, and `!!`/`??` ignored or untracked paths; deletion, rename/copy, conflict, and type-change statuses are rejected before movement. State, index, and worktree recovery are transactional; a failed move/save/rollback retains `<store>/repos/<id>/` and its recovery registry entry instead of deleting the only secured copy, and successful conversion prints `cowgit restore <repo>`.
 
 ---
 

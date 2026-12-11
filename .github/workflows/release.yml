@@ -5,14 +5,22 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release version (e.g. 0.3.4 or 0.3.4-rc1)
+        description: Release version (e.g. 0.3.5 or 0.3.5-rc1)
         required: true
-        default: '0.3.4'
+        default: '0.3.5'
+      backends_ref:
+        description: Optional backend commit for a branch dry run (defaults to the same ref)
+        type: string
+      plugins_ref:
+        description: Optional GPL plugin commit for a branch dry run (defaults to the same ref)
+        type: string
       rebuild_dwarfs_reader:
         description: Rebuild dwarfs.dll from mhx/dwarfs source instead of using pinned release asset
         type: boolean
         required: false
         default: false
+env:
+  RELEASE_INPUT_VERSION: ${{ inputs.version || '0.3.5' }}
 jobs:
   linux-mit-glibc:
     strategy:
@@ -33,11 +41,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.backends_ref || github.ref }}
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.4' }}"
+          VER="$RELEASE_INPUT_VERSION"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
@@ -87,11 +95,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.backends_ref || github.ref }}
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.4' }}"
+          VER="$RELEASE_INPUT_VERSION"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           mkdir -p dist
           docker run --rm -v "$PWD:/work" -w /work \
@@ -127,11 +135,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.backends_ref || github.ref }}
           path: backends
       - run: |
           set -euo pipefail
-          VER="${{ inputs.version || '0.3.4' }}"
+          VER="$RELEASE_INPUT_VERSION"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VER="${GITHUB_REF#refs/tags/v}"; fi
           GEN="Unix Makefiles"; if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
           PKG_NAME="plyfs-macos-mit-${VER}-universal"
@@ -159,6 +167,13 @@ jobs:
           cmake --build bld-backends --parallel
           DYLD_LIBRARY_PATH="$STAGE/lib" ctest --test-dir bld-backends --output-on-failure
           cmake --install bld-backends
+          cmake -G "$GEN" -S plyfs/cmake/plyfs-sdk-only -B bld-sdk -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DPLYFS_SDK_REQUIRE_BACKENDS=ON -DPLYFS_SDK_BUILD_TESTS=OFF \
+            -DCMAKE_PREFIX_PATH="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$STAGE"
+          cmake --build bld-sdk --parallel
+          cmake --install bld-sdk
           cmake -G "$GEN" -S plyfs/cmake/cowgit-only -B bld-cowgit -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
@@ -169,7 +184,7 @@ jobs:
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
-          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit"; do
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/lib/libplyfs-sdk.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit"; do
             info=$(lipo -info "$f")
             echo "$info"
             echo "$info" | grep -q 'arm64'
@@ -187,6 +202,9 @@ jobs:
           "$STAGE/bin/plyfs" cat plyfs/assets/demo-qcow2-iso.qcow2 /HELLO.TXT | grep -q "Hello from plyfs"
 
           tar -C "$PWD/stage-macos" -czf "$PWD/dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
+          mkdir verify-macos
+          tar -xzf "dist/${PKG_NAME}.tar.gz" -C verify-macos
+          sh plyfs/tools/release/verify-sdk-consumer.sh "$PWD/verify-macos/$PKG_NAME" "$PWD/bld-external"
           (cd "$PWD/dist" && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
       - uses: actions/upload-artifact@v4
         with:
@@ -202,7 +220,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.backends_ref || github.ref }}
           path: plyfs-backends
       - uses: msys2/setup-msys2@v2
         with:
@@ -212,11 +230,11 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF
-          cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
+          cmake --build bld-mit --target plyfs-sdk vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target plyfs-sdk vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.4' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } else { $env:RELEASE_INPUT_VERSION }
           $base = ($ver -split '-', 2)[0]
           $peVer = if ($base -match '^\d+\.\d+\.\d+$') { "$base.0" } else { $base }
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
@@ -235,6 +253,9 @@ jobs:
           $exePath = "dist\plyfs-setup-$ver-x64.exe"
           $sha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$exePath.sha256", "$sha *$(Split-Path -Leaf $exePath)`n", (New-Object System.Text.UTF8Encoding($false)))
+          Expand-Archive -LiteralPath "dist/plyfs-windows-x64-mit-$ver.zip" -DestinationPath verify-mit-zip
+      - shell: msys2 {0}
+        run: sh plyfs/tools/release/verify-sdk-consumer.sh "$PWD/verify-mit-zip" "$PWD/bld-external"
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-mit
@@ -252,12 +273,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-backends
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.backends_ref || github.ref }}
           path: plyfs-backends
       - uses: actions/checkout@v4
         with:
           repository: plyfs/plyfs-plugins-gpl
-          ref: ${{ github.ref }}
+          ref: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.plugins_ref || github.ref }}
           path: plyfs-plugins-gpl
       - id: reader-plan
         name: Resolve DwarFS reader strategy (prebuilt asset vs source build)
@@ -375,11 +396,11 @@ jobs:
           test -f "$READER_DLL"
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
           cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL"
-          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
+          cmake --build bld-full --target plyfs-sdk vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target plyfs-sdk vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-sshfs cowgit git-cow fastfs-control-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } elseif (-not [string]::IsNullOrWhiteSpace('${{ inputs.version }}')) { '${{ inputs.version }}' } else { '0.3.4' }
+          $ver = if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') { $matches[1] } else { $env:RELEASE_INPUT_VERSION }
           $readerDll = (Resolve-Path 'reader-work/reader-build/dwarfs.dll').Path
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -FullBuildDir bld-full -FullInstallPrefix stage-full -PluginsGplRoot plyfs-plugins-gpl -OutDir dist -Version $ver -WithoutArcfmt -FullOnly -ExpectDwarfsSectionReader -DwarfsSectionReaderDll $readerDll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -399,7 +420,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./reader-work/reader-smoke.exe $extractedReader plyfs-plugins-gpl/tests/fixtures/nested.dwarfs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item -LiteralPath $extractDir -Recurse -Force
+      - shell: msys2 {0}
+        run: sh plyfs/tools/release/verify-sdk-consumer.sh "$PWD/verify-full-zip" "$PWD/bld-external"
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-full-gpl
@@ -407,8 +429,13 @@ jobs:
             dist/*.zip*
             dist/*.tar.xz*
             dist/*.7z*
+  python-wheels:
+    needs: [linux-mit-glibc, macos-mit-universal, windows-mit]
+    uses: ./.github/workflows/python-wheels.yml
+    with:
+      version: ${{ inputs.version || github.ref_name }}
   publish:
-    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-universal, windows-mit, windows-full-gpl]
+    needs: [linux-mit-glibc, linux-mit-musl, macos-mit-universal, windows-mit, windows-full-gpl, python-wheels]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -432,6 +459,7 @@ jobs:
             release-assets/*.zip
             release-assets/*.7z
             release-assets/*.exe
+            release-assets/*.whl
       - id: mode
         run: |
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
@@ -455,4 +483,5 @@ jobs:
             release-assets/*.zip*
             release-assets/*.7z*
             release-assets/*.exe*
+            release-assets/*.whl
             assets/demo-qcow2-iso.qcow2

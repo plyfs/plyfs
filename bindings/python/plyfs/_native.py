@@ -569,13 +569,16 @@ def _register_win32_dll_dirs(sdk_path: Path) -> None:
     plugins = sdk_path.parent / "plugins"
     if plugins.is_dir():
         dirs.append(plugins)
-    # Fallback runtime DLL path for developer MSYS2 builds when dependency DLLs were not copied
-    mingw_bin = Path(r"C:\DevTools\Tools\msys64\mingw64\bin")
-    if mingw_bin.is_dir() and not (sdk_path.parent / "libstdc++-6.dll").is_file():
-        dirs.append(mingw_bin)
+
+    # An uninstalled MinGW build may still need the selected toolchain's CRT.
+    runtime = os.environ.get("PLYFS_MINGW_BIN")
+    if runtime and not (sdk_path.parent / "libstdc++-6.dll").is_file():
+        mingw_bin = Path(runtime)
+        if mingw_bin.is_absolute() and mingw_bin.is_dir():
+            dirs.append(mingw_bin)
     for d in dirs:
-        if d.is_dir():
-            _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))
+        _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))
+
 
 
 def _configure_sdk_signatures(lib: ctypes.CDLL) -> None:

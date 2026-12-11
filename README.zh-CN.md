@@ -6,6 +6,8 @@
 
 [官网](https://plyfs.github.io) | [命令行指南](docs/CLI.zh-CN.md) | [安全策略](SECURITY.md) | [贡献指南](CONTRIBUTING.md) | [更新日志](CHANGELOG.md)
 
+当前下载版为 [v0.3.4](https://github.com/plyfs/plyfs/releases/latest)。0.3.5 候选版增加了可写镜像、C/Python SDK 和 13 工具 CowGit MCP 服务。
+
 > **10 秒快速安装**（或直接前往 [**Releases**](https://github.com/plyfs/plyfs/releases) 同页下载 **MIT 纯净版** 与 **Full GPLv3 全能版**）：
 > - Windows 10 1809+ / 11（完整桌面版，推荐：UAC 全局安装 + 预选 WinFsp 2.2 主引擎与 DwarFS/NTFS/Ext4 插件 + 右键“同目录挂载”与原生设置界面）：`irm https://plyfs.github.io/install-full.ps1 | iex`
 > - Windows 10 1809+ / 11（纯 MIT 免 UAC 命令行版）：`irm https://plyfs.github.io/install.ps1 | iex`
@@ -23,12 +25,12 @@
 
 | 使用场景 | 状态 | 一行示例命令 | 专属页面 |
 |---|---|---|---|
-| **大游戏与 Mod 整合包免解压挂载**（本地或远程 HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`，三档稀疏缓存 + COW 存档隔离） | **已就绪（`v0.3.5`）** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
+| **大游戏与 Mod 整合包免解压挂载**（本地或远程 HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`，三档稀疏缓存 + COW 存档隔离） | **0.3.5 候选版** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
 | **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.3.4`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
-| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`） | **已就绪（`v0.3.5`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
+| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`） | **0.3.5 候选版** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
 | **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（WinFsp / Dokany + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.3.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
 | **CowGit / AI Agent 零拷贝 CoW 沙盒与 Worktree**（`cowgit` / `git-cow`：跨 Win / Linux FUSE3 / macOS APFS 零拷贝共享 `node_modules`/`.venv` + 快照回滚 + 11 工具 MCP + `plyfs-cowgit` 插件） | **已就绪（`v0.3.4`）** | `cowgit run -- npm test` | [**CowGit 专题页**](https://plyfs.github.io/agents/) · [**设计文档**](docs/cowgit/DESIGN.md) · [**Agent 插件**](plugins/plyfs-cowgit/README.md) |
-| **跨平台 VFS / FUSE SDK 与 Python 绑定**（统一 UTF-8 C11 ABI `plyfs_vfs_c.h`、Linux `PosixFsOps -> FUSE3` 桥、免编译 `bindings/python`：`plyfs.open` / `mount` / `SimpleFS` / `fusepy`） | **已就绪（`v0.3.5`）** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK 专题页**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
+| **跨平台 VFS / FUSE SDK 与 Python 绑定**（统一 UTF-8 C11 ABI `plyfs_vfs_c.h`、Linux `PosixFsOps -> FUSE3` 桥、免编译 `bindings/python`：`plyfs.open` / `mount` / `SimpleFS` / `fusepy`） | **0.3.5 候选版** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK 专题页**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
 > **`v0.3.4` 系统支持矩阵与三端成熟度**：
 > - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（智能驱动版本检测安装向导、原生 Win32 **PlyFS Settings** 设置面板 `plyfs settings` / `plyfs config`、资源管理器右键**同目录挂载**、统一 **`WinFsp 2.2 > Dokany 2 > ProjFS`** 优先级与受信任驱动 DLL 验签，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
