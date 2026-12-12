@@ -14,6 +14,9 @@
 #define FUSE_USE_VERSION 31
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* dirent.d_type and DT_DIR */
+#endif
 
 #include <fuse3/fuse.h>
 #include <dirent.h>

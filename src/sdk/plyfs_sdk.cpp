@@ -2831,8 +2831,9 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
     auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
     const int rc = mnt->start();
     if (rc != 0) {
+        const auto error = mnt->last_error();
         std::fprintf(stderr, "%s: NFSv3 mount failed: %s\n", prog,
-                     mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+                     error.empty() ? std::strerror(rc) : error.c_str());
         return 1;
     }
     handle = new plyfs_mount_handle_t();

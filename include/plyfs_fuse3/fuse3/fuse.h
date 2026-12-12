@@ -76,15 +76,15 @@ static inline void plyfs_posix_copy_host_stat_(const struct stat *src,
     dst->st_size = (int64_t)src->st_size;
     dst->st_blksize = (int64_t)src->st_blksize;
     dst->st_blocks = (int64_t)src->st_blocks;
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     dst->st_atim.tv_sec = (int64_t)src->st_atimespec.tv_sec;
     dst->st_atim.tv_nsec = (int64_t)src->st_atimespec.tv_nsec;
     dst->st_mtim.tv_sec = (int64_t)src->st_mtimespec.tv_sec;
     dst->st_mtim.tv_nsec = (int64_t)src->st_mtimespec.tv_nsec;
     dst->st_ctim.tv_sec = (int64_t)src->st_ctimespec.tv_sec;
     dst->st_ctim.tv_nsec = (int64_t)src->st_ctimespec.tv_nsec;
-#elif defined(__GLIBC__) && !defined(__USE_XOPEN2K8)
-    /* glibc exposes separate seconds and nanoseconds in strict C99 mode. */
+#elif defined(__APPLE__) || (defined(__GLIBC__) && !defined(__USE_XOPEN2K8))
+    /* POSIX-only Darwin and strict C99 glibc expose separate seconds and nanoseconds. */
     dst->st_atim.tv_sec = (int64_t)src->st_atime;
     dst->st_atim.tv_nsec = (int64_t)src->st_atimensec;
     dst->st_mtim.tv_sec = (int64_t)src->st_mtime;
