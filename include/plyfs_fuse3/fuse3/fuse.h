@@ -104,12 +104,17 @@ static inline void plyfs_posix_copy_host_stat_(const struct stat *src,
     dst->st_ctime_sec = dst->st_ctim.tv_sec;
 }
 
+/* In strict ISO C mode glibc does not declare lstat. Match its <sys/stat.h>
+ * feature guard without changing the application's feature-test macros. */
+#if !defined(__GLIBC__) || defined(__USE_XOPEN_EXTENDED) || defined(__USE_XOPEN2K)
+#  define PLYFS_DROPIN_HAS_LSTAT_ 1
 static inline int plyfs_posix_lstat_adapt_(const char *path, struct plyfs_fuse_stat *out) {
     struct stat hst;
     if (lstat(path, &hst) != 0) return -1;
     plyfs_posix_copy_host_stat_(&hst, out);
     return 0;
 }
+#endif
 
 static inline int plyfs_posix_fstat_adapt_(int fd, struct plyfs_fuse_stat *out) {
     struct stat hst;
@@ -770,7 +775,7 @@ static inline int plyfs_fuse_main_dropin_(
 #ifdef _WIN32
 #include "../plyfs_posix_win32.h"
 #elif !defined(PLYFS_FUSE_KEEP_HOST_STAT)
-#  ifndef lstat
+#  if defined(PLYFS_DROPIN_HAS_LSTAT_) && !defined(lstat)
 #    define lstat(p, s) plyfs_posix_lstat_adapt_((p), (s))
 #  endif
 #  ifndef fstat
@@ -786,4 +791,5 @@ static inline int plyfs_fuse_statvfs(const char *path, struct plyfs_fuse_statvfs
 }
 #endif
 
+#undef PLYFS_DROPIN_HAS_LSTAT_
 #endif /* PLYFS_DROPIN_FUSE3_FUSE_H */
