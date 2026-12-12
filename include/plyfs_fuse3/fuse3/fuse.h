@@ -53,6 +53,14 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__) && defined(__cplusplus) && !defined(PLYFS_FUSE_KEEP_HOST_STAT)
+/* libc++'s nanosleep wrapper must see the system timespec, even when
+ * a consumer includes <filesystem> after this header. */
+extern "C++" {
+#include <thread>
+}
+#endif
+
 #include "fuse_common.h"
 #include "fuse_opt.h"
 #include "vfsbridge/plyfs_vfs_c.h"
