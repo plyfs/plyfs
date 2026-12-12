@@ -351,6 +351,7 @@ OP_STATFS = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(PlyfsFuseStatVfs)
 )
 OP_ACCESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+OP_MKNOD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint64)
 
 
 class PlyfsFuseOperations(ctypes.Structure):
@@ -383,6 +384,7 @@ class PlyfsFuseOperations(ctypes.Structure):
         ("utimens", OP_UTIMENS),
         ("statfs", OP_STATFS),
         ("access", OP_ACCESS),
+        ("mknod", OP_MKNOD),
     ]
 
 

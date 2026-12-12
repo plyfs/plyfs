@@ -110,6 +110,7 @@ jobs:
           else
             export PLYFS_SDK_LIB="$PWD/build-sdk/libplyfs-sdk.so"
             export PLYFS_FUSE_OVERLAY_BIN="$PWD/build-fuse/plyfs-fuse-overlay"
+            export COWGIT_OVERLAY_BIN="$PLYFS_FUSE_OVERLAY_BIN"
             export LD_LIBRARY_PATH="/tmp/plyfs-stg/lib:$PWD/build-sdk"
           fi
           "$PY" -m pytest -v -o cache_dir=/tmp/plyfs-pytest-cache bindings/python/tests

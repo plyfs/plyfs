@@ -160,11 +160,11 @@ def test_cowgit_doctor_and_sandbox_lifecycle(tmp_path: Path) -> None:
     if sys.platform.startswith("linux") and not os.access("/dev/fuse", os.R_OK | os.W_OK):
         pytest.skip("/dev/fuse not accessible")
 
-    doc = plyfs.cowgit.doctor()
-    assert doc.get("ok") is True
-
     if sys.platform == "win32" and not RW_FRONTENDS:
         pytest.skip("No RW Windows frontend available for CowGit sandbox")
+
+    doc = plyfs.cowgit.doctor()
+    assert doc.get("ok") is True
 
     repo = tmp_path / "demo_repo"
     repo.mkdir()
