@@ -1320,7 +1320,7 @@ int cmd_mcp(const std::vector<std::string> &args,
     if (sub == "-h" || sub == "--help" || sub == "help") {
         std::printf(
             "Usage:\n"
-            "  cowgit mcp                                     Start stdio JSON-RPC 2.0 MCP server (11 tools)\n"
+            "  cowgit mcp                                     Start stdio JSON-RPC 2.0 MCP server (13 tools)\n"
             "  cowgit mcp install [targets...] [options]      Register cowgit MCP in agent configs\n"
             "  cowgit mcp uninstall [targets...] [options]    Remove cowgit MCP from agent configs\n\n"
             "Targets (defaults to auto-detecting installed clients):\n"

@@ -250,7 +250,7 @@ if python3 -m venv "$BASE/.venv" >/dev/null 2>&1; then
     rm -rf "$BASE/.venv"
 fi
 
-echo "--- 6) cowgit mcp 11-tool stdio JSON-RPC 2.0 E2E (cross-CWD + worktree) ---"
+echo "--- 6) cowgit mcp 13-tool stdio JSON-RPC 2.0 E2E (cross-CWD + worktree) ---"
 python3 - "$COWGIT" "$BASE" <<'PY'
 import json, os, subprocess, sys
 
@@ -276,6 +276,7 @@ names = {t["name"] for t in r["result"]["tools"]}
 expected = {
     "sandbox_create", "sandbox_list", "sandbox_snapshot", "sandbox_reset",
     "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
+    "sandbox_exec", "cowgit_doctor",
     "worktree_add", "worktree_list", "worktree_remove",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
@@ -293,6 +294,14 @@ assert any(x["id"] == sb_id and x["mounted"] for x in sbl["sandboxes"]), f"sandb
 
 with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
     f.write("v1\n")
+health = tool(16, "cowgit_doctor", {"base_repo": base})
+assert health["git_ok"] and health["engine_ready"] and health["active_mounts"] >= 1, health
+result = tool(17, "sandbox_exec", {
+    "base_repo": base, "sandbox_id": sb_id, "argv": ["cat", "mcp_file.txt"],
+})
+assert result["exit_code"] == 0 and result["stdout"] == "v1\n", result
+assert result["sandbox_id"] == sb_id and not result["destroyed"], result
+
 snap = tool(5, "sandbox_snapshot", {"sandbox_id": sb_id, "base_repo": base, "label": "s1"})
 with open(os.path.join(sb_path, "mcp_file.txt"), "w") as f:
     f.write("broken\n")
