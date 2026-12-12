@@ -98,6 +98,10 @@ def mount(
 ) -> MountHandle:
     """Mount an image, directory, `plyfs.SimpleFS`, or `plyfs.fusepy.Operations` onto `target`.
 
+    The macOS nfs3 frontend does not support a cow directory. For callback
+    filesystems, a zero kernel_cache_timeout_sec disables NFS attribute caching
+    so that meta_ttl_ms controls metadata freshness.
+
     Returns a `MountHandle` context manager that unmounts automatically on exit.
     """
     sdk = load_sdk()

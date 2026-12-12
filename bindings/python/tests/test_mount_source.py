@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import plyfs
-from conftest import available_mount_frontends
+from conftest import available_mount_frontends, available_rw_frontends
 
 FRONTENDS = available_mount_frontends()
 
@@ -31,7 +31,18 @@ def test_mount_demo_qcow2_readonly(
     assert not h.is_running
 
 
-@pytest.mark.parametrize("fe", [f for f in FRONTENDS if f != "projfs"])
+@pytest.mark.skipif("nfs3" not in FRONTENDS, reason="requires the macOS NFSv3 frontend")
+def test_nfs3_rejects_cow_directory(demo_qcow2_path: Path, tmp_path: Path) -> None:
+    mnt = tmp_path / "mnt_nfs3"
+    cow_dir = tmp_path / "cow_nfs3"
+    with pytest.raises(plyfs.PlyfsUnsupportedError, match="cow_dir"):
+        with plyfs.mount(f"{demo_qcow2_path}#part=1", mnt, frontend="nfs3", cow=cow_dir):
+            pytest.fail("nfs3 accepted a COW directory without overlay support")
+    assert not mnt.is_mount()
+    assert not cow_dir.exists()
+
+
+@pytest.mark.parametrize("fe", available_rw_frontends())
 def test_mount_demo_qcow2_cow(
     fe: str, demo_qcow2_path: Path, tmp_path: Path
 ) -> None:

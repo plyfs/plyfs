@@ -1342,6 +1342,7 @@ int Nfs3PosixMount::start() {
         "nolocks,vers=3,tcp,port=" + std::to_string(server_->port()) +
         ",mountport=" + std::to_string(server_->port()) +
         ",soft,intr,rsize=65536,wsize=65536" +
+        (opts_.disable_attribute_cache ? ",noac" : "") +
         (opts_.read_only ? ",rdonly" : "");
 
     pid_t pid = ::fork();

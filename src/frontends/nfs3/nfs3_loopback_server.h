@@ -92,6 +92,7 @@ struct Nfs3MountOptions {
     uint32_t uid = 0;
     uint32_t gid = 0;
     uint32_t ready_timeout_ms = 15000u;
+    bool disable_attribute_cache = false;
 };
 
 /**

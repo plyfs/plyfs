@@ -2424,6 +2424,8 @@ PLYFS_SDK_API plyfs_error_t plyfs_mount_fuse_ops(
     nopts.uid = static_cast<uint32_t>(::geteuid());
     nopts.gid = static_cast<uint32_t>(::getegid());
     nopts.ready_timeout_ms = ready_timeout;
+    // The NFS client must not hide callback metadata changes past the SDK TTL.
+    nopts.disable_attribute_cache = opts->kernel_cache_timeout_sec <= 0.0;
 
     auto mnt = std::make_unique<plyfs_nfs3::Nfs3PosixMount>(std::move(fs), nopts);
     const int rc = mnt->start();

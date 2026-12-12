@@ -138,9 +138,9 @@ typedef int (*plyfs_vfs_readdir_cb)(
 typedef struct plyfs_mount_opts_t {
     uint32_t struct_size;
     uint32_t version;
-    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3" */
+    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3", "nfs3" */
     const char *format_hint;          /* Optional format/backend hint, or NULL / "auto" */
-    const char *cow_dir_utf8;         /* Optional writable COW upper directory, or NULL */
+    const char *cow_dir_utf8;         /* COW upper dir for WinFsp, Dokan or FUSE3; unsupported on nfs3 */
     const char *cache_mode;           /* Optional cache policy ("sparse", "none", "full"), or NULL */
     uint32_t read_only;               /* Non-zero to force read-only (ignored if cow_dir_utf8 set) */
     uint32_t ready_timeout_ms;        /* Mount ready timeout in ms (0 = default 15000) */
@@ -153,8 +153,8 @@ typedef struct plyfs_fuse_mount_opts_t {
     uint32_t struct_size;
     uint32_t version;
     const char *target_utf8;          /* Mount point ("M:" or directory path) */
-    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3" */
-    const char *cow_dir_utf8;         /* Optional COW upper dir (Windows WinFsp/Dokan overlay) */
+    const char *frontend;             /* "auto", "winfsp", "dokan", "projfs", "fuse3", "nfs3" */
+    const char *cow_dir_utf8;         /* COW upper dir for WinFsp, Dokan or FUSE3; unsupported on nfs3 */
     const char *fs_name;              /* Filesystem name shown to OS (optional) */
     void *user_data;                  /* Passed into plyfs_fuse_get_context()->private_data */
     uint32_t read_only;               /* Non-zero for read-only mount */
@@ -164,7 +164,7 @@ typedef struct plyfs_fuse_mount_opts_t {
     uint64_t meta_ttl_ms;             /* Metadata cache TTL in ms when caching enabled (0 = default 1000) */
     uint32_t allow_other;             /* POSIX FUSE3 allow_other flag */
     uint32_t single_thread;           /* Single-thread FUSE loop flag */
-    double kernel_cache_timeout_sec;  /* <0 = default (0.0); >=0 = FUSE entry/attr/neg timeout */
+    double kernel_cache_timeout_sec;  /* FUSE entry/attr/neg timeout (<0 = default 0); <=0 disables nfs3 attribute caching */
 } plyfs_fuse_mount_opts_t;
 
 static inline void plyfs_vfs_open_opts_init(plyfs_vfs_open_opts_t *opts) {
