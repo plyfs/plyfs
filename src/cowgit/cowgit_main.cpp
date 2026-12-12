@@ -2046,9 +2046,24 @@ int main(int argc, char **argv) {
             return c == p || (c.size() > p.size() && c.compare(0, p.size(), p) == 0 &&
                               c[p.size()] == '/');
         };
+        // Filesystem identity catches long and 8.3 aliases that MinGW's
+        // weakly_canonical may leave spelled differently.
+        auto has_repo_ancestor = [&](fs::path candidate) {
+            candidate = lexical_abs(candidate);
+            while (!candidate.empty()) {
+                std::error_code ec;
+                if (fs::equivalent(candidate, base.repo_root, ec) && !ec) return true;
+                const fs::path parent = candidate.parent_path();
+                if (parent == candidate) break;
+                candidate = parent;
+            }
+            return false;
+        };
         const fs::path repo_lex = lexical_abs(base.repo_root);
         const fs::path store_real = normalize_abs_path(base.cowgit_root);
-        if (same_or_below(lexical_abs(base.cowgit_root), repo_lex) ||
+        if (has_repo_ancestor(base.cowgit_root) ||
+            (!configured_store.empty() && has_repo_ancestor(configured_store)) ||
+            same_or_below(lexical_abs(base.cowgit_root), repo_lex) ||
             same_or_below(store_real, normalize_abs_path(base.repo_root)) ||
             (!configured_store.empty() &&
              (same_or_below(lexical_abs(configured_store), repo_lex) ||

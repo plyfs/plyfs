@@ -101,6 +101,30 @@ def run(exe: Path) -> None:
         check((repo / ".git").is_dir() and (repo / "untracked.txt").exists(),
               "in-repository store preflight changed source data")
 
+        # Exercise Windows 8.3 aliases when the volume supports them.  Git may
+        # report the long spelling while the configured store uses the short one.
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            get_short_path = ctypes.windll.kernel32.GetShortPathNameW
+            get_short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            get_short_path.restype = wintypes.DWORD
+            size = get_short_path(str(repo), None, 0)
+            if size:
+                short_path = ctypes.create_unicode_buffer(size)
+                if get_short_path(str(repo), short_path, size):
+                    short_env = {**test_env, "COWGIT_STORE_DIR": str(Path(short_path.value) / "cache" / "store")}
+                    short_store = subprocess.run(
+                        [str(exe), "--json", "convert", "--in-place", str(repo),
+                         "--frontend", "definitely-no-such-frontend", "--yes"],
+                        check=False, capture_output=True, text=True, env=short_env,
+                    )
+                    check(short_store.returncode != 0 and "store must be outside the repository tree" in short_store.stdout,
+                          f"aliased in-repository store was not rejected: {short_store.stdout}")
+                    check((repo / ".git").is_dir() and (repo / "untracked.txt").exists(),
+                          "aliased store preflight changed source data")
+
         # The -z rename record has a second pathname.  It is rejected before
         # staging so the original index/worktree pair remains recoverable.
         check(git(repo, "mv", "-f", "tracked.txt", "renamed.txt").returncode == 0,
