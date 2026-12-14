@@ -40,9 +40,10 @@ during sealing.
 ## 2. Use a snapshot in a Windows test workspace
 
 Use a disposable checkout with the matching CowGit, `plyfs-overlay.dll`, Dokany or
-WinFsp frontend, and the DwarFS plugin. Do not apply or promote changes from this
-experiment into a real repository until the CowGit diff path excludes environment
-submounts. The no-mount check below works without a driver.
+WinFsp frontend, and the DwarFS plugin. CowGit `diff`, `apply`, and `promote` now
+exclude configured environment submounts (sandboxes also add submount prefixes to
+their private `.git/info/exclude`, and `promote` refuses commits that force-staged
+submount paths). The no-mount check below works without a driver.
 
 ```powershell
 python tools/plyfs-env.py seal C:\scratch\app\node_modules --bind C:\scratch\demo --mount node_modules --name js
@@ -62,6 +63,9 @@ editing the file does not switch a running workspace. To use a previous snapshot
 point `image` at its manifest from `snapshots --json` and create a fresh workspace.
 A single OS mount presents the project files and the dependency submount. Both use
 the workspace's writable upper; the snapshot and other workspaces stay unchanged.
+To discard only the private writes under a workspace's env submount while preserving
+unrelated source edits and the shared snapshot, run `cowgit sandbox reset-env <id> [--mount <prefix>]`
+or `cowgit worktree reset-env <id|path> [--mount <prefix>]` (MCP: `sandbox_reset_env`).
 
 The script is the explicit opt-in path. An installer option for automatic reuse,
 project policies and wider integration are future entry points for the same store.
@@ -91,12 +95,15 @@ or DwarFS fork. Under `<store>/snapshots/`:
 | `<segment>.dwarfs` | An immutable image with one root file per new content ID. The current writer uses package traversal order, 128 KiB blocks and Zstd level 9. |
 | `<snapshot-id>.plyenv` | Complete path tree with metadata and a direct segment/object address for each file. The snapshot ID is the BLAKE2b-256 digest of the manifest. |
 
-The writer stages new objects, publishes their image, commits the catalog, then
-atomically publishes the manifest before updating a requested binding. Large files
-are temporarily spooled while hashing. Interruptions can leave unused data.
+The writer stages new objects, publishes their image, writes the manifest, and commits
+the catalog under a single SQLite `BEGIN IMMEDIATE` transaction so concurrent `seal` and
+`prune` operations serialize safely. Large files are temporarily spooled while hashing.
 `snapshots` counts image, manifest and catalog bytes separately, counting each image
-once. Shared segments have no automatic garbage collection yet; deleting one can
-break several snapshots. Keep the entire directory together.
+once. Use `python tools/plyfs-env.py prune [--drop <snapshot-id>...] [--dry-run] [--json]`
+to drop selected snapshots and garbage-collect unreferenced `.dwarfs` segments, catalog
+rows, and stale `.seal-*` staging directories; `prune` parses every remaining manifest
+and fails closed if any manifest is corrupt, so live segments are never removed.
+Do not delete `.dwarfs` files manually.
 
 Manifest v1 is UTF-8, tab-separated and LF-terminated. The root is implicit; parents
 precede children. Times are unsigned decimal Windows FILETIME ticks and paths

@@ -123,6 +123,70 @@ class SnapshotTests(unittest.TestCase):
         self.cli("seal", self.source, *self.bind, fail=True)
         self.assertEqual(previous, self.config.read_bytes())
 
+    @unittest.skipUnless(shutil.which("mkdwarfs"), "requires mkdwarfs on PATH")
+    def test_snapshot_prune_and_orphan_gc(self):
+        pkg = self.source / "pkg"
+        pkg.mkdir()
+        (pkg / "base.js").write_bytes(b"shared-base")
+        first = self.cli("seal", self.source, "--json")
+
+        # Second snapshot adds a unique file -> creates a second segment.
+        extra = pkg / "only-in-second.js"
+        extra.write_bytes(b"unique-second-payload")
+        second = self.cli("seal", self.source, "--json")
+        self.assertEqual((second["new_objects"], second["segments"]), (1, 2))
+
+        snaps_dir = self.store / "snapshots"
+        # Simulate an orphan unreferenced segment and stale .seal-* dir from an interrupted seal.
+        orphan_seg = snaps_dir / ("0" * 32 + ".dwarfs")
+        orphan_seg.write_bytes(b"orphan-image-bytes")
+        orphan_dir = snaps_dir / ".seal-interrupted"
+        orphan_dir.mkdir()
+        (orphan_dir / "temp").write_bytes(b"junk")
+        old_ts = os.path.getmtime(orphan_dir) - 600
+        os.utime(orphan_dir, (old_ts, old_ts))
+
+        # Dry run must report orphan segment and dir without deleting anything.
+        dry = self.cli("prune", "--dry-run", "--json")
+        self.assertEqual(dry["removed_segments"], ["0" * 32])
+        self.assertEqual(dry["removed_orphans"], [".seal-interrupted"])
+        self.assertTrue(orphan_seg.exists() and orphan_dir.exists())
+
+        # Real prune without --drop cleans orphans while keeping both snapshots and both live segments.
+        cleaned = self.cli("prune", "--json")
+        self.assertEqual(cleaned["kept_snapshots"], 2)
+        self.assertEqual(cleaned["kept_segments"], 2)
+        self.assertEqual(cleaned["removed_segments"], ["0" * 32])
+        self.assertFalse(orphan_seg.exists() or orphan_dir.exists())
+
+        # Dropping an unknown snapshot key fails closed.
+        self.cli("prune", "--drop", "f" * 64, fail=True)
+
+        # Dropping the second snapshot removes ONLY the segment exclusive to it, keeping first intact.
+        dropped = self.cli("prune", "--drop", second["key"], "--json")
+        self.assertEqual(dropped["dropped_snapshots"], [second["key"]])
+        self.assertEqual(dropped["kept_snapshots"], 1)
+        self.assertEqual(len(dropped["removed_segments"]), 1)
+        self.assertEqual(dropped["kept_segments"], 1)
+        self.assertEqual(dropped["removed_objects"], 1)
+        self.assertGreater(dropped["reclaimed_bytes"], 0)
+        self.assertFalse(Path(second["manifest"]).exists())
+        self.assertTrue(Path(first["manifest"]).exists())
+
+        # Re-sealing the same second state must pack a new object cleanly (catalog rows were purged).
+        resealed = self.cli("seal", self.source, "--json")
+        self.assertEqual(resealed["new_objects"], 1)
+        self.assertEqual(resealed["segments"], 2)
+        self.assertGreater(resealed["added_image_bytes"], 0)
+
+        # A corrupt manifest in the store must fail closed and delete zero segments.
+        corrupt = snaps_dir / ("a" * 64 + ".plyenv")
+        corrupt.write_bytes(b"NOT-A-VALID-HEADER\n")
+        before_imgs = sorted(p.name for p in snaps_dir.glob("*.dwarfs"))
+        self.cli("prune", "--drop", resealed["key"], fail=True)
+        self.assertEqual(sorted(p.name for p in snaps_dir.glob("*.dwarfs")), before_imgs)
+        self.assertTrue(Path(resealed["manifest"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

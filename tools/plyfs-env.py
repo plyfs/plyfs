@@ -276,6 +276,33 @@ def cmd_snapshots(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune(args: argparse.Namespace) -> int:
+    import sqlite3
+    from plyfs_env_store import prune_snapshots
+
+    try:
+        result = prune_snapshots(
+            default_store_root(),
+            drop_keys=args.drop or [],
+            dry_run=args.dry_run,
+        )
+    except sqlite3.Error as exc:
+        raise ValueError(f"cannot prune snapshot index: {exc}") from exc
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        verb = "Would remove" if result["dry_run"] else "Removed"
+        print(f"Snapshot GC ({result['store']}):")
+        print(f"  {verb}: {len(result['dropped_snapshots'])} snapshot(s), "
+              f"{len(result['removed_segments'])} segment(s), "
+              f"{result['removed_objects']} catalog object(s), "
+              f"{len(result['removed_orphans'])} orphan temp dir(s)")
+        print(f"  Kept: {result['kept_snapshots']} snapshot(s), {result['kept_segments']} segment(s)")
+        print(f"  Reclaimed: {result['reclaimed_bytes']:,} bytes")
+    return 0
+
+
 def load_all_envs(store: Path) -> list[dict]:
     if not store.is_dir():
         return []
@@ -391,6 +418,12 @@ def main() -> int:
     snapshots = sub.add_parser("snapshots", help="List sealed views and shared DwarFS storage usage")
     snapshots.add_argument("--json", action="store_true")
     snapshots.set_defaults(func=cmd_snapshots)
+
+    prune = sub.add_parser("prune", help="Drop selected snapshots and garbage-collect unreferenced DwarFS segments")
+    prune.add_argument("--drop", action="append", default=[], help="Snapshot key to drop (repeatable)")
+    prune.add_argument("--dry-run", action="store_true", help="Report what would be removed without deleting")
+    prune.add_argument("--json", action="store_true")
+    prune.set_defaults(func=cmd_prune)
 
     pl = sub.add_parser("list", help="List single-image captures")
     pl.add_argument("--json", action="store_true")

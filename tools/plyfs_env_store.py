@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -171,21 +173,20 @@ def seal(source: Path, store: Path) -> dict:
                     source_bytes += st.st_size
                 manifest.extend(line.encode("utf-8"))
             added_bytes = batch.publish(root)
+            # Publish the manifest before releasing the SQLite write lock so a
+            # concurrent prune_snapshots() sees it as live before examining segments.
+            key = hashlib.blake2b(manifest, digest_size=32).hexdigest()
+            dest = root / f"{key}.plyenv"
+            if not dest.exists():
+                temp = Path(tmp) / dest.name
+                with temp.open("xb") as f:
+                    f.write(manifest)
+                    f.flush()
+                    os.fsync(f.fileno())
+                temp.replace(dest)
+            elif dest.read_bytes() != manifest:
+                raise ValueError(f"corrupt snapshot already exists: {dest}")
             db.commit()
-
-        # A failed or interrupted build may leave an unused segment, never a
-        # partially written manifest visible under its final name.
-        key = hashlib.blake2b(manifest, digest_size=32).hexdigest()
-        dest = root / f"{key}.plyenv"
-        if not dest.exists():
-            temp = Path(tmp) / dest.name
-            with temp.open("xb") as f:
-                f.write(manifest)
-                f.flush()
-                os.fsync(f.fileno())
-            temp.replace(dest)
-        elif dest.read_bytes() != manifest:
-            raise ValueError(f"corrupt snapshot already exists: {dest}")
     return {
         "key": key, "manifest": dest.as_posix(), "files": files, "dirs": dirs,
         "source_bytes": source_bytes, "manifest_bytes": len(manifest),
@@ -194,24 +195,32 @@ def seal(source: Path, store: Path) -> dict:
     }
 
 
+def _parse_manifest(path: Path) -> tuple[int, set[str]]:
+    files = 0
+    segments: set[str] = set()
+    with path.open("rb") as f:
+        if f.readline() != HEADER:
+            raise ValueError(f"unsupported manifest: {path}")
+        for line in f:
+            if line.startswith(b"F\t"):
+                fields = line.split(b"\t", 5)
+                if len(fields) != 6:
+                    raise ValueError(f"malformed manifest: {path}")
+                seg = fields[3].decode("ascii")
+                if not re.fullmatch(r"[0-9a-f]{32}", seg):
+                    raise ValueError(f"invalid segment reference in manifest: {path}")
+                segments.add(seg)
+                files += 1
+    return files, segments
+
+
 def inventory(store: Path) -> dict:
     """Count each shared image once, regardless of how many views use it."""
     root = store / "snapshots"
     snapshots = []
     manifest_bytes = 0
     for path in sorted(root.glob("*.plyenv")):
-        files = 0
-        segments = set()
-        with path.open("rb") as f:
-            if f.readline() != HEADER:
-                raise ValueError(f"unsupported manifest: {path}")
-            for line in f:
-                if line.startswith(b"F\t"):
-                    fields = line.split(b"\t", 5)
-                    if len(fields) != 6:
-                        raise ValueError(f"malformed manifest: {path}")
-                    segments.add(fields[3])
-                    files += 1
+        files, segments = _parse_manifest(path)
         manifest_bytes += path.stat().st_size
         snapshots.append({"key": path.stem, "manifest": path.as_posix(),
                           "files": files, "segments": len(segments)})
@@ -222,4 +231,104 @@ def inventory(store: Path) -> dict:
         "image_bytes": sum(path.stat().st_size for path in images),
         "manifest_bytes": manifest_bytes,
         "index_bytes": index.stat().st_size if index.exists() else 0,
+    }
+
+
+def prune_snapshots(store: Path,
+                    drop_keys: list[str] | None = None,
+                    dry_run: bool = False,
+                    orphan_age_sec: float = 300.0) -> dict:
+    """Safely drop named snapshots and garbage-collect unreferenced DwarFS segments.
+
+    Acquires the same SQLite BEGIN IMMEDIATE lock as seal(), parses every remaining
+    .plyenv manifest (failing closed if any manifest is corrupt), removes dropped
+    manifests and unreachable index rows before unlinking dead .dwarfs segments, and
+    cleans stale .seal-* staging directories.
+    """
+    root = (store / "snapshots").resolve()
+    if not root.is_dir():
+        return {
+            "store": root.as_posix(), "dry_run": dry_run,
+            "dropped_snapshots": [], "kept_snapshots": 0,
+            "removed_segments": [], "kept_segments": 0,
+            "removed_objects": 0, "removed_orphans": [], "reclaimed_bytes": 0,
+        }
+
+    normalized_drops: list[str] = []
+    seen_drops: set[str] = set()
+    for raw in drop_keys or ():
+        key = raw.strip()
+        if key.endswith(".plyenv"):
+            key = key[:-7]
+        if not re.fullmatch(r"[0-9a-f]{64}", key):
+            raise ValueError(f"invalid snapshot key: {raw!r}")
+        if key not in seen_drops:
+            seen_drops.add(key)
+            normalized_drops.append(key)
+
+    with closing(sqlite3.connect(root / "index.sqlite")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS objects "
+                   "(id TEXT PRIMARY KEY, segment TEXT NOT NULL) WITHOUT ROWID")
+
+        manifests = {p.stem: p for p in sorted(root.glob("*.plyenv"))}
+        for key in normalized_drops:
+            if key not in manifests:
+                raise ValueError(f"snapshot not found: {key}")
+
+        to_drop = [manifests[k] for k in normalized_drops]
+        to_keep = [p for k, p in manifests.items() if k not in seen_drops]
+
+        # Fail closed: every kept manifest must parse cleanly before any segment is deleted.
+        live_segments: set[str] = set()
+        for path in to_keep:
+            _, segs = _parse_manifest(path)
+            live_segments.update(segs)
+
+        image_files = [p for p in sorted(root.glob("*.dwarfs")) if re.fullmatch(r"[0-9a-f]{32}", p.stem)]
+        dead_files = [p for p in image_files if p.stem not in live_segments]
+        kept_files = [p for p in image_files if p.stem in live_segments]
+
+        db_segments = [row[0] for row in db.execute("SELECT DISTINCT segment FROM objects").fetchall()]
+        dead_db_segments = [seg for seg in db_segments if seg not in live_segments]
+        removed_objects = 0
+        for seg in dead_db_segments:
+            removed_objects += db.execute("SELECT COUNT(*) FROM objects WHERE segment=?", (seg,)).fetchone()[0]
+
+        now = time.time()
+        orphan_dirs: list[Path] = []
+        for cand in sorted(root.glob(".seal-*")):
+            if cand.is_dir():
+                try:
+                    if now - cand.stat().st_mtime >= orphan_age_sec:
+                        orphan_dirs.append(cand)
+                except OSError:
+                    pass
+
+        reclaimed_bytes = sum(p.stat().st_size for p in to_drop) + sum(p.stat().st_size for p in dead_files)
+
+        if dry_run:
+            db.rollback()
+        else:
+            # Remove dropped manifests first so remaining manifests never reference deleted segments.
+            for path in to_drop:
+                path.unlink()
+            for seg in dead_db_segments:
+                db.execute("DELETE FROM objects WHERE segment=?", (seg,))
+            db.commit()
+            for path in dead_files:
+                path.unlink(missing_ok=True)
+            for cand in orphan_dirs:
+                shutil.rmtree(cand, ignore_errors=True)
+
+    return {
+        "store": root.as_posix(),
+        "dry_run": dry_run,
+        "dropped_snapshots": [p.stem for p in to_drop],
+        "kept_snapshots": len(to_keep),
+        "removed_segments": [p.stem for p in dead_files],
+        "kept_segments": len(kept_files),
+        "removed_objects": removed_objects,
+        "removed_orphans": [p.name for p in orphan_dirs],
+        "reclaimed_bytes": reclaimed_bytes,
     }
