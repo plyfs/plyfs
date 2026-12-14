@@ -469,7 +469,7 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string frontend = "auto";
         bool include_dirty = true;
         bool include_diff = true;
-        int64_t max_out_i = 16384;
+        long long max_out_i = 16384;
         json::get_string(args_json, "command", &command);
         json::get_string_array(args_json, "argv", &argv);
         json::get_string(args_json, "sandbox_id", &sandbox_id);
