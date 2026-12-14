@@ -14,6 +14,7 @@
 #include "cowgit_store.h"
 #ifdef _WIN32
 #include "runtime/config/plyfs_config.h"
+#include "cowgit_fsmonitor_win.h"
 #endif
 
 #include <algorithm>
@@ -30,13 +31,19 @@
 #ifdef PLYFS_VERSION_STRING
 #define COWGIT_VERSION_STRING PLYFS_VERSION_STRING
 #else
-#define COWGIT_VERSION_STRING "0.3.4"
+#define COWGIT_VERSION_STRING "0.4.0"
 #endif
 #endif
 
 namespace {
 
 using namespace cowgit;
+
+#ifdef _WIN32
+constexpr char kMonitorOption[] = " [--fsmonitor]";
+#else
+constexpr char kMonitorOption[] = "";
+#endif
 
 void print_usage() {
     std::printf(
@@ -55,10 +62,10 @@ void print_usage() {
         "  sandbox promote <id> --branch <name>\n"
         "  sandbox destroy <id> [--force]\n\n"
         "COW Worktrees (respects standard git worktree semantics + COW ignored deps):\n"
-        "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]\n"
+        "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]%s\n"
         "  worktree list [base]\n"
         "  worktree remove <id|path> [--force]\n"
-        "  worktree mount <id|path>\n"
+        "  worktree mount <id|path>%s\n"
         "  worktree unmount <id|path>\n\n"
         "Managed Repositories & Workspace:\n"
         "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
@@ -83,7 +90,7 @@ void print_usage() {
         "  --json                            Machine-readable JSON output\n"
         "  -v, --version                     Show version\n"
         "  -h, --help                        Show help\n",
-        COWGIT_VERSION_STRING);
+        COWGIT_VERSION_STRING, kMonitorOption, kMonitorOption);
 }
 
 void print_error(bool as_json, const std::string &msg) {
@@ -750,11 +757,15 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::printf(
             "Usage: cowgit worktree <subcommand> [args...]\n\n"
             "Subcommands:\n"
-            "  add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>]\n"
+            "  add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>]%s\n"
             "  list [base]\n"
             "  remove <id|path> [--force]\n"
-            "  mount <id|path>\n"
-            "  unmount <id|path>\n");
+            "  mount <id|path>%s\n"
+            "  unmount <id|path>\n", kMonitorOption, kMonitorOption);
+#ifdef _WIN32
+        std::printf("\n  --fsmonitor  Experimental WinFsp hook for this mount only. Requires a detached\n"
+            "               checkout and existing extensions.worktreeConfig=true.\n");
+#endif
         return args.empty() ? 2 : 0;
     }
     const std::string &sub = args[0];
@@ -765,6 +776,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::string branch;
         bool create_branch = false;
         std::string start_ref = "HEAD";
+        bool fsmonitor = false;
         std::string base_opt = ".";
         std::string frontend = "auto";
         std::vector<std::string> cli_share;
@@ -772,8 +784,12 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--submount <rel=src>]\n");
+                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--submount <rel=src>]%s\n", kMonitorOption);
                 return 0;
+#ifdef _WIN32
+            } else if (args[i] == "--fsmonitor") {
+                fsmonitor = true;
+#endif
             } else if (args[i] == "-b" && i + 1 < args.size()) {
                 branch = args[++i];
                 create_branch = true;
@@ -893,6 +909,8 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         MountOptions mopts;
         mopts.frontend = frontend;
+        mopts.fresh_worktree = true;
+        mopts.fsmonitor = fsmonitor;
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
             cleanup_external_mountpoint(e);
@@ -993,12 +1011,26 @@ int cmd_worktree(const std::vector<std::string> &args,
     if (sub == "mount") {
         MountOptions mopts;
         mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+#ifdef _WIN32
+        mopts.fsmonitor = args.size() == 3 && args[2] == "--fsmonitor";
+#endif
+        if (args.size() > 2 && !mopts.fsmonitor) {
+            print_error(as_json, std::string("usage: cowgit worktree mount <id|path>") + kMonitorOption);
+            return 2;
+        }
         if (!engine_mount(entry, mopts, &err)) {
             print_error(as_json, err);
             return 1;
         }
-        if (as_json) std::printf("{\"ok\": true, \"mounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
-        else std::printf("Mounted worktree %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+        const auto warn = engine_last_mount_warning();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
+            if (!warn.empty()) std::printf(", \"warning\": %s", json::quote(warn).c_str());
+            std::printf("}\n");
+        } else {
+            std::printf("Mounted worktree %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            if (!warn.empty()) std::fprintf(stderr, "Warning: %s\n", warn.c_str());
+        }
         return 0;
     }
     if (sub == "unmount") {
@@ -1777,6 +1809,12 @@ int main(int argc, char **argv) {
     }
 
 #ifdef _WIN32
+    // A bare executable path lets Git invoke the v2 hook without a shell.
+    // Keep the explicit subcommand for existing worktree configurations.
+    if (argc == 3 && std::strcmp(argv[1], "2") == 0)
+        return cowgit::run_fsmonitor_hook(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "_fsmonitor") == 0)
+        return cowgit::run_fsmonitor_hook(argc - 1, argv + 1);
     // Load unified PlyFS user/system config.toml and propagate defaults (e.g. default_frontend)
     // without overriding explicit environment variables or CLI flags.
     (void)plyfs::config::load_and_apply_runtime_config(false);

@@ -151,16 +151,16 @@ Mounts a read-only view, runs one target executable against it, waits for exit, 
 
 ## 5. Drive Letters & Driver Architecture (Dokany 2 / ProjFS Auto-Drive / WinFsp)
 
-Default automatic frontend priority is **Dokany 2 (primary) > Windows ProjFS (pure-MIT driverless fallback) > WinFsp (fallback)**. For drive-letter targets (`X:`), priority is **Dokany 2 > WinFsp > ProjFS auto-drive**.
+Frontend selection depends on the mount type, installed plugins and configured preference. Use `-f` to request a particular frontend. Writable CowGit workspaces prefer WinFsp, then Dokany 2, and do not use ProjFS.
 
-1. **Dokany 2 (Primary Engine, Zero-Disk-Write, LGPL-3.0)**
+1. **Dokany 2 (LGPL-3.0)**
    - Natively mounts onto drive letters (`X:`) or empty folders with strict zero disk writes on partial reads — ideal for large images and active SFTP/SSHFS trees.
    - Requires the optional Full GPL/LGPL plugin pack (`dokany-frontend.dll`) and the Dokany 2 system driver.
 2. **Windows ProjFS (Built-in, Pure MIT, Driverless Fallback + Auto-Drive)**
    - Built into Windows 10 (1809+) and Windows 11; requires no third-party kernel driver or Administrator privileges.
    - **Built-in automatic drive letters (`v0.2.1+`)**: Passing a drive letter directly (`plyfs mount -d -f projfs demo.zip X:` or `plyfs sshfs user@host:/dir X:`) creates a managed staging folder under `%LOCALAPPDATA%\PlyFS\projfs-drives\`, binds `X:` via `DefineDosDeviceW`, and unbinds & cleans up automatically on `Ctrl+C` — no manual `subst` required.
-3. **WinFsp (Optional Fallback Driver, GPL-3.0 + FLOSS)**
-   - Native drive-letter fallback for environments with WinFsp installed (`winfsp-frontend.dll`); select explicitly with `-f winfsp`.
+3. **WinFsp (GPL-3.0 + FLOSS)**
+   - Native drive-letter support for environments with WinFsp installed (`winfsp-frontend.dll`); select explicitly with `-f winfsp`.
 
 ---
 
@@ -194,7 +194,7 @@ For direct FUSE3 binaries (`plyfs-fuse-ro` / `plyfs-fuse-overlay`), kernel metad
 
 ## 8. CowGit (`cowgit` / `git-cow`) & AI Agent MCP (`v0.3.1+`)
 
-`cowgit` (also callable via `git cow <subcommand>`) provides instant Copy-on-Write Git sandboxes and worktrees across Windows (Dokany 2 / WinFsp), Linux (FUSE3), and macOS (native APFS `clonefile(2)`):
+`cowgit` (also callable via `git cow <subcommand>`) provides Copy-on-Write Git sandboxes and worktrees across Windows (Dokany 2 / WinFsp), Linux (FUSE3), and macOS (native APFS `clonefile(2)`):
 
 ```bash
 # Run an experiment safely and choose apply / branch / discard on exit
@@ -221,6 +221,19 @@ cowgit mcp uninstall --all --dry-run
 cowgit clone <repo-url> <dest> --frontend winfsp
 cowgit shim status              # enable | disable | status (bypassed automatically via COWGIT_SHIM_BYPASS=1)
 ```
+
+**Experimental FSMonitor (Windows).** In a repository that already has `extensions.worktreeConfig=true`, create a detached WinFsp worktree without shares or submounts. Ordinary Git can then query CowGit for changes without a PATH shim or per-command options.
+
+```powershell
+cowgit worktree add ../review --frontend winfsp --fsmonitor
+git -C ../review status
+cowgit worktree unmount ../review
+cowgit worktree mount ../review --fsmonitor
+```
+
+The option applies to one mount. Unmount removes only the hook CowGit installed. Omit `--fsmonitor` to remount normally. If the worktree is ineligible or Git already has monitor settings, CowGit warns and leaves those settings alone. See [eligibility and fallback](wave2/WORKSPACE_PERFORMANCE.md#p15--ordinary-git-in-one-worktree).
+
+For repeated `git status` calls, see [Git's untracked cache](wave2/WORKSPACE_PERFORMANCE.md#p16--untracked-discovery). The first query still scans directories. Git can retain the cache in the worktree index even after CowGit removes the hook.
 
 Add `.cowgit.toml` at the repository root to auto-share gitignored dependencies across worktrees or customize the mount directory (e.g., non-dot `mount_base` for Node/Express servers):
 

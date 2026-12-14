@@ -281,7 +281,8 @@ std::vector<wchar_t> build_env_with_shim_bypass_w() {
 
 } // namespace
 
-ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
+static ProcessResult run_process_win(const std::vector<std::string> &argv,
+                                     const fs::path &cwd, const std::string *input) {
     ProcessResult res;
     if (argv.empty()) return res;
 
@@ -304,14 +305,29 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
     SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE child_in = INVALID_HANDLE_VALUE;
+    HANDLE input_writer = nullptr;
+    if (input) {
+        if (!CreatePipe(&child_in, &input_writer, &sa, 0) ||
+            !SetHandleInformation(input_writer, HANDLE_FLAG_INHERIT, 0)) {
+            if (input_writer) CloseHandle(input_writer);
+            if (child_in != INVALID_HANDLE_VALUE) CloseHandle(child_in);
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            CloseHandle(err_read);
+            CloseHandle(err_write);
+            res.stderr_str = "CreatePipe(stdin) failed";
+            return res;
+        }
+    } else {
+        child_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = (child_in != INVALID_HANDLE_VALUE) ? child_in : GetStdHandle(STD_INPUT_HANDLE);
     si.hStdOutput = out_write;
     si.hStdError = err_write;
 
@@ -337,21 +353,30 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
         &si,
         &pi);
 
+    const DWORD create_error = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(out_write);
     CloseHandle(err_write);
-    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (child_in != INVALID_HANDLE_VALUE) CloseHandle(child_in);
 
     if (!ok) {
-        const DWORD gle = GetLastError();
+        if (input_writer) CloseHandle(input_writer);
         CloseHandle(out_read);
         CloseHandle(err_read);
         res.exit_code = 127;
-        res.stderr_str = "CreateProcessW failed (gle=" + std::to_string(gle) + ")";
+        res.stderr_str = "CreateProcessW failed (gle=" + std::to_string(create_error) + ")";
         return res;
     }
 
     std::thread t_out(drain_pipe_to_string, out_read, &res.stdout_str);
     std::thread t_err(drain_pipe_to_string, err_read, &res.stderr_str);
+    bool sent = true;
+    if (input_writer) {
+        DWORD written = 0;
+        sent = input->size() <= MAXDWORD &&
+               WriteFile(input_writer, input->data(), static_cast<DWORD>(input->size()), &written, nullptr) &&
+               written == input->size();
+        CloseHandle(input_writer);
+    }
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
@@ -360,11 +385,20 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
 
     t_out.join();
     t_err.join();
+    if (!sent) res.exit_code = -1;
     CloseHandle(out_read);
     CloseHandle(err_read);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return res;
+}
+
+ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
+    return run_process_win(argv, cwd, nullptr);
+}
+
+ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input) {
+    return run_process_win(argv, {}, &input);
 }
 
 int run_interactive_process(const std::vector<std::string> &argv, const fs::path &cwd) {

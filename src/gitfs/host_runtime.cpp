@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "host_runtime.h"
+#include "fsmonitor_pipe_win.h"
 #include <windows.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -34,31 +35,6 @@ bool fsmonitor_disabled_env() {
     return (n > 0 && wcscmp(buf, L"0") == 0);
 }
 
-std::wstring normalize_fsmonitor_repo_path(const std::wstring &raw) {
-    if (raw.empty()) return {};
-    DWORD cap = MAX_PATH;
-    std::wstring full(cap, L'\0');
-    DWORD n = GetFullPathNameW(raw.c_str(), cap, full.data(), nullptr);
-    if (n >= cap) {
-        cap = n + 1;
-        full.assign(cap, L'\0');
-        n = GetFullPathNameW(raw.c_str(), cap, full.data(), nullptr);
-    }
-    std::wstring w = (n > 0 && n < cap) ? full.substr(0, n) : raw;
-
-    std::wstring lng(std::max<DWORD>(MAX_PATH, static_cast<DWORD>(w.size()) + 16), L'\0');
-    DWORD ln = GetLongPathNameW(w.c_str(), lng.data(), static_cast<DWORD>(lng.size()));
-    if (ln >= lng.size()) {
-        lng.assign(ln + 1, L'\0');
-        ln = GetLongPathNameW(w.c_str(), lng.data(), static_cast<DWORD>(lng.size()));
-    }
-    if (ln > 0 && ln < lng.size()) w.assign(lng.data(), ln);
-
-    for (wchar_t &c : w) if (c == L'/') c = L'\\';
-    while (w.size() > 3 && w.back() == L'\\') w.pop_back();
-    if (!w.empty()) CharLowerBuffW(w.data(), static_cast<DWORD>(w.size()));
-    return w;
-}
 
 std::string fsm_wide_to_utf8(const std::wstring &w) {
     if (w.empty()) return {};
@@ -109,7 +85,8 @@ public:
         : repo_(std::move(repo)),
           data_root_(std::move(data_root)),
           overlay_frontend_(overlay_frontend),
-          pipe_name_(fastgit_fsmonitor_pipe_name(repo_)) {
+          pipe_(repo_, fsmonitor::Host::FastGit,
+                [this](const std::string &token) { return build_response(token); }) {
         token_prefix_ = "fg:" + std::to_string(GetCurrentProcessId()) + ":" +
                         std::to_string(GetTickCount64()) + ":";
     }
@@ -159,54 +136,10 @@ public:
         if (!p2.empty() && p2 != p1) push_entry(p2);
     }
 
-    bool start() {
-        if (running_.load() || pipe_name_.empty()) return false;
-        stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!stop_event_) return false;
-        HANDLE first_pipe = create_pipe_instance();
-        if (first_pipe == INVALID_HANDLE_VALUE) {
-            CloseHandle(stop_event_);
-            stop_event_ = nullptr;
-            return false;
-        }
-        running_.store(true);
-        worker_ = std::thread([this, first_pipe]() { server_loop(first_pipe); });
-        return true;
-    }
-
-    void stop() {
-        if (!running_.exchange(false)) return;
-        if (stop_event_) SetEvent(stop_event_);
-        if (worker_.joinable()) worker_.join();
-        if (stop_event_) {
-            CloseHandle(stop_event_);
-            stop_event_ = nullptr;
-        }
-    }
+    bool start() { return pipe_.start(); }
+    void stop() { pipe_.stop(); }
 
 private:
-    HANDLE create_pipe_instance() const {
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        SECURITY_ATTRIBUTES sa{};
-        SECURITY_ATTRIBUTES *sa_ptr = nullptr;
-        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"D:(A;;GRGW;;;SY)(A;;GRGW;;;BA)(A;;GRGW;;;IU)(A;;GA;;;OW)",
-                SDDL_REVISION_1, &sd, nullptr)) {
-            sa.nLength = sizeof(sa);
-            sa.lpSecurityDescriptor = sd;
-            sa.bInheritHandle = FALSE;
-            sa_ptr = &sa;
-        }
-        HANDLE h = CreateNamedPipeW(
-            pipe_name_.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            65536, 65536, 50, sa_ptr);
-        if (sd) LocalFree(sd);
-        return h;
-    }
-
     std::string build_response(const std::string &req_token) {
         std::lock_guard<std::mutex> lock(mu_);
         std::string resp = token_prefix_ + std::to_string(seq_);
@@ -260,119 +193,10 @@ private:
         return resp;
     }
 
-    void handle_client(HANDLE pipe) {
-        char buf[4096];
-        std::string req;
-        OVERLAPPED ov{};
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (ov.hEvent) {
-            while (req.size() < 4096) {
-                DWORD got = 0;
-                ResetEvent(ov.hEvent);
-                BOOL ok = ReadFile(pipe, buf, sizeof(buf), &got, &ov);
-                if (!ok) {
-                    const DWORD err = GetLastError();
-                    if (err == ERROR_IO_PENDING) {
-                        HANDLE hs[2] = {ov.hEvent, stop_event_};
-                        DWORD wr = WaitForMultipleObjects(2, hs, FALSE, 2000);
-                        if (wr != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &got, FALSE)) {
-                            CancelIo(pipe);
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if (got == 0) break;
-                req.append(buf, got);
-                // 请求格式："2\0<token>\0"
-                const size_t n1 = req.find('\0');
-                if (n1 != std::string::npos && req.find('\0', n1 + 1) != std::string::npos)
-                    break;
-            }
-            const size_t n1 = req.find('\0');
-            const size_t n2 = (n1 == std::string::npos) ? std::string::npos : req.find('\0', n1 + 1);
-            if (n1 != std::string::npos && n2 != std::string::npos && req.compare(0, n1, "2") == 0) {
-                const std::string token = req.substr(n1 + 1, n2 - (n1 + 1));
-                const std::string resp = build_response(token);
-                size_t off = 0;
-                while (off < resp.size()) {
-                    DWORD put = 0;
-                    ResetEvent(ov.hEvent);
-                    const DWORD chunk = static_cast<DWORD>(std::min<size_t>(resp.size() - off, 65536u));
-                    BOOL ok = WriteFile(pipe, resp.data() + off, chunk, &put, &ov);
-                    if (!ok) {
-                        const DWORD err = GetLastError();
-                        if (err == ERROR_IO_PENDING) {
-                            HANDLE hs[2] = {ov.hEvent, stop_event_};
-                            DWORD wr = WaitForMultipleObjects(2, hs, FALSE, 5000);
-                            if (wr != WAIT_OBJECT_0 || !GetOverlappedResult(pipe, &ov, &put, FALSE)) {
-                                CancelIo(pipe);
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if (put == 0) break;
-                    off += put;
-                }
-            }
-            CloseHandle(ov.hEvent);
-        }
-        CloseHandle(pipe);
-    }
-
-    void server_loop(HANDLE cur_pipe) {
-        HANDLE ov_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ov_ev) {
-            CloseHandle(cur_pipe);
-            return;
-        }
-        while (running_.load() && cur_pipe != INVALID_HANDLE_VALUE) {
-            OVERLAPPED ov{};
-            ov.hEvent = ov_ev;
-            ResetEvent(ov_ev);
-            BOOL connected = ConnectNamedPipe(cur_pipe, &ov);
-            if (!connected) {
-                const DWORD err = GetLastError();
-                if (err == ERROR_PIPE_CONNECTED) {
-                    connected = TRUE;
-                } else if (err == ERROR_IO_PENDING) {
-                    HANDLE hs[2] = {stop_event_, ov_ev};
-                    DWORD wr = WaitForMultipleObjects(2, hs, FALSE, INFINITE);
-                    if (wr == WAIT_OBJECT_0 || !running_.load()) {
-                        CancelIo(cur_pipe);
-                        CloseHandle(cur_pipe);
-                        cur_pipe = INVALID_HANDLE_VALUE;
-                        break;
-                    }
-                    DWORD dummy = 0;
-                    connected = GetOverlappedResult(cur_pipe, &ov, &dummy, FALSE);
-                } else {
-                    CloseHandle(cur_pipe);
-                    cur_pipe = create_pipe_instance();
-                    continue;
-                }
-            }
-            if (!running_.load()) {
-                CloseHandle(cur_pipe);
-                cur_pipe = INVALID_HANDLE_VALUE;
-                break;
-            }
-            // 先创建下一个监听实例再服务当前连接，彻底消除 ERROR_FILE_NOT_FOUND 窗口。
-            HANDLE next_pipe = create_pipe_instance();
-            handle_client(cur_pipe);
-            cur_pipe = next_pipe;
-        }
-        if (cur_pipe != INVALID_HANDLE_VALUE) CloseHandle(cur_pipe);
-        CloseHandle(ov_ev);
-    }
 
     std::wstring repo_;
     std::wstring data_root_;
     bool overlay_frontend_ = false;
-    std::wstring pipe_name_;
     std::string token_prefix_;
     std::mutex mu_;
     uint64_t seq_ = 0;
@@ -383,9 +207,7 @@ private:
     };
     std::deque<JournalItem> journal_;
     std::vector<std::string> initial_dirty_;
-    HANDLE stop_event_ = nullptr;
-    std::thread worker_;
-    std::atomic<bool> running_{false};
+    fsmonitor::PipeServer pipe_;
 };
 
 bool missing_request_error(const HostError &e) {
@@ -889,24 +711,7 @@ int run_controlled_mount_host(VfsFrontend &frontend, const ControlledHostConfig 
 }
 
 std::wstring fastgit_fsmonitor_pipe_name(const std::wstring &repo_path) {
-    const std::wstring norm = normalize_fsmonitor_repo_path(repo_path);
-    if (norm.empty()) return {};
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-    for (wchar_t c : norm) {
-        const unsigned char lo = static_cast<unsigned char>(c & 0xFFu);
-        const unsigned char hi = static_cast<unsigned char>((c >> 8) & 0xFFu);
-        h1 ^= lo; h1 *= 1099511628211ULL;
-        h1 ^= hi; h1 *= 1099511628211ULL;
-        h2 ^= hi; h2 *= 1099511628211ULL;
-        h2 ^= lo; h2 *= 1099511628211ULL;
-    }
-    wchar_t buf[64]{};
-    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]),
-                  L"\\\\.\\pipe\\fastgit-fsm-%016llx%016llx",
-                  static_cast<unsigned long long>(h1),
-                  static_cast<unsigned long long>(h2));
-    return std::wstring(buf);
+    return fsmonitor::pipe_name(repo_path, fsmonitor::Host::FastGit);
 }
 
 int fastgit_fsmonitor_hook_main(int argc, wchar_t **argv) {
@@ -916,65 +721,7 @@ int fastgit_fsmonitor_hook_main(int argc, wchar_t **argv) {
     const std::string token = fsm_wide_to_utf8(argv[2]);
     if (token.empty() || token.find('\0') != std::string::npos) return 1;
 
-    DWORD cap = GetCurrentDirectoryW(0, nullptr);
-    if (cap == 0) return 1;
-    std::wstring cwd(cap, L'\0');
-    const DWORD n = GetCurrentDirectoryW(cap, cwd.data());
-    if (n == 0 || n >= cap) return 1;
-    cwd.resize(n);
-
-    const std::wstring pipe_name = fastgit_fsmonitor_pipe_name(cwd);
-    if (pipe_name.empty()) return 1;
-
-    HANDLE h = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        h = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_PIPE_BUSY) return 1;
-        if (!WaitNamedPipeW(pipe_name.c_str(), 200)) return 1;
-    }
-    if (h == INVALID_HANDLE_VALUE) return 1;
-
-    std::string req = "2";
-    req.push_back('\0');
-    req.append(token);
-    req.push_back('\0');
-    size_t sent = 0;
-    while (sent < req.size()) {
-        DWORD put = 0;
-        if (!WriteFile(h, req.data() + sent, static_cast<DWORD>(req.size() - sent), &put, nullptr) ||
-            put == 0) {
-            CloseHandle(h);
-            return 1;
-        }
-        sent += put;
-    }
-
-    std::string resp;
-    char buf[16384];
-    for (;;) {
-        DWORD got = 0;
-        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) {
-            const DWORD err = GetLastError();
-            if (err == ERROR_BROKEN_PIPE) break;
-            if (err == ERROR_MORE_DATA && got > 0) {
-                resp.append(buf, got);
-                continue;
-            }
-            CloseHandle(h);
-            return 1;
-        }
-        if (got == 0) break;
-        resp.append(buf, got);
-    }
-    CloseHandle(h);
-
-    if (resp.find('\0') == std::string::npos) return 1;
-    _setmode(_fileno(stdout), _O_BINARY);
-    if (fwrite(resp.data(), 1, resp.size(), stdout) != resp.size()) return 1;
-    fflush(stdout);
-    return 0;
+    return fsmonitor::hook(fsmonitor::Host::FastGit, token);
 }
 
 // ==================================================================

@@ -1,4 +1,6 @@
-# CowGit Architecture & Design Specification (`v0.3.0`)
+# CowGit architecture: original v0.3.0 design
+
+For current work and acceptance criteria, see the [workspace performance roadmap](../wave2/WORKSPACE_PERFORMANCE.md).
 
 > **CowGit** — Instant Copy-on-Write Git Workspaces, Dependency-Inheriting Worktrees & AI Agent Sandboxes, powered by **PlyFS** (Pure MIT).
 
@@ -9,10 +11,10 @@
 1. **Zero-Touch Original Repository**: Existing Git repositories are never modified or hollowed out by default. Primary workflows (`cowgit run`, `cowgit sandbox`, `cowgit worktree`, `cowgit clone`, `cowgit mcp`) operate safely without risking user data.
 2. **Respect Standard Git Conventions**:
    - `cowgit worktree` strictly preserves standard `git worktree` semantics (clean target branch tree, never leaking uncommitted dirty edits unless explicitly requested) while optionally layering `.gitignore`'d environment directories (`node_modules/`, `target/`, `.venv/`, `build/`, `.env`) via Copy-on-Write so `git status` remains 100% clean.
-   - `cowgit sandbox` / `cowgit run` provides a 1:1 instant isolated COW replica (including uncommitted edits and dependencies) with full native `git add / commit / branch / checkout / reset` support and 1ms snapshot/rollback.
+   - `cowgit sandbox` / `cowgit run` provides a 1:1 instant isolated COW replica (including uncommitted edits and dependencies) with full native `git add / commit / branch / checkout / reset` support and workspace snapshots and rollback.
 3. **No `.git/objects/pack` Write Amplification**: Worktree files and `.git` object storage are cleanly separated — every sandbox/worktree shares the base repository's GB-scale `objects/pack` and LFS cache read-only via Git's native `objects/info/alternates` and `lfs.storage`, with `gc.auto=0`.
 4. **Honest Platform Engine Boundaries**:
-   - **Windows (`cowgit` writable workspaces)**: **Dokany 2** (primary) and **WinFsp** (secondary) true out-of-tree overlay (`lower + cow/`). Windows ProjFS is intentionally *not* used for writable `cowgit` workspaces due to OS-level in-place hydration; ProjFS remains an explicit driverless / pure-MIT fallback for `plyfs` read-only mounts and SSHFS.
+   - **Windows (`cowgit` writable workspaces)**: The out-of-tree overlay (`lower + cow/`) prefers **WinFsp**, then **Dokany 2**, unless configured otherwise. Windows ProjFS is intentionally *not* used for writable `cowgit` workspaces due to OS-level in-place hydration; ProjFS remains an explicit driverless / pure-MIT fallback for `plyfs` read-only mounts and SSHFS.
    - **Linux**: **FUSE3** (`plyfs-fuse-overlay`) true out-of-tree overlay.
    - **macOS**: Native **APFS `clonefile(2)`** (zero kernel extension, zero SIP changes, Universal `arm64 + x86_64`).
 5. **Single Clean Storage Format**: Brand-new `.cowgit/` directory layout only, shared identically across Windows, Linux, and macOS.
@@ -51,7 +53,7 @@ Starting from the **parent directory** of the target repository/workspace, searc
         ├── view/                   # Live workspace (Win/Linux mountpoint; macOS APFS clonefile tree)
         ├── .git/                   # Independent lightweight .git (alternates -> base objects, gc.auto=0)
         ├── cow/                    # Sole writable diff layer (source/test changes only; zero pack bloat)
-        ├── snapshots/              # Instant snapshots for 1ms `reset` / rollback
+        ├── snapshots/              # Snapshots for `reset` / rollback
         └── meta/                   # state.json, mounted.json, ready, control.sock
 ```
 
@@ -135,7 +137,7 @@ src/cowgit/
 
 ---
 
-## 6. Phased Delivery Plan
+## 6. Historical v0.3.0 delivery plan (not the current backlog)
 
 1. **Phase 1 — Cross-Platform Core + Linux FUSE3**: Build `src/cowgit/` core, add `--exclude-top` & selective multi-lower support to `plyfs-fuse-overlay`, wire CMake `cowgit` + `git-cow`, verify full sandbox/worktree/run lifecycle on WSL2 `/dev/fuse`.
 2. **Phase 2 — Windows Dokany 2 + WinFsp**: Add filtered/selective lower support to `OverlayFs`/`NtfsBackend`, implement `cowgit_engine_win.cpp` (Dokany primary, WinFsp secondary, sentinel handling, CWD/handle preflight), export `cowgit.exe` + `git-cow.exe`, verify both drivers locally on Windows.

@@ -150,16 +150,16 @@ plyfs umount <32位十六进制-mount-id>
 
 ## 5. 驱动架构与盘符映射（Dokany 2 / ProjFS 自动盘符 / WinFsp）
 
-默认自动前端优先级为：**Dokany 2（主引擎）> Windows 内置 ProjFS（纯 MIT 免驱兜底）> WinFsp（备选）**；挂载盘符时顺序为 **Dokany 2 > WinFsp > ProjFS 自动盘符**。
+PlyFS 根据挂载类型、已安装的插件和首选配置选择前端，可用 `-f` 显式指定。CowGit 可写工作区默认优先使用 WinFsp，其次是 Dokany 2，不使用 ProjFS。
 
-1. **Dokany 2（首选主引擎，零写入，LGPL-3.0）**
+1. **Dokany 2（LGPL-3.0）**
    - 原生支持盘符（如 `X:`）与空目录挂载，局部读取严格零盘写入，适合大型压缩镜像与高频访问的 SFTP/SSHFS 目录。
    - 需搭配 Full GPL/LGPL 插件包（`dokany-frontend.dll`）及系统安装 Dokany 2 驱动。
 2. **Windows 内置 ProjFS（纯 MIT 免驱兜底，自动盘符）**
    - Windows 10 (1809+) 与 Windows 11 系统自带，无需安装任何第三方内核驱动或管理员权限即可挂载。
    - **内置自动盘符绑定（`v0.2.1+`）**：直接传入 `X:`（例如 `plyfs mount -d -f projfs demo.zip X:` 或 `plyfs sshfs user@host:/dir X:`）时，PlyFS 会自动在 `%LOCALAPPDATA%\PlyFS\projfs-drives\` 下创建暂存目录、通过 `DefineDosDeviceW` 绑定为 `X:`，并在按 `Ctrl+C` 退出时自动解绑与清理，无需手动执行 `subst`。
-3. **WinFsp（可选备选驱动，GPL-3.0 + FLOSS）**
-   - 面向已安装 WinFsp 环境的备选原生盘符驱动（需 `winfsp-frontend.dll`），可通过 `-f winfsp` 显式指定。
+3. **WinFsp（GPL-3.0 + FLOSS）**
+   - 支持原生盘符挂载（需 `winfsp-frontend.dll`），可通过 `-f winfsp` 显式指定。
 
 ---
 
@@ -193,7 +193,7 @@ plyfs mount ./archive.squashfs /tmp/mnt --upper /tmp/cow-upper
 
 ## 8. CowGit（`cowgit` / `git-cow`）与 AI Agent MCP（`v0.3.1+`）
 
-`cowgit`（安装后也可直接使用 `git cow <子命令>`）基于 Windows Dokany 2 / WinFsp、Linux FUSE3 与 macOS 原生 APFS `clonefile(2)`，提供毫秒级零拷贝 Git 沙箱与 Worktree 隔离：
+`cowgit`（安装后也可直接使用 `git cow <子命令>`）基于 Windows Dokany 2 / WinFsp、Linux FUSE3 与 macOS 原生 APFS `clonefile(2)`，通过写时复制隔离 Git 沙箱和工作树：
 
 ```bash
 # 在隔离沙箱中运行高风险命令，退出后按提示选择 apply / branch / discard
@@ -220,6 +220,19 @@ cowgit mcp uninstall --all --dry-run
 cowgit clone <repo-url> <dest> --frontend winfsp
 cowgit shim status              # enable | disable | status（内部调用自动通过 COWGIT_SHIM_BYPASS=1 旁路）
 ```
+
+**实验性 FSMonitor（Windows）**：如果仓库已启用 `extensions.worktreeConfig=true`，可新建一个不带共享目录和子挂载的 WinFsp 分离头工作树。之后直接运行原生 Git 即可查询变更，无需启用 PATH shim 或每次传入 `-c`。
+
+```powershell
+cowgit worktree add ../review --frontend winfsp --fsmonitor
+git -C ../review status
+cowgit worktree unmount ../review
+cowgit worktree mount ../review --fsmonitor
+```
+
+选项只对本次挂载生效。卸载时，CowGit 仅移除自己写入的钩子；再次挂载时省略 `--fsmonitor` 即可恢复普通模式。如果工作树不符合条件或 Git 已有监控配置，CowGit 会给出警告并保留原设置。详见[启用条件与回退行为](wave2/WORKSPACE_PERFORMANCE.md#p15--ordinary-git-in-one-worktree)。
+
+如果经常在同一工作树执行 `git status`，可参考[未跟踪文件缓存实验](wave2/WORKSPACE_PERFORMANCE.md#p16--untracked-discovery)。首次查询仍需遍历目录。Git 可将缓存保留在该工作树的索引里，卸载监控钩子不会自动清除缓存。
 
 在仓库根目录添加 `.cowgit.toml` 可为所有 worktree 自动共享被 gitignore 忽略的重型依赖，或指定无前导 `.` 的挂载根目录（如适配 Node/Express 静态文件服务）：
 

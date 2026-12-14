@@ -28,6 +28,11 @@ struct ProcessResult {
 ProcessResult run_process(const std::vector<std::string> &argv,
                           const fs::path &cwd = {});
 
+#ifdef _WIN32
+ProcessResult run_process_with_input(const std::vector<std::string> &argv,
+                                     const std::string &input);
+#endif
+
 /// Run an interactive subprocess inheriting stdin/stdout/stderr and return exit code.
 int run_interactive_process(const std::vector<std::string> &argv,
                             const fs::path &cwd);

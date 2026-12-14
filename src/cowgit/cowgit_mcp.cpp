@@ -25,7 +25,7 @@
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
-#define COWGIT_VERSION_STRING "0.3.4"
+#define COWGIT_VERSION_STRING "0.4.0"
 #endif
 
 namespace cowgit {
@@ -224,6 +224,9 @@ std::string build_tools_list_json() {
         "\"start_ref\":{\"type\":\"string\",\"description\":\"Start commit/ref for the worktree (default HEAD).\"},"
         "\"path\":{\"type\":\"string\",\"description\":\"Optional mount path (defaults to .cowgit/worktrees/<id>/view).\"},"
         "\"share_ignored\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional extra gitignored paths to share via COW (merged with .cowgit.toml).\"},"
+#ifdef _WIN32
+        "\"fsmonitor\":{\"type\":\"boolean\",\"description\":\"Experimental WinFsp monitor for this mount only. Requires a detached worktree and existing extensions.worktreeConfig=true.\"},"
+#endif
         "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
         "}}},"
         "{\"name\":\"worktree_list\","
@@ -734,6 +737,10 @@ std::string handle_tool_call(const std::string &tool_name,
 
         MountOptions mopts;
         mopts.frontend = frontend;
+        mopts.fresh_worktree = true;
+#ifdef _WIN32
+        json::get_bool(args_json, "fsmonitor", &mopts.fsmonitor);
+#endif
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
             cleanup_external_mountpoint(e);
@@ -743,6 +750,7 @@ std::string handle_tool_call(const std::string &tool_name,
 
         upsert_registry_entry(base.cowgit_root, e);
         const MountStatus st = engine_status(e);
+        const auto warn = engine_last_mount_warning();
         const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
                                 ",\"path\":" + json::quote(e.mount_point_abs) +
                                 ",\"mountpoint\":" + json::quote(e.mount_point_abs) +
@@ -750,7 +758,8 @@ std::string handle_tool_call(const std::string &tool_name,
                                 ",\"branch\":" + json::quote(e.branch) +
                                 ",\"frontend\":" + json::quote(e.frontend) +
                                 ",\"pid\":" + std::to_string(st.pid) +
-                                ",\"share_ignored\":" + json::string_array(e.share_ignored) + "}";
+                                ",\"share_ignored\":" + json::string_array(e.share_ignored) +
+                                (warn.empty() ? "" : ",\"warning\":" + json::quote(warn)) + "}";
         return make_tool_result(res, false);
     }
 

@@ -21,6 +21,8 @@ struct MountOptions {
     bool base_is_managed_repo = false;
     std::string base_repo_cow_dir; // if base is a managed repo with existing cow/
     int timeout_ms = 10000;
+    bool fresh_worktree = false; // only the first mount immediately after read-tree
+    bool fsmonitor = false; // opt in for this WinFsp mount only
 };
 
 struct MountStatus {

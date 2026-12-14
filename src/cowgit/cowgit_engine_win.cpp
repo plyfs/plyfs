@@ -10,6 +10,8 @@
  */
 
 #include "cowgit_engine.h"
+#include "cowgit_index_seed_win.h"
+#include "cowgit_fsmonitor_win.h"
 
 #include "runtime/manifest/plugin_manifest.h"
 #include "runtime/plugin/plugin_loader.h"
@@ -349,7 +351,7 @@ std::wstring infer_backend_plugin_dll(const std::wstring &source_path) {
         const size_t slen = std::wcslen(suffix);
         return low.size() >= slen && low.compare(low.size() - slen, slen, suffix) == 0;
     };
-    if (ends_with(L".dwarfs")) return L"dwarfs-backend.dll";
+    if (ends_with(L".dwarfs") || ends_with(L".plyenv")) return L"dwarfs-backend.dll";
     if (ends_with(L".erofs")) return L"erofs-backend.dll";
     if (ends_with(L".sqsh") || ends_with(L".squashfs") || ends_with(L".sfs")) return L"squashfs-backend.dll";
     if (ends_with(L".wim") || ends_with(L".esd") || ends_with(L".swm")) return L"wim-backend.dll";
@@ -625,6 +627,8 @@ int engine_run_worker(const std::vector<std::string> &args) {
     std::string dokan_session_file;
     std::string entry_id_arg;
     bool need_git = false;
+    bool seed_index = false;
+    bool bind_monitor = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string &a = args[i];
@@ -666,6 +670,10 @@ int engine_run_worker(const std::vector<std::string> &args) {
             dokan_session_file = next();
         } else if (a == "--entry-id") {
             entry_id_arg = next();
+        } else if (a == "--bind-fsmonitor") {
+            bind_monitor = true;
+        } else if (a == "--seed-fresh-index") {
+            seed_index = true;
         } else if (a == "--need-git") {
             need_git = true;
         }
@@ -696,6 +704,41 @@ int engine_run_worker(const std::vector<std::string> &args) {
     if (!vfsbridge_frontend_name_available(fe_lower.c_str())) {
         signal_ready_file("err:frontend not registered after plugin load: " + fe_lower + "\n");
         return 1;
+    }
+
+    if (cfg.lower_backend_name == "gitfs-detached" &&
+        !vfsbridge_backend_registered_by_name("gitfs-detached")) {
+        cfg.lower_backend_name = "gitfs";
+    }
+    std::string warning;
+    if (bind_monitor) {
+        if (!seed_index && cfg.lower_backend_name != "gitfs-detached")
+            warning = "requires a seeded, detached WinFsp worktree without shares or submounts";
+        else
+            warning = check_worktree_monitor(cfg.lower_path, self_exe_path());
+        if (!warning.empty()) {
+            bind_monitor = false;
+            seed_index = seed_index && env_flag_enabled_w(L"COWGIT_EXPERIMENTAL_INDEX_SEED");
+        }
+    }
+    const bool monitor_enabled = fe_lower == "winfsp" &&
+        (bind_monitor || env_flag_enabled_w(L"COWGIT_EXPERIMENTAL_FSMONITOR"));
+    const bool fresh_cursor = seed_index && monitor_enabled &&
+        (bind_monitor || env_flag_enabled_w(L"COWGIT_EXPERIMENTAL_FSMONITOR_SEED"));
+    if (seed_index && fe_lower == "winfsp" && cfg.lower_backend_name == "gitfs" &&
+        cfg.lower_paths.size() == 1 && cfg.lower_path == cfg.virtual_gitfile_target &&
+        cfg.extra_lower_path.empty() && cfg.submounts.empty() && cfg.exclude_top_names.empty()) {
+        std::error_code ec;
+        if (fs::is_empty(cfg.upper_path, ec) && !ec) {
+            // Private to this one-mount worker. Use the backend that WinFsp
+            // will actually mount, before it can serve any user writes.
+            BackendDescriptor fresh;
+            fresh.name = "cowgit-fresh";
+            fresh.capabilities |= BACKEND_CAP_DYNAMIC_METADATA;
+            fresh.creator = fresh_cursor ? create_monitored_git_lower : create_fresh_git_lower;
+            vfsbridge_register_backend_desc(fresh);
+            cfg.lower_backend_name = fresh.name;
+        }
     }
 
     std::string fe_err;
@@ -795,12 +838,25 @@ int engine_run_worker(const std::vector<std::string> &args) {
         (void)fastfs::security::write_dokan_active_session(fs::path(dokan_session_file), rec);
     }
 
-    signal_ready_file("ok\n");
+    std::unique_ptr<WorktreeMonitor> monitor;
+    if (monitor_enabled &&
+        (cfg.lower_backend_name == "cowgit-fresh" || cfg.lower_backend_name == "gitfs-detached")) {
+        monitor = start_worktree_monitor(*fe, cfg.mount_point, cfg.upper_path, cfg.lower_path,
+                                         fresh_cursor);
+    }
+    if (bind_monitor) {
+        warning = monitor ? bind_worktree_monitor(cfg.lower_path, self_exe_path())
+                          : "no eligible seeded WinFsp monitor (check checkout and Git settings)";
+    }
+    if (!warning.empty()) warning = "FSMonitor not configured: " + warning;
+    signal_ready_file("ok\n" + warning);
 
     if (stop_ev) {
         WaitForSingleObject(stop_ev, INFINITE);
     }
 
+    if (bind_monitor && warning.empty()) unbind_worktree_monitor(cfg.lower_path);
+    monitor.reset();
     fe->stop();
     if (runner.joinable()) runner.join();
     fe->unmount();
@@ -910,7 +966,15 @@ bool engine_mount(const StoreEntry &entry,
                   std::string *err_out) {
     g_last_mount_warning.clear();
     const MountStatus st = engine_status(entry);
-    if (st.mounted) return true;
+    if (st.mounted) {
+        if (opts.fsmonitor)
+            g_last_mount_warning = "Already mounted; unmount before requesting --fsmonitor";
+        return true;
+    }
+    if (entry.kind == EntryKind::Worktree && !unbind_worktree_monitor(entry.git_dir_abs)) {
+        if (err_out) *err_out = "cannot remove previous CowGit FSMonitor setting; check config.worktree";
+        return false;
+    }
 
     const std::string frontend = resolve_windows_frontend(
         opts.frontend.empty() ? entry.frontend : opts.frontend, err_out);
@@ -1003,7 +1067,14 @@ bool engine_mount(const StoreEntry &entry,
         wargs.push_back("--lower");
         wargs.push_back(entry.git_dir_abs);
         wargs.push_back("--lower-backend");
-        wargs.push_back("gitfs");
+        const bool checkout_clock = frontend == "winfsp" && entry.branch.empty() &&
+            entry.share_ignored.empty() && entry.env_submounts.empty() &&
+            (opts.fsmonitor || env_flag_enabled_w(L"COWGIT_EXPERIMENTAL_INDEX_SEED"));
+        const bool reuse_clock = checkout_clock && !opts.fresh_worktree &&
+            fs::is_regular_file(fs::path(entry.git_dir_abs) / kCheckoutClockMarker, ec);
+        wargs.push_back(reuse_clock ? "gitfs-detached" : "gitfs");
+        if (opts.fsmonitor) wargs.push_back("--bind-fsmonitor");
+        if (checkout_clock && opts.fresh_worktree) wargs.push_back("--seed-fresh-index");
         if (!entry.share_ignored.empty()) {
             wargs.push_back("--extra-lower");
             wargs.push_back(entry.base_repo);
@@ -1126,6 +1197,10 @@ bool engine_mount(const StoreEntry &entry,
     }
 
     CloseHandle(pi.hProcess);
+    if (ready_content.rfind("ok\n", 0) == 0 && ready_content.size() > 3) {
+        if (!g_last_mount_warning.empty()) g_last_mount_warning += "; ";
+        g_last_mount_warning += ready_content.substr(3);
+    }
     return true;
 }
 
@@ -1198,6 +1273,10 @@ bool engine_unmount(const StoreEntry &entry,
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
+    if (entry.kind == EntryKind::Worktree && !unbind_worktree_monitor(entry.git_dir_abs)) {
+        if (err_out) *err_out = "unmounted but could not remove CowGit FSMonitor; resolve config.worktree conflict and retry unmount";
+        return false;
+    }
     if (write_sentinel) {
         if (!write_unmounted_sentinel(entry, err_out)) {
             return false;

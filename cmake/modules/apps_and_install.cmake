@@ -368,6 +368,9 @@ add_library(cowgit_core STATIC
     src/cowgit/cowgit_mcp.cpp
     src/cowgit/cowgit_shim.cpp
     src/cowgit/cowgit_engine_win.cpp
+    src/cowgit/cowgit_index_seed_win.cpp
+    src/cowgit/cowgit_fsmonitor_win.cpp
+    src/cowgit/cowgit_fsmonitor_config_win.cpp
     src/runtime/plugin/plugin_loader.cpp
 )
 target_include_directories(cowgit_core PUBLIC
@@ -390,6 +393,7 @@ target_link_libraries(cowgit_core PUBLIC
     plyfs-runtime-config
     rstrtmgr
     advapi32
+    crypt32
     shell32
     shlwapi
     ole32
