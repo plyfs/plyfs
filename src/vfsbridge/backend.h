@@ -144,8 +144,7 @@ public:
 
     /// 检查路径是否存在。
     bool exists(const std::wstring &path) {
-        FileStat st;
-        return 0 == stat(path, &st);
+        return path_exists(path);
     }
 
     // ------------------------------------------------------------------
@@ -231,5 +230,11 @@ public:
     virtual int flush(FileHandle fh) {
         (void)fh;
         return 0;
+    }
+
+    /// 快速存在性探测（置尾以兼容既有 vtable；默认回退 stat）。
+    virtual bool path_exists(const std::wstring &path) {
+        FileStat st;
+        return 0 == stat(path, &st);
     }
 };

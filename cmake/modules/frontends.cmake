@@ -8,6 +8,10 @@ if(UNIONFS_BUILD_WINFSP)
         "${PLYFS_PLUGINS_GPL_DIR}/src/frontends/winfsp/winfsp_frontend.cpp"
         "${PLYFS_PLUGINS_GPL_DIR}/src/frontends/winfsp/winfsp_adapter.cpp"
     )
+    option(FASTFS_WINFSP_CREATE_DIAGNOSTICS "Profile WinFsp create callbacks in a single-mount worker" OFF)
+    if(FASTFS_WINFSP_CREATE_DIAGNOSTICS)
+        target_compile_definitions(winfsp-frontend PRIVATE FASTFS_WINFSP_CREATE_DIAGNOSTICS)
+    endif()
     target_include_directories(winfsp-frontend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${PLYFS_PLUGINS_GPL_DIR}/src

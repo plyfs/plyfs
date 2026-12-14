@@ -266,6 +266,9 @@ inline constexpr uint32_t BACKEND_CAP_BLOCK_CONTAINER = 1u << 2;
 inline constexpr uint32_t BACKEND_CAP_REMOTE_HTTP     = 1u << 3;
 inline constexpr uint32_t BACKEND_CAP_SHELL_VISIBLE   = 1u << 4;
 inline constexpr uint32_t BACKEND_CAP_REMOTE_SFTP     = 1u << 5;
+// A path can resolve to a different object without a write through the
+// overlay. Frontends must not reuse path metadata across independent opens.
+inline constexpr uint32_t BACKEND_CAP_DYNAMIC_METADATA = 1u << 6;
 
 /// 四级探测层级（Transport → BlockContainer → VolumePartition → FileSystem）。
 enum class ProbeTier : uint8_t {

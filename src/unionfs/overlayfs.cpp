@@ -143,11 +143,12 @@ bool OverlayFs::is_lower_blocked_by_ancestor(const std::wstring &path) const {
             if (has_whiteout(upper_.get(), anc)) {
                 return true;
             }
-            if (is_opaque_dir(upper_.get(), anc)) {
-                return true;
-            }
+            // .wh 是同级文件，必须先查；缺失的 upper 目录下不会再有
+            // .opaque 或更深的遮挡。只在本次查找内短路，不缓存负结果。
             FileStat ust{};
-            if (upper_->stat(anc, &ust) == 0 && !ust.is_directory) {
+            const int rc = upper_->stat(anc, &ust);
+            if (rc == ENOENT) return false;
+            if ((rc == 0 && !ust.is_directory) || is_opaque_dir(upper_.get(), anc)) {
                 return true;
             }
         }
@@ -181,14 +182,10 @@ LookupResult OverlayFs::lookup(const std::wstring &path) {
         return result;
     }
 
-    // 每个 lookup 只做一次 whiteout 检查（此前 exists 与 whiteout 检查
-    // 分离导致每次 lookup 4-5 次 CreateFileW）
-    bool wh = has_whiteout(upper_.get(), path);
-
     // 1. 检查 upper（stat 一次同时完成存在性 + 属性获取）
     FileStat st{};
     if (upper_->stat(path, &st) == 0) {
-        if (wh) {
+        if (has_whiteout(upper_.get(), path)) {
             result.layer = Layer::Whiteouted;
             return result;
         }
@@ -197,31 +194,33 @@ LookupResult OverlayFs::lookup(const std::wstring &path) {
         return result;
     }
 
+    // 2. 从高到低检查 lower（复用 find_lower 取回的 FileStat，避免二次 stat）。
+    //    若所有 lower 均不存在该路径，无需再检查 .wh 或逐级祖先的 .wh/.opaque 遮挡。
+    const int li = find_lower(path, &st);
+    if (li < 0) {
+        result.layer = Layer::NotFound;
+        return result;
+    }
+
+    if (has_whiteout(upper_.get(), path)) {
+        result.layer = Layer::Whiteouted;
+        return result;
+    }
+
     // 若祖先目录已被 upper 的 opaque/whiteout/非目录文件遮挡，不再穿透到 lower
     if (is_lower_blocked_by_ancestor(path)) {
-        result.layer = wh ? Layer::Whiteouted : Layer::NotFound;
+        result.layer = Layer::NotFound;
         return result;
     }
 
-    // 2. 从高到低检查 lower（复用 find_lower 取回的 FileStat，避免二次 stat）
-    const int li = find_lower(path, &st);
-    if (li >= 0) {
-        if (wh) {
-            result.layer = Layer::Whiteouted;
-            return result;
-        }
-        // 可写 COW 视图下剥离只读 lower 镜像（ISO/WIM/ZIP 等）的 FILE_ATTRIBUTE_READONLY，
-        // 避免 Windows 内核在触发 copy-up / whiteout 前直接拒绝写与删除（受保护路径除外）。
-        if (upper_ && !upper_->is_readonly() && !is_protected_path(path)) {
-            st.attributes = sanitize_writable_lower_attrs(st.attributes);
-        }
-        result.stat = st;
-        result.layer = Layer::Lower;
-        result.lower_index = li;
-        return result;
+    // 可写 COW 视图下剥离只读 lower 镜像（ISO/WIM/ZIP 等）的 FILE_ATTRIBUTE_READONLY，
+    // 避免 Windows 内核在触发 copy-up / whiteout 前直接拒绝写与删除（受保护路径除外）。
+    if (upper_ && !upper_->is_readonly() && !is_protected_path(path)) {
+        st.attributes = sanitize_writable_lower_attrs(st.attributes);
     }
-
-    result.layer = Layer::NotFound;
+    result.stat = st;
+    result.layer = Layer::Lower;
+    result.lower_index = li;
     return result;
 }
 
