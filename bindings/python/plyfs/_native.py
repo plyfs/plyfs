@@ -569,8 +569,13 @@ def _register_win32_dll_dirs(sdk_path: Path) -> None:
     plugins = sdk_path.parent / "plugins"
     if plugins.is_dir():
         dirs.append(plugins)
-    # Fallback runtime DLL path for developer MSYS2 builds when dependency DLLs were not copied
-    mingw_bin = Path(r"C:\DevTools\Tools\msys64\mingw64\bin")
+    # Optional developer DLL search path overrides or standard MSYS2 runtime directory
+    extra_dirs = [p for p in os.environ.get("PLYFS_DLL_DIRS", "").split(os.pathsep) if p]
+    for raw_dir in extra_dirs:
+        p = Path(raw_dir)
+        if p.is_dir():
+            dirs.append(p)
+    mingw_bin = Path(r"C:\msys64\mingw64\bin")
     if mingw_bin.is_dir() and not (sdk_path.parent / "libstdc++-6.dll").is_file():
         dirs.append(mingw_bin)
     for d in dirs:
