@@ -94,11 +94,21 @@ bool remove_worktree_metadata(const fs::path &base_repo,
                               const fs::path &wt_git_dir,
                               std::string *err_out = nullptr);
 
+/// Append normalized env submount prefixes to a sandbox's private `<git_dir>/info/exclude`
+/// so edits under mounted env directories stay private to Git inside the sandbox without
+/// touching the base repository's configuration.
+void append_submounts_to_git_exclude(const fs::path &sandbox_git_dir,
+                                     const std::vector<std::string> &env_submounts);
+
 /// Pull commits made in a sandbox into the base repository as a new/updated branch via `git fetch`.
+/// When `env_submounts` is non-empty, refuses to promote if any commit between `base_commit` and
+/// `HEAD` touches a path under an env submount prefix.
 bool promote_sandbox_to_branch(const fs::path &base_repo,
                                const fs::path &sandbox_git_dir,
                                const std::string &target_branch,
-                               std::string *err_out = nullptr);
+                               std::string *err_out = nullptr,
+                               const std::vector<std::string> &env_submounts = {},
+                               const std::string &base_commit = "");
 
 /// Clone a remote/local repository directly into a bare-like `.git` directory for `cowgit clone`.
 bool git_partial_clone_gitdir(const std::string &url,

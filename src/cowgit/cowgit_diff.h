@@ -37,6 +37,15 @@ struct SnapshotInfo {
     std::string head_commit;
 };
 
+/// Extract normalized relative mount prefixes (e.g. "node_modules", "packages/web/node_modules")
+/// from `env_submounts` entries formatted as "<rel_prefix>=<abs_source_path>" or bare prefixes.
+std::vector<std::string> extract_submount_prefixes(const std::vector<std::string> &env_submounts);
+
+/// Return true if `rel_path` equals any prefix in `submount_prefixes` or lies strictly underneath it
+/// on a path-segment boundary (case-insensitive on Windows, case-sensitive on POSIX).
+bool is_under_submount_prefix(const std::string &rel_path,
+                              const std::vector<std::string> &submount_prefixes);
+
 /// Return true if `cow_dir` holds a block-level overlay image (e.g. `.plyfs-overlay.cowblk`)
 /// rather than loose per-file upper entries, so diff/apply must read through the mounted view.
 bool is_block_overlay_cow(const fs::path &cow_dir);
@@ -46,7 +55,8 @@ bool stage_view_changes_for_restore(const fs::path &base_dir,
                                     const fs::path &cow_dir,
                                     const fs::path &stage_dir,
                                     std::vector<CowChange> *changes_out,
-                                    std::string *err_out = nullptr);
+                                    std::string *err_out = nullptr,
+                                    const std::vector<std::string> &exclude_prefixes = {});
 
 /// Replay previously staged restore changes onto `target_dir` after `git checkout -f HEAD`.
 bool apply_staged_restore_changes(const fs::path &stage_dir,
@@ -55,11 +65,12 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
                                   std::string *err_out = nullptr);
 
 /// Scan `cow_dir` (interpreting `.wh.<name>` and `.wh..opq` whiteouts) against `base_dir`.
-/// Always ignores any accidental `.git` entry.
+/// Always ignores any accidental `.git` entry and any configured env submount prefixes.
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
-                      std::string *err_out = nullptr);
+                      std::string *err_out = nullptr,
+                      const std::vector<std::string> &exclude_prefixes = {});
 
 /// Format human-readable stat summary and (when `!stat_only`) unified diff text.
 bool format_cow_diff(const fs::path &base_dir,
@@ -67,7 +78,8 @@ bool format_cow_diff(const fs::path &base_dir,
                      bool stat_only,
                      std::vector<CowChange> *changes_out,
                      std::string *diff_text_out,
-                     std::string *err_out = nullptr);
+                     std::string *err_out = nullptr,
+                     const std::vector<std::string> &exclude_prefixes = {});
 
 /// Detect paths in `cow_dir` whose counterpart in `target_dir` was modified after
 /// `baseline_marker_file` (typically `<sandbox>/meta/state.json`) was written.
@@ -76,16 +88,18 @@ bool detect_apply_conflicts(const fs::path &base_dir,
                             const fs::path &target_dir,
                             const fs::path &baseline_marker_file,
                             std::vector<std::string> *conflicts_out,
-                            std::string *err_out = nullptr);
+                            std::string *err_out = nullptr,
+                            const std::vector<std::string> &exclude_prefixes = {});
 
 /// Apply `cow_dir` changes (adds, modifications, whiteout deletions) safely to `target_dir`.
-/// Never modifies `<target_dir>/.git`.
+/// Never modifies `<target_dir>/.git` or paths under excluded env submount prefixes.
 bool apply_cow_changes(const fs::path &base_dir,
                        const fs::path &cow_dir,
                        const fs::path &target_dir,
                        bool dry_run,
                        std::vector<CowChange> *applied_out,
-                       std::string *err_out = nullptr);
+                       std::string *err_out = nullptr,
+                       const std::vector<std::string> &exclude_prefixes = {});
 
 /// Create an instant point-in-time snapshot of `cow_dir` (and current `HEAD` commit).
 bool create_cow_snapshot(const fs::path &cow_dir,
@@ -105,5 +119,36 @@ bool reset_cow_to_snapshot(const fs::path &cow_dir,
                            const fs::path &git_dir,
                            const std::string &snapshot_id,
                            std::string *err_out = nullptr);
+
+struct SubmountResetResult {
+    std::vector<std::string> reset_prefixes;
+    bool had_changes = false;
+    fs::path reclaim_dir;
+    double stage_ms = 0.0;
+};
+
+/// Check whether one (or all, when `mount_prefix` is empty) configured env submount has
+/// private upper-layer entries or whiteouts in `cow_dir`.
+/// Fails closed if `cow_dir` is a block-overlay, has no env submounts, or `mount_prefix` is unknown.
+bool inspect_env_submount_upper(const fs::path &cow_dir,
+                                const std::vector<std::string> &env_submounts,
+                                const std::string &mount_prefix,
+                                std::vector<std::string> *targets_out,
+                                bool *had_changes_out,
+                                std::string *err_out = nullptr);
+
+/// Detach private upper-layer state for one (or all, when `mount_prefix` is empty) configured
+/// env submount(s) by O(1) rename into a sibling `.reclaim/` staging directory.
+/// Leaves unrelated files in `cow_dir` and shared env snapshots untouched.
+bool detach_env_submount_upper(const fs::path &cow_dir,
+                               const std::vector<std::string> &env_submounts,
+                               const std::string &mount_prefix,
+                               SubmountResetResult *out,
+                               std::string *err_out = nullptr);
+
+/// Physically remove a previously detached `.reclaim/` staging directory and report elapsed ms.
+bool reclaim_detached_submount(const fs::path &reclaim_dir,
+                               double *reclaim_ms_out = nullptr,
+                               std::string *err_out = nullptr);
 
 } // namespace cowgit

@@ -8,6 +8,7 @@
 #include "cowgit_store.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,38 @@ constexpr const char *kWhiteoutPrefix = ".wh.";
 constexpr const char *kWhiteoutSuffix = ".wh";
 constexpr const char *kOpaqueWhiteout = ".wh..opq";
 constexpr uint64_t kSparseCowBlockSize = 65536u;
+
+std::string normalize_rel_prefix(std::string p) {
+    for (char &c : p) {
+        if (c == '\\') c = '/';
+    }
+    while (!p.empty() && p.front() == '/') p.erase(p.begin());
+    while (!p.empty() && p.back() == '/') p.pop_back();
+    return p;
+}
+
+std::string fold_path_for_match(std::string p) {
+    p = normalize_rel_prefix(std::move(p));
+#ifdef _WIN32
+    for (char &c : p) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+#endif
+    return p;
+}
+
+std::vector<std::string> resolve_effective_excludes(const fs::path &cow_dir,
+                                                    const std::vector<std::string> &explicit_excludes) {
+    std::vector<std::string> combined = explicit_excludes;
+    if (!cow_dir.empty()) {
+        const fs::path state_json = cow_dir.parent_path() / "meta" / "state.json";
+        StoreEntry entry;
+        if (read_entry_state(state_json, &entry) && !entry.env_submounts.empty()) {
+            combined.insert(combined.end(), entry.env_submounts.begin(), entry.env_submounts.end());
+        }
+    }
+    return extract_submount_prefixes(combined);
+}
 
 bool has_cowmap_sidecar(const fs::path &cow_file, fs::path *cowmap_out = nullptr) {
     std::error_code ec;
@@ -217,6 +250,7 @@ bool clear_directory_contents(const fs::path &dir, std::string *err_out) {
 void scan_dir_rec(const fs::path &base_dir,
                   const fs::path &cow_dir,
                   const fs::path &rel_dir,
+                  const std::vector<std::string> &exclude_prefixes,
                   std::vector<CowChange> *out) {
     std::error_code ec;
     const fs::path cur_cow = rel_dir.empty() ? cow_dir : (cow_dir / rel_dir);
@@ -247,21 +281,25 @@ void scan_dir_rec(const fs::path &base_dir,
         }
         if (!wh_target.empty()) {
             const fs::path target_rel = rel_dir.empty() ? fs::path(wh_target) : (rel_dir / wh_target);
+            const std::string target_str = to_generic_string(target_rel);
+            if (is_under_submount_prefix(target_str, exclude_prefixes)) continue;
             if (!base_dir.empty() && fs::exists(fs::symlink_status(base_dir / target_rel, ec))) {
-                out->push_back({to_generic_string(target_rel), ChangeKind::Deleted, 0});
+                out->push_back({target_str, ChangeKind::Deleted, 0});
             }
             continue;
         }
         present_names.insert(name);
         const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
+        const std::string child_str = to_generic_string(child_rel);
+        if (is_under_submount_prefix(child_str, exclude_prefixes)) continue;
         const auto st = fs::symlink_status(e.path(), ec);
         if (fs::is_directory(st)) {
-            scan_dir_rec(base_dir, cow_dir, child_rel, out);
+            scan_dir_rec(base_dir, cow_dir, child_rel, exclude_prefixes, out);
         } else {
             const bool existed = !base_dir.empty() && fs::exists(base_dir / child_rel, ec);
             uint64_t sz = 0;
             if (fs::is_regular_file(st)) sz = fs::file_size(e.path(), ec);
-            out->push_back({to_generic_string(child_rel),
+            out->push_back({child_str,
                             existed ? ChangeKind::Modified : ChangeKind::Added,
                             sz});
         }
@@ -275,7 +313,9 @@ void scan_dir_rec(const fs::path &base_dir,
                 if (rel_dir.empty() && bname == ".git") continue;
                 if (present_names.count(bname) == 0) {
                     const fs::path target_rel = rel_dir.empty() ? fs::path(bname) : (rel_dir / bname);
-                    out->push_back({to_generic_string(target_rel), ChangeKind::Deleted, 0});
+                    const std::string target_str = to_generic_string(target_rel);
+                    if (is_under_submount_prefix(target_str, exclude_prefixes)) continue;
+                    out->push_back({target_str, ChangeKind::Deleted, 0});
                 }
             }
         }
@@ -354,6 +394,7 @@ bool resolve_block_overlay_context(const fs::path &cow_dir, BlockOverlayContext 
 
 bool scan_git_porcelain_changes(const fs::path &view_dir,
                                 const fs::path &git_dir,
+                                const std::vector<std::string> &exclude_prefixes,
                                 std::vector<CowChange> *out,
                                 std::string *err_out) {
     std::vector<std::string> argv = {"git"};
@@ -395,8 +436,12 @@ bool scan_git_porcelain_changes(const fs::path &view_dir,
             path_str == kSentinelFileName || path_str.rfind(".plyfs-overlay.", 0) == 0) {
             continue;
         }
-        if ((x == 'R' || y == 'R') && !orig_path.empty()) {
+        if ((x == 'R' || y == 'R') && !orig_path.empty() &&
+            !is_under_submount_prefix(orig_path, exclude_prefixes)) {
             out->push_back({orig_path, ChangeKind::Deleted, 0});
+        }
+        if (is_under_submount_prefix(path_str, exclude_prefixes)) {
+            continue;
         }
         if (x == 'D' || y == 'D') {
             out->push_back({path_str, ChangeKind::Deleted, 0});
@@ -420,6 +465,7 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
                         const fs::path &rel_dir,
                         bool has_t0,
                         fs::file_time_type t0,
+                        const std::vector<std::string> &exclude_prefixes,
                         std::vector<CowChange> *out) {
     std::error_code ec;
     const fs::path cur_v = rel_dir.empty() ? view_dir : (view_dir / rel_dir);
@@ -436,16 +482,18 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
             }
             seen.insert(name);
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
+            const std::string child_str = to_generic_string(child_rel);
+            if (is_under_submount_prefix(child_str, exclude_prefixes)) continue;
             const fs::path base_p = baseline_dir / child_rel;
             const auto vst = fs::symlink_status(it.path(), ec);
             if (fs::is_directory(vst)) {
-                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, exclude_prefixes, out);
             } else {
                 const auto bst = fs::symlink_status(base_p, ec);
                 const bool base_exists = fs::exists(bst);
                 uint64_t vsz = fs::is_regular_file(vst) ? fs::file_size(it.path(), ec) : 0;
                 if (!base_exists) {
-                    out->push_back({to_generic_string(child_rel), ChangeKind::Added, vsz});
+                    out->push_back({child_str, ChangeKind::Added, vsz});
                 } else {
                     if (has_t0 && fs::is_regular_file(vst) && fs::is_regular_file(bst)) {
                         std::error_code fec1, fec2;
@@ -459,7 +507,7 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
                         }
                     }
                     if (!files_identical_bytes(base_p, it.path())) {
-                        out->push_back({to_generic_string(child_rel), ChangeKind::Modified, vsz});
+                        out->push_back({child_str, ChangeKind::Modified, vsz});
                     }
                 }
             }
@@ -475,11 +523,13 @@ void scan_view_diff_rec(const fs::path &baseline_dir,
             }
             if (seen.count(name) > 0) continue;
             const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
+            const std::string child_str = to_generic_string(child_rel);
+            if (is_under_submount_prefix(child_str, exclude_prefixes)) continue;
             const auto bst = fs::symlink_status(it.path(), ec);
             if (fs::is_directory(bst)) {
-                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, out);
+                scan_view_diff_rec(baseline_dir, view_dir, child_rel, has_t0, t0, exclude_prefixes, out);
             } else {
-                out->push_back({to_generic_string(child_rel), ChangeKind::Deleted, 0});
+                out->push_back({child_str, ChangeKind::Deleted, 0});
             }
         }
     }
@@ -502,8 +552,9 @@ bool is_apfs_workspace(const fs::path &cow_dir, fs::path *view_out, fs::path *ba
 void scan_apfs_diff_rec(const fs::path &baseline_dir,
                         const fs::path &view_dir,
                         const fs::path &rel_dir,
+                        const std::vector<std::string> &exclude_prefixes,
                         std::vector<CowChange> *out) {
-    scan_view_diff_rec(baseline_dir, view_dir, rel_dir, false, fs::file_time_type{}, out);
+    scan_view_diff_rec(baseline_dir, view_dir, rel_dir, false, fs::file_time_type{}, exclude_prefixes, out);
 }
 
 bool apfs_clone_or_copy(const fs::path &src, const fs::path &dst, std::string *err_out) {
@@ -523,6 +574,42 @@ bool apfs_clone_or_copy(const fs::path &src, const fs::path &dst, std::string *e
 
 } // namespace
 
+std::vector<std::string> extract_submount_prefixes(const std::vector<std::string> &env_submounts) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto &raw : env_submounts) {
+        const std::size_t eq = raw.find('=');
+        std::string pfx = (eq != std::string::npos) ? raw.substr(0, eq) : raw;
+        while (!pfx.empty() && std::isspace(static_cast<unsigned char>(pfx.front()))) pfx.erase(pfx.begin());
+        while (!pfx.empty() && std::isspace(static_cast<unsigned char>(pfx.back()))) pfx.pop_back();
+        pfx = normalize_rel_prefix(std::move(pfx));
+        if (pfx.empty() || pfx == "." || pfx.find("..") != std::string::npos) continue;
+        const std::string key = fold_path_for_match(pfx);
+        if (seen.insert(key).second) {
+            out.push_back(std::move(pfx));
+        }
+    }
+    return out;
+}
+
+bool is_under_submount_prefix(const std::string &rel_path,
+                              const std::vector<std::string> &submount_prefixes) {
+    if (submount_prefixes.empty() || rel_path.empty()) return false;
+    const std::string norm = fold_path_for_match(rel_path);
+    if (norm.empty()) return false;
+    for (const auto &raw_pfx : submount_prefixes) {
+        const std::string pfx = fold_path_for_match(raw_pfx);
+        if (pfx.empty()) continue;
+        if (norm == pfx) return true;
+        if (norm.size() > pfx.size() &&
+            norm.compare(0, pfx.size(), pfx) == 0 &&
+            norm[pfx.size()] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char *change_kind_name(ChangeKind k) noexcept {
     switch (k) {
         case ChangeKind::Added: return "added";
@@ -540,7 +627,8 @@ bool stage_view_changes_for_restore(const fs::path &base_dir,
                                     const fs::path &cow_dir,
                                     const fs::path &stage_dir,
                                     std::vector<CowChange> *changes_out,
-                                    std::string *err_out) {
+                                    std::string *err_out,
+                                    const std::vector<std::string> &exclude_prefixes) {
     BlockOverlayContext bctx;
     if (!resolve_block_overlay_context(cow_dir, &bctx)) {
         if (changes_out) changes_out->clear();
@@ -554,7 +642,7 @@ bool stage_view_changes_for_restore(const fs::path &base_dir,
         return false;
     }
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) {
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, exclude_prefixes)) {
         return false;
     }
     std::error_code ec;
@@ -621,14 +709,16 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
-                      std::string *err_out) {
+                      std::string *err_out,
+                      const std::vector<std::string> &exclude_prefixes) {
     if (!out) return false;
     out->clear();
+    const std::vector<std::string> excludes = resolve_effective_excludes(cow_dir, exclude_prefixes);
     std::error_code ec;
 #ifdef __APPLE__
     fs::path apfs_view, apfs_base;
     if (is_apfs_workspace(cow_dir, &apfs_view, &apfs_base)) {
-        scan_apfs_diff_rec(apfs_base, apfs_view, {}, out);
+        scan_apfs_diff_rec(apfs_base, apfs_view, {}, excludes, out);
         std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
             return a.rel_path < b.rel_path;
         });
@@ -645,7 +735,7 @@ bool scan_cow_changes(const fs::path &base_dir,
             return false;
         }
         if (bctx.kind == EntryKind::Repo || !bctx.include_dirty || base_dir.empty()) {
-            if (!scan_git_porcelain_changes(bctx.view_dir, bctx.git_dir, out, err_out)) {
+            if (!scan_git_porcelain_changes(bctx.view_dir, bctx.git_dir, excludes, out, err_out)) {
                 return false;
             }
         } else {
@@ -653,7 +743,7 @@ bool scan_cow_changes(const fs::path &base_dir,
             fs::file_time_type t0{};
             const bool has_t0 = !bctx.state_json.empty() && fs::exists(bctx.state_json, tec);
             if (has_t0) t0 = fs::last_write_time(bctx.state_json, tec);
-            scan_view_diff_rec(base_dir, bctx.view_dir, {}, has_t0 && !tec, t0, out);
+            scan_view_diff_rec(base_dir, bctx.view_dir, {}, has_t0 && !tec, t0, excludes, out);
         }
         std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
             return a.rel_path < b.rel_path;
@@ -661,7 +751,7 @@ bool scan_cow_changes(const fs::path &base_dir,
         return true;
     }
     if (!fs::is_directory(cow_dir, ec)) return true;
-    scan_dir_rec(base_dir, cow_dir, {}, out);
+    scan_dir_rec(base_dir, cow_dir, {}, excludes, out);
     std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
         return a.rel_path < b.rel_path;
     });
@@ -673,9 +763,10 @@ bool format_cow_diff(const fs::path &base_dir,
                      bool stat_only,
                      std::vector<CowChange> *changes_out,
                      std::string *diff_text_out,
-                     std::string *err_out) {
+                     std::string *err_out,
+                     const std::vector<std::string> &exclude_prefixes) {
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) return false;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, exclude_prefixes)) return false;
 
     std::ostringstream os;
     for (const auto &c : changes) {
@@ -738,7 +829,8 @@ bool detect_apply_conflicts(const fs::path &base_dir,
                             const fs::path &target_dir,
                             const fs::path &baseline_marker_file,
                             std::vector<std::string> *conflicts_out,
-                            std::string *err_out) {
+                            std::string *err_out,
+                            const std::vector<std::string> &exclude_prefixes) {
     if (conflicts_out) conflicts_out->clear();
     std::error_code ec;
     if (baseline_marker_file.empty() || !fs::exists(baseline_marker_file, ec)) {
@@ -747,12 +839,14 @@ bool detect_apply_conflicts(const fs::path &base_dir,
     const auto baseline_mtime = fs::last_write_time(baseline_marker_file, ec);
     if (ec) return true;
 
+    const std::vector<std::string> excludes = resolve_effective_excludes(cow_dir, exclude_prefixes);
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) {
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, excludes)) {
         return false;
     }
     for (const auto &c : changes) {
         if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
+        if (is_under_submount_prefix(c.rel_path, excludes)) continue;
         const fs::path dst = target_dir / c.rel_path;
         std::error_code fec;
         if (!fs::exists(fs::symlink_status(dst, fec))) continue;
@@ -769,9 +863,11 @@ bool apply_cow_changes(const fs::path &base_dir,
                        const fs::path &target_dir,
                        bool dry_run,
                        std::vector<CowChange> *applied_out,
-                       std::string *err_out) {
+                       std::string *err_out,
+                       const std::vector<std::string> &exclude_prefixes) {
+    const std::vector<std::string> excludes = resolve_effective_excludes(cow_dir, exclude_prefixes);
     std::vector<CowChange> changes;
-    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out)) return false;
+    if (!scan_cow_changes(base_dir, cow_dir, &changes, err_out, excludes)) return false;
 
     std::error_code ec;
     fs::path src_root = cow_dir;
@@ -789,6 +885,7 @@ bool apply_cow_changes(const fs::path &base_dir,
     }
     for (const auto &c : changes) {
         if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
+        if (is_under_submount_prefix(c.rel_path, excludes)) continue;
         if (dry_run) continue;
 
         const fs::path dst = target_dir / c.rel_path;
@@ -983,6 +1080,176 @@ bool reset_cow_to_snapshot(const fs::path &cow_dir,
             run_process({"git", "--git-dir", git_dir.string(), "update-ref", "--no-deref", "HEAD", hc});
             run_process({"git", "--git-dir", git_dir.string(), "read-tree", "HEAD"});
         }
+    }
+    return true;
+}
+
+namespace {
+
+bool resolve_submount_reset_targets(const fs::path &cow_dir,
+                                    const std::vector<std::string> &env_submounts,
+                                    const std::string &mount_prefix,
+                                    std::vector<std::string> *targets_out,
+                                    std::string *err_out) {
+    if (is_block_overlay_cow(cow_dir)) {
+        if (err_out) *err_out = "env submount reset is not supported for block-overlay workspaces";
+        return false;
+    }
+#ifdef __APPLE__
+    if (is_apfs_workspace(cow_dir, nullptr, nullptr)) {
+        if (err_out) *err_out = "env submount reset is not yet supported for APFS clone workspaces";
+        return false;
+    }
+#endif
+    const std::vector<std::string> all = resolve_effective_excludes(cow_dir, env_submounts);
+    if (all.empty()) {
+        if (err_out) *err_out = "workspace has no configured env submounts";
+        return false;
+    }
+    if (mount_prefix.empty()) {
+        if (targets_out) *targets_out = all;
+        return true;
+    }
+    const std::string want = fold_path_for_match(mount_prefix);
+    if (want.empty()) {
+        if (err_out) *err_out = "invalid env submount prefix: " + mount_prefix;
+        return false;
+    }
+    for (const auto &pfx : all) {
+        if (fold_path_for_match(pfx) == want) {
+            if (targets_out) *targets_out = {pfx};
+            return true;
+        }
+    }
+    if (err_out) *err_out = "env submount not found in workspace: " + mount_prefix;
+    return false;
+}
+
+void collect_submount_upper_paths(const fs::path &cow_dir,
+                                  const std::vector<std::string> &targets,
+                                  std::vector<fs::path> *paths_out) {
+    std::error_code ec;
+    for (const auto &pfx : targets) {
+        const fs::path target = cow_dir / pfx;
+        const fs::path parent = target.parent_path();
+        const std::string leaf = target.filename().string();
+        const fs::path candidates[3] = {
+            target,
+            parent / (std::string(kWhiteoutPrefix) + leaf),
+            parent / (leaf + kWhiteoutSuffix),
+        };
+        for (const auto &cand : candidates) {
+            if (fs::exists(fs::symlink_status(cand, ec))) {
+                paths_out->push_back(cand);
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool inspect_env_submount_upper(const fs::path &cow_dir,
+                                const std::vector<std::string> &env_submounts,
+                                const std::string &mount_prefix,
+                                std::vector<std::string> *targets_out,
+                                bool *had_changes_out,
+                                std::string *err_out) {
+    std::vector<std::string> targets;
+    if (!resolve_submount_reset_targets(cow_dir, env_submounts, mount_prefix, &targets, err_out)) {
+        return false;
+    }
+    std::vector<fs::path> existing;
+    collect_submount_upper_paths(cow_dir, targets, &existing);
+    if (targets_out) *targets_out = std::move(targets);
+    if (had_changes_out) *had_changes_out = !existing.empty();
+    return true;
+}
+
+bool detach_env_submount_upper(const fs::path &cow_dir,
+                               const std::vector<std::string> &env_submounts,
+                               const std::string &mount_prefix,
+                               SubmountResetResult *out,
+                               std::string *err_out) {
+    if (!out) return false;
+    *out = {};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<std::string> targets;
+    if (!resolve_submount_reset_targets(cow_dir, env_submounts, mount_prefix, &targets, err_out)) {
+        return false;
+    }
+    out->reset_prefixes = targets;
+
+    std::vector<fs::path> existing;
+    collect_submount_upper_paths(cow_dir, targets, &existing);
+    if (existing.empty()) {
+        out->had_changes = false;
+        out->stage_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return true;
+    }
+
+    std::error_code ec;
+    const fs::path reclaim_root = cow_dir.parent_path() / ".reclaim";
+    const fs::path reclaim_dir = reclaim_root / ("env-" + generate_short_id(cow_dir.string() + now_utc_str()));
+    fs::create_directories(reclaim_dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating reclaim staging dir: " + ec.message();
+        return false;
+    }
+
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    moved.reserve(existing.size());
+    for (std::size_t i = 0; i < existing.size(); ++i) {
+        const fs::path &src = existing[i];
+        const fs::path dst = reclaim_dir / (std::to_string(i) + "-" + src.filename().string());
+        fs::rename(src, dst, ec);
+        if (ec) {
+            const std::string msg = "failed detaching " + src.string() + ": " + ec.message();
+            // Roll back any already-moved entries so upper state stays consistent.
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                std::error_code rec;
+                fs::rename(it->second, it->first, rec);
+            }
+            std::error_code rec;
+            fs::remove(reclaim_dir, rec);
+            if (err_out) *err_out = msg;
+            return false;
+        }
+        moved.emplace_back(src, dst);
+    }
+
+    out->had_changes = true;
+    out->reclaim_dir = reclaim_dir;
+    out->stage_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return true;
+}
+
+bool reclaim_detached_submount(const fs::path &reclaim_dir,
+                               double *reclaim_ms_out,
+                               std::string *err_out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (reclaim_dir.empty()) {
+        if (reclaim_ms_out) *reclaim_ms_out = 0.0;
+        return true;
+    }
+    std::error_code ec;
+    if (fs::exists(fs::symlink_status(reclaim_dir, ec))) {
+        remove_all_force(reclaim_dir, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed reclaiming " + reclaim_dir.string() + ": " + ec.message();
+            return false;
+        }
+    }
+    std::error_code pec;
+    fs::remove(reclaim_dir.parent_path(), pec); // remove .reclaim parent if empty
+    if (reclaim_ms_out) {
+        *reclaim_ms_out = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
     }
     return true;
 }

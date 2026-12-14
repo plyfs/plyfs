@@ -1015,6 +1015,12 @@ target_link_libraries(test_env_backend PRIVATE unionfs_shared vfsbridge)
 target_link_options(test_env_backend PRIVATE -municode)
 unionfs_copy_runtime_dlls(test_env_backend)
 
+# CowGit env submount isolation across diff, apply, sandbox exclude, and promote.
+add_executable(test_cowgit_submount_isolation tests/test_cowgit_submount_isolation.cpp)
+target_include_directories(test_cowgit_submount_isolation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_cowgit_submount_isolation PRIVATE cowgit_core)
+unionfs_copy_runtime_dlls(test_cowgit_submount_isolation)
+
 # FA15.10：纯 MIT 加密块容器（LUKS2 / VeraCrypt / BitLocker）与 macOS UDIF DMG / APFS 只读端到端测试
 add_executable(test_fa15_10_crypto_and_macos
     tests/test_fa15_10_crypto_and_macos.cpp

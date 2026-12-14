@@ -57,6 +57,7 @@ void print_usage() {
         "  sandbox list [base]\n"
         "  sandbox snapshot <id> [--label <text>]\n"
         "  sandbox reset <id> [--snapshot <snap_id>]\n"
+        "  sandbox reset-env <id> [--mount <prefix>]\n"
         "  sandbox diff <id> [--stat]\n"
         "  sandbox apply <id> [--dry-run]\n"
         "  sandbox promote <id> --branch <name>\n"
@@ -196,6 +197,7 @@ bool create_sandbox_impl(const fs::path &base_path,
         raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
         e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
     }
+    append_submounts_to_git_exclude(git_dir, e.env_submounts);
 
     if (!write_entry_state(e, err_out)) {
         fs::remove_all(sb_dir, ec);
@@ -315,6 +317,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
             "  list [base]\n"
             "  snapshot <id> [--label <text>]\n"
             "  reset <id> [--snapshot <snap_id>]\n"
+            "  reset-env <id> [--mount <prefix>]\n"
             "  diff <id> [--stat]\n"
             "  apply <id> [--dry-run]\n"
             "  promote <id> --branch <name>\n"
@@ -399,7 +402,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
             for (std::size_t i = 0; i < sbs.size(); ++i) {
                 const MountStatus st = engine_status(sbs[i]);
                 std::vector<CowChange> changes;
-                scan_cow_changes(sbs[i].base_repo, sbs[i].cow_dir_abs, &changes);
+                scan_cow_changes(sbs[i].base_repo, sbs[i].cow_dir_abs, &changes, nullptr, sbs[i].env_submounts);
                 if (i > 0) std::printf(", ");
                 std::printf("{\"id\": %s, \"name\": %s, \"view_path\": %s, \"mounted\": %s, \"changes\": %zu}",
                             json::quote(sbs[i].id).c_str(),
@@ -416,7 +419,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
             for (const auto &e : sbs) {
                 const MountStatus st = engine_status(e);
                 std::vector<CowChange> changes;
-                scan_cow_changes(e.base_repo, e.cow_dir_abs, &changes);
+                scan_cow_changes(e.base_repo, e.cow_dir_abs, &changes, nullptr, e.env_submounts);
                 std::printf("%-36s  %-9s  changes=%-4zu  %s\n",
                             e.id.c_str(), st.mounted ? "mounted" : "unmounted",
                             changes.size(), e.mount_point_abs.c_str());
@@ -521,6 +524,85 @@ int cmd_sandbox(const std::vector<std::string> &args,
         return 0;
     }
 
+    if (sub == "reset-env") {
+        std::string mount_prefix;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--mount" || args[i] == "-m") && i + 1 < args.size()) {
+                mount_prefix = args[++i];
+            }
+        }
+        std::vector<std::string> targets;
+        bool had_changes = false;
+        if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
+                                        &targets, &had_changes, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        double usable_ms = 0.0;
+        double stage_ms = 0.0;
+        double reclaim_ms = 0.0;
+        std::string reclaim_warn;
+        if (had_changes) {
+            const auto t_start = std::chrono::steady_clock::now();
+            const bool was_mounted = engine_status(entry).mounted;
+            if (was_mounted && !engine_unmount(entry, false, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            SubmountResetResult res;
+            if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
+                if (was_mounted) {
+                    MountOptions mopts;
+                    mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                    engine_mount(entry, mopts, nullptr);
+                }
+                print_error(as_json, err);
+                return 1;
+            }
+            stage_ms = res.stage_ms;
+            if (was_mounted) {
+                MountOptions mopts;
+                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                if (!engine_mount(entry, mopts, &err)) {
+                    print_error(as_json, err);
+                    return 1;
+                }
+            }
+            usable_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start)
+                            .count();
+            std::string rerr;
+            if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
+                reclaim_warn = rerr;
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"reset_mounts\": %s, \"had_changes\": %s, "
+                        "\"stage_ms\": %.3f, \"usable_ms\": %.3f, \"reclaim_ms\": %.3f",
+                        json::quote(entry.id).c_str(),
+                        json::string_array(targets).c_str(),
+                        had_changes ? "true" : "false",
+                        stage_ms, usable_ms, reclaim_ms);
+            if (!reclaim_warn.empty()) {
+                std::printf(", \"warning\": %s", json::quote(reclaim_warn).c_str());
+            }
+            std::printf("}\n");
+        } else {
+            if (!had_changes) {
+                std::printf("Env submount(s) %s in %s already clean (0 private changes).\n",
+                            json::string_array(targets).c_str(), entry.id.c_str());
+            } else {
+                std::printf("Reset env submount(s) %s in %s (usable in %.1f ms, detach %.2f ms, reclaim %.1f ms)\n",
+                            json::string_array(targets).c_str(), entry.id.c_str(),
+                            usable_ms, stage_ms, reclaim_ms);
+                if (!reclaim_warn.empty()) {
+                    std::fprintf(stderr, "Warning: %s\n", reclaim_warn.c_str());
+                }
+            }
+        }
+        return 0;
+    }
+
     if (sub == "diff") {
         bool stat_only = false;
         for (std::size_t i = 2; i < args.size(); ++i) {
@@ -529,7 +611,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::vector<CowChange> changes;
         std::string diff_text;
         if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, stat_only,
-                             &changes, &diff_text, &err)) {
+                             &changes, &diff_text, &err, entry.env_submounts)) {
             print_error(as_json, err);
             return 1;
         }
@@ -560,7 +642,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
         }
         std::vector<CowChange> applied;
         if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
-                               dry_run, &applied, &err)) {
+                               dry_run, &applied, &err, entry.env_submounts)) {
             print_error(as_json, err);
             return 1;
         }
@@ -589,7 +671,8 @@ int cmd_sandbox(const std::vector<std::string> &args,
             print_error(as_json, "usage: cowgit sandbox promote <id> --branch <name>");
             return 2;
         }
-        if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err)) {
+        if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err,
+                                       entry.env_submounts, entry.base_commit)) {
             print_error(as_json, err);
             return 1;
         }
@@ -683,7 +766,7 @@ int cmd_run(const std::vector<std::string> &args,
     const int child_rc = run_interactive_process(cmd_argv, sb.mount_point_abs);
 
     std::vector<CowChange> changes;
-    scan_cow_changes(sb.base_repo, sb.cow_dir_abs, &changes);
+    scan_cow_changes(sb.base_repo, sb.cow_dir_abs, &changes, nullptr, sb.env_submounts);
 
     if (on_exit == "ask" && !as_json) {
         if (changes.empty()) {
@@ -703,7 +786,7 @@ int cmd_run(const std::vector<std::string> &args,
                 }
                 if (line == "d" || line == "D") {
                     std::string diff_txt;
-                    format_cow_diff(sb.base_repo, sb.cow_dir_abs, false, nullptr, &diff_txt);
+                    format_cow_diff(sb.base_repo, sb.cow_dir_abs, false, nullptr, &diff_txt, nullptr, sb.env_submounts);
                     std::fwrite(diff_txt.data(), 1, diff_txt.size(), stdout);
                     continue;
                 }
@@ -716,7 +799,7 @@ int cmd_run(const std::vector<std::string> &args,
 
     if (on_exit == "apply") {
         std::vector<CowChange> applied;
-        if (!apply_cow_changes(sb.base_repo, sb.cow_dir_abs, sb.base_repo, false, &applied, &err)) {
+        if (!apply_cow_changes(sb.base_repo, sb.cow_dir_abs, sb.base_repo, false, &applied, &err, sb.env_submounts)) {
             print_error(as_json, "apply failed (sandbox kept at " + sb.id + "): " + err);
             return 1;
         }
@@ -761,7 +844,8 @@ int cmd_worktree(const std::vector<std::string> &args,
             "  list [base]\n"
             "  remove <id|path> [--force]\n"
             "  mount <id|path>%s\n"
-            "  unmount <id|path>\n", kMonitorOption, kMonitorOption);
+            "  unmount <id|path>\n"
+            "  reset-env <id|path> [--mount <prefix>]\n", kMonitorOption, kMonitorOption);
 #ifdef _WIN32
         std::printf("\n  --fsmonitor  Experimental WinFsp hook for this mount only. Requires a detached\n"
             "               checkout and existing extensions.worktreeConfig=true.\n");
@@ -1042,6 +1126,84 @@ int cmd_worktree(const std::vector<std::string> &args,
         else std::printf("Unmounted worktree %s\n", entry.id.c_str());
         return 0;
     }
+    if (sub == "reset-env") {
+        std::string mount_prefix;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--mount" || args[i] == "-m") && i + 1 < args.size()) {
+                mount_prefix = args[++i];
+            }
+        }
+        std::vector<std::string> targets;
+        bool had_changes = false;
+        if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
+                                        &targets, &had_changes, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        double usable_ms = 0.0;
+        double stage_ms = 0.0;
+        double reclaim_ms = 0.0;
+        std::string reclaim_warn;
+        if (had_changes) {
+            const auto t_start = std::chrono::steady_clock::now();
+            const bool was_mounted = engine_status(entry).mounted;
+            if (was_mounted && !engine_unmount(entry, false, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            SubmountResetResult res;
+            if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
+                if (was_mounted) {
+                    MountOptions mopts;
+                    mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                    engine_mount(entry, mopts, nullptr);
+                }
+                print_error(as_json, err);
+                return 1;
+            }
+            stage_ms = res.stage_ms;
+            if (was_mounted) {
+                MountOptions mopts;
+                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                if (!engine_mount(entry, mopts, &err)) {
+                    print_error(as_json, err);
+                    return 1;
+                }
+            }
+            usable_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start)
+                            .count();
+            std::string rerr;
+            if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
+                reclaim_warn = rerr;
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"reset_mounts\": %s, \"had_changes\": %s, "
+                        "\"stage_ms\": %.3f, \"usable_ms\": %.3f, \"reclaim_ms\": %.3f",
+                        json::quote(entry.id).c_str(),
+                        json::string_array(targets).c_str(),
+                        had_changes ? "true" : "false",
+                        stage_ms, usable_ms, reclaim_ms);
+            if (!reclaim_warn.empty()) {
+                std::printf(", \"warning\": %s", json::quote(reclaim_warn).c_str());
+            }
+            std::printf("}\n");
+        } else {
+            if (!had_changes) {
+                std::printf("Env submount(s) %s in %s already clean (0 private changes).\n",
+                            json::string_array(targets).c_str(), entry.id.c_str());
+            } else {
+                std::printf("Reset env submount(s) %s in %s (usable in %.1f ms, detach %.2f ms, reclaim %.1f ms)\n",
+                            json::string_array(targets).c_str(), entry.id.c_str(),
+                            usable_ms, stage_ms, reclaim_ms);
+                if (!reclaim_warn.empty()) {
+                    std::fprintf(stderr, "Warning: %s\n", reclaim_warn.c_str());
+                }
+            }
+        }
+        return 0;
+    }
 
     print_error(as_json, "unknown worktree subcommand: " + sub);
     return 2;
@@ -1209,7 +1371,7 @@ int cmd_restore(const std::vector<std::string> &args,
         print_error(as_json, "failed moving .git back: " + ec.message());
         return 1;
     }
-    if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
+    if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err, entry.env_submounts)) {
         print_error(as_json, "failed reapplying cow edits: " + err);
         return 1;
     }
@@ -1225,7 +1387,7 @@ int cmd_restore(const std::vector<std::string> &args,
                 return 1;
             }
         }
-        if (!stage_view_changes_for_restore(mp, entry.cow_dir_abs, restore_stage, &applied, &err)) {
+        if (!stage_view_changes_for_restore(mp, entry.cow_dir_abs, restore_stage, &applied, &err, entry.env_submounts)) {
             print_error(as_json, err);
             return 1;
         }
@@ -1261,7 +1423,7 @@ int cmd_restore(const std::vector<std::string> &args,
             print_error(as_json, "failed reapplying staged block-overlay edits: " + err);
             return 1;
         }
-    } else if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err)) {
+    } else if (!apply_cow_changes(mp, entry.cow_dir_abs, mp, false, &applied, &err, entry.env_submounts)) {
         print_error(as_json, "failed reapplying cow edits: " + err);
         return 1;
     }
@@ -1997,7 +2159,7 @@ int main(int argc, char **argv) {
         }
         const MountStatus st = engine_status(entry);
         std::vector<CowChange> changes;
-        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes);
+        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, nullptr, entry.env_submounts);
         if (as_json) {
             std::printf("{\"ok\": true, \"id\": %s, \"kind\": %s, \"mounted\": %s, \"pid\": %lld, \"changes\": %zu, \"path\": %s}\n",
                         json::quote(entry.id).c_str(),

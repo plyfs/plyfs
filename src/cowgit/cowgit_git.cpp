@@ -3,12 +3,14 @@
  */
 
 #include "cowgit_git.h"
+#include "cowgit_diff.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -773,14 +775,114 @@ bool remove_worktree_metadata(const fs::path &base_repo,
     return true;
 }
 
+void append_submounts_to_git_exclude(const fs::path &sandbox_git_dir,
+                                     const std::vector<std::string> &env_submounts) {
+    const std::vector<std::string> prefixes = extract_submount_prefixes(env_submounts);
+    if (sandbox_git_dir.empty() || prefixes.empty()) return;
+
+    std::error_code ec;
+    fs::create_directories(sandbox_git_dir / "info", ec);
+    const fs::path exclude_file = sandbox_git_dir / "info" / "exclude";
+    std::string content;
+    read_text_file(exclude_file, &content);
+
+    std::unordered_set<std::string> existing;
+    {
+        std::istringstream iss(content);
+        std::string line;
+        while (std::getline(iss, line)) {
+            existing.insert(trim_ws(line));
+        }
+    }
+
+    std::vector<std::string> to_add;
+    for (const auto &pfx : prefixes) {
+        const std::string anchored_dir = "/" + pfx + "/";
+        const std::string anchored_exact = "/" + pfx;
+        if (existing.count(anchored_dir) == 0 && existing.count(anchored_exact) == 0) {
+            to_add.push_back(anchored_dir);
+        }
+    }
+    if (to_add.empty()) return;
+
+    if (!content.empty() && content.back() != '\n') {
+        content.push_back('\n');
+    }
+    content += "# cowgit env submounts\n";
+    for (const auto &rule : to_add) {
+        content += rule + "\n";
+    }
+    write_text_file_atomic(exclude_file, content, nullptr);
+}
+
 bool promote_sandbox_to_branch(const fs::path &base_repo,
                                const fs::path &sandbox_git_dir,
                                const std::string &target_branch,
-                               std::string *err_out) {
+                               std::string *err_out,
+                               const std::vector<std::string> &env_submounts,
+                               const std::string &base_commit) {
     if (target_branch.empty()) {
         if (err_out) *err_out = "target branch name is required";
         return false;
     }
+
+    const std::vector<std::string> prefixes = extract_submount_prefixes(env_submounts);
+    if (!prefixes.empty()) {
+        std::vector<std::string> check_argv;
+        bool use_range = false;
+        if (!base_commit.empty()) {
+            auto has_base = run_process({"git", "--git-dir", sandbox_git_dir.string(),
+                                         "cat-file", "-e", base_commit + "^{commit}"});
+            use_range = (has_base.exit_code == 0);
+        }
+        if (use_range) {
+            check_argv = {"git", "--git-dir", sandbox_git_dir.string(),
+                          "log", "-m", "--format=", "--name-only", "-z",
+                          base_commit + "..HEAD"};
+        } else {
+            check_argv = {"git", "--git-dir", sandbox_git_dir.string(),
+                          "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", "HEAD"};
+        }
+        auto chk = run_process(check_argv);
+        if (chk.exit_code != 0) {
+            if (err_out) {
+                *err_out = "failed verifying sandbox commits against env submounts: " + trim_ws(chk.stderr_str);
+            }
+            return false;
+        }
+        std::vector<std::string> leaked;
+        std::unordered_set<std::string> seen_leaked;
+        const std::string &buf = chk.stdout_str;
+        std::size_t pos = 0;
+        while (pos < buf.size()) {
+            std::size_t nul = buf.find('\0', pos);
+            if (nul == std::string::npos) nul = buf.size();
+            std::string p = buf.substr(pos, nul - pos);
+            pos = (nul < buf.size()) ? (nul + 1) : buf.size();
+            while (!p.empty() && (p.front() == '\n' || p.front() == '\r')) p.erase(p.begin());
+            while (!p.empty() && (p.back() == '\n' || p.back() == '\r')) p.pop_back();
+            if (p.empty()) continue;
+            if (is_under_submount_prefix(p, prefixes) && seen_leaked.insert(p).second) {
+                leaked.push_back(std::move(p));
+            }
+        }
+        if (!leaked.empty()) {
+            std::ostringstream msg;
+            msg << "refusing to promote sandbox commits touching env submount path(s): ";
+            const std::size_t show = std::min<std::size_t>(leaked.size(), 5);
+            for (std::size_t i = 0; i < show; ++i) {
+                if (i > 0) msg << ", ";
+                msg << leaked[i];
+            }
+            if (leaked.size() > show) {
+                msg << " (and " << (leaked.size() - show) << " more)";
+            }
+            msg << "; remove submount paths from sandbox commits before promoting";
+            if (err_out) *err_out = msg.str();
+            return false;
+        }
+    }
+
     const std::string refspec = "HEAD:refs/heads/" + target_branch;
     auto r = run_process({"git", "-C", base_repo.string(), "fetch",
                           sandbox_git_dir.string(), refspec});

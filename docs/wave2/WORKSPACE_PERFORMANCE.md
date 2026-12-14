@@ -272,8 +272,8 @@ Full-scan Git status verification passed on the ordinary Release build across `c
 
 ## P2 — Replace a view when the caller explicitly requests it
 
-- [ ] Before using Env changes in a real repository, exclude submount changes from CowGit diff, apply and promote. Verify that an edit under `node_modules` stays private while a source edit next to it remains visible.
-- [ ] Start with a disposable Env submount: reset its private changes, retain unrelated work and keep the shared snapshot intact. Measure time until usable separately from physical reclamation. Ordinary recursive delete must retain ordinary file semantics.
+- [x] Before using Env changes in a real repository, exclude submount changes from CowGit diff, apply and promote. Verify that an edit under `node_modules` stays private while a source edit next to it remains visible. (`extract_submount_prefixes` / `is_under_submount_prefix` in `cowgit_diff.{h,cpp}`, sandbox private `.git/info/exclude` + fail-closed range check in `promote_sandbox_to_branch`, verified by `test_cowgit_submount_isolation` and live WinFsp `.plyenv` E2E.)
+- [x] Start with a disposable Env submount: reset its private changes, retain unrelated work and keep the shared snapshot intact. Measure time until usable separately from physical reclamation. Ordinary recursive delete must retain ordinary file semantics. (`cowgit sandbox|worktree reset-env [--mount <prefix>]` and MCP `sandbox_reset_env`: O(1) rename into `.reclaim/`, unmount/remount reporting `stage_ms`, `usable_ms`, and `reclaim_ms` separately; verified by `test_cowgit_submount_isolation` and live WinFsp `.plyenv` E2E.)
 - [ ] Prototype clean detached tree switching before live branch changes. Prepare privately, recheck the generation and Git locks, then publish the view with matching Git metadata. Test concurrent edits, open handles, notifications and recovery after interruption. Preserve untracked files and fall back to Git for unresolved conflicts.
 - [ ] Evaluate restore from the **requested** source (index or tree), workspace checkpoints and forks. A whole-view discard cannot implement general `git reset --hard`, `git rm` or `git stash`.
 

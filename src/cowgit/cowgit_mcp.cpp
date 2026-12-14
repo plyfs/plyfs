@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -164,6 +165,13 @@ std::string build_tools_list_json() {
         "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox ID or mounted view path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
         "\"snapshot_id\":{\"type\":\"string\",\"description\":\"Optional snapshot ID or label (omit to reset to initial state).\"}"
+        "}}},"
+        "{\"name\":\"sandbox_reset_env\","
+        "\"description\":\"Reset private COW changes under one or all configured env submounts (e.g. node_modules) while retaining unrelated source edits and the shared env snapshot. Reports usable_ms separately from physical reclaim_ms.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"sandbox_id\"],\"properties\":{"
+        "\"sandbox_id\":{\"type\":\"string\",\"description\":\"Sandbox or worktree ID or mounted view path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"},"
+        "\"mount\":{\"type\":\"string\",\"description\":\"Optional relative submount prefix to reset (omit to reset all configured env submounts).\"}"
         "}}},"
         "{\"name\":\"sandbox_diff\","
         "\"description\":\"List files added, modified, or deleted in the sandbox COW layer, with optional bounded unified diff patch.\","
@@ -391,6 +399,7 @@ bool create_mcp_sandbox(const std::string &base_repo,
     e.frontend = resolved_frontend;
     e.include_dirty = include_dirty;
     e.env_submounts = rcfg.env_submounts;
+    append_submounts_to_git_exclude(git_dir, e.env_submounts);
     write_entry_state(e);
 
     MountOptions mopts;
@@ -522,7 +531,7 @@ std::string handle_tool_call(const std::string &tool_name,
 
         std::vector<CowChange> changes;
         if (include_diff) {
-            scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes);
+            scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, nullptr, entry.env_submounts);
         }
 
         bool destroyed = false;
@@ -891,6 +900,62 @@ std::string handle_tool_call(const std::string &tool_name,
                                 ",\"snapshot_id\":" + json::quote(snap_id) + "}", false);
     }
 
+    if (tool_name == "sandbox_reset_env") {
+        std::string mount_prefix;
+        json::get_string(args_json, "mount", &mount_prefix);
+        std::vector<std::string> targets;
+        bool had_changes = false;
+        if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
+                                        &targets, &had_changes, &err)) {
+            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        }
+        double usable_ms = 0.0;
+        double stage_ms = 0.0;
+        double reclaim_ms = 0.0;
+        std::string reclaim_warn;
+        if (had_changes) {
+            const auto t_start = std::chrono::steady_clock::now();
+            const bool was_mounted = engine_status(entry).mounted;
+            if (was_mounted && !engine_unmount(entry, false, &err)) {
+                return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
+            }
+            SubmountResetResult res;
+            if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
+                if (was_mounted) {
+                    MountOptions mopts;
+                    mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                    engine_mount(entry, mopts, nullptr);
+                }
+                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            }
+            stage_ms = res.stage_ms;
+            if (was_mounted) {
+                MountOptions mopts;
+                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                if (!engine_mount(entry, mopts, &err)) {
+                    return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                }
+            }
+            usable_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start)
+                            .count();
+            std::string rerr;
+            if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
+                reclaim_warn = rerr;
+            }
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"id\":" << json::quote(entry.id)
+           << ",\"reset_mounts\":" << json::string_array(targets)
+           << ",\"had_changes\":" << (had_changes ? "true" : "false")
+           << ",\"stage_ms\":" << stage_ms
+           << ",\"usable_ms\":" << usable_ms
+           << ",\"reclaim_ms\":" << reclaim_ms;
+        if (!reclaim_warn.empty()) os << ",\"warning\":" << json::quote(reclaim_warn);
+        os << "}";
+        return make_tool_result(os.str(), false);
+    }
+
     if (tool_name == "sandbox_diff") {
         bool stat_only = false;
         bool include_patch = false;
@@ -899,11 +964,11 @@ std::string handle_tool_call(const std::string &tool_name,
         std::vector<CowChange> changes;
         std::string diff_text;
         if (include_patch && !stat_only) {
-            if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text, &err)) {
+            if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text, &err, entry.env_submounts)) {
                 return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
             }
         } else {
-            if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err)) {
+            if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err, entry.env_submounts)) {
                 return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
             }
         }
@@ -947,7 +1012,7 @@ std::string handle_tool_call(const std::string &tool_name,
         std::vector<std::string> conflicts;
         const fs::path state_marker = fs::path(entry.meta_dir_abs) / "state.json";
         if (!detect_apply_conflicts(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
-                                    state_marker, &conflicts, &err)) {
+                                    state_marker, &conflicts, &err, entry.env_submounts)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         if (!conflicts.empty() && !force && !dry_run) {
@@ -960,7 +1025,7 @@ std::string handle_tool_call(const std::string &tool_name,
         }
 
         std::vector<CowChange> applied;
-        if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run, &applied, &err)) {
+        if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run, &applied, &err, entry.env_submounts)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
 
@@ -997,13 +1062,14 @@ std::string handle_tool_call(const std::string &tool_name,
             return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: branch\"}", true);
         }
         std::vector<CowChange> cow_changes;
-        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes);
+        scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes, nullptr, entry.env_submounts);
         auto sb_head_res = run_process({"git", "--git-dir", entry.git_dir_abs, "rev-parse", "HEAD"});
         std::string sb_head = sb_head_res.exit_code == 0 ? sb_head_res.stdout_str : "";
         while (!sb_head.empty() && (sb_head.back() == '\n' || sb_head.back() == '\r' || sb_head.back() == ' ')) {
             sb_head.pop_back();
         }
-        if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err)) {
+        if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err,
+                                       entry.env_submounts, entry.base_commit)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         bool destroyed = false;

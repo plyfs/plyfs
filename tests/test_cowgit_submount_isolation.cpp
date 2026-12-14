@@ -1,0 +1,380 @@
+/**
+ * @file test_cowgit_submount_isolation.cpp
+ *
+ * Verifies that CowGit diff, conflict detection, apply, sandbox .git/info/exclude,
+ * and promote isolate configured env submounts while keeping adjacent source edits visible.
+ */
+
+#include "cowgit/cowgit_diff.h"
+#include "cowgit/cowgit_git.h"
+#include "cowgit/cowgit_store.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failed = 0;
+
+void check(bool cond, const std::string &msg) {
+    if (cond) {
+        std::cout << "[PASS] " << msg << "\n";
+    } else {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failed;
+    }
+}
+
+void write_file(const fs::path &p, const std::string &data) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs << data;
+}
+
+std::string read_file(const fs::path &p) {
+    std::ifstream ifs(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+}
+
+bool has_change(const std::vector<cowgit::CowChange> &changes,
+                const std::string &path,
+                cowgit::ChangeKind kind) {
+    for (const auto &c : changes) {
+        if (c.rel_path == path && c.kind == kind) return true;
+    }
+    return false;
+}
+
+void test_prefix_matching() {
+    const std::vector<std::string> specs = {
+        "node_modules=C:/env/js.plyenv",
+        "packages\\web\\node_modules=C:/env/web.plyenv",
+        "/node_modules/=C:/env/dup.plyenv",
+    };
+    const auto prefixes = cowgit::extract_submount_prefixes(specs);
+    check(prefixes.size() == 2 &&
+              prefixes[0] == "node_modules" &&
+              prefixes[1] == "packages/web/node_modules",
+          "extract_submount_prefixes normalizes and deduplicates");
+
+    check(cowgit::is_under_submount_prefix("node_modules", prefixes),
+          "exact submount root matches");
+    check(cowgit::is_under_submount_prefix("node_modules/pkg/index.js", prefixes),
+          "descendant under submount matches");
+    check(cowgit::is_under_submount_prefix("packages/web/node_modules/a/b.js", prefixes),
+          "nested submount descendant matches");
+    check(!cowgit::is_under_submount_prefix("node_modules_notes.txt", prefixes),
+          "sibling file sharing prefix characters is NOT excluded");
+    check(!cowgit::is_under_submount_prefix("node_modules_backup/a.js", prefixes),
+          "sibling directory sharing prefix characters is NOT excluded");
+    check(!cowgit::is_under_submount_prefix("src/node_modules/a.js", prefixes),
+          "different parent with same leaf name is NOT excluded");
+    check(!cowgit::is_under_submount_prefix("packages/web/src/index.ts", prefixes),
+          "source file next to nested submount is NOT excluded");
+    check(!cowgit::is_under_submount_prefix("packages/api/node_modules/a.js", prefixes),
+          "other workspace package node_modules is NOT excluded");
+#ifdef _WIN32
+    check(cowgit::is_under_submount_prefix("NODE_MODULES/Pkg/Index.js", prefixes),
+          "Windows case-insensitive submount match");
+#endif
+}
+
+void test_diff_conflict_and_apply(const fs::path &root) {
+    const fs::path base = root / "base_repo";
+    const fs::path store = root / "sb_store";
+    const fs::path cow = store / "cow";
+    const fs::path meta = store / "meta";
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    fs::create_directories(cow, ec);
+    fs::create_directories(meta, ec);
+
+    write_file(base / "src/app.js", "console.log('v1');\n");
+    write_file(base / "old.txt", "remove me\n");
+    write_file(base / "node_modules/existing.js", "base dep\n");
+
+    cowgit::StoreEntry entry;
+    entry.kind = cowgit::EntryKind::Sandbox;
+    entry.id = "repo__sb-test";
+    entry.name = "sb";
+    entry.base_repo = cowgit::to_generic_string(base);
+    entry.store_dir_abs = cowgit::to_generic_string(store);
+    entry.cow_dir_abs = cowgit::to_generic_string(cow);
+    entry.meta_dir_abs = cowgit::to_generic_string(meta);
+    entry.env_submounts = {
+        "node_modules=C:/env/js.plyenv",
+        "packages/web/node_modules=C:/env/web.plyenv",
+    };
+    std::string err;
+    check(cowgit::write_entry_state(entry, &err), "write state.json with env_submounts");
+
+    // Populate cow/ with both submount mutations and adjacent source edits.
+    write_file(cow / "node_modules/pkg/cache.js", "private cache\n");
+    write_file(cow / "node_modules/existing.js.wh", "");
+    write_file(cow / "packages/web/node_modules/dep.js", "private web dep\n");
+    write_file(cow / "node_modules_notes.txt", "keep visible\n");
+    write_file(cow / "src/app.js", "console.log('v2');\n");
+    write_file(cow / "packages/web/src/index.ts", "export const ok = true;\n");
+    write_file(cow / "old.txt.wh", "");
+
+    // 1. scan_cow_changes with explicit excludes AND via state.json fallback (empty explicit list)
+    for (int mode = 0; mode < 2; ++mode) {
+        std::vector<cowgit::CowChange> changes;
+        const std::vector<std::string> explicit_ex = (mode == 0) ? entry.env_submounts : std::vector<std::string>{};
+        check(cowgit::scan_cow_changes(base, cow, &changes, &err, explicit_ex),
+              mode == 0 ? "scan_cow_changes (explicit)" : "scan_cow_changes (state.json fallback)");
+        check(changes.size() == 4 &&
+                  has_change(changes, "node_modules_notes.txt", cowgit::ChangeKind::Added) &&
+                  has_change(changes, "old.txt", cowgit::ChangeKind::Deleted) &&
+                  has_change(changes, "packages/web/src/index.ts", cowgit::ChangeKind::Added) &&
+                  has_change(changes, "src/app.js", cowgit::ChangeKind::Modified),
+              mode == 0 ? "scan excludes submounts and keeps source edits (explicit)"
+                        : "scan excludes submounts and keeps source edits (state.json fallback)");
+    }
+
+    // 2. format_cow_diff excludes submount content
+    std::vector<cowgit::CowChange> diff_changes;
+    std::string diff_text;
+    check(cowgit::format_cow_diff(base, cow, false, &diff_changes, &diff_text, &err, entry.env_submounts),
+          "format_cow_diff succeeds");
+    check(diff_text.find("src/app.js") != std::string::npos &&
+              diff_text.find("packages/web/src/index.ts") != std::string::npos &&
+              diff_text.find("node_modules_notes.txt") != std::string::npos &&
+              diff_text.find("node_modules/pkg/cache.js") == std::string::npos &&
+              diff_text.find("node_modules/existing.js") == std::string::npos,
+          "formatted diff shows source edits and omits submount edits");
+
+    // 3. detect_apply_conflicts ignores base changes under submount but detects source conflicts
+    const fs::path state_json = meta / "state.json";
+    const auto future_time = fs::last_write_time(state_json, ec) + std::chrono::seconds(5);
+    fs::last_write_time(base / "node_modules/existing.js", future_time, ec);
+    std::vector<std::string> conflicts;
+    check(cowgit::detect_apply_conflicts(base, cow, base, state_json, &conflicts, &err, entry.env_submounts) &&
+              conflicts.empty(),
+          "detect_apply_conflicts ignores base edits under excluded submount");
+    fs::last_write_time(base / "src/app.js", future_time, ec);
+    check(cowgit::detect_apply_conflicts(base, cow, base, state_json, &conflicts, &err, entry.env_submounts) &&
+              conflicts.size() == 1 && conflicts[0] == "src/app.js",
+          "detect_apply_conflicts still flags real source conflict");
+
+    // 4. apply_cow_changes applies source edits only and leaves submount paths untouched in base
+    std::vector<cowgit::CowChange> applied;
+    check(cowgit::apply_cow_changes(base, cow, base, false, &applied, &err, entry.env_submounts),
+          "apply_cow_changes succeeds");
+    check(applied.size() == 4, "applied exactly 4 non-submount changes");
+    check(read_file(base / "src/app.js") == "console.log('v2');\n", "source edit applied to base");
+    check(read_file(base / "packages/web/src/index.ts") == "export const ok = true;\n",
+          "adjacent file next to nested submount applied to base");
+    check(read_file(base / "node_modules_notes.txt") == "keep visible\n",
+          "sibling file sharing prefix chars applied to base");
+    check(!fs::exists(base / "old.txt", ec), "non-submount deletion applied to base");
+    check(!fs::exists(base / "node_modules/pkg/cache.js", ec),
+          "submount added file did NOT leak to base");
+    check(fs::exists(base / "node_modules/existing.js", ec) &&
+              read_file(base / "node_modules/existing.js") == "base dep\n",
+          "submount whiteout did NOT delete base file");
+    check(!fs::exists(base / "packages/web/node_modules/dep.js", ec),
+          "nested submount added file did NOT leak to base");
+    check(fs::exists(cow / "node_modules/pkg/cache.js", ec),
+          "submount edit remained private in cow/");
+}
+
+void test_git_exclude_and_promote(const fs::path &root) {
+    const fs::path base_repo = root / "git_base";
+    const fs::path sb_git = root / "sb_git";
+    const fs::path sb_work = root / "sb_work";
+    std::error_code ec;
+    fs::create_directories(base_repo, ec);
+    fs::create_directories(sb_work, ec);
+
+    // Intentionally NO .gitignore in base_repo to prove sandbox exclude & promote guard work independently.
+    write_file(base_repo / "src/app.js", "export const v = 1;\n");
+    auto r1 = cowgit::run_process({"git", "init", "-q", "-b", "main"}, base_repo);
+    auto r2 = cowgit::run_process({"git", "config", "user.name", "Test"}, base_repo);
+    auto r3 = cowgit::run_process({"git", "config", "user.email", "test@example.invalid"}, base_repo);
+    auto r4 = cowgit::run_process({"git", "add", "src/app.js"}, base_repo);
+    auto r5 = cowgit::run_process({"git", "commit", "-qm", "init"}, base_repo);
+    check(r1.exit_code == 0 && r2.exit_code == 0 && r3.exit_code == 0 &&
+              r4.exit_code == 0 && r5.exit_code == 0,
+          "initialized temporary base Git repository");
+
+    cowgit::BaseRepoInfo info;
+    std::string err;
+    check(cowgit::detect_base_repo(base_repo, "", &info, &err), "detect_base_repo succeeds");
+    const std::string base_exclude_before = read_file(info.common_git_dir / "info/exclude");
+
+    check(cowgit::init_sandbox_git_dir(info, sb_git, {}, false, &err, false),
+          "init_sandbox_git_dir succeeds");
+    const std::vector<std::string> env_submounts = {
+        "node_modules=C:/env/js.plyenv",
+        "packages/web/node_modules=C:/env/web.plyenv",
+    };
+    cowgit::append_submounts_to_git_exclude(sb_git, env_submounts);
+
+    check(read_file(info.common_git_dir / "info/exclude") == base_exclude_before,
+          "base repo info/exclude remains untouched");
+
+    // Materialize tracked file into sb_work and add both submount edits and source edit.
+    auto co = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                   "checkout", "-f", "HEAD"});
+    check(co.exit_code == 0, "checked out sandbox worktree");
+    write_file(sb_work / "src/app.js", "export const v = 2;\n");
+    write_file(sb_work / "node_modules/pkg/priv.js", "private dep edit\n");
+    write_file(sb_work / "packages/web/node_modules/priv2.js", "private web dep edit\n");
+
+    auto st = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                   "status", "--porcelain=v1"});
+    check(st.exit_code == 0 &&
+              st.stdout_str.find("src/app.js") != std::string::npos &&
+              st.stdout_str.find("node_modules") == std::string::npos,
+          "sandbox git status hides submount edits and shows source edit");
+
+    // Commit via `git add -A` and promote cleanly.
+    auto add_ok = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                       "add", "-A"});
+    auto cmt_ok = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                       "commit", "-qm", "source change"});
+    check(add_ok.exit_code == 0 && cmt_ok.exit_code == 0, "sandbox commit with add -A succeeded");
+
+    check(cowgit::promote_sandbox_to_branch(base_repo, sb_git, "feat/clean", &err,
+                                            env_submounts, info.head_commit),
+          "promote_sandbox_to_branch succeeds for clean source commit");
+    auto ls_clean = cowgit::run_process({"git", "-C", base_repo.string(), "ls-tree", "-r", "--name-only", "feat/clean"});
+    check(ls_clean.exit_code == 0 &&
+              ls_clean.stdout_str.find("src/app.js") != std::string::npos &&
+              ls_clean.stdout_str.find("node_modules") == std::string::npos,
+          "promoted branch contains source edit and zero submount files");
+
+    // Force-stage a submount file and verify promote fails closed!
+    auto fadd = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                     "add", "-f", "node_modules/pkg/priv.js"});
+    auto fcmt = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                     "commit", "-qm", "forced submount leak"});
+    check(fadd.exit_code == 0 && fcmt.exit_code == 0, "created forced submount commit for negative test");
+
+    err.clear();
+    const bool leak_promoted = cowgit::promote_sandbox_to_branch(
+        base_repo, sb_git, "feat/leaked", &err, env_submounts, info.head_commit);
+    check(!leak_promoted && err.find("node_modules/pkg/priv.js") != std::string::npos,
+          "promote_sandbox_to_branch refuses commit touching env submount");
+    auto has_leaked_branch = cowgit::run_process(
+        {"git", "-C", base_repo.string(), "show-ref", "--verify", "--quiet", "refs/heads/feat/leaked"});
+    check(has_leaked_branch.exit_code != 0, "refused promote did NOT create target branch");
+
+    // Even if a subsequent commit deletes the leaked file, history still touches the submount -> must still refuse.
+    auto rm_leak = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                        "rm", "-qf", "node_modules/pkg/priv.js"});
+    auto rm_cmt = cowgit::run_process({"git", "--git-dir", sb_git.string(), "--work-tree", sb_work.string(),
+                                       "commit", "-qm", "remove leaked file"});
+    check(rm_leak.exit_code == 0 && rm_cmt.exit_code == 0, "created follow-up removal commit");
+    err.clear();
+    const bool hist_promoted = cowgit::promote_sandbox_to_branch(
+        base_repo, sb_git, "feat/hist-leaked", &err, env_submounts, info.head_commit);
+    check(!hist_promoted && err.find("node_modules/pkg/priv.js") != std::string::npos,
+          "promote_sandbox_to_branch still refuses historical submount leak in promoted range");
+}
+
+void test_env_submount_fast_reset(const fs::path &root) {
+    const fs::path store = root / "reset_store";
+    const fs::path cow = store / "cow";
+    const fs::path meta = store / "meta";
+    std::error_code ec;
+    fs::create_directories(cow, ec);
+    fs::create_directories(meta, ec);
+
+    const std::vector<std::string> env_submounts = {
+        "node_modules=C:/env/js.plyenv",
+        "packages/web/node_modules=C:/env/web.plyenv",
+    };
+
+    write_file(cow / "src/app.js", "keep source edit\n");
+    write_file(cow / "node_modules_notes.txt", "keep sibling\n");
+    write_file(cow / "packages/web/src/index.ts", "keep nested source\n");
+    write_file(cow / "node_modules/pkg/private.js", "drop me\n");
+    write_file(cow / "node_modules.wh", "");
+    write_file(cow / "packages/web/node_modules/dep.js", "drop later\n");
+
+    std::string err;
+    std::vector<std::string> targets;
+    bool had_changes = false;
+
+    // Unknown submount must fail closed.
+    check(!cowgit::inspect_env_submount_upper(cow, env_submounts, "nonexistent", &targets, &had_changes, &err),
+          "inspect_env_submount_upper rejects unknown mount prefix");
+
+    // Reset only `node_modules` first: leaves `packages/web/node_modules` and all source files intact.
+    check(cowgit::inspect_env_submount_upper(cow, env_submounts, "node_modules", &targets, &had_changes, &err) &&
+              had_changes && targets.size() == 1 && targets[0] == "node_modules",
+          "inspect_env_submount_upper detects private changes under node_modules");
+
+    cowgit::SubmountResetResult res1;
+    check(cowgit::detach_env_submount_upper(cow, env_submounts, "node_modules", &res1, &err) &&
+              res1.had_changes && !res1.reclaim_dir.empty(),
+          "detach_env_submount_upper detaches node_modules in O(1)");
+    check(!fs::exists(cow / "node_modules", ec) && !fs::exists(cow / "node_modules.wh", ec),
+          "cow/node_modules and its whiteout removed immediately on detach");
+    check(fs::exists(res1.reclaim_dir, ec), "detached entries staged in .reclaim dir before physical delete");
+    check(read_file(cow / "src/app.js") == "keep source edit\n" &&
+              read_file(cow / "node_modules_notes.txt") == "keep sibling\n" &&
+              read_file(cow / "packages/web/src/index.ts") == "keep nested source\n" &&
+              read_file(cow / "packages/web/node_modules/dep.js") == "drop later\n",
+          "single-submount detach preserves unrelated source edits and other submounts");
+
+    double reclaim_ms = -1.0;
+    check(cowgit::reclaim_detached_submount(res1.reclaim_dir, &reclaim_ms, &err) &&
+              reclaim_ms >= 0.0 && !fs::exists(res1.reclaim_dir, ec),
+          "reclaim_detached_submount physically removes staging dir");
+
+    // Re-checking `node_modules` now reports clean no-op.
+    check(cowgit::inspect_env_submount_upper(cow, env_submounts, "node_modules", &targets, &had_changes, &err) &&
+              !had_changes,
+          "node_modules reports clean after reset");
+
+    // Reset all configured submounts (empty mount_prefix) clears remaining `packages/web/node_modules`.
+    cowgit::SubmountResetResult res2;
+    check(cowgit::detach_env_submount_upper(cow, env_submounts, "", &res2, &err) &&
+              res2.had_changes && res2.reset_prefixes.size() == 2,
+          "detach all submounts clears remaining packages/web/node_modules");
+    check(!fs::exists(cow / "packages/web/node_modules", ec),
+          "nested submount upper removed");
+    check(read_file(cow / "src/app.js") == "keep source edit\n" &&
+              read_file(cow / "packages/web/src/index.ts") == "keep nested source\n",
+          "all-submount reset still preserves source files next to nested submount");
+    check(cowgit::reclaim_detached_submount(res2.reclaim_dir, &reclaim_ms, &err) &&
+              !fs::exists(store / ".reclaim", ec),
+          "reclaim removes empty .reclaim parent directory");
+}
+
+} // namespace
+
+int main() {
+    const fs::path root = fs::temp_directory_path() /
+                          ("plyfs-cowgit-submount-test-" + cowgit::generate_short_id("submount-test"));
+    std::error_code ec;
+    cowgit::remove_all_force(root, ec);
+    fs::create_directories(root, ec);
+
+    test_prefix_matching();
+    test_diff_conflict_and_apply(root);
+    test_git_exclude_and_promote(root);
+    test_env_submount_fast_reset(root);
+
+    cowgit::remove_all_force(root, ec);
+    if (g_failed != 0) {
+        std::cerr << g_failed << " test(s) failed.\n";
+        return 1;
+    }
+    std::cout << "All cowgit submount isolation tests passed.\n";
+    return 0;
+}
