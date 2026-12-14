@@ -99,11 +99,25 @@ The writer stages new objects, publishes their image, writes the manifest, and c
 the catalog under a single SQLite `BEGIN IMMEDIATE` transaction so concurrent `seal` and
 `prune` operations serialize safely. Large files are temporarily spooled while hashing.
 `snapshots` counts image, manifest and catalog bytes separately, counting each image
-once. Use `python tools/plyfs-env.py prune [--drop <snapshot-id>...] [--dry-run] [--json]`
+once. Users can invoke all store operations through the formal CLI entry `cowgit env`
+(`cowgit env seal`, `cowgit env snapshots`, `cowgit env prune`, `cowgit env reset`,
+`cowgit env capture|list|stats|gc`), which resolves `plyfs-env.py` from the installed
+`share/plyfs/tools/` directory (or the in-tree `tools/` directory in development builds;
+override with `PLYFS_ENV_TOOL` / `PLYFS_PYTHON`). Use `cowgit env prune [--drop <snapshot-id>...] [--dry-run] [--json]`
 to drop selected snapshots and garbage-collect unreferenced `.dwarfs` segments, catalog
 rows, and stale `.seal-*` staging directories; `prune` parses every remaining manifest
 and fails closed if any manifest is corrupt, so live segments are never removed.
 Do not delete `.dwarfs` files manually.
+
+### 3.2.1 Indexed `.plyenv` + CowGit Real Frontend E2E (`0.4.0`)
+
+Verified on Windows WinFsp with a real `npm install` (`typescript` + `esbuild` including native `@esbuild/win32-x64/esbuild.exe`, 152 files / 34.39 MiB on NTFS):
+
+- `cowgit env seal ./node_modules --bind .` packed 152 files into **8.75 MiB** (25.5%, ~3.9x compression) in 1.23 s; loose `node_modules/` was deleted from the base repo.
+- Inside a WinFsp CowGit sandbox (`0.59 s` create): `tsc --noEmit` passed in `0.66 s` and native `esbuild.exe` executed directly from the `.plyenv` DwarFS submount to bundle TS in `0.32 s`.
+- Private `node_modules/` writes (64 files + deleted file) stayed excluded from `cowgit sandbox diff`, `git status`, and `cowgit sandbox promote`.
+- `cowgit env reset <sandbox_id>` restored `node_modules/` cleanly (`stage_ms=2.49 ms`, `usable_ms=97.68 ms`, `reclaim_ms=149.67 ms`) while preserving `src/math.ts` edits.
+- A second incremental `cowgit env seal` with 1 added file reused **152/152** files and added only **763 bytes**; `cowgit env prune --drop` cleanly reclaimed the dropped manifest and segment.
 
 Manifest v1 is UTF-8, tab-separated and LF-terminated. The root is implicit; parents
 precede children. Times are unsigned decimal Windows FILETIME ticks and paths

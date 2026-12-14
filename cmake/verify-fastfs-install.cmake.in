@@ -14,6 +14,7 @@ set(_fastfs_install_expected_files
     plyfs-shell-open.exe
     plyfs-shell-register.exe
     plyfs-control-sdk.dll
+    plyfs-sdk.dll
     plyfs-overlay.dll
     plyfs.dll
     @UNIONFS_PACKAGE_RUNTIME_DLLS@
@@ -26,6 +27,15 @@ foreach(_name IN LISTS _fastfs_install_expected_files)
     if(NOT EXISTS "${_path}" OR IS_DIRECTORY "${_path}")
         message(FATAL_ERROR
             "FA06 安装闭包门禁失败：缺少普通文件 ${_path}")
+    endif()
+endforeach()
+
+set(_fastfs_install_tools_dir "${CMAKE_INSTALL_PREFIX}/@CMAKE_INSTALL_DATADIR@/plyfs/tools")
+foreach(_tool_name IN ITEMS plyfs-env.py plyfs_env_store.py mkfs-tool.py)
+    set(_tool_path "${_fastfs_install_tools_dir}/${_tool_name}")
+    if(NOT EXISTS "${_tool_path}" OR IS_DIRECTORY "${_tool_path}")
+        message(FATAL_ERROR
+            "FA06 安装闭包门禁失败：缺少 Env 工具文件 ${_tool_path}")
     endif()
 endforeach()
 

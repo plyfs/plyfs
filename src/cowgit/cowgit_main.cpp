@@ -67,7 +67,14 @@ void print_usage() {
         "  worktree list [base]\n"
         "  worktree remove <id|path> [--force]\n"
         "  worktree mount <id|path>%s\n"
-        "  worktree unmount <id|path>\n\n"
+        "  worktree unmount <id|path>\n"
+        "  worktree reset-env <id|path> [--mount <prefix>]\n\n"
+        "Env Store (Indexed DwarFS Dependency Snapshots):\n"
+        "  env seal <dir> [--bind <repo>] [--mount <rel>] [--name <n>]\n"
+        "  env snapshots                     List sealed snapshots and shared DwarFS storage\n"
+        "  env prune [--drop <key>...] [--dry-run]\n"
+        "  env reset <id|path> [--mount <prefix>]\n"
+        "  env capture|list|stats|gc [...]   Single-image env store commands\n\n"
         "Managed Repositories & Workspace:\n"
         "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
         "  clone <url> [dir] [--full]        Clone into a .cowgit managed repo\n"
@@ -247,6 +254,202 @@ bool destroy_entry_impl(const fs::path &cowgit_root,
         return false;
     }
     return remove_registry_entry(cowgit_root, entry.id, err_out);
+}
+
+int reset_env_entry_impl(const StoreEntry &entry,
+                         const std::string &mount_prefix,
+                         bool as_json) {
+    std::string err;
+    std::vector<std::string> targets;
+    bool had_changes = false;
+    if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
+                                    &targets, &had_changes, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+    double usable_ms = 0.0;
+    double stage_ms = 0.0;
+    double reclaim_ms = 0.0;
+    std::string reclaim_warn;
+    if (had_changes) {
+        const auto t_start = std::chrono::steady_clock::now();
+        const bool was_mounted = engine_status(entry).mounted;
+        if (was_mounted && !engine_unmount(entry, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        SubmountResetResult res;
+        if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
+            if (was_mounted) {
+                MountOptions mopts;
+                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                engine_mount(entry, mopts, nullptr);
+            }
+            print_error(as_json, err);
+            return 1;
+        }
+        stage_ms = res.stage_ms;
+        if (was_mounted) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            if (!engine_mount(entry, mopts, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+        }
+        usable_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_start)
+                        .count();
+        std::string rerr;
+        if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
+            reclaim_warn = rerr;
+        }
+    }
+    if (as_json) {
+        std::printf("{\"ok\": true, \"id\": %s, \"reset_mounts\": %s, \"had_changes\": %s, "
+                    "\"stage_ms\": %.3f, \"usable_ms\": %.3f, \"reclaim_ms\": %.3f",
+                    json::quote(entry.id).c_str(),
+                    json::string_array(targets).c_str(),
+                    had_changes ? "true" : "false",
+                    stage_ms, usable_ms, reclaim_ms);
+        if (!reclaim_warn.empty()) {
+            std::printf(", \"warning\": %s", json::quote(reclaim_warn).c_str());
+        }
+        std::printf("}\n");
+    } else {
+        if (!had_changes) {
+            std::printf("Env submount(s) %s in %s already clean (0 private changes).\n",
+                        json::string_array(targets).c_str(), entry.id.c_str());
+        } else {
+            std::printf("Reset env submount(s) %s in %s (usable in %.1f ms, detach %.2f ms, reclaim %.1f ms)\n",
+                        json::string_array(targets).c_str(), entry.id.c_str(),
+                        usable_ms, stage_ms, reclaim_ms);
+            if (!reclaim_warn.empty()) {
+                std::fprintf(stderr, "Warning: %s\n", reclaim_warn.c_str());
+            }
+        }
+    }
+    return 0;
+}
+
+std::vector<std::string> resolve_python_command() {
+    if (const char *py = std::getenv("PLYFS_PYTHON"); py && *py) {
+        return {std::string(py)};
+    }
+#ifdef _WIN32
+    const std::vector<std::vector<std::string>> candidates = {
+        {"python"},
+        {"py", "-3"},
+        {"python3"},
+    };
+#else
+    const std::vector<std::vector<std::string>> candidates = {
+        {"python3"},
+        {"python"},
+    };
+#endif
+    for (const auto &cand : candidates) {
+        std::vector<std::string> probe = cand;
+        probe.push_back("-c");
+        probe.push_back("import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)");
+        const ProcessResult r = run_process(probe);
+        if (r.exit_code == 0) {
+            return cand;
+        }
+    }
+    return {};
+}
+
+bool resolve_entry_anywhere(const std::string &id_or_path,
+                            const std::string &explicit_store_dir,
+                            fs::path *cowgit_root_out,
+                            StoreEntry *entry_out,
+                            std::string *err_out);
+
+int cmd_env(const std::vector<std::string> &args,
+            const std::string &explicit_store_dir,
+            bool as_json) {
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        std::printf(
+            "Usage: cowgit env <subcommand> [args...]\n\n"
+            "Indexed DwarFS Snapshot Store:\n"
+            "  seal <dir> [--bind <repo>] [--mount <rel>] [--name <n>] [--json]\n"
+            "                                    Seal directory into indexed .plyenv DwarFS snapshot\n"
+            "  snapshots [--json]                List sealed snapshots and shared DwarFS storage\n"
+            "  prune [--drop <key>...] [--dry-run] [--json]\n"
+            "                                    Drop snapshots and GC unreferenced DwarFS segments\n\n"
+            "Workspace Private Env Layer:\n"
+            "  reset <id|path> [--mount <prefix>]\n"
+            "                                    Fast-reset private COW layer of env submount(s)\n\n"
+            "Single-Image Store:\n"
+            "  capture <dir> [-t <fmt>] [--lockfile <f>] [--bind <repo>] [--mount <rel>] [--name <n>]\n"
+            "  list [--json]                     List single-image captures\n"
+            "  stats [--json]                    Show single-image capture statistics\n"
+            "  gc [--all] [--dry-run]            Remove dangling (or --all) single-image captures\n");
+        return 0;
+    }
+
+    const std::string &sub = args[0];
+    if (sub == "reset") {
+        if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
+            std::printf("Usage: cowgit env reset <id|path> [--mount <prefix>]\n");
+            return args.size() >= 2 ? 0 : 2;
+        }
+        std::string mount_prefix;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--mount" || args[i] == "-m") && i + 1 < args.size()) {
+                mount_prefix = args[++i];
+            } else {
+                print_error(as_json, "unknown option for env reset: " + args[i]);
+                return 2;
+            }
+        }
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string err;
+        if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        return reset_env_entry_impl(entry, mount_prefix, as_json);
+    }
+
+    const bool known_py_sub =
+        (sub == "seal" || sub == "snapshots" || sub == "prune" ||
+         sub == "capture" || sub == "list" || sub == "stats" || sub == "gc");
+    if (!known_py_sub) {
+        print_error(as_json, "unknown env subcommand: " + sub);
+        return 2;
+    }
+
+    const fs::path script = resolve_env_tool_script();
+    if (script.empty()) {
+        print_error(as_json,
+                    "plyfs-env.py not found next to cowgit installation "
+                    "(checked ../share/plyfs/tools, ./tools, ../tools; set PLYFS_ENV_TOOL to override)");
+        return 1;
+    }
+
+    const std::vector<std::string> py_cmd = resolve_python_command();
+    if (py_cmd.empty()) {
+        print_error(as_json,
+                    "cowgit env requires Python 3.9+ (install Python 3 or set PLYFS_PYTHON)");
+        return 1;
+    }
+
+    std::vector<std::string> argv = py_cmd;
+    argv.push_back(script.string());
+    bool has_help_flag = false;
+    for (const auto &a : args) {
+        if (a == "-h" || a == "--help") has_help_flag = true;
+        argv.push_back(a);
+    }
+    const bool supports_json =
+        (sub == "seal" || sub == "snapshots" || sub == "prune" || sub == "list" || sub == "stats");
+    if (as_json && supports_json && !has_help_flag) {
+        argv.push_back("--json");
+    }
+    return run_interactive_process(argv, {});
 }
 
 bool resolve_entry_anywhere(const std::string &id_or_path,
@@ -531,76 +734,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
                 mount_prefix = args[++i];
             }
         }
-        std::vector<std::string> targets;
-        bool had_changes = false;
-        if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
-                                        &targets, &had_changes, &err)) {
-            print_error(as_json, err);
-            return 1;
-        }
-        double usable_ms = 0.0;
-        double stage_ms = 0.0;
-        double reclaim_ms = 0.0;
-        std::string reclaim_warn;
-        if (had_changes) {
-            const auto t_start = std::chrono::steady_clock::now();
-            const bool was_mounted = engine_status(entry).mounted;
-            if (was_mounted && !engine_unmount(entry, false, &err)) {
-                print_error(as_json, err);
-                return 1;
-            }
-            SubmountResetResult res;
-            if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
-                if (was_mounted) {
-                    MountOptions mopts;
-                    mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
-                    engine_mount(entry, mopts, nullptr);
-                }
-                print_error(as_json, err);
-                return 1;
-            }
-            stage_ms = res.stage_ms;
-            if (was_mounted) {
-                MountOptions mopts;
-                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
-                if (!engine_mount(entry, mopts, &err)) {
-                    print_error(as_json, err);
-                    return 1;
-                }
-            }
-            usable_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_start)
-                            .count();
-            std::string rerr;
-            if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
-                reclaim_warn = rerr;
-            }
-        }
-        if (as_json) {
-            std::printf("{\"ok\": true, \"id\": %s, \"reset_mounts\": %s, \"had_changes\": %s, "
-                        "\"stage_ms\": %.3f, \"usable_ms\": %.3f, \"reclaim_ms\": %.3f",
-                        json::quote(entry.id).c_str(),
-                        json::string_array(targets).c_str(),
-                        had_changes ? "true" : "false",
-                        stage_ms, usable_ms, reclaim_ms);
-            if (!reclaim_warn.empty()) {
-                std::printf(", \"warning\": %s", json::quote(reclaim_warn).c_str());
-            }
-            std::printf("}\n");
-        } else {
-            if (!had_changes) {
-                std::printf("Env submount(s) %s in %s already clean (0 private changes).\n",
-                            json::string_array(targets).c_str(), entry.id.c_str());
-            } else {
-                std::printf("Reset env submount(s) %s in %s (usable in %.1f ms, detach %.2f ms, reclaim %.1f ms)\n",
-                            json::string_array(targets).c_str(), entry.id.c_str(),
-                            usable_ms, stage_ms, reclaim_ms);
-                if (!reclaim_warn.empty()) {
-                    std::fprintf(stderr, "Warning: %s\n", reclaim_warn.c_str());
-                }
-            }
-        }
-        return 0;
+        return reset_env_entry_impl(entry, mount_prefix, as_json);
     }
 
     if (sub == "diff") {
@@ -1133,76 +1267,7 @@ int cmd_worktree(const std::vector<std::string> &args,
                 mount_prefix = args[++i];
             }
         }
-        std::vector<std::string> targets;
-        bool had_changes = false;
-        if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
-                                        &targets, &had_changes, &err)) {
-            print_error(as_json, err);
-            return 1;
-        }
-        double usable_ms = 0.0;
-        double stage_ms = 0.0;
-        double reclaim_ms = 0.0;
-        std::string reclaim_warn;
-        if (had_changes) {
-            const auto t_start = std::chrono::steady_clock::now();
-            const bool was_mounted = engine_status(entry).mounted;
-            if (was_mounted && !engine_unmount(entry, false, &err)) {
-                print_error(as_json, err);
-                return 1;
-            }
-            SubmountResetResult res;
-            if (!detach_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix, &res, &err)) {
-                if (was_mounted) {
-                    MountOptions mopts;
-                    mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
-                    engine_mount(entry, mopts, nullptr);
-                }
-                print_error(as_json, err);
-                return 1;
-            }
-            stage_ms = res.stage_ms;
-            if (was_mounted) {
-                MountOptions mopts;
-                mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
-                if (!engine_mount(entry, mopts, &err)) {
-                    print_error(as_json, err);
-                    return 1;
-                }
-            }
-            usable_ms = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_start)
-                            .count();
-            std::string rerr;
-            if (!reclaim_detached_submount(res.reclaim_dir, &reclaim_ms, &rerr)) {
-                reclaim_warn = rerr;
-            }
-        }
-        if (as_json) {
-            std::printf("{\"ok\": true, \"id\": %s, \"reset_mounts\": %s, \"had_changes\": %s, "
-                        "\"stage_ms\": %.3f, \"usable_ms\": %.3f, \"reclaim_ms\": %.3f",
-                        json::quote(entry.id).c_str(),
-                        json::string_array(targets).c_str(),
-                        had_changes ? "true" : "false",
-                        stage_ms, usable_ms, reclaim_ms);
-            if (!reclaim_warn.empty()) {
-                std::printf(", \"warning\": %s", json::quote(reclaim_warn).c_str());
-            }
-            std::printf("}\n");
-        } else {
-            if (!had_changes) {
-                std::printf("Env submount(s) %s in %s already clean (0 private changes).\n",
-                            json::string_array(targets).c_str(), entry.id.c_str());
-            } else {
-                std::printf("Reset env submount(s) %s in %s (usable in %.1f ms, detach %.2f ms, reclaim %.1f ms)\n",
-                            json::string_array(targets).c_str(), entry.id.c_str(),
-                            usable_ms, stage_ms, reclaim_ms);
-                if (!reclaim_warn.empty()) {
-                    std::fprintf(stderr, "Warning: %s\n", reclaim_warn.c_str());
-                }
-            }
-        }
-        return 0;
+        return reset_env_entry_impl(entry, mount_prefix, as_json);
     }
 
     print_error(as_json, "unknown worktree subcommand: " + sub);
@@ -1914,12 +1979,14 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
     load_registry(cg_root, &reg_entries);
     const DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cg_root, reg_entries);
 
+    const fs::path env_tool = resolve_env_tool_script();
     const bool ready = git_ok && eng.ready;
     if (as_json) {
         std::printf("{\"ok\": %s, \"version\": %s, \"platform\": %s, "
                     "\"git_ok\": %s, \"git_version\": %s, "
                     "\"engine_ready\": %s, \"default_frontend\": %s, "
                     "\"available_frontends\": %s, \"engine_detail\": %s, "
+                    "\"env_tool_ok\": %s, \"env_tool\": %s, "
                     "\"dokan_quarantined\": %s, \"dokan_quarantine_reason\": %s, "
                     "\"in_git_repo\": %s, \"repo_root\": %s}\n",
                     ready ? "true" : "false",
@@ -1931,6 +1998,8 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     json::quote(eng.default_frontend).c_str(),
                     json::string_array(eng.available_frontends).c_str(),
                     json::quote(eng.detail).c_str(),
+                    env_tool.empty() ? "false" : "true",
+                    json::quote(env_tool.empty() ? "" : to_generic_string(env_tool)).c_str(),
                     quarantine.tripped ? "true" : "false",
                     json::quote(quarantine.reason).c_str(),
                     in_repo ? "true" : "false",
@@ -1942,6 +2011,9 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     eng.ready ? "OK" : "NOT READY",
                     eng.default_frontend.c_str(),
                     eng.detail.c_str());
+        std::printf("  env tool  : %s%s\n",
+                    env_tool.empty() ? "MISSING" : "OK",
+                    env_tool.empty() ? "" : (" (" + to_generic_string(env_tool) + ")").c_str());
         if (quarantine.tripped) {
             std::printf("  dokany    : QUARANTINED (%s; entry=%s) — run `cowgit recover --cleanup-only` or `cowgit recover --resume-dokan`\n",
                         quarantine.reason.c_str(), quarantine.entry_id.c_str());
@@ -2018,6 +2090,7 @@ int main(int argc, char **argv) {
     if (cmd == "sandbox") return cmd_sandbox(sub, explicit_store_dir, as_json);
     if (cmd == "run") return cmd_run(sub, explicit_store_dir, as_json);
     if (cmd == "worktree") return cmd_worktree(sub, explicit_store_dir, as_json);
+    if (cmd == "env") return cmd_env(sub, explicit_store_dir, as_json);
     if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);

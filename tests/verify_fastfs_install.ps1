@@ -66,6 +66,7 @@ $expectedFiles = @(
     'plyfs-shell-open.exe',
     'plyfs-shell-register.exe',
     'plyfs-control-sdk.dll',
+    'plyfs-sdk.dll',
     'plyfs.dll',
     'plyfs-overlay.dll',
     'libgcc_s_seh-1.dll',
@@ -107,6 +108,7 @@ $versionedFiles = @(
     'plyfs-shell-open.exe',
     'plyfs-shell-register.exe',
     'plyfs-control-sdk.dll',
+    'plyfs-sdk.dll',
     'plyfs.dll',
     'plyfs-overlay.dll'
 )
@@ -121,6 +123,11 @@ foreach ($name in $expectedFiles) {
     } elseif ($RequireSigned) {
         Assert-Signed $path
     }
+}
+
+$envToolsDir = Join-Path $prefixItem.FullName 'share\plyfs\tools'
+foreach ($toolName in @('plyfs-env.py', 'plyfs_env_store.py', 'mkfs-tool.py')) {
+    Assert-NonEmptyRegularFile (Join-Path $envToolsDir $toolName)
 }
 
 $legacyForbiddenBins = @(

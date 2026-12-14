@@ -53,6 +53,18 @@ contents:
     dst: "/usr/share/plyfs-fuse/init/plyfs-daemon.openrc.example"
     file_info:
       mode: 0644
+  - src: "@STAGE_DIR@/share/plyfs/tools/plyfs-env.py"
+    dst: "/usr/share/plyfs/tools/plyfs-env.py"
+    file_info:
+      mode: 0755
+  - src: "@STAGE_DIR@/share/plyfs/tools/plyfs_env_store.py"
+    dst: "/usr/share/plyfs/tools/plyfs_env_store.py"
+    file_info:
+      mode: 0644
+  - src: "@STAGE_DIR@/share/plyfs/tools/mkfs-tool.py"
+    dst: "/usr/share/plyfs/tools/mkfs-tool.py"
+    file_info:
+      mode: 0755
   - src: "@STAGE_DIR@/LICENSE"
     dst: "/usr/share/doc/plyfs/LICENSE"
     file_info:

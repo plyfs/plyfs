@@ -59,6 +59,12 @@ endif()
 install(TARGETS cowgit
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
+install(FILES
+    "${PLYFS_ROOT}/tools/plyfs-env.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_store.py"
+    "${PLYFS_ROOT}/tools/mkfs-tool.py"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
+)
 install(CODE "
     file(CREATE_LINK cowgit \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/git-cow\" SYMBOLIC)
 ")

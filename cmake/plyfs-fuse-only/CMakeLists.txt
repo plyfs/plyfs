@@ -396,4 +396,10 @@ if(PLYFS_FUSE_INSTALL)
     install(FILES "${CMAKE_CURRENT_LIST_DIR}/plyfs-daemon.openrc.example"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs-fuse/init"
     )
+    install(FILES
+        "${UNIONFS_ROOT}/tools/plyfs-env.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_store.py"
+        "${UNIONFS_ROOT}/tools/mkfs-tool.py"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
+    )
 endif()

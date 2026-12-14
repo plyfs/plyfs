@@ -243,7 +243,25 @@ mount_base = "../_cowgit_mounts"
 share_ignored = ["node_modules", ".venv", ".env"]
 ```
 
-完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
+### 依赖环境快照（`cowgit env`）
+
+将 `node_modules` 等依赖目录封存为索引化只读 DwarFS 快照（`.plyenv`），并在不保留松散副本的情况下按子挂载接入沙箱或工作树：
+
+```powershell
+# 封存依赖目录并自动写入仓库的 .cowgit.toml [env.node_modules]
+cowgit env seal ./node_modules --bind .
+
+# 查看已封存快照与共享 DwarFS 存储占用
+cowgit env snapshots
+
+# 快速清空某个沙箱/工作树内环境子挂载的私有写层（保留源码改动与共享快照）
+cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
+
+# 删除不再需要的快照并回收无引用的 .dwarfs 分段与索引记录
+cowgit env prune --drop <snapshot_key> [--dry-run]
+```
+
+完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)、[Env 快照与依赖存储文档](wave2/PLYFS_ENV_AND_DEV.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
 
 ---
 

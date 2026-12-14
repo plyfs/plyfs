@@ -2783,6 +2783,13 @@ else()
     )
 endif()
 
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/plyfs-env.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/plyfs_env_store.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/mkfs-tool.py"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
+)
+
 # REL-4 安装期许可文本、机器可读清单与 THIRD_PARTY_NOTICES.txt 打包。
 # 必须在核心产物、插件与可选 dwarfs.dll 闭包复制完成后、安装闭包门禁之前运行。
 set(UNIONFS_INSTALL_LICENSES_SCRIPT

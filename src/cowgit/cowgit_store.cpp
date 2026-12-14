@@ -6,6 +6,7 @@
 #include "cowgit_json.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -13,10 +14,17 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <thread>
 
 #ifndef _WIN32
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #else
 #include <windows.h>
 #endif
@@ -24,6 +32,109 @@
 namespace cowgit {
 
 namespace {
+
+class ScopedFileLock {
+public:
+    ScopedFileLock() = default;
+    ~ScopedFileLock() { unlock(); }
+    ScopedFileLock(const ScopedFileLock &) = delete;
+    ScopedFileLock &operator=(const ScopedFileLock &) = delete;
+
+    bool lock(const fs::path &lock_path, int timeout_ms, std::string *err_out) {
+        std::error_code ec;
+        if (lock_path.has_parent_path()) {
+            fs::create_directories(lock_path.parent_path(), ec);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+#ifdef _WIN32
+        const std::wstring wpath = lock_path.wstring();
+        for (;;) {
+            HANDLE h = CreateFileW(
+                wpath.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                h_ = h;
+                break;
+            }
+            const DWORD gle = GetLastError();
+            if ((gle != ERROR_SHARING_VIOLATION && gle != ERROR_ACCESS_DENIED) ||
+                std::chrono::steady_clock::now() >= deadline) {
+                if (err_out) *err_out = "failed opening lock file " + lock_path.string() + " (gle=" + std::to_string(gle) + ")";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        for (;;) {
+            OVERLAPPED ov{};
+            if (LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+                locked_ = true;
+                return true;
+            }
+            const DWORD gle = GetLastError();
+            if (gle != ERROR_LOCK_VIOLATION || std::chrono::steady_clock::now() >= deadline) {
+                if (err_out) *err_out = "timed out acquiring lock " + lock_path.string() + " (gle=" + std::to_string(gle) + ")";
+                unlock();
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+#else
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+        if (fd_ < 0) {
+            if (err_out) *err_out = "failed opening lock file " + lock_path.string();
+            return false;
+        }
+        for (;;) {
+            if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) {
+                locked_ = true;
+                return true;
+            }
+            if ((errno != EWOULDBLOCK && errno != EINTR) || std::chrono::steady_clock::now() >= deadline) {
+                if (err_out) *err_out = "timed out acquiring lock " + lock_path.string();
+                unlock();
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+#endif
+    }
+
+    void unlock() {
+#ifdef _WIN32
+        if (h_ != INVALID_HANDLE_VALUE) {
+            if (locked_) {
+                OVERLAPPED ov{};
+                UnlockFileEx(h_, 0, MAXDWORD, MAXDWORD, &ov);
+                locked_ = false;
+            }
+            CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fd_ >= 0) {
+            if (locked_) {
+                ::flock(fd_, LOCK_UN);
+                locked_ = false;
+            }
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+    bool locked_ = false;
+};
 
 bool is_same_volume(const fs::path &a, const fs::path &b) {
 #ifdef _WIN32
@@ -194,7 +305,9 @@ fs::path normalize_abs_path(const fs::path &p) {
 }
 
 std::string generate_short_id(const std::string &seed) {
+    static std::atomic<uint64_t> s_seq{1};
     const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
     uint64_t h = 14695981039346656037ull;
     auto mix = [&](uint64_t v) {
         h ^= v;
@@ -202,8 +315,10 @@ std::string generate_short_id(const std::string &seed) {
     };
     for (unsigned char c : seed) mix(c);
     mix(static_cast<uint64_t>(now_ns));
+    mix(seq);
 #ifdef _WIN32
     mix(static_cast<uint64_t>(GetCurrentProcessId()));
+    mix(static_cast<uint64_t>(GetCurrentThreadId()));
 #else
     mix(static_cast<uint64_t>(::getpid()));
 #endif
@@ -301,30 +416,64 @@ bool write_text_file_atomic(const fs::path &path,
             return false;
         }
     }
+#ifdef _WIN32
+    const std::wstring wtmp = tmp.wstring();
+    const std::wstring wdst = path.wstring();
+    DWORD last_err = 0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            moved = true;
+            break;
+        }
+        last_err = GetLastError();
+        if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!moved) {
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        if (err_out) *err_out = "atomic rename failed (gle=" + std::to_string(last_err) + ")";
+        return false;
+    }
+#else
     fs::rename(tmp, path, ec);
     if (ec) {
-        // Fallback overwrite on platforms where rename does not replace existing file
         std::error_code ec2;
-        fs::remove(path, ec2);
-        ec.clear();
-        fs::rename(tmp, path, ec);
-        if (ec) {
-            fs::remove(tmp, ec2);
-            if (err_out) *err_out = "atomic rename failed: " + ec.message();
-            return false;
-        }
+        fs::remove(tmp, ec2);
+        if (err_out) *err_out = "atomic rename failed: " + ec.message();
+        return false;
     }
+#endif
     return true;
 }
 
 bool read_text_file(const fs::path &path, std::string *out) {
     if (!out) return false;
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs) {
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            *out = ss.str();
+            return true;
+        }
+        std::error_code ec;
+        if (!fs::exists(path, ec)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+#else
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) return false;
     std::ostringstream ss;
     ss << ifs.rdbuf();
     *out = ss.str();
     return true;
+#endif
 }
 
 bool ensure_cowgit_root(const fs::path &cowgit_root,
@@ -447,6 +596,10 @@ bool save_registry(const fs::path &cowgit_root,
 bool upsert_registry_entry(const fs::path &cowgit_root,
                            const StoreEntry &entry,
                            std::string *err_out) {
+    ScopedFileLock lk;
+    if (!lk.lock(cowgit_root / "registry.lock", 10000, err_out)) {
+        return false;
+    }
     std::vector<StoreEntry> entries;
     load_registry(cowgit_root, &entries);
     bool updated = false;
@@ -458,13 +611,19 @@ bool upsert_registry_entry(const fs::path &cowgit_root,
         }
     }
     if (!updated) entries.push_back(entry);
-    (void)register_global_cowgit_root(cowgit_root);
-    return save_registry(cowgit_root, entries, err_out);
+    const bool ok = save_registry(cowgit_root, entries, err_out);
+    lk.unlock();
+    if (ok) (void)register_global_cowgit_root(cowgit_root);
+    return ok;
 }
 
 bool remove_registry_entry(const fs::path &cowgit_root,
                            const std::string &id,
                            std::string *err_out) {
+    ScopedFileLock lk;
+    if (!lk.lock(cowgit_root / "registry.lock", 10000, err_out)) {
+        return false;
+    }
     std::vector<StoreEntry> entries;
     load_registry(cowgit_root, &entries);
     entries.erase(std::remove_if(entries.begin(), entries.end(),
@@ -540,6 +699,10 @@ std::vector<fs::path> load_global_cowgit_roots() {
 bool register_global_cowgit_root(const fs::path &cowgit_root) {
     const fs::path idx = global_workspace_index_path();
     if (idx.empty()) return false;
+    ScopedFileLock lk;
+    if (!lk.lock(fs::path(idx.string() + ".lock"), 5000, nullptr)) {
+        return false;
+    }
     const fs::path norm = normalize_abs_path(cowgit_root);
     const std::string norm_s = to_generic_string(norm);
     if (norm_s.empty()) return false;
@@ -709,6 +872,71 @@ std::uintmax_t remove_all_force(const fs::path &path, std::error_code &ec) {
 
 fs::path get_user_home_dir() {
     return get_home_dir();
+}
+
+fs::path current_executable_path() {
+#ifdef _WIN32
+    std::wstring buf(1024, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, &buf[0], static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            return normalize_abs_path(fs::path(buf));
+        }
+        buf.resize(buf.size() * 2);
+    }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) return {};
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(&buf[0], &size) != 0) return {};
+    return normalize_abs_path(fs::path(buf.c_str()));
+#else
+    std::error_code ec;
+    const fs::path p = fs::read_symlink("/proc/self/exe", ec);
+    if (ec || p.empty()) return {};
+    return normalize_abs_path(p);
+#endif
+}
+
+fs::path resolve_env_tool_script(const fs::path &exe_dir,
+                                 const std::string &override_path) {
+    std::error_code ec;
+    std::string ov = override_path;
+    if (ov.empty()) {
+        if (const char *env_ov = std::getenv("PLYFS_ENV_TOOL"); env_ov && *env_ov) {
+            ov = env_ov;
+        }
+    }
+    if (!ov.empty()) {
+        const fs::path p = normalize_abs_path(fs::path(ov));
+        if (fs::is_regular_file(p, ec)) return p;
+        return {};
+    }
+
+    fs::path dir = exe_dir;
+    if (dir.empty()) {
+        const fs::path self = current_executable_path();
+        if (!self.empty()) dir = self.parent_path();
+    }
+    if (dir.empty()) return {};
+
+    const fs::path candidates[] = {
+        dir / ".." / "share" / "plyfs" / "tools" / "plyfs-env.py",
+        dir / "tools" / "plyfs-env.py",
+        dir / ".." / "tools" / "plyfs-env.py",
+        dir / ".." / ".." / "tools" / "plyfs-env.py",
+    };
+    for (const auto &cand : candidates) {
+        ec.clear();
+        const fs::path norm = normalize_abs_path(cand);
+        if (fs::is_regular_file(norm, ec)) {
+            return norm;
+        }
+    }
+    return {};
 }
 
 void cleanup_external_mountpoint(const StoreEntry &entry) {

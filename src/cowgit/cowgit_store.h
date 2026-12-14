@@ -136,6 +136,20 @@ bool read_text_file(const fs::path &path, std::string *out);
 /// Return current user's home directory (`USERPROFILE` / `HOME`).
 fs::path get_user_home_dir();
 
+/// Return the absolute path of the running executable (empty on failure).
+fs::path current_executable_path();
+
+/// Resolve the installed or in-tree `plyfs-env.py` helper script path.
+/// Search order:
+///   1. `override_path` (or `PLYFS_ENV_TOOL` env var when `override_path` is empty)
+///   2. `<exe_dir>/../share/plyfs/tools/plyfs-env.py` (standard install layout)
+///   3. `<exe_dir>/tools/plyfs-env.py` (portable side-by-side layout)
+///   4. `<exe_dir>/../tools/plyfs-env.py` (single-config build directory)
+///   5. `<exe_dir>/../../tools/plyfs-env.py` (multi-config build directory)
+/// Returns empty path if not found.
+fs::path resolve_env_tool_script(const fs::path &exe_dir = {},
+                                 const std::string &override_path = "");
+
 /// Remove an external mountpoint directory if `mount_point_abs` lies outside `store_dir_abs`.
 void cleanup_external_mountpoint(const StoreEntry &entry);
 

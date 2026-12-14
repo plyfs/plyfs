@@ -9,12 +9,14 @@
 #include "cowgit/cowgit_git.h"
 #include "cowgit/cowgit_store.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -356,6 +358,119 @@ void test_env_submount_fast_reset(const fs::path &root) {
           "reclaim removes empty .reclaim parent directory");
 }
 
+void test_env_tool_discovery(const fs::path &root) {
+    // 1. Standard install layout: <prefix>/bin/ -> <prefix>/share/plyfs/tools/plyfs-env.py
+    const fs::path install_prefix = root / "layout_install";
+    const fs::path install_bin = install_prefix / "bin";
+    const fs::path install_script = install_prefix / "share/plyfs/tools/plyfs-env.py";
+    std::error_code ec;
+    fs::create_directories(install_bin, ec);
+    write_file(install_script, "#!/usr/bin/env python3\n");
+    check(cowgit::to_generic_string(cowgit::resolve_env_tool_script(install_bin)) ==
+              cowgit::to_generic_string(cowgit::normalize_abs_path(install_script)),
+          "resolve_env_tool_script finds ../share/plyfs/tools/plyfs-env.py");
+
+    // 2. Side-by-side portable layout: <dir>/tools/plyfs-env.py
+    const fs::path portable_dir = root / "layout_portable";
+    const fs::path portable_script = portable_dir / "tools/plyfs-env.py";
+    write_file(portable_script, "#!/usr/bin/env python3\n");
+    check(cowgit::to_generic_string(cowgit::resolve_env_tool_script(portable_dir)) ==
+              cowgit::to_generic_string(cowgit::normalize_abs_path(portable_script)),
+          "resolve_env_tool_script finds ./tools/plyfs-env.py");
+
+    // 3. In-tree single-config build dir: <repo>/build/ -> <repo>/tools/plyfs-env.py
+    const fs::path build_repo = root / "layout_build";
+    const fs::path build_dir = build_repo / "build";
+    const fs::path build_script = build_repo / "tools/plyfs-env.py";
+    fs::create_directories(build_dir, ec);
+    write_file(build_script, "#!/usr/bin/env python3\n");
+    check(cowgit::to_generic_string(cowgit::resolve_env_tool_script(build_dir)) ==
+              cowgit::to_generic_string(cowgit::normalize_abs_path(build_script)),
+          "resolve_env_tool_script finds ../tools/plyfs-env.py");
+
+    // 4. Explicit override beats layout search
+    const fs::path custom_script = root / "custom_env.py";
+    write_file(custom_script, "#!/usr/bin/env python3\n");
+    check(cowgit::to_generic_string(cowgit::resolve_env_tool_script(install_bin, custom_script.string())) ==
+              cowgit::to_generic_string(cowgit::normalize_abs_path(custom_script)),
+          "resolve_env_tool_script honors explicit override path");
+
+    // 5. Missing script returns empty path
+    const fs::path empty_dir = root / "layout_empty/bin";
+    fs::create_directories(empty_dir, ec);
+    check(cowgit::resolve_env_tool_script(empty_dir).empty(),
+          "resolve_env_tool_script returns empty when script is absent");
+}
+
+void test_concurrent_registry_updates(const fs::path &root) {
+    const fs::path cg_root = root / "concurrent_store/.cowgit";
+    std::string err;
+    check(cowgit::ensure_cowgit_root(cg_root, false, &err), "ensure_cowgit_root for concurrency test");
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 4;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int k = 0; k < kPerThread; ++k) {
+                cowgit::StoreEntry e;
+                e.kind = cowgit::EntryKind::Sandbox;
+                e.id = "sb-t" + std::to_string(t) + "-k" + std::to_string(k);
+                e.name = e.id;
+                e.base_repo = cowgit::to_generic_string(root / "repo");
+                e.mount_point_abs = cowgit::to_generic_string(cg_root / "sandboxes" / e.id / "view");
+                std::string local_err;
+                if (!cowgit::upsert_registry_entry(cg_root, e, &local_err)) {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    check(failures.load() == 0, "concurrent upsert_registry_entry had zero failures");
+
+    std::vector<cowgit::StoreEntry> entries;
+    check(cowgit::load_registry(cg_root, &entries) && entries.size() == static_cast<std::size_t>(kThreads * kPerThread),
+          "concurrent upsert_registry_entry preserved all 32 entries with zero lost updates");
+
+    // Concurrently remove even-numbered entries while reading
+    workers.clear();
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int k = 0; k < kPerThread; k += 2) {
+                const std::string id = "sb-t" + std::to_string(t) + "-k" + std::to_string(k);
+                std::string local_err;
+                if (!cowgit::remove_registry_entry(cg_root, id, &local_err)) {
+                    failures.fetch_add(1);
+                }
+            }
+            std::vector<cowgit::StoreEntry> snap;
+            if (!cowgit::load_registry(cg_root, &snap)) {
+                failures.fetch_add(1);
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    check(failures.load() == 0, "concurrent remove_registry_entry + load_registry had zero failures");
+
+    entries.clear();
+    check(cowgit::load_registry(cg_root, &entries) && entries.size() == static_cast<std::size_t>(kThreads * (kPerThread / 2)),
+          "concurrent remove_registry_entry left exact 16 surviving entries");
+    std::set<std::string> ids;
+    for (const auto &e : entries) ids.insert(e.id);
+    bool all_odd_present = (ids.size() == static_cast<std::size_t>(kThreads * (kPerThread / 2)));
+    for (int t = 0; t < kThreads; ++t) {
+        for (int k = 1; k < kPerThread; k += 2) {
+            if (ids.find("sb-t" + std::to_string(t) + "-k" + std::to_string(k)) == ids.end()) {
+                all_odd_present = false;
+            }
+        }
+    }
+    check(all_odd_present, "exact odd-indexed entries survived concurrent deletes");
+}
+
 } // namespace
 
 int main() {
@@ -369,6 +484,8 @@ int main() {
     test_diff_conflict_and_apply(root);
     test_git_exclude_and_promote(root);
     test_env_submount_fast_reset(root);
+    test_env_tool_discovery(root);
+    test_concurrent_registry_updates(root);
 
     cowgit::remove_all_force(root, ec);
     if (g_failed != 0) {

@@ -270,6 +270,27 @@ In separate diagnostic runs (24 files per case), `overlay_lookup` calls dropped 
 
 Full-scan Git status verification passed on the ordinary Release build across `create_checks.py` (14 checks), `lookup_checks.py` (32 concurrent case-alias `CREATE_NEW` races, deep upper-only mixed-case create/overwrite, upper-only leaf whiteout recreate, opaque directory replacement hiding lower files, and tracked lower/upper overwrites), `untracked.py` (38 checks), `volume_checks.py`, `checkout_clock.py` and `ctest -R "overlay|env|cowgit|ntfs|agent_workspace"` (5/5). See `experiments/fsmonitor/lookup` in the companion checkout.
 
+### 0.4.0 Multi-Round Alternating Lifecycle & High-Availability Verification
+
+With P1.8, P1.10, and P1.11 all enabled in Release `cowgit 0.4.0` (`FASTFS_WINFSP_CREATE_DIAGNOSTICS=OFF`), three alternating rounds (`builtin-cache` ↔ `cowgit-cache`, reversing order each round) were run on the 100,001-tracked-file synthetic worktree lifecycle (create → first clean status → repeat clean → edit 3 files → status → write 4,096 ignored files + 1 visible file → status → remove worktree):
+
+| Metric (3-round median, 100,001 files) | Tuned Native NTFS Git (`builtin-cache`) | CowGit 0.4.0 (`cowgit-cache`) | Result |
+| --- | ---: | ---: | --- |
+| Create to first clean `git status` (`ready_ms`) | 76.48 s (74.74–77.02 s) | **6.36 s** (5.88–6.55 s) | **12.0x faster** |
+| Repeat clean `git status` | **133 ms** (124–134 ms) | 172 ms (163–185 ms) | Native 39 ms faster |
+| `git status` after 3 edits | **173 ms** (166–181 ms) | 235 ms (235–242 ms) | Native 61 ms faster |
+| Generate 4,096 ignored small files | **2.52 s** (2.33–2.54 s) | 15.58 s (15.35–16.22 s) | Down from 85.38 s in P1.7 (−81.7%) |
+| `git status` after 4,096 outputs | **181 ms** (161–201 ms) | 239 ms (229–330 ms) | Comparable |
+| Remove worktree | 45.53 s (42.36–47.01 s) | **2.69 s** (2.60–3.24 s) | **16.9x faster** |
+| Incremental allocated space | 319.01 MiB (104,105 files) | **9.27 MiB** (4,112 files) | **−97.1% space** |
+| **Full lifecycle median** | **125.09 s** (120.22–127.15 s) | **25.88 s** (24.51–26.22 s) | **4.83x faster (−79.3%)** |
+| FSMonitor cursor seeded / full repeats | N/A / 0 | **3/3 seeded** / **0 full repeats** | 100% hit rate |
+
+High-availability concurrency hardening landed in `cowgit_store.cpp`:
+- Cross-platform exclusive file lock (`ScopedFileLock`: `LockFileEx` on Windows, `flock` on POSIX) serializing `upsert_registry_entry`, `remove_registry_entry`, and `register_global_cowgit_root`.
+- Atomic Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` with bounded sharing retry in `write_text_file_atomic`, eliminating the delete-then-rename window for concurrent readers.
+- Verified via 8-thread registry concurrency CTest (`test_cowgit_submount_isolation`, zero lost updates across 32 concurrent upserts + 16 concurrent deletes) and a 6-process concurrent WinFsp + `.plyenv` + `--fsmonitor` + MCP JSON-RPC 2.0 E2E stress run (6 mounts spawned in 1.12 s, concurrent `cowgit env reset` 108–117 ms, FSMonitor 100% matching uncached Git oracle, concurrent teardown in 0.15 s with zero registry/directory leaks).
+
 ## P2 — Replace a view when the caller explicitly requests it
 
 - [x] Before using Env changes in a real repository, exclude submount changes from CowGit diff, apply and promote. Verify that an edit under `node_modules` stays private while a source edit next to it remains visible. (`extract_submount_prefixes` / `is_under_submount_prefix` in `cowgit_diff.{h,cpp}`, sandbox private `.git/info/exclude` + fail-closed range check in `promote_sandbox_to_branch`, verified by `test_cowgit_submount_isolation` and live WinFsp `.plyenv` E2E.)

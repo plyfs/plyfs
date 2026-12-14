@@ -244,7 +244,25 @@ mount_base = "../_cowgit_mounts"
 share_ignored = ["node_modules", ".venv", ".env"]
 ```
 
-See [CowGit Design Specification](cowgit/DESIGN.md) and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).
+### Dependency Environment Snapshots (`cowgit env`)
+
+Seal dependency directories such as `node_modules` into deduplicated indexed DwarFS snapshots (`.plyenv`) and mount them as COW submounts inside sandboxes and worktrees without keeping loose copies in the base repository:
+
+```powershell
+# Seal a dependency directory and bind .cowgit.toml [env.node_modules]
+cowgit env seal ./node_modules --bind .
+
+# List sealed snapshots and shared DwarFS segment usage
+cowgit env snapshots
+
+# Fast-reset private COW edits inside an env submount (preserves source edits & shared snapshot)
+cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
+
+# Drop obsolete snapshots and garbage-collect unreferenced .dwarfs segments
+cowgit env prune --drop <snapshot_key> [--dry-run]
+```
+
+See [CowGit Design Specification](cowgit/DESIGN.md), [PlyFS Env & Dev Design](wave2/PLYFS_ENV_AND_DEV.md), and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).
 
 ---
 
