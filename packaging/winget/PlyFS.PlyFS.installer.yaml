@@ -14,6 +14,6 @@ ReleaseDate: 2026-12-14
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/plyfs/plyfs/releases/download/v0.4.0/plyfs-windows-x64-mit-0.4.0.zip
-    InstallerSha256: 02F2198F5C5C2391C8C299BF7FB7E4838B7672FAD188B165CA06D4AD3CE16738
+    InstallerSha256: 801164E96D47ABD17172923DC71AB7BB3B24ED87139BDC24BB1835E907B7C1EC
 ManifestType: installer
 ManifestVersion: 1.6.0

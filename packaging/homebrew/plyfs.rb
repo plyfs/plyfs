@@ -6,7 +6,7 @@ class Plyfs < Formula
   homepage "https://plyfs.github.io/"
   url "https://github.com/plyfs/plyfs/releases/download/v0.4.0/plyfs-macos-mit-0.4.0-universal.tar.gz"
   version "0.4.0"
-  sha256 "6415733bd5913c971592d75b02b4562259193472b2ea2539bf75905fb57a791d"
+  sha256 "79dc011d80f83e200fc7be2ccbf7d7982b78e59d83a483f76469c5f25cc93c90"
   license "MIT"
 
   livecheck do
@@ -17,12 +17,12 @@ class Plyfs < Formula
   on_linux do
     on_intel do
       url "https://github.com/plyfs/plyfs/releases/download/v0.4.0/plyfs-linux-mit-0.4.0-x86_64-static.tar.gz"
-      sha256 "ab41df4af2be061279d2ad42c52d49c3a363e1328a530b62a51360e9c3c4a592"
+      sha256 "9a42bc4c915c31ff48449e9e7b0e5c32fb2ed89f184a2f2fce4d1a6b7978c612"
     end
 
     on_arm do
       url "https://github.com/plyfs/plyfs/releases/download/v0.4.0/plyfs-linux-mit-0.4.0-aarch64-static.tar.gz"
-      sha256 "e31cd61219a9ffa8a127b9910ce149a0a2048add68a0d5fea9feee11c8e9fd8b"
+      sha256 "fd2a9ead852b9dd5075dc112c4115fa98b8156213106e2a2d34697fafff40220"
     end
   end
 
