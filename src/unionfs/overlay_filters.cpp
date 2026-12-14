@@ -5,6 +5,7 @@
  */
 
 #include "unionfs/overlay_filters.h"
+#include "unionfs/env_backend.h"
 
 #include <algorithm>
 #include <cstring>
@@ -158,6 +159,7 @@ std::string infer_submount_backend_name(const std::wstring &source_path) {
         const size_t slen = std::wcslen(suffix);
         return low.size() >= slen && low.compare(low.size() - slen, slen, suffix) == 0;
     };
+    if (ends_with(L".plyenv")) return "plyenv";
     if (ends_with(L".dwarfs")) return "dwarfs";
     if (ends_with(L".erofs")) return "erofs";
     if (ends_with(L".sqsh") || ends_with(L".squashfs") || ends_with(L".sfs")) return "squashfs";
@@ -548,6 +550,14 @@ std::unique_ptr<OverlayFs> create_filtered_overlay(
     std::unique_ptr<Backend> upper,
     std::vector<std::unique_ptr<Backend>> lowers,
     const FrontendConfig &config) {
+    return create_filtered_overlay(std::move(upper), std::move(lowers), config, BackendCacheHints{});
+}
+
+std::unique_ptr<OverlayFs> create_filtered_overlay(
+    std::unique_ptr<Backend> upper,
+    std::vector<std::unique_ptr<Backend>> lowers,
+    const FrontendConfig &config,
+    const BackendCacheHints &cache_hints) {
     if (!config.exclude_top_names.empty()) {
         for (auto &l : lowers) {
             l = make_exclude_top_backend(std::move(l), config.exclude_top_names);
@@ -576,7 +586,12 @@ std::unique_ptr<OverlayFs> create_filtered_overlay(
         const std::string bk_name = !sm.backend_name.empty()
             ? sm.backend_name
             : infer_submount_backend_name(sm.source_path);
-        auto sm_bk = vfsbridge_create_backend_by_name(bk_name, sm.source_path);
+        auto sm_bk = bk_name == "plyenv" ? make_env_backend(sm.source_path)
+                                        : vfsbridge_create_backend_by_name(bk_name, sm.source_path);
+        if (bk_name == "plyenv") {
+            if (!sm_bk) return nullptr;
+            sm_bk->configure_cache(cache_hints);
+        }
         if (sm_bk) {
             lowers.push_back(make_submount_backend(std::move(sm_bk), sm.mount_prefix));
         }

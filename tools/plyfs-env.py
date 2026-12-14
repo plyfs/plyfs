@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plyfs-env: Wave-2 v1 Dependency Environment Store CLI (powered by PlyFS).
+plyfs-env: dependency environment images and indexed DwarFS snapshots.
 
 Packs lockfile-keyed dependency directories (node_modules, .venv, vendor, etc.)
 into immutable deduplicated read-only images (.dwarfs / .erofs / .sqsh) under
@@ -19,6 +19,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -92,25 +93,50 @@ def find_mkfs_tool() -> Path:
 
 def bind_cowgit_toml(repo_root: Path, env_name: str, mount_rel: str, image_path: Path) -> Path:
     toml_path = repo_root / ".cowgit.toml"
-    existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
-    sec_header = f"[env.{env_name}]"
-    img_str = image_path.resolve().as_posix()
-    new_block = (
-        f"{sec_header}\n"
-        f'mount = "{mount_rel}"\n'
-        f'image = "{img_str}"\n'
-    )
-    pattern = re.compile(
-        rf"(?ms)^\[env\.{re.escape(env_name)}\]\r?\n(?:(?!^\[).*\r?\n?)*"
-    )
-    if pattern.search(existing):
-        updated = pattern.sub(new_block + "\n", existing, count=1)
-    else:
-        sep = "\n" if existing and not existing.endswith("\n\n") else ""
+    if toml_path.is_symlink():
+        raise ValueError(f"refusing to replace a symlink: {toml_path}")
+    existing = toml_path.read_bytes().decode("utf-8") if toml_path.is_file() else ""
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    header = f"[env.{env_name}]"
+    lines = existing.splitlines(keepends=True)
+    start = end = None
+    for i, line in enumerate(lines):
+        section = line.partition("#")[0].strip()
+        if not section.startswith("["):
+            continue
+        if section == header:
+            if start is not None:
+                raise ValueError(f"duplicate {header} in {toml_path}")
+            start = i + 1
+        elif start is not None and end is None:
+            end = i
+    if start is None:
         if existing and not existing.endswith("\n"):
-            sep = "\n\n"
-        updated = existing + sep + new_block
-    toml_path.write_text(updated, encoding="utf-8")
+            lines.append(newline)
+        if existing:
+            lines.append(newline)
+        lines.append(header + newline)
+        start = len(lines)
+
+    # Replace just the two bindings, not other keys or subsequent tables.
+    values = {"mount": mount_rel, "image": image_path.resolve().as_posix()}
+    aliases = {"path": "mount", "source": "image"}
+    block = []
+    for line in lines[start:end]:
+        key, sep, _ = line.partition("=")
+        if sep and aliases.get(key.strip(), key.strip()) in values:
+            continue
+        block.append(line)
+    lines[start:end] = [
+        f"{key} = {json.dumps(value, ensure_ascii=False)}{newline}"
+        for key, value in values.items()
+    ] + block
+    if start > 0 and not lines[start - 1].endswith("\n"):
+        lines[start - 1] += newline
+    with tempfile.TemporaryDirectory(dir=repo_root, prefix=".plyfs-bind-") as tmp:
+        draft = Path(tmp) / toml_path.name
+        draft.write_bytes("".join(lines).encode("utf-8"))
+        draft.replace(toml_path)
     return toml_path
 
 
@@ -190,6 +216,63 @@ def cmd_capture(args: argparse.Namespace) -> int:
         env_name = re.sub(r"[^A-Za-z0-9_-]", "_", args.name or src.name)
         toml_path = bind_cowgit_toml(repo, env_name, mount_rel, out_img)
         print(f"  bound : {toml_path} ([env.{env_name}] mount='{mount_rel}')")
+    return 0
+
+
+def cmd_seal(args: argparse.Namespace) -> int:
+    import sqlite3
+    from plyfs_env_store import check_component, seal
+
+    src = Path(args.source).expanduser().absolute()
+    if not args.bind and (args.mount or args.name):
+        raise ValueError("--mount and --name require --bind")
+    if args.bind:
+        repo = Path(args.bind).resolve(strict=True)
+        if not repo.is_dir():
+            raise ValueError(f"not a repository directory: {repo}")
+        mount = (args.mount or src.name).replace("\\", "/")
+        name = args.name or re.sub(r"[^A-Za-z0-9_-]", "_", src.name)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ValueError("invalid env name (expected letters, digits, _ or -)")
+        for part in mount.split("/"):
+            check_component(part)
+            if part.lower() == ".git" or ".." in part or "=" in part or part != part.strip():
+                raise ValueError(f"invalid repository-relative mount: {mount!r}")
+
+    try:
+        result = seal(src, default_store_root())
+    except sqlite3.Error as exc:
+        raise ValueError(f"cannot update snapshot index: {exc}") from exc
+    if args.bind:
+        bound = bind_cowgit_toml(repo, name, mount, Path(result["manifest"]))
+        result["bound"] = bound.as_posix()
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Snapshot: {result['manifest']}")
+        print(f"  {result['files']} files, {result['reused_files']} reused, "
+              f"{result['new_objects']} new objects in {result['segments']} total segments")
+        print(f"  Added image bytes: {result['added_image_bytes']:,}; "
+              f"manifest: {result['manifest_bytes']:,} bytes")
+        if args.bind:
+            print(f"  Bound: {bound} ([env.{name}] mount='{mount}')")
+    return 0
+
+
+def cmd_snapshots(args: argparse.Namespace) -> int:
+    from plyfs_env_store import inventory
+
+    data = inventory(default_store_root())
+    if args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(f"Snapshots: {data['store']}")
+        for item in data["snapshots"]:
+            print(f"  {item['key']}  {item['files']} files  {item['segments']} segments")
+        print(f"{len(data['snapshots'])} snapshots; {data['segments']} images "
+              f"({data['image_bytes']:,} bytes), {data['manifest_bytes']:,} manifest bytes, "
+              f"{data['index_bytes']:,} index bytes")
     return 0
 
 
@@ -283,7 +366,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(prog="plyfs-env", description="PlyFS dependency environment store (Wave-2 v1)")
+    p = argparse.ArgumentParser(prog="plyfs-env", description="PlyFS dependency environment store")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pc = sub.add_parser("capture", help="Pack a dependency directory into the global ~/.plyfs/store/env store")
@@ -297,21 +380,37 @@ def main() -> int:
     pc.add_argument("--no-inspect", action="store_true", help="Skip plyfs inspect validation during pack")
     pc.set_defaults(func=cmd_capture)
 
-    pl = sub.add_parser("list", help="List captured dependency environments")
+    seal = sub.add_parser("seal", help="Snapshot a directory; pack only new contents (Windows DwarFS submount)")
+    seal.add_argument("source", help="Directory to seal, e.g. ./node_modules")
+    seal.add_argument("--bind", help="Point an [env.*] entry in this repo at the new manifest")
+    seal.add_argument("--mount", help="Relative mount path for --bind (default: source basename)")
+    seal.add_argument("--name", help="Section name for --bind (default: sanitized source basename)")
+    seal.add_argument("--json", action="store_true")
+    seal.set_defaults(func=cmd_seal)
+
+    snapshots = sub.add_parser("snapshots", help="List sealed views and shared DwarFS storage usage")
+    snapshots.add_argument("--json", action="store_true")
+    snapshots.set_defaults(func=cmd_snapshots)
+
+    pl = sub.add_parser("list", help="List single-image captures")
     pl.add_argument("--json", action="store_true")
     pl.set_defaults(func=cmd_list)
 
-    ps = sub.add_parser("stats", help="Show total deduplication & disk savings stats")
+    ps = sub.add_parser("stats", help="Show single-image capture statistics")
     ps.add_argument("--json", action="store_true")
     ps.set_defaults(func=cmd_stats)
 
     pg = sub.add_parser("gc", help="Garbage-collect dangling (or --all) environments")
-    pg.add_argument("--all", action="store_true", help="Remove all stored environments")
+    pg.add_argument("--all", action="store_true", help="Remove all single-image captures (not sealed snapshots)")
     pg.add_argument("--dry-run", action="store_true")
     pg.set_defaults(func=cmd_gc)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

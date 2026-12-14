@@ -40,3 +40,9 @@ std::unique_ptr<OverlayFs> create_filtered_overlay(
     std::unique_ptr<Backend> upper,
     std::vector<std::unique_ptr<Backend>> lowers,
     const FrontendConfig &config);
+
+std::unique_ptr<OverlayFs> create_filtered_overlay(
+    std::unique_ptr<Backend> upper,
+    std::vector<std::unique_ptr<Backend>> lowers,
+    const FrontendConfig &config,
+    const BackendCacheHints &cache_hints);

@@ -1,6 +1,9 @@
 # ---- Test registration ----
 enable_testing()
 
+add_test(NAME test_env_parser COMMAND test_env_backend --parser-tests "${CMAKE_BINARY_DIR}/env-tests/parser")
+add_test(NAME test_env_readers COMMAND test_env_backend --reader-tests "${CMAKE_BINARY_DIR}/env-tests/readers")
+
 # FA11 C0：依赖方向门禁（可移植层与内容库不得反向依赖产品侧）。
 # 纯 CMake 脚本，无需构建产物；已知债务冻结在 cmake/layer_boundary_baseline.txt。
 add_test(NAME fastfs_layer_boundary

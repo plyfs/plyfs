@@ -1,105 +1,142 @@
-# Wave-2 Design Spec: `plyfs env` / `plyfs dev` & Composite Dependency Layering
+# Wave 2: Sharing dependency trees across workspaces
 
-> Status: **Phase V1 Implemented & Verified (Composite Submounts + `tools/plyfs-env.py` + `.cowgit.toml [env.*]`)**; Phase V2 (`PlyPack` CAS) Planned
-> Related: [`docs/cowgit/DESIGN.md`](../cowgit/DESIGN.md), [`docs/wave2/FSKIT_AND_SEEKABLE_ZSTD.md`](FSKIT_AND_SEEKABLE_ZSTD.md)
+A package manager still decides what to install and where. PlyFS can take the resulting
+tree, store identical file contents once and present each project with its original
+directory layout. A write in one workspace goes to that workspace's upper layer.
 
----
+**Available in this checkout:** single-image `capture` and experimental indexed
+`seal` via [`tools/plyfs-env.py`](../../tools/plyfs-env.py). The indexed reader targets
+Windows CowGit submounts. The examples below use the source tree, not an installed
+0.3.x release.
 
-## 1. Problem Statement
+See the [workspace performance roadmap](WORKSPACE_PERFORMANCE.md) for the current
+CowGit and Env backlog, including change tracking, view reset and installer opt-in.
 
-Even when a developer or AI agent runs inside a Copy-on-Write workspace (`cowgit sandbox` / `cowgit worktree`), unmanaged dependency directories (`node_modules`, `.venv`, `~/.m2`, `target`, `vendor`, datasets) remain a major bottleneck—especially on Windows NTFS:
+## 1. Make and update a snapshot
 
-1. **Fragmented Loose-File Tax**: A typical frontend or Python workspace contains 30,000–150,000 tiny files. On first cold read, install, copy, delete, or IDE indexing, NTFS incurs heavy MFT fragmentation, random I/O, and per-file Windows Defender AV scans.
-2. **Cross-Project Duplication**: Without centralized governance, identical packages (React, TypeScript, Babel, ESLint, PyTorch, Spring Boot JARs) are duplicated across every repository on the machine.
-3. **Why Package-Manager-Specific Tools (`pnpm`, `uv`, or Hypothetical `cownpm`/`cowpip`/`cowmvn`) Only Solve Half the Problem**:
-   - **Hardlinks still explode NTFS metadata**: `pnpm` deduplicates file *blocks* via hardlinks, yet still creates 50,000+ NTFS directory/MFT entries per project (still triggering slow deletes, MFT bloat, and Defender scans).
-   - **Symlink isolation breaks compatibility**: Strict `.pnpm` symlink layouts break legacy bundlers, IDE resolvers, and Windows native tools, forcing users back to hoisted layouts.
-   - **Ecosystem fragmentation**: Building separate `cownpm` / `cowpip` / `cowmvn` wrappers would duplicate package-manager resolution logic and inherit endless ecosystem-specific quirks (lockfiles, workspaces, postinstall hooks, native addons).
+Use a finished, idle dependency directory. The example assumes npm has already
+populated `C:\scratch\app\node_modules`. Run from the PlyFS checkout with Python
+3.9+ (including SQLite) and `mkdwarfs` on PATH.
 
----
-
-## 2. Product Positioning & CLI Boundaries
-
-Instead of creating per-language `cow*` wrappers or fracturing into a third top-level brand (`plydev` / `plygit`), keep a crisp two-brand boundary:
-
-| Brand / Entry | Responsibility |
-| --- | --- |
-| **`plyfs`** (Core VFS Engine) | Universal multi-format image mounting, container unwrapping, remote VFS, and **language-agnostic dependency/environment layering (`plyfs env`, `plyfs dev`)**. |
-| **`cowgit`** (Vertical Git & Agent UX) | Copy-on-Write Git sandboxes, worktrees, snapshots, MCP server, and seamless consumption of `plyfs env` layers inside Git workspaces via `.cowgit.toml`. |
-
-- Keep **`cowgit`** as the user-facing Git sandbox name (immediately self-explanatory as *Copy-on-Write Git*, zero migration cost for existing `v0.3.x` releases, Scoop/Homebrew/Winget manifests, and `plugins/plyfs-cowgit`).
-- Converge non-Git or multi-repo workspace orchestration under **`plyfs dev`** and global dependency store management under **`plyfs env`**.
-
----
-
-## 3. Core Architecture
-
-### 3.1 Single-Mountpoint Composite Submounts (`OverlayFs` Submount Table)
-
-Rather than spawning separate WinFsp / Dokany / FUSE3 mountpoints for `/`, `/node_modules`, and `/.venv`, extend `OverlayFs` with an internal **Composite Submount Table** so one workspace exposes a **single OS mountpoint**:
-
-```text
-Single Workspace Mountpoint (e.g., M:\ or /mnt/work/my-app)
-├── /                -> Git working tree (cowgit lower + per-sandbox COW upper)
-├── /node_modules    -> plyfs env layer (immutable store + per-sandbox COW upper)
-└── /.venv           -> plyfs env layer (immutable store + per-sandbox COW upper)
+```powershell
+$env:PLYFS_ENV_STORE = 'C:\scratch\env-store'
+python tools/plyfs-env.py seal C:\scratch\app\node_modules --json
+python tools/plyfs-env.py snapshots
 ```
 
-Properties:
-- **100% flat standard directory view**: Tools (`node`, `tsc`, `vite`, `webpack`, `python`, `pytest`, IDEs) see normal files and directories with **zero symlink hacks**.
-- **Shared COW upper semantics**: Temporary installs (`npm install <extra-pkg>`), `.pyc` bytecode writes, or native build outputs land cleanly in the sandbox's writable upper layer without mutating the shared read-only env store.
-- **Cross-platform parity**: Works identically across Windows (WinFsp / Dokany), Linux (FUSE3), and future macOS (`FSKit`).
+After changing a dependency with npm, run the same `seal` command again. Check
+`new_objects` and `added_image_bytes`: a rename, deletion or identical second
+capture adds no image data. Each seal still scans and hashes the full source.
+A same-size edit with an unchanged lockfile or timestamp changes the file's content ID.
+`reused_files` counts both duplicates within this input and matches in earlier images.
 
-### 3.2 Two-Phase Storage Evolution
+The source remains in place. The store defaults to `~/.plyfs/store/env`; keep it
+outside the source. Use regular files and directories only. The writer rejects links,
+junctions, other reparse points, conflicting names and reserved overlay markers
+(`.opaque`, `*.wh`, `*.cowtmp.*`). It does not resolve workspace links, preserve
+ACLs or relocate virtual environments. No package commands or lifecycle hooks run
+during sealing.
 
-#### Phase V1 — Lockfile-Keyed Immutable Env Images (`.dwarfs` / `.erofs`)
-- Key: `sha256(lockfile_bytes + os + arch + runtime_abi)`
-- Storage: `~/.plyfs/store/env/<hash>.dwarfs` (or `.erofs` / `.squashfs`)
-- Ingestion model (**Stage-then-Ingest**):
-  1. Run the native package manager (`npm ci`, `uv sync`, etc.) once inside a fast native scratch directory.
-  2. Pack into a single deduplicated, compressed read-only image (`3x–5x` smaller, 1 NTFS file instead of 50,000).
-  3. Delete the scratch directory and mount the image into the workspace submount.
-- Pros: Reuses existing PlyFS backends and `OverlayFs` single-lower fast paths immediately; ideal for validation spikes.
-- Trade-off: Two environments differing by 1 package do not share blocks across separate image files.
+## 2. Use a snapshot in a Windows test workspace
 
-#### Phase V2 — `PlyPack` CAS Store + In-Memory Manifest VFS (Pure MIT)
-To eliminate cross-project duplication *and* avoid re-packing 50,000 files on single-package updates:
-- **Global Content-Addressed Pack Store (`~/.plyfs/cas/`)**:
-  - Stores deduplicated file/chunk blobs compressed with Zstd inside append-only large packfiles (similar to Git `.pack` / DwarFS blocks).
-  - Host NTFS sees only a handful of large packfiles across the entire machine—eliminating MFT fragmentation and per-file Defender scan storms.
-- **Lightweight Environment Manifest (`~/.plyfs/envs/<hash>.plyenv`)**:
-  - Compact binary directory tree + metadata + content-hash pointers (typically a few hundred KiB per environment), loaded directly into memory for `O(1)` `lookup()` / `readdir()`.
-- **Benefits**:
-  - **100% cross-project & cross-language deduplication** (identical files/chunks across 10 JS/Python/Java projects stored once).
-  - **Millisecond incremental updates**: Adding 1 package appends only new blobs to the pack store and writes a tiny new manifest.
-  - **Instant branch switching**: Switching to a Git branch with a different lockfile swaps the active submount manifest in `<10 ms`.
+Use a disposable checkout with the matching CowGit, `plyfs-overlay.dll`, Dokany or
+WinFsp frontend, and the DwarFS plugin. Do not apply or promote changes from this
+experiment into a real repository until the CowGit diff path excludes environment
+submounts. The no-mount check below works without a driver.
 
-### 3.3 Declarative Workspace Configuration (`.cowgit.toml` / `plyfs.toml`)
+```powershell
+python tools/plyfs-env.py seal C:\scratch\app\node_modules --bind C:\scratch\demo --mount node_modules --name js
+```
+
+This updates two keys in `C:\scratch\demo\.cowgit.toml` after publication:
 
 ```toml
-[env.node_modules]
+[env.js]
 mount = "node_modules"
-lockfile = "package-lock.json"
-install = "npm ci"
-store = "dwarfs"        # v1: "dwarfs" | "erofs"; v2: "cas"
-
-[env.venv]
-mount = ".venv"
-lockfile = "uv.lock"
-install = "uv sync --frozen"
-relocate_python_venv = true
+image = "C:/scratch/env-store/snapshots/<snapshot-id>.plyenv"
 ```
 
-Planned CLI surface:
-- `plyfs env capture <dir> --key <lockfile>` / `plyfs env ingest` — pack/dedup a dependency tree into `~/.plyfs/store`.
-- `plyfs env list` / `plyfs env stats` — inspect environments, total deduplicated savings, and reference counts.
-- `plyfs env gc` — garbage-collect unreferenced env images / CAS packs.
-- `plyfs dev up` / `plyfs dev down` — mount/unmount a non-Git workspace with all declared env submounts.
-- `cowgit sandbox create` / `cowgit worktree add` — automatically bind declared `[env.*]` layers via composite submounts.
+The path is machine-local. Keep it out of shared Git configuration. Use a single
+binding per mount prefix. A **new** sandbox or worktree uses the bound snapshot;
+editing the file does not switch a running workspace. To use a previous snapshot,
+point `image` at its manifest from `snapshots --json` and create a fresh workspace.
+A single OS mount presents the project files and the dependency submount. Both use
+the workspace's writable upper; the snapshot and other workspaces stay unchanged.
+
+The script is the explicit opt-in path. An installer option for automatic reuse,
+project policies and wider integration are future entry points for the same store.
+Scripts can orchestrate package managers; lookup, reads and copy-up stay native.
+No `plyfs env init`, package-manager shim or installer integration is required to
+try the script.
+
+## 3. How storage and reads work
+
+### 3.1 Single-image captures
+
+`capture SOURCE [--lockfile FILE]` writes one image and a JSON record in the store.
+The cache key includes OS, architecture, format and either the lockfile bytes or
+relative filenames and sizes. Use `--force` when the key is unchanged but the
+installed contents changed. `list`, `stats` and `gc` operate on these records only.
+Two independent captures do not share an object index.
+
+### 3.2 Indexed DwarFS snapshots (scheme A)
+
+Each seal publishes a complete namespace and **at most one new standard DwarFS
+image**. Existing images are not rewritten. There is no custom compression format
+or DwarFS fork. Under `<store>/snapshots/`:
+
+| File | Purpose |
+| --- | --- |
+| `index.sqlite` | Writer-only catalog mapping BLAKE2b-256 file content IDs to segments. One transaction serializes deduplication and publishing new objects. |
+| `<segment>.dwarfs` | An immutable image with one root file per new content ID. The current writer uses package traversal order, 128 KiB blocks and Zstd level 9. |
+| `<snapshot-id>.plyenv` | Complete path tree with metadata and a direct segment/object address for each file. The snapshot ID is the BLAKE2b-256 digest of the manifest. |
+
+The writer stages new objects, publishes their image, commits the catalog, then
+atomically publishes the manifest before updating a requested binding. Large files
+are temporarily spooled while hashing. Interruptions can leave unused data.
+`snapshots` counts image, manifest and catalog bytes separately, counting each image
+once. Shared segments have no automatic garbage collection yet; deleting one can
+break several snapshots. Keep the entire directory together.
+
+Manifest v1 is UTF-8, tab-separated and LF-terminated. The root is implicit; parents
+precede children. Times are unsigned decimal Windows FILETIME ticks and paths
+are relative with `/` separators. Segment and object IDs are respectively 32 and
+64 lowercase hexadecimal characters.
+
+```text
+PLYFS-ENV<tab>1
+D<tab>mtime<tab>path
+F<tab>mtime<tab>size-in-bytes<tab>segment<tab>object<tab>path
+```
+
+The native reader loads the manifest into a case-insensitive path index that
+preserves original spelling. Directory enumeration and missing-path probes need no
+image reads or SQLite queries. Opening a file selects just its segment. Each view
+retains up to four recent readers; open handles can keep evicted readers alive.
+An explicit data-cache hint is divided among the four slots, not enforced as a
+process memory limit. Missing segments fail initialization; missing objects and
+size mismatches are reported on open.
+
+### 3.3 Verify the writer and reader without mounting
+
+In a configured Windows build with the DwarFS plugin available, compare the
+snapshot's complete tree and file bytes against the original directory:
+
+```powershell
+python tests/test_plyfs_env.py -v
+cmake --build build --target test_env_backend
+ctest --test-dir build -R '^test_env_(parser|readers)$' --output-on-failure
+$source = 'C:\scratch\app\node_modules'
+$view = python tools/plyfs-env.py seal $source --json | ConvertFrom-Json
+build\test_env_backend.exe (Resolve-Path build\plugins\dwarfs-backend.dll).Path $view.manifest $source
+```
+
+The following historical measurements used **single images**. They do not
+establish indexed snapshot performance or compatibility with a mounted npm install.
 
 ---
 
-## 4. Empirical Feasibility Spike Results (Verified on Windows 11, `v0.3.3`)
+## 4. Historical single-image measurements (Windows 11, `v0.3.3`)
 
 Real-world workload: `node v22.16.0`, `typescript@7.0.2` (Go native `tsc.exe` 24.5 MB), `vite@8.4.1` (Rust N-API `rolldown-binding.node` 24.4 MB + `lightningcss.node` 9.5 MB), `esbuild@0.28.2` (`esbuild.exe` 11.7 MB) — **824 files / 77.63 MiB** on NTFS.
 
@@ -111,17 +148,17 @@ Real-world workload: `node v22.16.0`, `typescript@7.0.2` (Go native `tsc.exe` 24
 | **`erofs-lz4` + WinFsp** | 44.74 MiB (1 file, 1.74x) | 50 ms / 14 ms | 541 ms / 330 ms | 667 ms / 427 ms | **PASS** |
 
 Key engineering findings from Spike + Live Composite E2E:
-1. **`SEC_IMAGE` & Native Addons Passed Across All Frontends**: Go PEs (`tsc.exe`, `esbuild.exe`) and Rust N-API DLLs (`rolldown`, `lightningcss`) executed cleanly from `.dwarfs` and `.erofs` with zero Defender blocks; cold `tsc` on `dwarfs + WinFsp` beat Native NTFS by **3.6x**.
+1. **`SEC_IMAGE` & Native Addons Passed Across All Frontends**: Go PEs (`tsc.exe`, `esbuild.exe`) and Rust N-API DLLs (`rolldown`, `lightningcss`) executed cleanly from `.dwarfs` and `.erofs` with zero Defender blocks; in this run, cold `tsc` on `dwarfs + WinFsp` was **3.6x** as fast as on NTFS.
 2. **Directory Mount Compatibility Note (Dokany 2 vs WinFsp)**:
    - On **Dokany 2** directory mounts (`\??\Volume{...}\`), full composite `node_modules` E2E (`tsc`, Vite 8 / Rust `rolldown`, `esbuild`, COW writes inside `node_modules/.vite`, and `git diff`) passed **100%**.
-   - On **WinFsp** directory mounts (`\Device\Volume{...}\`), `tsc`, `esbuild`, COW writes, and `git diff` passed, while Rust `std::fs::canonicalize` inside `rolldown` failed when the repo root itself was a WinFsp directory mount (no DOS volume name for `GetFinalPathNameByHandleW`; WinFsp drive-letter mounts or mounting only `node_modules` avoid this). This validates keeping **Dokany 2** as the default Windows CowGit directory-mount frontend.
-3. **Remaining Spike (#3)**: Python `.venv` path-relocation COW overlay remains planned ahead of Phase V2 (`PlyPack` CAS).
+   - On **WinFsp** directory mounts (`\Device\Volume{...}\`), `tsc`, `esbuild`, COW writes, and `git diff` passed, while Rust `std::fs::canonicalize` inside `rolldown` failed when the repo root itself was a WinFsp directory mount (no DOS volume name for `GetFinalPathNameByHandleW`; WinFsp drive-letter mounts or mounting only `node_modules` avoid this). For tools with this limitation, try Dokany 2 explicitly. Current Windows CowGit auto-selection prefers WinFsp unless configured otherwise.
+3. **Open question**: Python `.venv` path relocation and link handling need their own compatibility tests.
 
 ---
 
-## 5. Tiered `cowgit` Real-World Validation & Dogfooding Roadmap
+## 5. Historical `cowgit` validation tiers
 
-Before building Wave-2 `plyfs env`, validate the newly released **`v0.3.2`** across four progressive user tiers—culminating in daily **Geek-Mode Dogfooding** where `plyfs` itself is developed inside a stable `v0.3.2` `cowgit` setup:
+The original `v0.3.2` dogfooding plan covered four tiers. It is retained here for context; the release binaries in this table predate `.plyenv`.
 
 | Tier | Persona | Focus & Pass Criteria |
 | --- | --- | --- |
@@ -131,7 +168,7 @@ Before building Wave-2 `plyfs env`, validate the newly released **`v0.3.2`** acr
 | **L3** | **Geek Mode (Daily Dogfooding)** | Install stable `v0.3.2` into an isolated system PATH (separate from repo `build/` to prevent Windows DLL/EXE locking during self-rebuilds). Use `cowgit workspace` + `cowgit sandbox` daily for `plyfs` C++/CMake/Ninja/CTest development and real IDE/LSP workflows, logging real friction points to drive `v0.3.3` / Wave-2 priorities. |
 
 ### Dogfooding Safety Rules (L3 Self-Hosting)
-- **Strict binary isolation**: Always run the active workspace mount daemon from the installed **previous stable release (`v0.3.3`)**, never from the in-tree `build/` directory being compiled.
+- **Strict binary isolation**: Always run the active workspace mount daemon from a separate installed stable release, never from the in-tree `build/` directory being compiled.
 - **Canonical repo safety**: Keep the canonical base repository on native NTFS (Non-invasive Geek Mode: use `cowgit sandbox` / `cowgit worktree` over native NTFS base) and run periodic `git fsck --full` after `sandbox apply` / `promote` during the first week of daily dogfooding.
 - **Build output separation**: Keep heavy transient build directories (`build/`) out of Git tracking and monitor upper-layer write amplification vs native scratch builds.
 
@@ -142,7 +179,7 @@ Before building Wave-2 `plyfs env`, validate the newly released **`v0.3.2`** acr
 ### 6.1 Single-Driver Self-Sufficiency Principle
 PlyFS MUST NOT create a de-facto dual-driver dependency on Windows. A user who installs only **Dokany 2** OR only **WinFsp** must have a complete, fast, self-sufficient experience:
 - **Dokany 2 Optimization Path (Implemented & Verified)**:
-  - Enabled `DOKAN_OPTION_ALLOW_IPC_BATCHING` (`PLYFS_DOKANY_IPC_BATCHING`, default ON) to reduce kernel↔userspace IRP round-trips under bursty `stat`/`read` workloads.
+  - The original experiment enabled `DOKAN_OPTION_ALLOW_IPC_BATCHING` (`PLYFS_DOKANY_IPC_BATCHING=1`, now off by default) to reduce kernel↔userspace IRP round-trips under bursty `stat`/`read` workloads.
   - Enabled `OverlayMetaCache` directory prefill on untouched RW lower directories (`!upper_->exists(rel)`) and skipped `open_ex` on stat-only Lower opens (`!want_data_read`)—cutting `git status` from `1.997s` to `0.147s` (**13.6x**), `cmake -G Ninja` from `14.70s` to `5.34s` (**2.75x**, beating WinFsp `6.40s`), `cmake --build -j 8` from `17.66s` to `11.87s` (beating WinFsp `12.72s`), and `ctest` from `2.15s` to `0.75s` (**2.87x**), with verified COW write coherence.
   - Implemented `GetFileSecurity` via static zero-allocation `CachedAllowAllSd`, avoiding per-call Dokan SDDL synthesis.
 - **WinFsp Optimization & Compatibility Path**:
@@ -154,7 +191,7 @@ PlyFS MUST NOT create a de-facto dual-driver dependency on Windows. A user who i
 - **Mountpoint Lifecycle Across Driver Switches (Dokany ↔ WinFsp)**:
   - Graceful unmount writes `_COWGIT_NOT_MOUNTED.txt` inside the empty mountpoint directory so users and scripts do not accidentally write into an unmounted host folder.
   - Before any mount, `prepare_mountpoint_for_mount()` + `cleanup_dangling_mountpoint()` automatically clear dead Dokany volume junctions and sentinel-only directories, then either **remove** the empty directory (for WinFsp `FILE_CREATE` semantics) or **keep/create** it (for Dokany semantics). Non-empty directories containing real user files are strictly rejected to prevent hiding unmounted writes.
-- **Known Recovery Edge Cases (Planned Hardening)**:
-  - **Ghost CWD Lock on WinFsp Recovery**: If an idle shell or Explorer window holds `cwd` inside the empty mountpoint directory, WinFsp's `RemoveDirectoryW` fails with `ERROR_SHARING_VIOLATION (32)`. Planned mitigation: use Windows Restart Manager (`rstrtmgr.dll`) to report the exact blocking PID/process name.
-  - **Post-Upgrade Re-mount (`cowgit recover`)**: Planned one-command recovery to clear stale junctions and re-mount previously active entries after an installer upgrade or crash.
+- **Recovery tools**:
+  - **Ghost CWD Lock on WinFsp Recovery**: If an idle shell or Explorer window holds `cwd` inside the empty mountpoint directory, WinFsp's `RemoveDirectoryW` fails with `ERROR_SHARING_VIOLATION (32)`. CowGit queries Windows Restart Manager for lock holders when mountpoint preparation fails. Close the reported handle or move the shell out of the directory before retrying.
+  - **Post-Upgrade Re-mount (`cowgit recover`)**: Run `cowgit recover --dry-run` to inspect candidates before `cowgit recover`.
 
