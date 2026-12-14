@@ -12,8 +12,8 @@
 > - Linux（`glibc >= 2.28` / 全静态 `static`）与 macOS `13.0+` Universal：`curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew（Homebrew）：`brew install plyfs/tap/plyfs`（或 `brew install plyfs/tap/cowgit`）
 > - Windows（Scoop）：`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.3.4-x64.exe`
-> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.3.4_amd64.deb` / `sudo dnf install ./plyfs-0.3.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.4-x86_64.apk`
+> - Windows（向导安装包）：下载 [**Releases**](https://github.com/plyfs/plyfs/releases) 中的 `plyfs-setup-0.4.0-x64.exe`
+> - Ubuntu / Debian / RHEL / Alpine：`sudo apt install ./plyfs_0.4.0_amd64.deb` / `sudo dnf install ./plyfs-0.4.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.4.0-x86_64.apk`
 
 ![plyfs 实机演示（Animated WebP）](assets/demo-wave1.webp)
 
@@ -23,14 +23,14 @@
 
 | 使用场景 | 状态 | 一行示例命令 | 专属页面 |
 |---|---|---|---|
-| **大游戏与 Mod 整合包免解压挂载**（本地或远程 HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`，三档稀疏缓存 + COW 存档隔离） | **已就绪（`v0.3.5`）** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
-| **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.3.4`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
-| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`） | **已就绪（`v0.3.5`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
-| **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（WinFsp / Dokany + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.3.4`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
-| **CowGit / AI Agent 零拷贝 CoW 沙盒与 Worktree**（`cowgit` / `git-cow`：跨 Win / Linux FUSE3 / macOS APFS 零拷贝共享 `node_modules`/`.venv` + 快照回滚 + 11 工具 MCP + `plyfs-cowgit` 插件） | **已就绪（`v0.3.4`）** | `cowgit run -- npm test` | [**CowGit 专题页**](https://plyfs.github.io/agents/) · [**设计文档**](docs/cowgit/DESIGN.md) · [**Agent 插件**](plugins/plyfs-cowgit/README.md) |
-| **跨平台 VFS / FUSE SDK 与 Python 绑定**（统一 UTF-8 C11 ABI `plyfs_vfs_c.h`、Linux `PosixFsOps -> FUSE3` 桥、免编译 `bindings/python`：`plyfs.open` / `mount` / `SimpleFS` / `fusepy`） | **已就绪（`v0.3.5`）** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK 专题页**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
+| **大游戏与 Mod 整合包免解压挂载**（本地或远程 HTTP(S) `.zip` / `.iso` / `.dwarfs` / `.squashfs`，三档稀疏缓存 + COW 存档隔离） | **已就绪（`v0.4.0`）** | `plyfs mount https://host/game.zip X: --cow ./save --http-cache sparse` | [**游戏挂载专题页**](https://plyfs.github.io/gaming/) |
+| **Android 刷机包 / `super.img` 免解包直挂**（Sparse / `super` / EROFS / Ext4 / F2FS，无需 root） | **已就绪（`v0.4.0`）** | `plyfs inspect super.img` | [**Android ROM 专题页**](https://plyfs.github.io/android/) |
+| **压缩包与虚拟机磁盘级联直挂**（`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`） | **已就绪（`v0.4.0`）** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**镜像与归档专题页**](https://plyfs.github.io/archive-mount/) |
+| **Windows 现代 SSHFS（`sftp://` / `plyfs sshfs`）**（WinFsp / Dokany + ProjFS 免驱自动盘符 `X:`，可选 `--rw` 可写，原生兼容 OpenSSH 9+） | **已就绪（`v0.4.0`）** | `plyfs sshfs user@host:/app X:` | [**SSHFS 使用指南**](https://plyfs.github.io/sshfs/) |
+| **CowGit、Env 依赖快照与 AI Agent 沙盒**（`cowgit` / `git-cow`：WinFsp FSMonitor v2、索引化 `.plyenv` DwarFS `cowgit env` 快照、O(1) `env reset`、并发锁加固 + 14 工具 MCP） | **已就绪（`v0.4.0`）** | `cowgit env seal ./node_modules --bind . && cowgit run -- npm test` | [**CowGit 专题页**](https://plyfs.github.io/agents/) · [**设计文档**](docs/cowgit/DESIGN.md) · [**Env 规范**](docs/wave2/PLYFS_ENV_AND_DEV.md) |
+| **跨平台 VFS / FUSE SDK 与 Python 绑定**（统一 UTF-8 C11 ABI `plyfs_vfs_c.h`、Drop-in `<fuse3/fuse.h>`/`<fuse.h>` 与 L2 `/dev/fuse` 线协议引擎、免编译 `bindings/python`） | **已就绪（`v0.4.0`）** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK 专题页**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
-> **`v0.3.4` 系统支持矩阵与三端成熟度**：
+> **`v0.4.0` 系统支持矩阵与三端成熟度**：
 > - **Windows 10 1809+ / Windows 11（`x64`）**：完整桌面可用版（智能驱动版本检测安装向导、原生 Win32 **PlyFS Settings** 设置面板 `plyfs settings` / `plyfs config`、资源管理器右键**同目录挂载**、统一 **`WinFsp 2.2 > Dokany 2 > ProjFS`** 优先级与受信任驱动 DLL 验签，提供 MIT 纯净版与内置静态 MSVC `dwarfs.dll` 的 Full-GPL 版）。*不支持 Windows 7 / 8 / 8.1。*
 > - **Linux（`x86_64` / `arm64`）**：
 >   - **`glibc >= 2.28`**（AlmaLinux 8 构建，覆盖 RHEL/Alma/Rocky 8–10、Ubuntu 20.04–24.04+、Debian 11–13、Fedora、Arch；提供 `.tar.gz`/`.deb`/`.rpm`）。
@@ -63,8 +63,8 @@ flowchart LR
 
 | 发行版 | 许可证 | 发布渠道 | 核心定位 |
 |---|---|---|---|
-| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.3.4`）、Scoop、`.deb`/`.rpm`/`.apk`、macOS Universal `.tar.gz` | 纯 MIT SDK + 统一 CLI（`plyfs` / `plyfs-inspect` / `plyfs-sshfs` / `cowgit` / `git-cow`）+ `FuseOpsAdapter` + ProjFS（自动盘符 `X:`）/ FUSE3 + 26+ 纯 MIT 引擎 |
-| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.3.4` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / 静态 MSVC `dwarfs.dll` / `ntfs-3g` / `fuse2fs` |
+| **`plyfs` 开源纯 MIT 版** | MIT / Permissive | GitHub Releases（`.exe` / `-mit-0.4.0`）、Scoop、`.deb`/`.rpm`/`.apk`、macOS Universal `.tar.gz` | 纯 MIT SDK + 统一 CLI（`plyfs` / `plyfs-inspect` / `plyfs-sshfs` / `cowgit` / `git-cow`）+ `FuseOpsAdapter` + ProjFS（自动盘符 `X:`）/ FUSE3 + 26+ 纯 MIT 引擎 |
+| **`plyfs` 开源全能版（Full）** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases（`-full-gpl-0.4.0` 与独立插件包） | 发布流水线按 tag 拉取 `plyfs-plugins-gpl` 拼装（**主仓无 `.gitmodules` 污染**）：含 WinFsp / Dokany 2 / 静态 MSVC `dwarfs.dll` / `ntfs-3g` / `fuse2fs` |
 | **桌面管理界面与固实归档随机读** *(内部开发中)* | 路线规划 | 即将推出 | 图形化挂载管理及面向大体积固实压缩包（7z / RAR5 / Zstd seekable）的高速随机读引擎，正在开发中 |
 
 ## 28+ 格式与生态支持矩阵
@@ -128,10 +128,10 @@ cmake --install build --prefix /usr/local
 ```
 
 完整运行时安装（[**Releases**](https://github.com/plyfs/plyfs/releases) 同页提供 MIT 与 Full-GPL 版）：
-- **Windows 10 1809+ / 11（纯 MIT）**：安装向导 `plyfs-setup-0.3.4-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）或便携包 `plyfs-windows-x64-mit-0.3.4.zip`；
-- **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`irm https://plyfs.github.io/install-full.ps1 | iex`（自动下载校验 `plyfs-setup-0.3.4-x64.exe` 并预选 WinFsp 2.2 + GPL 插件），或便携包 `plyfs-windows-x64-full-gpl-0.3.4.zip`（内置静态 MSVC `dwarfs.dll`）；
-- **Linux（`glibc >= 2.28` / 全静态 `static`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc` 或回退 `static`）、`.deb` / `.rpm` / `.apk` 或可重定位 `plyfs-linux-mit-0.3.4-{x86_64,aarch64}-{glibc,static}.tar.gz`；
-- **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`brew install plyfs/tap/plyfs`（或 `plyfs/tap/cowgit`）、`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.3.4-universal.tar.gz`。
+- **Windows 10 1809+ / 11（纯 MIT）**：安装向导 `plyfs-setup-0.4.0-x64.exe`、PowerShell（`irm https://plyfs.github.io/install.ps1 | iex`）、Scoop（`scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`）或便携包 `plyfs-windows-x64-mit-0.4.0.zip`；
+- **Windows 10 1809+ / 11（Full GPLv3 全能版）**：`irm https://plyfs.github.io/install-full.ps1 | iex`（自动下载校验 `plyfs-setup-0.4.0-x64.exe` 并预选 WinFsp 2.2 + GPL 插件），或便携包 `plyfs-windows-x64-full-gpl-0.4.0.zip`（内置静态 MSVC `dwarfs.dll`）；
+- **Linux（`glibc >= 2.28` / 全静态 `static`，纯 MIT）**：`curl -fsSL https://plyfs.github.io/install.sh | sh`（自动识别 `glibc` 或回退 `static`）、`.deb` / `.rpm` / `.apk` 或可重定位 `plyfs-linux-mit-0.4.0-{x86_64,aarch64}-{glibc,static}.tar.gz`；
+- **macOS `13.0+` Universal（`arm64` + `x86_64`，纯 MIT）**：`brew install plyfs/tap/plyfs`（或 `plyfs/tap/cowgit`）、`curl -fsSL https://plyfs.github.io/install.sh | sh` 或 `plyfs-macos-mit-0.4.0-universal.tar.gz`。
 
 ## 两行命令体验复合镜像（仅 14 KB 示例包）
 
@@ -240,4 +240,4 @@ PKG_CONFIG_PATH="<prefix>/lib/pkgconfig" pkg-config --cflags --libs fuse3   # FU
 
 ## 投票决定 Wave-2 优先方向
 
-随着 **CowGit + 11 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.3.4`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！
+随着 **CowGit + 11 工具 Agent MCP**、**原生 Win32 设置面板**、**Seekable Zstd** 与 **现代 SFTP/SSHFS** 均已在 **`v0.4.0`** 正式落地，下一波你最希望优先推进 **PlyFS 桌面端 GUI**、**macOS 免内核扩展 Apple `FSKit` 原生挂载**、**固实压缩包（7z / RAR5）高速随机读**，还是更多可写文件系统支持？欢迎在 GitHub Discussions 置顶投票中表态！

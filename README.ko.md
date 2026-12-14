@@ -12,8 +12,8 @@
 > - Linux (`glibc >= 2.28` / 범용 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (또는 `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.3.4-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.3.4_amd64.deb` / `sudo dnf install ./plyfs-0.3.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.3.4-x86_64.apk`
+> - Windows (설치 마법사): [**Releases**](https://github.com/plyfs/plyfs/releases)에서 `plyfs-setup-0.4.0-x64.exe` 다운로드 (선택형 `WinFsp` / `Dokany 2` 온디맨드 SHA-256 검증 설치 지원)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.4.0_amd64.deb` / `sudo dnf install ./plyfs-0.4.0-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.4.0-x86_64.apk`
 > - **지원 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 미지원, `WinFsp 2.2 > Dokany 2 > ProjFS` + 네이티브 설정 UI `plyfs settings`), Linux `glibc >= 2.28` 및 무의존성 `static` (`x86_64`/`arm64`, 구형 glibc에서는 `install.sh`가 자동으로 `static` 선택; 비루트 FUSE3 마운트 및 `cowgit` 검증 완료), macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` 마운트는 Wave-2 예정)
 
 ![plyfs 실행 데모 (Animated WebP)](assets/demo-wave1.webp)
@@ -88,4 +88,4 @@ plyfs mount assets/demo-qcow2-iso.qcow2 /tmp/mnt    # Linux FUSE3 (자동 파티
 
 ## CowGit & Wave-2 로드맵 투표
 
-**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 11개 도구 MCP: [가이드](https://plyfs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.3.4`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!
+**CowGit(제로카피 APFS `clonefile` / WinFsp / Dokany / FUSE3 CoW 샌드박스·워크트리 + 11개 도구 MCP: [가이드](https://plyfs.github.io/agents/))**, **네이티브 설정 UI(`plyfs settings`)**, **Seekable Zstd**, 그리고 **크로스 에이전트 플러그인([`plugins/plyfs-cowgit`](plugins/plyfs-cowgit/README.md))** 이 `v0.4.0`에서 정식 제공됩니다. 다음 Wave-2 우선순위(**PlyFS Desktop GUI**, **macOS `FSKit` 네이티브 마운트**, **솔리드 아카이브 고속 랜덤 읽기**, **추가 쓰기 지원 파일시스템**)에 대해 GitHub Discussions 투표에 참여해 주세요!
