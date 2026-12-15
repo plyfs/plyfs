@@ -276,6 +276,7 @@ names = {t["name"] for t in r["result"]["tools"]}
 expected = {
     "sandbox_create", "sandbox_list", "sandbox_snapshot", "sandbox_reset",
     "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
+    "sandbox_reset_env", "sandbox_exec", "cowgit_doctor",
     "worktree_add", "worktree_list", "worktree_remove",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"

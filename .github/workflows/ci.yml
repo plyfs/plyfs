@@ -159,7 +159,7 @@ jobs:
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
-          ctest --test-dir bld-cowgit --output-on-failure \
+          PATH="$PATH:/c/Program Files/Git/cmd" ctest --test-dir bld-cowgit --output-on-failure \
             -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
