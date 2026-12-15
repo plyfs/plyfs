@@ -959,6 +959,7 @@ public:
 
         std::vector<SlabExtent> slice;
         uint64_t to_read = 0;
+        uint64_t observed_mtime = 0;
         {
             std::shared_lock<std::shared_mutex> lk(mu_);
             auto it = by_id_.find(h->node_id);
@@ -966,6 +967,7 @@ public:
             const SlabNode *node = it->second.get();
             if (node->is_dir) return EISDIR;
             full_file_size = node->stat.file_size;
+            observed_mtime = node->stat.last_write_time;
             if (offset >= full_file_size) return 0;
             to_read = std::min<uint64_t>(size, full_file_size - offset);
             const uint64_t req_end = offset + to_read;
@@ -977,75 +979,82 @@ public:
             for (; eit != node->extents.end() && eit->file_offset < req_end; ++eit) {
                 slice.push_back(*eit);
             }
-        }
 
-        const bool fully_covered_raw =
-            (slice.size() == 1 && !slice[0].compressed &&
-             slice[0].file_offset <= offset &&
-             slice[0].file_offset + slice[0].raw_length >= offset + to_read);
-        if (!fully_covered_raw) {
-            std::memset(buf, 0, static_cast<size_t>(to_read));
-        }
+            const bool fully_covered_raw =
+                (slice.size() == 1 && !slice[0].compressed &&
+                 slice[0].file_offset <= offset &&
+                 slice[0].file_offset + slice[0].raw_length >= offset + to_read);
+            if (!fully_covered_raw) {
+                std::memset(buf, 0, static_cast<size_t>(to_read));
+            }
 
-        auto *dst = static_cast<uint8_t *>(buf);
-        const uint64_t req_end = offset + to_read;
+            auto *dst = static_cast<uint8_t *>(buf);
 #ifdef PLYFS_HAVE_LZ4
-        std::vector<uint8_t> comp_buf;
-        std::vector<uint8_t> raw_buf;
+            std::vector<uint8_t> comp_buf;
+            std::vector<uint8_t> raw_buf;
 #endif
 
-        for (const SlabExtent &e : slice) {
-            const uint64_t s = std::max(offset, e.file_offset);
-            const uint64_t en = std::min(req_end, e.file_offset + e.raw_length);
-            if (en <= s) continue;
-            const size_t copy_len = static_cast<size_t>(en - s);
-            const size_t dst_off = static_cast<size_t>(s - offset);
-            const size_t rel_in_ext = static_cast<size_t>(s - e.file_offset);
+            for (const SlabExtent &e : slice) {
+                const uint64_t s = std::max(offset, e.file_offset);
+                const uint64_t en = std::min(req_end, e.file_offset + e.raw_length);
+                if (en <= s) continue;
+                const size_t copy_len = static_cast<size_t>(en - s);
+                const size_t dst_off = static_cast<size_t>(s - offset);
+                const size_t rel_in_ext = static_cast<size_t>(s - e.file_offset);
 
-            if (!e.compressed) {
-                if (!read_slab_exact(e.slab_offset + rel_in_ext, dst + dst_off, copy_len)) {
-                    return EIO;
-                }
-            } else {
-#ifdef PLYFS_HAVE_LZ4
-                comp_buf.resize(e.stored_length);
-                if (!read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
-                    return EIO;
-                }
-                raw_buf.resize(e.block_raw_length);
-                const int dec = LZ4_decompress_safe(
-                    reinterpret_cast<const char *>(comp_buf.data()),
-                    reinterpret_cast<char *>(raw_buf.data()),
-                    static_cast<int>(e.stored_length),
-                    static_cast<int>(e.block_raw_length));
-                if (dec < 0 || static_cast<uint32_t>(dec) != e.block_raw_length) {
-                    // Attempt live self-healing via covering P+Q ECC stripe!
-                    bool healed = false;
-                    if (try_repair_range_live(e.slab_offset, e.stored_length)) {
-                        if (read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
-                            const int dec2 = LZ4_decompress_safe(
-                                reinterpret_cast<const char *>(comp_buf.data()),
-                                reinterpret_cast<char *>(raw_buf.data()),
-                                static_cast<int>(e.stored_length),
-                                static_cast<int>(e.block_raw_length));
-                            healed = (dec2 >= 0 && static_cast<uint32_t>(dec2) == e.block_raw_length);
-                        }
+                if (!e.compressed) {
+                    if (!read_slab_exact(e.slab_offset + rel_in_ext, dst + dst_off, copy_len)) {
+                        return EIO;
                     }
-                    if (!healed) return EIO;
-                }
-                const size_t src_off = static_cast<size_t>(e.inner_offset) + rel_in_ext;
-                if (src_off + copy_len > raw_buf.size()) return EIO;
-                std::memcpy(dst + dst_off, raw_buf.data() + src_off, copy_len);
+                } else {
+#ifdef PLYFS_HAVE_LZ4
+                    comp_buf.resize(e.stored_length);
+                    if (!read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
+                        return EIO;
+                    }
+                    raw_buf.resize(e.block_raw_length);
+                    const int dec = LZ4_decompress_safe(
+                        reinterpret_cast<const char *>(comp_buf.data()),
+                        reinterpret_cast<char *>(raw_buf.data()),
+                        static_cast<int>(e.stored_length),
+                        static_cast<int>(e.block_raw_length));
+                    if (dec < 0 || static_cast<uint32_t>(dec) != e.block_raw_length) {
+                        // Release shared lock before upgrading to exclusive lock for live P+Q ECC self-healing.
+                        lk.unlock();
+                        bool healed = try_repair_range_live(e.slab_offset, e.stored_length);
+                        lk.lock();
+                        if (healed) {
+                            healed = false;
+                            if (read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
+                                const int dec2 = LZ4_decompress_safe(
+                                    reinterpret_cast<const char *>(comp_buf.data()),
+                                    reinterpret_cast<char *>(raw_buf.data()),
+                                    static_cast<int>(e.stored_length),
+                                    static_cast<int>(e.block_raw_length));
+                                healed = (dec2 >= 0 && static_cast<uint32_t>(dec2) == e.block_raw_length);
+                            }
+                        }
+                        if (!healed) return EIO;
+                    }
+                    const size_t src_off = static_cast<size_t>(e.inner_offset) + rel_in_ext;
+                    if (src_off + copy_len > raw_buf.size()) return EIO;
+                    std::memcpy(dst + dst_off, raw_buf.data() + src_off, copy_len);
 #else
-                return ENOTSUP;
+                    return ENOTSUP;
 #endif
+                }
             }
         }
 
         if (offset == 0 && to_read == full_file_size && full_file_size <= kHotCacheMaxFileBytes) {
+            const auto *dst = static_cast<const uint8_t *>(buf);
             std::vector<uint8_t> cached(dst, dst + to_read);
             std::unique_lock<std::shared_mutex> lk(mu_);
-            if (by_id_.find(h->node_id) != by_id_.end()) {
+            auto it = by_id_.find(h->node_id);
+            if (it != by_id_.end() &&
+                !it->second->has_pending &&
+                it->second->stat.file_size == full_file_size &&
+                it->second->stat.last_write_time == observed_mtime) {
                 hot_cache_.put_full(h->node_id, std::move(cached));
             }
         }

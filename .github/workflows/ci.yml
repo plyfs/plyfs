@@ -53,6 +53,26 @@ jobs:
             ctest --test-dir build-fuse --output-on-failure
             mkdir -p "$STG/bin"
             cp build-fuse/plyfs-fuse-overlay "$STG/bin/plyfs-fuse-overlay"
+
+            # 3b. Sanitizer verification (ASan+UBSan+LSan and TSan) on PLYSLAB3 ECC & Fuzz suite
+            c++ -std=c++17 -O1 -g -fno-omit-frame-pointer \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Wall -Wextra -Wno-unused-parameter \
+              -DPLYFS_SLAB_STANDALONE=1 -DPLYFS_HAVE_LZ4=1 -Isrc \
+              src/unionfs/slab_backend.cpp tests/test_slab_fuzz.cpp \
+              -llz4 -lpthread -o build-fuse/test_slab_fuzz_asan
+            ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:strict_string_checks=1 \
+            UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+              ./build-fuse/test_slab_fuzz_asan
+
+            c++ -std=c++17 -O1 -g -fno-omit-frame-pointer \
+              -fsanitize=thread -fno-sanitize-recover=all \
+              -Wall -Wextra -Wno-unused-parameter \
+              -DPLYFS_SLAB_STANDALONE=1 -DPLYFS_HAVE_LZ4=1 -Isrc \
+              src/unionfs/slab_backend.cpp tests/test_slab_fuzz.cpp \
+              -llz4 -lpthread -o build-fuse/test_slab_fuzz_tsan
+            TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+              ./build-fuse/test_slab_fuzz_tsan
           fi
 
           # 4. plyfs-sdk (C11 VFS/Mount ABI, Drop-in FUSE2/FUSE3 HL+LL demos, loopback NFSv3, L2 wire tests)
