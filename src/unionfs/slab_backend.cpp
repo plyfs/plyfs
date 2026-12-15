@@ -3,18 +3,22 @@
  *
  * SlabBackend v2 — Single-file log-structured writable Upper backend (MIT).
  *
- * On-disk format: PLYSLAB2 (append-only, CRC32-verified WAL):
+ * On-disk format: PLYSLAB2 (append-only, CRC32-verified WAL + Tail Index Footer):
  *   - 16-byte file header: "PLYSLAB2" + reserved
  *   - 56-byte RecordHeader + optional UTF-8 leaf name + optional payload (raw or LZ4)
- *   - Inode-keyed records (WRITE/TRUNCATE/UNLINK/RMDIR use 8-byte node_id, 0 path bytes)
+ *   - Inode-keyed records (WRITE/TRUNCATE/UNLINK/RMDIR/BLOB_PROMOTE use 8-byte node_id)
  *   - O(1) directory rename (single record updating node's parent_id + leaf name)
- *   - L0 bounded hot-read LRU cache (default 64 MiB, files <= 64 KiB)
- *   - Per-node write coalescing (flushed on close/flush/checkpoint/non-contiguous/>64 KiB)
- *   - Adaptive LZ4 compression for chunks >= 4 KiB (only stored compressed if <= 85% raw size)
+ *   - L0 bounded hot-read LRU cache (default 64 MiB, files <= 64 KiB) + write coalescing
+ *   - L1 adaptive LZ4 compression (>= 4 KiB chunks, stored compressed if <= 85% raw size)
+ *   - L1 Tail Index Footer (`kOpFooter` + 32-byte `FooterTrailer`) for millisecond cold reopen
+ *   - L1 online compaction (`slab_backend_compact` + automatic idle trigger)
+ *   - L2 large-file blob separation (`upper.blobs/<node_id>.bin` for files > 8 MiB)
  */
 
 #include "unionfs/slab_backend.h"
+#ifndef PLYFS_SLAB_STANDALONE
 #include "vfsbridge/vfsbridge.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -22,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <list>
@@ -43,6 +48,7 @@
 #include <windows.h>
 #else
 #include <chrono>
+#include <cstdio>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -53,7 +59,9 @@ namespace {
 
 constexpr uint8_t  kFileMagic[8] = {'P', 'L', 'Y', 'S', 'L', 'A', 'B', '2'};
 constexpr uint32_t kFileHeaderSize = 16;
-constexpr uint32_t kRecordMagic = 0x32424C53u; // "SLB2"
+constexpr uint32_t kRecordMagic = 0x32424C53u;   // "SLB2"
+constexpr uint32_t kTrailerMagic = 0x54464C53u;  // "SLFT"
+constexpr uint32_t kFooterVersion = 1u;
 constexpr uint32_t kAllocUnit = 4096u;
 constexpr uint32_t kAttrDirectory = 0x10u;
 constexpr uint32_t kAttrArchive = 0x20u;
@@ -64,6 +72,8 @@ constexpr size_t   kLz4ChunkBytes = 65536u;
 constexpr size_t   kCoalesceMaxBytes = 65536u;
 constexpr size_t   kHotCacheMaxFileBytes = 65536u;
 constexpr size_t   kDefaultHotCacheBudgetBytes = 64u * 1024u * 1024u;
+constexpr uint64_t kDefaultLargeBlobThresholdBytes = 8ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kAutoCompactMinSlabBytes = 32ULL * 1024ULL * 1024ULL;
 
 enum RecordOp : uint8_t {
     kOpCreateFile = 1,
@@ -74,6 +84,8 @@ enum RecordOp : uint8_t {
     kOpRmdir = 6,
     kOpRename = 7,
     kOpCheckpoint = 8,
+    kOpBlobPromote = 9,
+    kOpFooter = 10,
 };
 
 #pragma pack(push, 1)
@@ -91,9 +103,48 @@ struct RecordHeader {
     uint32_t attrs;
     uint32_t crc32;
 };
+
+struct FooterTrailer {
+    uint64_t footer_record_offset;
+    uint32_t footer_body_len;
+    uint32_t footer_version;
+    uint64_t live_file_count;
+    uint32_t trailer_magic;
+    uint32_t trailer_crc32;
+};
+
+struct FooterExtentWire {
+    uint64_t file_offset;
+    uint64_t slab_offset;
+    uint32_t raw_length;
+    uint32_t stored_length;
+    uint32_t block_raw_length;
+    uint32_t inner_offset;
+    uint8_t  compressed;
+    uint8_t  reserved[3];
+};
+
+struct FooterNodeWire {
+    uint64_t id;
+    uint64_t parent_id;
+    uint64_t file_size;
+    uint64_t creation_time;
+    uint64_t last_access_time;
+    uint64_t last_write_time;
+    uint32_t attributes;
+    uint16_t name_len;
+    uint8_t  node_flags; // bit0=is_dir, bit1=is_external_blob, bit2=is_sparse_cow
+    uint8_t  reserved;
+    uint32_t extent_count;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(RecordHeader) == 56, "RecordHeader must be 56 bytes");
+static_assert(sizeof(FooterTrailer) == 32, "FooterTrailer must be 32 bytes");
+
+constexpr uint8_t kNodeFlagDir = 1u << 0;
+constexpr uint8_t kNodeFlagExternalBlob = 1u << 1;
+constexpr uint8_t kNodeFlagSparseCow = 1u << 2;
 
 uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     static const std::array<uint32_t, 256> table = []() {
@@ -123,6 +174,11 @@ uint32_t compute_record_crc(const RecordHeader &hdr,
     if (name_len > 0) crc = crc32_update(crc, static_cast<const uint8_t *>(name), name_len);
     if (data_len > 0) crc = crc32_update(crc, static_cast<const uint8_t *>(data), data_len);
     return crc;
+}
+
+uint32_t compute_trailer_crc(const FooterTrailer &tr) {
+    return crc32_update(0, reinterpret_cast<const uint8_t *>(&tr),
+                        sizeof(FooterTrailer) - sizeof(uint32_t));
 }
 
 uint64_t now_filetime() {
@@ -235,7 +291,6 @@ std::wstring fold_leaf(const std::wstring &leaf) {
 #endif
 }
 
-// Split raw path into segments (normalizing '/' and '\', dropping empty segments).
 void split_segments(const std::wstring &raw, std::vector<std::wstring> &segs) {
     segs.clear();
     size_t i = 0;
@@ -251,12 +306,12 @@ void split_segments(const std::wstring &raw, std::vector<std::wstring> &segs) {
 }
 
 struct SlabExtent {
-    uint64_t file_offset = 0;       // logical offset in file
-    uint64_t slab_offset = 0;       // byte offset in upper.slab (start of block payload)
-    uint32_t raw_length = 0;        // logical byte count of this extent slice
-    uint32_t stored_length = 0;     // physical byte count of backing block in upper.slab
-    uint32_t block_raw_length = 0;  // full uncompressed byte count of backing block
-    uint32_t inner_offset = 0;      // start offset inside backing block (for split compressed blocks)
+    uint64_t file_offset = 0;
+    uint64_t slab_offset = 0;
+    uint32_t raw_length = 0;
+    uint32_t stored_length = 0;
+    uint32_t block_raw_length = 0;
+    uint32_t inner_offset = 0;
     bool     compressed = false;
 };
 
@@ -265,7 +320,6 @@ void insert_extent(std::vector<SlabExtent> &extents, const SlabExtent &ne) {
     const uint64_t new_start = ne.file_offset;
     const uint64_t new_end = ne.file_offset + ne.raw_length;
 
-    // Fast path: sequential append at end
     if (extents.empty()) {
         extents.push_back(ne);
         return;
@@ -356,7 +410,6 @@ void truncate_extents(std::vector<SlabExtent> &extents, uint64_t new_size) {
     }
 }
 
-// L0 Bounded Hot-Read LRU Cache (maps node_id -> full uncompressed file bytes for files <= 64 KiB)
 class HotReadCache {
 public:
     explicit HotReadCache(size_t budget_bytes = kDefaultHotCacheBudgetBytes)
@@ -412,7 +465,6 @@ public:
         evict_to_budget();
     }
 
-    // Update an existing cached file in place on write; if file grows > 64 KiB, evict it.
     void patch_or_evict(uint64_t node_id, uint64_t offset, const void *src, size_t len,
                         uint64_t new_file_size) {
         if (budget_bytes_ == 0 || new_file_size > kHotCacheMaxFileBytes) {
@@ -421,7 +473,6 @@ public:
         }
         auto it = map_.find(node_id);
         if (it == map_.end()) {
-            // Only populate fresh cache entry if this write starts at 0 and covers the whole file
             if (offset == 0 && len == new_file_size) {
                 std::vector<uint8_t> buf(len);
                 if (len > 0) std::memcpy(buf.data(), src, len);
@@ -492,21 +543,96 @@ private:
     std::unordered_map<uint64_t, std::list<Entry>::iterator> map_;
 };
 
+// Cross-platform raw file I/O helpers for external blobs & compaction temp files
+bool raw_write_at_handle(
+#ifdef _WIN32
+    HANDLE h,
+#else
+    int fd,
+#endif
+    uint64_t offset, const void *buf, size_t len) {
+    if (len == 0) return true;
+    const auto *src = static_cast<const uint8_t *>(buf);
+    size_t done = 0;
+#ifdef _WIN32
+    if (h == INVALID_HANDLE_VALUE) return false;
+    while (done < len) {
+        const uint64_t cur = offset + done;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 64u * 1024u * 1024u));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+        DWORD written = 0;
+        if (!WriteFile(h, src + done, chunk, &written, &ov) || written == 0) return false;
+        done += written;
+    }
+    return true;
+#else
+    if (fd < 0) return false;
+    while (done < len) {
+        ssize_t n = ::pwrite(fd, src + done, len - done, static_cast<off_t>(offset + done));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+#endif
+}
+
+bool raw_read_at_handle(
+#ifdef _WIN32
+    HANDLE h,
+#else
+    int fd,
+#endif
+    uint64_t offset, void *buf, size_t len) {
+    if (len == 0) return true;
+    auto *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+#ifdef _WIN32
+    if (h == INVALID_HANDLE_VALUE) return false;
+    while (done < len) {
+        const uint64_t cur = offset + done;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 64u * 1024u * 1024u));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+        DWORD got = 0;
+        if (!ReadFile(h, dst + done, chunk, &got, &ov) || got == 0) return false;
+        done += got;
+    }
+    return true;
+#else
+    if (fd < 0) return false;
+    while (done < len) {
+        ssize_t n = ::pread(fd, dst + done, len - done, static_cast<off_t>(offset + done));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+#endif
+}
+
 struct SlabNode {
     uint64_t id = 0;
     uint64_t parent_id = 0;
     bool is_dir = false;
     bool is_sparse_cow = false;
+    bool is_external_blob = false;
     bool unlinked = false;
     uint32_t open_handles = 0;
-    std::wstring name;        // exact case leaf name
-    std::wstring folded_name; // case-folded leaf name
+    std::wstring name;
+    std::wstring folded_name;
     FileStat stat{};
     std::vector<SlabExtent> extents;
-    std::unordered_map<std::wstring, SlabNode *> children; // key = folded leaf name
+    std::unordered_map<std::wstring, SlabNode *> children;
     std::unordered_set<uint64_t> cow_blocks;
 
-    // Per-node contiguous write coalescing buffer (flushed to upper.slab on close/flush/overflow)
     bool has_pending = false;
     uint64_t pending_offset = 0;
     uint64_t pending_ts = 0;
@@ -534,6 +660,7 @@ public:
              (ext[4] == L'b' || ext[4] == L'B'));
         if (is_slab_file) {
             slab_file_path_ = p.wstring();
+            blobs_dir_path_ = (p.parent_path() / (p.stem().wstring() + L".blobs")).wstring();
             if (!read_only_) {
                 std::error_code ec;
                 if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
@@ -544,11 +671,20 @@ public:
                 fs::create_directories(p, ec);
             }
             slab_file_path_ = (p / L"upper.slab").wstring();
+            blobs_dir_path_ = (p / L"upper.blobs").wstring();
         }
         if (const char *env_mb = std::getenv("PLYFS_SLAB_HOT_CACHE_MB")) {
             const long mb = std::strtol(env_mb, nullptr, 10);
             if (mb >= 0 && mb <= 2048) {
                 hot_cache_.set_budget(static_cast<size_t>(mb) * 1024u * 1024u);
+            }
+        }
+        if (const char *env_kb = std::getenv("PLYFS_SLAB_LARGE_BLOB_KB")) {
+            const long kb = std::strtol(env_kb, nullptr, 10);
+            if (kb == 0) {
+                large_blob_threshold_ = std::numeric_limits<uint64_t>::max();
+            } else if (kb > 0) {
+                large_blob_threshold_ = static_cast<uint64_t>(kb) * 1024ULL;
             }
         }
         init_root_locked();
@@ -559,6 +695,10 @@ public:
         if (!read_only_) {
             std::unique_lock<std::shared_mutex> lk(mu_);
             flush_all_pending_locked();
+            // Write Tail Index Footer on clean shutdown when mutations occurred since open/last footer
+            if (dirty_since_footer_) {
+                write_footer_locked();
+            }
         }
         close_slab_handles();
     }
@@ -576,6 +716,29 @@ public:
         if (idle_sec == 0) {
             std::unique_lock<std::shared_mutex> lk(mu_);
             hot_cache_.clear();
+            return;
+        }
+        // Opportunistic auto-compaction on idle when dead space > 50% and slab > 32 MiB
+        if (!read_only_) {
+            bool should_compact = false;
+            {
+                std::shared_lock<std::shared_mutex> lk(mu_);
+                const uint64_t slab_sz = slab_end_offset_atomic_.load(std::memory_order_relaxed);
+                if (slab_sz >= kAutoCompactMinSlabBytes) {
+                    uint64_t live_inline = 0;
+                    for (const auto &kv : by_id_) {
+                        if (!kv.second->is_dir && !kv.second->unlinked && !kv.second->is_external_blob) {
+                            live_inline += kv.second->stat.file_size;
+                        }
+                    }
+                    if (live_inline * 2ULL < slab_sz) {
+                        should_compact = true;
+                    }
+                }
+            }
+            if (should_compact) {
+                compact_slab();
+            }
         }
     }
 
@@ -655,6 +818,7 @@ public:
             hot_cache_.put_full(new_id, {});
             created_id = new_id;
             file_count_++;
+            dirty_since_footer_ = true;
         }
 
         *out = new SlabHandle{created_id, true};
@@ -669,32 +833,43 @@ public:
         if (!buf) return EINVAL;
 
         auto *h = static_cast<SlabHandle *>(fh);
+        bool external_blob = false;
+        uint64_t full_file_size = 0;
 
-        // Fast path: L0 HotReadCache hit (zero syscalls, pure memcpy)
         {
             std::unique_lock<std::shared_mutex> lk(mu_);
             auto it = by_id_.find(h->node_id);
             if (it == by_id_.end()) return EBADF;
             SlabNode *node = it->second.get();
             if (node->is_dir) return EISDIR;
-            if (offset >= node->stat.file_size) return 0;
-            const size_t want = static_cast<size_t>(
-                std::min<uint64_t>(size, node->stat.file_size - offset));
-            size_t got = 0;
-            if (hot_cache_.copy_range(node->id, offset, buf, want, &got)) {
-                if (bytes_read) *bytes_read = got;
-                return 0;
-            }
-            // If file has unflushed pending bytes, flush them so extents are authoritative
-            if (node->has_pending) {
-                if (!flush_node_pending_locked(node)) return EIO;
+            full_file_size = node->stat.file_size;
+            if (offset >= full_file_size) return 0;
+            external_blob = node->is_external_blob;
+            if (!external_blob) {
+                const size_t want = static_cast<size_t>(
+                    std::min<uint64_t>(size, full_file_size - offset));
+                size_t got = 0;
+                if (hot_cache_.copy_range(node->id, offset, buf, want, &got)) {
+                    if (bytes_read) *bytes_read = got;
+                    return 0;
+                }
+                if (node->has_pending) {
+                    if (!flush_node_pending_locked(node)) return EIO;
+                }
             }
         }
 
-        // Fallback: read from upper.slab extents (decompressing LZ4 blocks if needed)
+        if (external_blob) {
+            const uint64_t to_read = std::min<uint64_t>(size, full_file_size - offset);
+            if (!read_external_blob(h->node_id, offset, buf, static_cast<size_t>(to_read))) {
+                return EIO;
+            }
+            if (bytes_read) *bytes_read = static_cast<size_t>(to_read);
+            return 0;
+        }
+
         std::vector<SlabExtent> slice;
         uint64_t to_read = 0;
-        uint64_t full_file_size = 0;
         {
             std::shared_lock<std::shared_mutex> lk(mu_);
             auto it = by_id_.find(h->node_id);
@@ -764,7 +939,6 @@ public:
             }
         }
 
-        // Populate L0 hot cache if we just read the entire small file from offset 0
         if (offset == 0 && to_read == full_file_size && full_file_size <= kHotCacheMaxFileBytes) {
             std::vector<uint8_t> cached(dst, dst + to_read);
             std::unique_lock<std::shared_mutex> lk(mu_);
@@ -796,38 +970,62 @@ public:
             SlabNode *node = it->second.get();
             if (node->is_dir) return EISDIR;
 
-            // Write coalescing for small/medium contiguous writes (<= 64 KiB)
-            const bool can_coalesce_existing =
-                node->has_pending &&
-                offset == node->pending_offset + node->pending_buf.size() &&
-                node->pending_buf.size() + size <= kCoalesceMaxBytes;
-            const bool can_start_coalesce =
-                !node->has_pending && size <= kCoalesceMaxBytes;
-
-            if (can_coalesce_existing) {
-                node->pending_buf.insert(node->pending_buf.end(), src, src + size);
-                node->pending_ts = ts;
-            } else if (can_start_coalesce) {
-                node->has_pending = true;
-                node->pending_offset = offset;
-                node->pending_ts = ts;
-                node->pending_buf.assign(src, src + size);
-            } else {
-                if (node->has_pending && !flush_node_pending_locked(node)) {
-                    return EIO;
-                }
-                if (!write_chunked_wal_locked(node, offset, src, size, ts)) {
-                    return EIO;
-                }
-            }
-
             const uint64_t end_off = offset + size;
-            if (end_off > node->stat.file_size) {
-                node->stat.file_size = end_off;
-                node->stat.alloc_size = align_alloc_size(end_off);
+            const uint64_t new_size = std::max(node->stat.file_size, end_off);
+
+            // L2 Large-File Blob Separation: promote once file exceeds threshold (default 8 MiB)
+            if (!node->is_external_blob && new_size > large_blob_threshold_) {
+                if (!promote_to_external_blob_locked(node, ts)) {
+                    return EIO;
+                }
             }
-            node->stat.last_write_time = ts;
-            hot_cache_.patch_or_evict(node->id, offset, src, size, node->stat.file_size);
+
+            if (node->is_external_blob) {
+                if (!write_external_blob(node->id, offset, src, size, new_size)) {
+                    return EIO;
+                }
+                if (new_size != node->stat.file_size) {
+                    node->stat.file_size = new_size;
+                    node->stat.alloc_size = align_alloc_size(new_size);
+                    // Record updated logical size in WAL for crash-safe stat recovery
+                    append_record_locked(kOpBlobPromote, 0, node->id, 0, new_size, ts, 0,
+                                         {}, nullptr, 0, 0, nullptr);
+                }
+                node->stat.last_write_time = ts;
+                dirty_since_footer_ = true;
+            } else {
+                const bool can_coalesce_existing =
+                    node->has_pending &&
+                    offset == node->pending_offset + node->pending_buf.size() &&
+                    node->pending_buf.size() + size <= kCoalesceMaxBytes;
+                const bool can_start_coalesce =
+                    !node->has_pending && size <= kCoalesceMaxBytes;
+
+                if (can_coalesce_existing) {
+                    node->pending_buf.insert(node->pending_buf.end(), src, src + size);
+                    node->pending_ts = ts;
+                } else if (can_start_coalesce) {
+                    node->has_pending = true;
+                    node->pending_offset = offset;
+                    node->pending_ts = ts;
+                    node->pending_buf.assign(src, src + size);
+                } else {
+                    if (node->has_pending && !flush_node_pending_locked(node)) {
+                        return EIO;
+                    }
+                    if (!write_chunked_wal_locked(node, offset, src, size, ts)) {
+                        return EIO;
+                    }
+                }
+
+                if (end_off > node->stat.file_size) {
+                    node->stat.file_size = end_off;
+                    node->stat.alloc_size = align_alloc_size(end_off);
+                }
+                node->stat.last_write_time = ts;
+                hot_cache_.patch_or_evict(node->id, offset, src, size, node->stat.file_size);
+                dirty_since_footer_ = true;
+            }
         }
 
         if (bytes_written) *bytes_written = size;
@@ -845,7 +1043,6 @@ public:
         auto it = by_id_.find(id);
         if (it != by_id_.end()) {
             SlabNode *node = it->second.get();
-            // Flush coalesced writes on close so closed files are immediately durable in upper.slab
             if (was_writeable && !read_only_ && node->has_pending && !node->unlinked) {
                 flush_node_pending_locked(node);
             }
@@ -853,8 +1050,10 @@ public:
                 node->open_handles--;
             }
             if (node->unlinked && node->open_handles == 0) {
+                const bool was_blob = node->is_external_blob;
                 hot_cache_.erase(id);
                 by_id_.erase(it);
+                if (was_blob) remove_external_blob_file(id);
             }
         }
         return 0;
@@ -921,6 +1120,7 @@ public:
         parent->stat.last_write_time = ts;
         by_id_[new_id] = std::move(node);
         dir_count_++;
+        dirty_since_footer_ = true;
         return 0;
     }
 
@@ -932,7 +1132,6 @@ public:
         if (!node) return ENOENT;
         if (node->is_dir) return EISDIR;
 
-        // Short-lived file deleted before flushing pending buffer: discard pending buffer!
         if (node->has_pending && node->open_handles == 0) {
             node->pending_buf.clear();
             node->has_pending = false;
@@ -950,9 +1149,13 @@ public:
         }
         node->parent_id = 0;
         if (file_count_ > 0) file_count_--;
+        dirty_since_footer_ = true;
         if (node->open_handles == 0) {
-            hot_cache_.erase(node->id);
-            by_id_.erase(node->id);
+            const uint64_t nid = node->id;
+            const bool was_blob = node->is_external_blob;
+            hot_cache_.erase(nid);
+            by_id_.erase(nid);
+            if (was_blob) remove_external_blob_file(nid);
         } else {
             node->unlinked = true;
         }
@@ -981,6 +1184,7 @@ public:
         }
         node->parent_id = 0;
         if (dir_count_ > 0) dir_count_--;
+        dirty_since_footer_ = true;
         if (node->open_handles == 0) {
             by_id_.erase(node->id);
         } else {
@@ -989,7 +1193,6 @@ public:
         return 0;
     }
 
-    // O(1) rename for both files AND arbitrarily large directory subtrees!
     int rename(const std::wstring &from, const std::wstring &to) override {
         if (read_only_) return EROFS;
         std::vector<std::wstring> to_segs;
@@ -1008,7 +1211,6 @@ public:
         if (!to_parent) return ENOENT;
         if (!to_parent->is_dir) return ENOTDIR;
 
-        // Guard against moving a directory inside itself
         if (node->is_dir) {
             for (SlabNode *cur = to_parent; cur != nullptr; cur = parent_of_locked(cur)) {
                 if (cur->id == node->id) return EINVAL;
@@ -1034,8 +1236,11 @@ public:
                     if (file_count_ > 0) file_count_--;
                 }
                 if (target->open_handles == 0) {
-                    hot_cache_.erase(target->id);
-                    by_id_.erase(target->id);
+                    const uint64_t tid = target->id;
+                    const bool was_blob = target->is_external_blob;
+                    hot_cache_.erase(tid);
+                    by_id_.erase(tid);
+                    if (was_blob) remove_external_blob_file(tid);
                 } else {
                     target->unlinked = true;
                 }
@@ -1059,6 +1264,7 @@ public:
                                   leaf_utf8, nullptr, 0, 0, nullptr)) {
             return EIO;
         }
+        dirty_since_footer_ = true;
         return 0;
     }
 
@@ -1072,17 +1278,26 @@ public:
         if (node->has_pending && !flush_node_pending_locked(node)) {
             return EIO;
         }
+        if (node->is_external_blob) {
+            if (!truncate_external_blob(node->id, size)) return EIO;
+        } else if (size > large_blob_threshold_) {
+            if (!promote_to_external_blob_locked(node, ts)) return EIO;
+            if (!truncate_external_blob(node->id, size)) return EIO;
+        }
         if (!append_record_locked(kOpTruncate, 0, node->id, 0, size, ts, 0,
                                   {}, nullptr, 0, 0, nullptr)) {
             return EIO;
         }
-        if (size < node->stat.file_size) {
+        if (!node->is_external_blob && size < node->stat.file_size) {
             truncate_extents(node->extents, size);
         }
         node->stat.file_size = size;
         node->stat.alloc_size = align_alloc_size(size);
         node->stat.last_write_time = ts;
-        hot_cache_.truncate(node->id, size);
+        if (!node->is_external_blob) {
+            hot_cache_.truncate(node->id, size);
+        }
+        dirty_since_footer_ = true;
         return 0;
     }
 
@@ -1180,6 +1395,7 @@ public:
                 return false;
             }
             checkpoints_[fold_leaf(name)] = offset_now;
+            dirty_since_footer_ = true;
         }
         if (out_offset) *out_offset = offset_now;
         return true;
@@ -1219,6 +1435,293 @@ public:
         compressed_stored_bytes_.store(0, std::memory_order_relaxed);
         init_root_locked();
         replay_locked(target_offset);
+        prune_orphan_blobs_locked();
+        dirty_since_footer_ = true;
+        return true;
+    }
+
+    bool write_footer() {
+        if (read_only_) return false;
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        if (!flush_all_pending_locked()) return false;
+        return write_footer_locked();
+    }
+
+    bool compact_slab() {
+        if (read_only_) return false;
+        namespace fs = std::filesystem;
+
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        if (!flush_all_pending_locked()) return false;
+
+        std::lock_guard<std::mutex> wlk(io_write_mu_);
+        std::lock_guard<std::mutex> rlk(io_read_mu_);
+
+        const std::wstring tmp_path = slab_file_path_ + L".compact.tmp";
+#ifdef _WIN32
+        HANDLE h_new = CreateFileW(
+            tmp_path.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h_new == INVALID_HANDLE_VALUE) return false;
+#else
+        const std::string tmp_u8 = wide_to_utf8(tmp_path);
+        int h_new = ::open(tmp_u8.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (h_new < 0) return false;
+#endif
+
+        auto abort_compact = [&]() {
+#ifdef _WIN32
+            CloseHandle(h_new);
+            DeleteFileW(tmp_path.c_str());
+#else
+            ::close(h_new);
+            ::unlink(tmp_u8.c_str());
+#endif
+            return false;
+        };
+
+        uint8_t header[kFileHeaderSize]{};
+        std::memcpy(header, kFileMagic, sizeof(kFileMagic));
+        if (!raw_write_at_handle(h_new, 0, header, kFileHeaderSize)) {
+            return abort_compact();
+        }
+        uint64_t new_off = kFileHeaderSize;
+        uint64_t new_records = 0;
+        uint64_t new_comp_chunks = 0;
+        uint64_t new_comp_raw = 0;
+        uint64_t new_comp_stored = 0;
+
+        auto append_to_new = [&](RecordOp op, uint8_t flags, uint64_t node_id, uint64_t parent_id,
+                                 uint64_t offset, uint64_t ts, uint32_t attrs,
+                                 const std::string &name_u8, const void *data,
+                                 size_t raw_len, size_t stored_len,
+                                 uint64_t *out_data_off) -> bool {
+            RecordHeader hdr{};
+            hdr.magic = kRecordMagic;
+            hdr.op = static_cast<uint8_t>(op);
+            hdr.flags = flags;
+            hdr.name_len = static_cast<uint16_t>(name_u8.size());
+            hdr.node_id = node_id;
+            hdr.parent_id = parent_id;
+            hdr.offset = offset;
+            hdr.timestamp = ts;
+            hdr.raw_len = static_cast<uint32_t>(raw_len);
+            hdr.stored_len = static_cast<uint32_t>(stored_len);
+            hdr.attrs = attrs;
+            hdr.crc32 = compute_record_crc(hdr, name_u8.data(), name_u8.size(), data, stored_len);
+            const size_t meta_len = sizeof(hdr) + name_u8.size();
+            if (out_data_off) *out_data_off = new_off + meta_len;
+
+            if (!raw_write_at_handle(h_new, new_off, &hdr, sizeof(hdr))) return false;
+            if (!name_u8.empty() &&
+                !raw_write_at_handle(h_new, new_off + sizeof(hdr), name_u8.data(), name_u8.size())) {
+                return false;
+            }
+            if (stored_len > 0 &&
+                !raw_write_at_handle(h_new, new_off + meta_len, data, stored_len)) {
+                return false;
+            }
+            new_off += meta_len + stored_len;
+            new_records++;
+            return true;
+        };
+
+        // BFS from root_ so parents are always emitted before children
+        std::vector<SlabNode *> order;
+        order.reserve(by_id_.size());
+        std::deque<SlabNode *> q;
+        if (root_) q.push_back(root_);
+        while (!q.empty()) {
+            SlabNode *cur = q.front();
+            q.pop_front();
+            for (const auto &kv : cur->children) {
+                SlabNode *ch = kv.second;
+                if (!ch || ch->unlinked) continue;
+                order.push_back(ch);
+                if (ch->is_dir) q.push_back(ch);
+            }
+        }
+
+        std::unordered_map<uint64_t, std::vector<SlabExtent>> new_extents_map;
+        std::vector<uint8_t> copy_buf;
+        std::vector<uint8_t> raw_buf;
+
+        for (SlabNode *node : order) {
+            const std::string name_u8 = wide_to_utf8(node->name);
+            if (node->is_dir) {
+                if (!append_to_new(kOpMkdir, 0, node->id, node->parent_id, 0,
+                                   node->stat.creation_time, node->stat.attributes,
+                                   name_u8, nullptr, 0, 0, nullptr)) {
+                    return abort_compact();
+                }
+                continue;
+            }
+
+            if (!append_to_new(kOpCreateFile, 0, node->id, node->parent_id, 0,
+                               node->stat.creation_time, node->stat.attributes,
+                               name_u8, nullptr, 0, 0, nullptr)) {
+                return abort_compact();
+            }
+
+            if (node->is_external_blob) {
+                if (!append_to_new(kOpBlobPromote, 0, node->id, 0, node->stat.file_size,
+                                   node->stat.last_write_time, 0, {}, nullptr, 0, 0, nullptr)) {
+                    return abort_compact();
+                }
+                continue;
+            }
+
+            std::vector<SlabExtent> next_exts;
+            next_exts.reserve(node->extents.size());
+            uint64_t max_covered = 0;
+
+            for (const SlabExtent &e : node->extents) {
+                if (!e.compressed || (e.inner_offset == 0 && e.raw_length == e.block_raw_length)) {
+                    copy_buf.resize(e.stored_length);
+                    if (!read_raw_locked(e.slab_offset, copy_buf.data(), e.stored_length)) {
+                        return abort_compact();
+                    }
+                    uint64_t data_off = 0;
+                    const uint8_t flags = e.compressed ? kFlagCompressedLz4 : 0;
+                    if (!append_to_new(kOpWrite, flags, node->id, 0, e.file_offset,
+                                       node->stat.last_write_time, 0, {},
+                                       copy_buf.data(), e.raw_length, e.stored_length, &data_off)) {
+                        return abort_compact();
+                    }
+                    SlabExtent ne = e;
+                    ne.slab_offset = data_off;
+                    ne.inner_offset = 0;
+                    ne.block_raw_length = e.raw_length;
+                    next_exts.push_back(ne);
+                    if (e.compressed) {
+                        new_comp_chunks++;
+                        new_comp_raw += e.raw_length;
+                        new_comp_stored += e.stored_length;
+                    }
+                } else {
+#ifdef PLYFS_HAVE_LZ4
+                    copy_buf.resize(e.stored_length);
+                    if (!read_raw_locked(e.slab_offset, copy_buf.data(), e.stored_length)) {
+                        return abort_compact();
+                    }
+                    raw_buf.resize(e.block_raw_length);
+                    const int dec = LZ4_decompress_safe(
+                        reinterpret_cast<const char *>(copy_buf.data()),
+                        reinterpret_cast<char *>(raw_buf.data()),
+                        static_cast<int>(e.stored_length),
+                        static_cast<int>(e.block_raw_length));
+                    if (dec < 0 || static_cast<uint32_t>(dec) != e.block_raw_length) {
+                        return abort_compact();
+                    }
+                    const uint8_t *slice_ptr = raw_buf.data() + e.inner_offset;
+                    uint64_t data_off = 0;
+                    if (!append_to_new(kOpWrite, 0, node->id, 0, e.file_offset,
+                                       node->stat.last_write_time, 0, {},
+                                       slice_ptr, e.raw_length, e.raw_length, &data_off)) {
+                        return abort_compact();
+                    }
+                    SlabExtent ne{};
+                    ne.file_offset = e.file_offset;
+                    ne.slab_offset = data_off;
+                    ne.raw_length = e.raw_length;
+                    ne.stored_length = e.raw_length;
+                    ne.block_raw_length = e.raw_length;
+                    ne.inner_offset = 0;
+                    ne.compressed = false;
+                    next_exts.push_back(ne);
+#else
+                    return abort_compact();
+#endif
+                }
+                if (e.file_offset + e.raw_length > max_covered) {
+                    max_covered = e.file_offset + e.raw_length;
+                }
+            }
+            if (node->stat.file_size > max_covered) {
+                if (!append_to_new(kOpTruncate, 0, node->id, 0, node->stat.file_size,
+                                   node->stat.last_write_time, 0, {}, nullptr, 0, 0, nullptr)) {
+                    return abort_compact();
+                }
+            }
+            new_extents_map[node->id] = std::move(next_exts);
+        }
+
+        // Serialize fresh Tail Index Footer directly onto compacted file
+        std::vector<uint8_t> footer_payload;
+        serialize_footer_payload_locked(new_extents_map, true, new_off, &footer_payload);
+        if (!append_to_new(kOpFooter, 0, next_id_, 0, 0, now_filetime(), 0, {},
+                           footer_payload.data(), footer_payload.size(), footer_payload.size(),
+                           nullptr)) {
+            return abort_compact();
+        }
+
+#ifdef _WIN32
+        FlushFileBuffers(h_new);
+        CloseHandle(h_new);
+        if (read_handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(read_handle_);
+            read_handle_ = INVALID_HANDLE_VALUE;
+        }
+        if (write_handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(write_handle_);
+            write_handle_ = INVALID_HANDLE_VALUE;
+        }
+        if (!MoveFileExW(tmp_path.c_str(), slab_file_path_.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            // Reopen old slab best-effort if replace failed
+            write_handle_ = CreateFileW(
+                slab_file_path_.c_str(), GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            read_handle_ = CreateFileW(
+                slab_file_path_.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        write_handle_ = CreateFileW(
+            slab_file_path_.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        read_handle_ = CreateFileW(
+            slab_file_path_.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+        ::fsync(h_new);
+        ::close(h_new);
+        const std::string slab_u8 = wide_to_utf8(slab_file_path_);
+        if (::rename(tmp_u8.c_str(), slab_u8.c_str()) != 0) {
+            ::unlink(tmp_u8.c_str());
+            return false;
+        }
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = ::open(slab_u8.c_str(), O_RDWR, 0644);
+#endif
+
+        // Commit updated extents and counters in memory
+        for (auto &kv : new_extents_map) {
+            auto it = by_id_.find(kv.first);
+            if (it != by_id_.end()) {
+                it->second->extents = std::move(kv.second);
+            }
+        }
+        checkpoints_.clear();
+        slab_end_offset_ = new_off;
+        slab_end_offset_atomic_.store(new_off, std::memory_order_relaxed);
+        record_count_.store(new_records, std::memory_order_relaxed);
+        compressed_chunks_.store(new_comp_chunks, std::memory_order_relaxed);
+        compressed_raw_bytes_.store(new_comp_raw, std::memory_order_relaxed);
+        compressed_stored_bytes_.store(new_comp_stored, std::memory_order_relaxed);
+        compactions_.fetch_add(1, std::memory_order_relaxed);
+        dirty_since_footer_ = false;
+        prune_orphan_blobs_locked();
         return true;
     }
 
@@ -1240,9 +1743,16 @@ public:
         if (!out) return;
         std::shared_lock<std::shared_mutex> lk(mu_);
         uint64_t live = 0;
+        uint64_t ext_cnt = 0;
+        uint64_t ext_bytes = 0;
         for (const auto &kv : by_id_) {
-            if (!kv.second->is_dir && !kv.second->unlinked) {
-                live += kv.second->stat.file_size;
+            const SlabNode *n = kv.second.get();
+            if (!n->is_dir && !n->unlinked) {
+                live += n->stat.file_size;
+                if (n->is_external_blob) {
+                    ext_cnt++;
+                    ext_bytes += n->stat.file_size;
+                }
             }
         }
         out->slab_bytes = slab_end_offset_atomic_.load(std::memory_order_relaxed);
@@ -1257,6 +1767,10 @@ public:
         out->compressed_chunks = compressed_chunks_.load(std::memory_order_relaxed);
         out->compressed_raw_bytes = compressed_raw_bytes_.load(std::memory_order_relaxed);
         out->compressed_stored_bytes = compressed_stored_bytes_.load(std::memory_order_relaxed);
+        out->external_blob_count = ext_cnt;
+        out->external_blob_bytes = ext_bytes;
+        out->compactions = compactions_.load(std::memory_order_relaxed);
+        out->loaded_from_footer = loaded_from_footer_;
     }
 
 private:
@@ -1283,7 +1797,6 @@ private:
         return it == by_id_.end() ? nullptr : it->second.get();
     }
 
-    // Zero-allocation walk from root_ by segments.
     SlabNode *resolve_locked(const std::wstring &raw) const {
         SlabNode *cur = root_;
         if (!cur) return nullptr;
@@ -1340,6 +1853,470 @@ private:
             out.append(*parts[i - 1]);
         }
         return out;
+    }
+
+    // ---- L2 External Large-File Blob helpers ----
+
+    std::wstring blob_path_for(uint64_t node_id) const {
+        return blobs_dir_path_ +
+#ifdef _WIN32
+               L"\\"
+#else
+               L"/"
+#endif
+               + std::to_wstring(node_id) + L".bin";
+    }
+
+    void ensure_blobs_dir() const {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(blobs_dir_path_), ec);
+    }
+
+    void remove_external_blob_file(uint64_t node_id) const {
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(blob_path_for(node_id)), ec);
+    }
+
+    void prune_orphan_blobs_locked() const {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path bdir(blobs_dir_path_);
+        if (!fs::is_directory(bdir, ec)) return;
+        for (const auto &it : fs::directory_iterator(bdir, ec)) {
+            if (!it.is_regular_file(ec)) continue;
+            const std::wstring stem = it.path().stem().wstring();
+            uint64_t nid = 0;
+            try {
+                nid = std::stoull(stem);
+            } catch (...) {
+                continue;
+            }
+            auto bit = by_id_.find(nid);
+            if (bit == by_id_.end() || !bit->second->is_external_blob || bit->second->unlinked) {
+                fs::remove(it.path(), ec);
+            }
+        }
+    }
+
+    bool promote_to_external_blob_locked(SlabNode *node, uint64_t ts) {
+        ensure_blobs_dir();
+        const std::wstring bpath = blob_path_for(node->id);
+#ifdef _WIN32
+        HANDLE hb = CreateFileW(
+            bpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hb == INVALID_HANDLE_VALUE) return false;
+#else
+        const std::string bu8 = wide_to_utf8(bpath);
+        int hb = ::open(bu8.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (hb < 0) return false;
+#endif
+        bool ok = true;
+        std::vector<uint8_t> comp_buf;
+        std::vector<uint8_t> raw_buf;
+        for (const SlabExtent &e : node->extents) {
+            if (!e.compressed) {
+                raw_buf.resize(e.raw_length);
+                if (!read_slab_exact(e.slab_offset, raw_buf.data(), e.raw_length) ||
+                    !raw_write_at_handle(hb, e.file_offset, raw_buf.data(), e.raw_length)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+#ifdef PLYFS_HAVE_LZ4
+                comp_buf.resize(e.stored_length);
+                raw_buf.resize(e.block_raw_length);
+                if (!read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
+                    ok = false;
+                    break;
+                }
+                const int dec = LZ4_decompress_safe(
+                    reinterpret_cast<const char *>(comp_buf.data()),
+                    reinterpret_cast<char *>(raw_buf.data()),
+                    static_cast<int>(e.stored_length),
+                    static_cast<int>(e.block_raw_length));
+                if (dec < 0 || static_cast<uint32_t>(dec) != e.block_raw_length ||
+                    !raw_write_at_handle(hb, e.file_offset, raw_buf.data() + e.inner_offset,
+                                         e.raw_length)) {
+                    ok = false;
+                    break;
+                }
+#else
+                ok = false;
+                break;
+#endif
+            }
+        }
+        if (ok && node->has_pending && !node->pending_buf.empty()) {
+            ok = raw_write_at_handle(hb, node->pending_offset, node->pending_buf.data(),
+                                     node->pending_buf.size());
+        }
+        if (ok && node->stat.file_size > 0) {
+#ifdef _WIN32
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(node->stat.file_size);
+            ok = SetFilePointerEx(hb, li, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(hb) != 0;
+#else
+            ok = (::ftruncate(hb, static_cast<off_t>(node->stat.file_size)) == 0);
+#endif
+        }
+#ifdef _WIN32
+        CloseHandle(hb);
+#else
+        ::close(hb);
+#endif
+        if (!ok) {
+            remove_external_blob_file(node->id);
+            return false;
+        }
+        if (!append_record_locked(kOpBlobPromote, 0, node->id, 0, node->stat.file_size, ts, 0,
+                                  {}, nullptr, 0, 0, nullptr)) {
+            remove_external_blob_file(node->id);
+            return false;
+        }
+        node->is_external_blob = true;
+        node->extents.clear();
+        node->pending_buf.clear();
+        node->has_pending = false;
+        hot_cache_.erase(node->id);
+        return true;
+    }
+
+    bool write_external_blob(uint64_t node_id, uint64_t offset, const void *buf, size_t len,
+                             uint64_t /*new_size*/) const {
+        const std::wstring bpath = blob_path_for(node_id);
+#ifdef _WIN32
+        HANDLE hb = CreateFileW(
+            bpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hb == INVALID_HANDLE_VALUE) return false;
+        const bool ok = raw_write_at_handle(hb, offset, buf, len);
+        CloseHandle(hb);
+        return ok;
+#else
+        const std::string bu8 = wide_to_utf8(bpath);
+        int hb = ::open(bu8.c_str(), O_RDWR | O_CREAT, 0644);
+        if (hb < 0) return false;
+        const bool ok = raw_write_at_handle(hb, offset, buf, len);
+        ::close(hb);
+        return ok;
+#endif
+    }
+
+    bool read_external_blob(uint64_t node_id, uint64_t offset, void *buf, size_t len) const {
+        if (len == 0) return true;
+        const std::wstring bpath = blob_path_for(node_id);
+#ifdef _WIN32
+        HANDLE hb = CreateFileW(
+            bpath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hb == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fsz{};
+        uint64_t phys = 0;
+        if (GetFileSizeEx(hb, &fsz)) phys = static_cast<uint64_t>(fsz.QuadPart);
+        if (offset >= phys) {
+            std::memset(buf, 0, len);
+            CloseHandle(hb);
+            return true;
+        }
+        const size_t avail = static_cast<size_t>(std::min<uint64_t>(len, phys - offset));
+        const bool ok = raw_read_at_handle(hb, offset, buf, avail);
+        if (ok && avail < len) {
+            std::memset(static_cast<uint8_t *>(buf) + avail, 0, len - avail);
+        }
+        CloseHandle(hb);
+        return ok;
+#else
+        const std::string bu8 = wide_to_utf8(bpath);
+        int hb = ::open(bu8.c_str(), O_RDONLY);
+        if (hb < 0) return false;
+        struct stat st{};
+        uint64_t phys = 0;
+        if (::fstat(hb, &st) == 0) phys = static_cast<uint64_t>(st.st_size);
+        if (offset >= phys) {
+            std::memset(buf, 0, len);
+            ::close(hb);
+            return true;
+        }
+        const size_t avail = static_cast<size_t>(std::min<uint64_t>(len, phys - offset));
+        const bool ok = raw_read_at_handle(hb, offset, buf, avail);
+        if (ok && avail < len) {
+            std::memset(static_cast<uint8_t *>(buf) + avail, 0, len - avail);
+        }
+        ::close(hb);
+        return ok;
+#endif
+    }
+
+    bool truncate_external_blob(uint64_t node_id, uint64_t new_size) const {
+        const std::wstring bpath = blob_path_for(node_id);
+#ifdef _WIN32
+        HANDLE hb = CreateFileW(
+            bpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hb == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(new_size);
+        const bool ok = SetFilePointerEx(hb, li, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(hb) != 0;
+        CloseHandle(hb);
+        return ok;
+#else
+        const std::string bu8 = wide_to_utf8(bpath);
+        int hb = ::open(bu8.c_str(), O_RDWR | O_CREAT, 0644);
+        if (hb < 0) return false;
+        const bool ok = (::ftruncate(hb, static_cast<off_t>(new_size)) == 0);
+        ::close(hb);
+        return ok;
+#endif
+    }
+
+    // ---- Tail Index Footer serialization / deserialization ----
+
+    static void push_bytes(std::vector<uint8_t> &out, const void *src, size_t len) {
+        if (len == 0) return;
+        const size_t old = out.size();
+        out.resize(old + len);
+        std::memcpy(out.data() + old, src, len);
+    }
+
+    void serialize_footer_payload_locked(
+        const std::unordered_map<uint64_t, std::vector<SlabExtent>> &ext_override,
+        bool drop_checkpoints,
+        uint64_t footer_record_offset,
+        std::vector<uint8_t> *out) const {
+        out->clear();
+        std::vector<const SlabNode *> order;
+        order.reserve(by_id_.size());
+        std::deque<const SlabNode *> q;
+        if (root_) q.push_back(root_);
+        while (!q.empty()) {
+            const SlabNode *cur = q.front();
+            q.pop_front();
+            for (const auto &kv : cur->children) {
+                const SlabNode *ch = kv.second;
+                if (!ch || ch->unlinked) continue;
+                order.push_back(ch);
+                if (ch->is_dir) q.push_back(ch);
+            }
+        }
+
+        const uint32_t node_count = static_cast<uint32_t>(order.size());
+        const uint32_t cp_count = drop_checkpoints ? 0u : static_cast<uint32_t>(checkpoints_.size());
+        push_bytes(*out, &next_id_, sizeof(next_id_));
+        push_bytes(*out, &node_count, sizeof(node_count));
+        push_bytes(*out, &cp_count, sizeof(cp_count));
+
+        for (const SlabNode *n : order) {
+            const std::string name_u8 = wide_to_utf8(n->name);
+            const std::vector<SlabExtent> *exts = &n->extents;
+            auto oit = ext_override.find(n->id);
+            if (oit != ext_override.end()) exts = &oit->second;
+
+            FooterNodeWire nw{};
+            nw.id = n->id;
+            nw.parent_id = n->parent_id;
+            nw.file_size = n->stat.file_size;
+            nw.creation_time = n->stat.creation_time;
+            nw.last_access_time = n->stat.last_access_time;
+            nw.last_write_time = n->stat.last_write_time;
+            nw.attributes = n->stat.attributes;
+            nw.name_len = static_cast<uint16_t>(name_u8.size());
+            nw.node_flags = (n->is_dir ? kNodeFlagDir : 0) |
+                            (n->is_external_blob ? kNodeFlagExternalBlob : 0) |
+                            (n->is_sparse_cow ? kNodeFlagSparseCow : 0);
+            nw.extent_count = n->is_external_blob ? 0u : static_cast<uint32_t>(exts->size());
+            push_bytes(*out, &nw, sizeof(nw));
+            push_bytes(*out, name_u8.data(), name_u8.size());
+            if (!n->is_external_blob) {
+                for (const SlabExtent &e : *exts) {
+                    FooterExtentWire ew{};
+                    ew.file_offset = e.file_offset;
+                    ew.slab_offset = e.slab_offset;
+                    ew.raw_length = e.raw_length;
+                    ew.stored_length = e.stored_length;
+                    ew.block_raw_length = e.block_raw_length;
+                    ew.inner_offset = e.inner_offset;
+                    ew.compressed = e.compressed ? 1 : 0;
+                    push_bytes(*out, &ew, sizeof(ew));
+                }
+            }
+        }
+
+        if (!drop_checkpoints) {
+            for (const auto &kv : checkpoints_) {
+                const std::string cname = wide_to_utf8(kv.first);
+                const uint16_t clen = static_cast<uint16_t>(cname.size());
+                push_bytes(*out, &clen, sizeof(clen));
+                push_bytes(*out, &kv.second, sizeof(kv.second));
+                push_bytes(*out, cname.data(), cname.size());
+            }
+        }
+
+        FooterTrailer tr{};
+        tr.footer_record_offset = footer_record_offset;
+        tr.footer_body_len = static_cast<uint32_t>(out->size());
+        tr.footer_version = kFooterVersion;
+        tr.live_file_count = file_count_;
+        tr.trailer_magic = kTrailerMagic;
+        tr.trailer_crc32 = compute_trailer_crc(tr);
+        push_bytes(*out, &tr, sizeof(tr));
+    }
+
+    bool write_footer_locked() {
+        uint64_t rec_off = 0;
+        {
+            std::lock_guard<std::mutex> wlk(io_write_mu_);
+            rec_off = slab_end_offset_;
+        }
+        std::vector<uint8_t> payload;
+        static const std::unordered_map<uint64_t, std::vector<SlabExtent>> kEmpty;
+        serialize_footer_payload_locked(kEmpty, false, rec_off, &payload);
+        if (!append_record_locked(kOpFooter, 0, next_id_, 0, 0, now_filetime(), 0, {},
+                                  payload.data(), payload.size(), payload.size(), nullptr)) {
+            return false;
+        }
+        dirty_since_footer_ = false;
+        return true;
+    }
+
+    bool try_load_from_tail_footer_locked(uint64_t file_size) {
+        if (file_size < kFileHeaderSize + sizeof(RecordHeader) + sizeof(FooterTrailer)) {
+            return false;
+        }
+        FooterTrailer tr{};
+        if (!read_raw_locked(file_size - sizeof(FooterTrailer), &tr, sizeof(tr))) {
+            return false;
+        }
+        if (tr.trailer_magic != kTrailerMagic || tr.footer_version != kFooterVersion ||
+            tr.trailer_crc32 != compute_trailer_crc(tr)) {
+            return false;
+        }
+        if (tr.footer_record_offset < kFileHeaderSize ||
+            tr.footer_record_offset + sizeof(RecordHeader) + tr.footer_body_len + sizeof(FooterTrailer) != file_size) {
+            return false;
+        }
+
+        RecordHeader hdr{};
+        if (!read_raw_locked(tr.footer_record_offset, &hdr, sizeof(hdr))) return false;
+        if (hdr.magic != kRecordMagic || hdr.op != kOpFooter || hdr.name_len != 0 ||
+            hdr.stored_len != tr.footer_body_len + sizeof(FooterTrailer)) {
+            return false;
+        }
+
+        std::vector<uint8_t> buf(hdr.stored_len);
+        if (!read_raw_locked(tr.footer_record_offset + sizeof(hdr), buf.data(), buf.size())) {
+            return false;
+        }
+        if (compute_record_crc(hdr, nullptr, 0, buf.data(), buf.size()) != hdr.crc32) {
+            return false;
+        }
+
+        // Deserialize body [0 .. tr.footer_body_len)
+        size_t pos = 0;
+        const size_t limit = tr.footer_body_len;
+        auto read_pod = [&](void *dst, size_t n) -> bool {
+            if (pos + n > limit) return false;
+            std::memcpy(dst, buf.data() + pos, n);
+            pos += n;
+            return true;
+        };
+
+        uint64_t saved_next_id = 0;
+        uint32_t node_count = 0;
+        uint32_t cp_count = 0;
+        if (!read_pod(&saved_next_id, sizeof(saved_next_id)) ||
+            !read_pod(&node_count, sizeof(node_count)) ||
+            !read_pod(&cp_count, sizeof(cp_count))) {
+            return false;
+        }
+
+        by_id_.clear();
+        root_ = nullptr;
+        checkpoints_.clear();
+        file_count_ = 0;
+        dir_count_ = 0;
+        init_root_locked();
+
+        uint64_t comp_chunks = 0;
+        uint64_t comp_raw = 0;
+        uint64_t comp_stored = 0;
+
+        for (uint32_t i = 0; i < node_count; ++i) {
+            FooterNodeWire nw{};
+            if (!read_pod(&nw, sizeof(nw))) return false;
+            if (pos + nw.name_len > limit) return false;
+            const std::wstring name_w =
+                utf8_to_wide(reinterpret_cast<const char *>(buf.data() + pos), nw.name_len);
+            pos += nw.name_len;
+
+            auto pit = by_id_.find(nw.parent_id);
+            if (pit == by_id_.end() || !pit->second->is_dir) return false;
+
+            auto node = std::make_unique<SlabNode>();
+            node->id = nw.id;
+            node->parent_id = nw.parent_id;
+            node->is_dir = (nw.node_flags & kNodeFlagDir) != 0;
+            node->is_external_blob = (nw.node_flags & kNodeFlagExternalBlob) != 0;
+            node->is_sparse_cow = (nw.node_flags & kNodeFlagSparseCow) != 0;
+            node->name = name_w;
+            node->folded_name = fold_leaf(name_w);
+            node->stat.file_size = nw.file_size;
+            node->stat.alloc_size = align_alloc_size(nw.file_size);
+            node->stat.creation_time = nw.creation_time;
+            node->stat.last_access_time = nw.last_access_time;
+            node->stat.last_write_time = nw.last_write_time;
+            node->stat.attributes = nw.attributes;
+            node->stat.index_number = nw.id;
+            node->stat.is_directory = node->is_dir;
+
+            node->extents.reserve(nw.extent_count);
+            for (uint32_t j = 0; j < nw.extent_count; ++j) {
+                FooterExtentWire ew{};
+                if (!read_pod(&ew, sizeof(ew))) return false;
+                SlabExtent e{};
+                e.file_offset = ew.file_offset;
+                e.slab_offset = ew.slab_offset;
+                e.raw_length = ew.raw_length;
+                e.stored_length = ew.stored_length;
+                e.block_raw_length = ew.block_raw_length;
+                e.inner_offset = ew.inner_offset;
+                e.compressed = ew.compressed != 0;
+                if (e.compressed) {
+                    comp_chunks++;
+                    comp_raw += e.raw_length;
+                    comp_stored += e.stored_length;
+                }
+                node->extents.push_back(e);
+            }
+
+            SlabNode *raw = node.get();
+            pit->second->children[raw->folded_name] = raw;
+            by_id_[raw->id] = std::move(node);
+            if (raw->is_dir) dir_count_++; else file_count_++;
+            if (raw->id >= next_id_) next_id_ = raw->id + 1;
+        }
+
+        for (uint32_t i = 0; i < cp_count; ++i) {
+            uint16_t clen = 0;
+            uint64_t coff = 0;
+            if (!read_pod(&clen, sizeof(clen)) || !read_pod(&coff, sizeof(coff))) return false;
+            if (pos + clen > limit) return false;
+            const std::wstring cname =
+                utf8_to_wide(reinterpret_cast<const char *>(buf.data() + pos), clen);
+            pos += clen;
+            checkpoints_[fold_leaf(cname)] = coff;
+        }
+
+        if (saved_next_id > next_id_) next_id_ = saved_next_id;
+        compressed_chunks_.store(comp_chunks, std::memory_order_relaxed);
+        compressed_raw_bytes_.store(comp_raw, std::memory_order_relaxed);
+        compressed_stored_bytes_.store(comp_stored, std::memory_order_relaxed);
+        loaded_from_footer_ = true;
+        return true;
     }
 
     bool write_chunked_wal_locked(SlabNode *node, uint64_t offset,
@@ -1421,76 +2398,42 @@ private:
         std::lock_guard<std::mutex> wlk(io_write_mu_);
         std::lock_guard<std::mutex> rlk(io_read_mu_);
 
+        uint64_t file_size = 0;
 #ifdef _WIN32
         if (read_only_) {
             read_handle_ = CreateFileW(
-                slab_file_path_.c_str(),
-                GENERIC_READ,
+                slab_file_path_.c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (read_handle_ == INVALID_HANDLE_VALUE) return;
             LARGE_INTEGER fsz{};
             if (!GetFileSizeEx(read_handle_, &fsz)) return;
-            const uint64_t file_size = static_cast<uint64_t>(fsz.QuadPart);
-            if (file_size < kFileHeaderSize) return;
-            uint8_t header[kFileHeaderSize]{};
-            if (!read_raw_locked(0, header, kFileHeaderSize) ||
-                std::memcmp(header, kFileMagic, sizeof(kFileMagic)) != 0) {
-                return;
-            }
-            const uint64_t valid_end = replay_locked(file_size);
-            slab_end_offset_ = valid_end;
-            slab_end_offset_atomic_.store(valid_end, std::memory_order_relaxed);
-            return;
+            file_size = static_cast<uint64_t>(fsz.QuadPart);
+        } else {
+            write_handle_ = CreateFileW(
+                slab_file_path_.c_str(), GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (write_handle_ == INVALID_HANDLE_VALUE) return;
+            read_handle_ = CreateFileW(
+                slab_file_path_.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            LARGE_INTEGER fsz{};
+            if (!GetFileSizeEx(write_handle_, &fsz)) return;
+            file_size = static_cast<uint64_t>(fsz.QuadPart);
         }
-
-        write_handle_ = CreateFileW(
-            slab_file_path_.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (write_handle_ == INVALID_HANDLE_VALUE) return;
-
-        read_handle_ = CreateFileW(
-            slab_file_path_.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-
-        LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(write_handle_, &fsz)) return;
-        const uint64_t file_size = static_cast<uint64_t>(fsz.QuadPart);
 #else
         const std::string p8 = wide_to_utf8(slab_file_path_);
         fd_ = ::open(p8.c_str(), read_only_ ? O_RDONLY : (O_RDWR | O_CREAT), 0644);
         if (fd_ < 0) return;
         struct stat st{};
         if (::fstat(fd_, &st) != 0) return;
-        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
-        if (read_only_) {
-            if (file_size < kFileHeaderSize) return;
-            uint8_t header[kFileHeaderSize]{};
-            if (!read_raw_locked(0, header, kFileHeaderSize) ||
-                std::memcmp(header, kFileMagic, sizeof(kFileMagic)) != 0) {
-                return;
-            }
-            const uint64_t valid_end = replay_locked(file_size);
-            slab_end_offset_ = valid_end;
-            slab_end_offset_atomic_.store(valid_end, std::memory_order_relaxed);
-            return;
-        }
+        file_size = static_cast<uint64_t>(st.st_size);
 #endif
 
         if (file_size < kFileHeaderSize) {
+            if (read_only_) return;
             uint8_t header[kFileHeaderSize]{};
             std::memcpy(header, kFileMagic, sizeof(kFileMagic));
             truncate_slab_file_locked(0);
@@ -1503,6 +2446,7 @@ private:
         uint8_t header[kFileHeaderSize]{};
         if (!read_raw_locked(0, header, kFileHeaderSize) ||
             std::memcmp(header, kFileMagic, sizeof(kFileMagic)) != 0) {
+            if (read_only_) return;
             std::memset(header, 0, sizeof(header));
             std::memcpy(header, kFileMagic, sizeof(kFileMagic));
             truncate_slab_file_locked(0);
@@ -1512,8 +2456,22 @@ private:
             return;
         }
 
+        // Fast path: O(live_nodes) cold reopen from Tail Index Footer!
+        if (try_load_from_tail_footer_locked(file_size)) {
+            slab_end_offset_ = file_size;
+            slab_end_offset_atomic_.store(file_size, std::memory_order_relaxed);
+            return;
+        }
+
+        // Fallback: full CRC32-verified WAL replay (unclean shutdown / mid-write tail)
+        by_id_.clear();
+        root_ = nullptr;
+        checkpoints_.clear();
+        file_count_ = 0;
+        dir_count_ = 0;
+        init_root_locked();
         const uint64_t valid_end = replay_locked(file_size);
-        if (valid_end < file_size) {
+        if (!read_only_ && valid_end < file_size) {
             truncate_slab_file_locked(valid_end);
         }
         slab_end_offset_ = valid_end;
@@ -1563,10 +2521,12 @@ private:
             }
             if (!io_ok || crc != hdr.crc32) break;
 
-            const std::wstring name_w =
-                utf8_to_wide(reinterpret_cast<const char *>(name_buf.data()), hdr.name_len);
-            apply_replayed_record_locked(hdr, name_w, data_slab_off);
-            record_count_.fetch_add(1, std::memory_order_relaxed);
+            if (hdr.op != kOpFooter) {
+                const std::wstring name_w =
+                    utf8_to_wide(reinterpret_cast<const char *>(name_buf.data()), hdr.name_len);
+                apply_replayed_record_locked(hdr, name_w, data_slab_off);
+                record_count_.fetch_add(1, std::memory_order_relaxed);
+            }
             pos += sizeof(hdr) + body_len;
         }
         return pos;
@@ -1631,11 +2591,22 @@ private:
                 }
                 break;
             }
+            case kOpBlobPromote: {
+                auto it = by_id_.find(hdr.node_id);
+                if (it == by_id_.end() || it->second->is_dir) return;
+                SlabNode *node = it->second.get();
+                node->is_external_blob = true;
+                node->extents.clear();
+                node->stat.file_size = hdr.offset;
+                node->stat.alloc_size = align_alloc_size(hdr.offset);
+                node->stat.last_write_time = hdr.timestamp;
+                break;
+            }
             case kOpTruncate: {
                 auto it = by_id_.find(hdr.node_id);
                 if (it == by_id_.end() || it->second->is_dir) return;
                 SlabNode *node = it->second.get();
-                if (hdr.offset < node->stat.file_size) {
+                if (!node->is_external_blob && hdr.offset < node->stat.file_size) {
                     truncate_extents(node->extents, hdr.offset);
                 }
                 node->stat.file_size = hdr.offset;
@@ -1773,37 +2744,10 @@ private:
     }
 
     bool write_raw_at_locked(uint64_t offset, const void *buf, size_t len) {
-        if (len == 0) return true;
 #ifdef _WIN32
-        if (write_handle_ == INVALID_HANDLE_VALUE) return false;
-        const auto *src = static_cast<const uint8_t *>(buf);
-        size_t done = 0;
-        while (done < len) {
-            const uint64_t cur = offset + done;
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 64u * 1024u * 1024u));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD written = 0;
-            if (!WriteFile(write_handle_, src + done, chunk, &written, &ov) || written == 0) {
-                return false;
-            }
-            done += written;
-        }
-        return true;
+        return raw_write_at_handle(write_handle_, offset, buf, len);
 #else
-        if (fd_ < 0) return false;
-        const auto *src = static_cast<const uint8_t *>(buf);
-        size_t done = 0;
-        while (done < len) {
-            ssize_t n = ::pwrite(fd_, src + done, len - done, static_cast<off_t>(offset + done));
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                return false;
-            }
-            done += static_cast<size_t>(n);
-        }
-        return true;
+        return raw_write_at_handle(fd_, offset, buf, len);
 #endif
     }
 
@@ -1818,38 +2762,11 @@ private:
     }
 
     bool read_raw_locked(uint64_t offset, void *buf, size_t len) {
-        if (len == 0) return true;
 #ifdef _WIN32
         HANDLE h = (read_handle_ != INVALID_HANDLE_VALUE) ? read_handle_ : write_handle_;
-        if (h == INVALID_HANDLE_VALUE) return false;
-        auto *dst = static_cast<uint8_t *>(buf);
-        size_t done = 0;
-        while (done < len) {
-            const uint64_t cur = offset + done;
-            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 64u * 1024u * 1024u));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
-            ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-            DWORD got = 0;
-            if (!ReadFile(h, dst + done, chunk, &got, &ov) || got == 0) {
-                return false;
-            }
-            done += got;
-        }
-        return true;
+        return raw_read_at_handle(h, offset, buf, len);
 #else
-        if (fd_ < 0) return false;
-        auto *dst = static_cast<uint8_t *>(buf);
-        size_t done = 0;
-        while (done < len) {
-            ssize_t n = ::pread(fd_, dst + done, len - done, static_cast<off_t>(offset + done));
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                return false;
-            }
-            done += static_cast<size_t>(n);
-        }
-        return true;
+        return raw_read_at_handle(fd_, offset, buf, len);
 #endif
     }
 
@@ -1887,7 +2804,11 @@ private:
 
     std::wstring base_path_;
     std::wstring slab_file_path_;
+    std::wstring blobs_dir_path_;
     bool read_only_ = false;
+    bool loaded_from_footer_ = false;
+    bool dirty_since_footer_ = false;
+    uint64_t large_blob_threshold_ = kDefaultLargeBlobThresholdBytes;
 
     mutable std::shared_mutex mu_;
     SlabNode *root_ = nullptr;
@@ -1908,6 +2829,7 @@ private:
     std::atomic<uint64_t> compressed_chunks_{0};
     std::atomic<uint64_t> compressed_raw_bytes_{0};
     std::atomic<uint64_t> compressed_stored_bytes_{0};
+    std::atomic<uint64_t> compactions_{0};
 
 #ifdef _WIN32
     HANDLE write_handle_ = INVALID_HANDLE_VALUE;
@@ -1917,6 +2839,7 @@ private:
 #endif
 };
 
+#ifndef PLYFS_SLAB_STANDALONE
 struct SlabBackendRegistrar {
     SlabBackendRegistrar() {
         BackendDescriptor desc;
@@ -1929,6 +2852,7 @@ struct SlabBackendRegistrar {
         vfsbridge_register_backend_desc(desc);
     }
 } g_slab_registrar;
+#endif
 
 } // namespace
 
@@ -1971,6 +2895,18 @@ bool slab_backend_sync(Backend *backend) {
     auto *sb = dynamic_cast<SlabBackend *>(backend);
     if (!sb) return false;
     return sb->sync_slab();
+}
+
+bool slab_backend_write_footer(Backend *backend) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb) return false;
+    return sb->write_footer();
+}
+
+bool slab_backend_compact(Backend *backend) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb) return false;
+    return sb->compact_slab();
 }
 
 bool slab_backend_stats(const Backend *backend, SlabStats *out) {

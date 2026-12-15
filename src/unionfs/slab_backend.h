@@ -6,7 +6,9 @@
  * Architecture:
  *   - Inode-based directory tree (O(1) directory rename, compact RAM footprint)
  *   - L0 bounded hot-read LRU cache (default 64 MiB) + per-file write coalescing
- *   - L1 append-only CRC32-verified WAL (`upper.slab`) with adaptive LZ4 (>= 4 KiB)
+ *   - L1 append-only CRC32-verified WAL (`upper.slab`) with adaptive LZ4 (>= 4 KiB),
+ *     Tail Index Footer (fast cold reopen), and online Compaction
+ *   - L2 large-file blob separation (`upper.blobs/<id>.bin` for files > 8 MiB)
  *   - O(1) whole-upper checkpoint / rollback / destroy
  */
 
@@ -49,6 +51,13 @@ bool slab_backend_rollback(Backend *backend, const std::wstring &name);
 /// Flush buffered writes to OS page cache + disk (FlushFileBuffers / fsync).
 bool slab_backend_sync(Backend *backend);
 
+/// Append a CRC32-verified Tail Index Footer for O(live_nodes) fast cold reopen.
+bool slab_backend_write_footer(Backend *backend);
+
+/// Online compaction: rewrites live extents into a fresh compacted slab + Tail Index Footer,
+/// atomically swaps it in, and reclaims unreferenced large-file blobs.
+bool slab_backend_compact(Backend *backend);
+
 /// Diagnostic counters for benchmarking and inspection.
 struct SlabStats {
     uint64_t slab_bytes = 0;
@@ -63,6 +72,10 @@ struct SlabStats {
     uint64_t compressed_chunks = 0;
     uint64_t compressed_raw_bytes = 0;
     uint64_t compressed_stored_bytes = 0;
+    uint64_t external_blob_count = 0;
+    uint64_t external_blob_bytes = 0;
+    uint64_t compactions = 0;
+    bool     loaded_from_footer = false;
 };
 
 bool slab_backend_stats(const Backend *backend, SlabStats *out);
