@@ -16,6 +16,7 @@
  */
 
 #include "unionfs/slab_backend.h"
+#include "unionfs/slab_ecc.h"
 #ifndef PLYFS_SLAB_STANDALONE
 #include "vfsbridge/vfsbridge.h"
 #endif
@@ -57,11 +58,15 @@
 namespace plyfs {
 namespace {
 
-constexpr uint8_t  kFileMagic[8] = {'P', 'L', 'Y', 'S', 'L', 'A', 'B', '2'};
-constexpr uint32_t kFileHeaderSize = 16;
+constexpr uint8_t  kFileMagicV2[8] = {'P', 'L', 'Y', 'S', 'L', 'A', 'B', '2'};
+constexpr uint8_t  kFileMagicV3[8] = {'P', 'L', 'Y', 'S', 'L', 'A', 'B', '3'};
+constexpr uint32_t kFileHeaderSizeV2 = 16;
+constexpr uint32_t kFileHeaderSizeV3 = 128; // 2 x 64B Dual-Slot Superblock (Slot A + Slot B)
 constexpr uint32_t kRecordMagic = 0x32424C53u;   // "SLB2"
 constexpr uint32_t kTrailerMagic = 0x54464C53u;  // "SLFT"
-constexpr uint32_t kFooterVersion = 1u;
+constexpr uint32_t kFooterVersionV1 = 1u;
+constexpr uint32_t kFooterVersionV2 = 2u;        // Interleaved RS(255,223) ECC + EccStripe table
+constexpr uint32_t kDefaultEccStripeK = 64u;     // 64 x 4 KiB = 256 KiB stripe + 8 KiB P+Q (~3.125%)
 constexpr uint32_t kAllocUnit = 4096u;
 constexpr uint32_t kAttrDirectory = 0x10u;
 constexpr uint32_t kAttrArchive = 0x20u;
@@ -91,9 +96,38 @@ enum RecordOp : uint8_t {
     kOpBlobPromote = 9,
     kOpFooter = 10,
     kOpSetAttr = 11,
+    kOpEccStripe = 12,
 };
 
 #pragma pack(push, 1)
+struct SuperblockSlot {
+    uint8_t  magic[8];            // "PLYSLAB3"
+    uint32_t version;             // 3
+    uint32_t ecc_stripe_k;        // 0=off, 64=3.1%, 32=6.25%
+    uint64_t generation;          // monotonically increasing
+    uint64_t slab_uuid;           // unique slab identifier
+    uint64_t last_footer_offset;  // offset of latest kOpFooter record (0 if none)
+    uint64_t last_footer_end;     // byte offset immediately after latest kOpFooter
+    uint64_t valid_wal_end;       // last committed WAL end
+    uint32_t last_footer_body_len;// raw footer body length (before RS parity & trailer)
+    uint32_t crc32;               // CRC32 over bytes [0..59]
+};
+
+struct EccStripeHeaderWire {
+    uint64_t stripe_start;        // file offset where page 0 begins
+    uint32_t raw_span;            // exact byte span covered (<= page_count * page_size)
+    uint16_t page_count;          // 1..128
+    uint16_t page_size;           // 4096
+};
+
+struct EccStripeIndexWire {
+    uint64_t stripe_start;
+    uint64_t record_data_off;
+    uint32_t raw_span;
+    uint16_t page_count;
+    uint16_t page_size;
+};
+
 struct RecordHeader {
     uint32_t magic;
     uint8_t  op;
@@ -144,6 +178,9 @@ struct FooterNodeWire {
 };
 #pragma pack(pop)
 
+static_assert(sizeof(SuperblockSlot) == 64, "SuperblockSlot must be 64 bytes");
+static_assert(sizeof(EccStripeHeaderWire) == 16, "EccStripeHeaderWire must be 16 bytes");
+static_assert(sizeof(EccStripeIndexWire) == 24, "EccStripeIndexWire must be 24 bytes");
 static_assert(sizeof(RecordHeader) == 56, "RecordHeader must be 56 bytes");
 static_assert(sizeof(FooterTrailer) == 32, "FooterTrailer must be 32 bytes");
 
@@ -184,6 +221,18 @@ uint32_t compute_record_crc(const RecordHeader &hdr,
 uint32_t compute_trailer_crc(const FooterTrailer &tr) {
     return crc32_update(0, reinterpret_cast<const uint8_t *>(&tr),
                         sizeof(FooterTrailer) - sizeof(uint32_t));
+}
+
+uint32_t compute_superblock_crc(const SuperblockSlot &sb) {
+    return crc32_update(0, reinterpret_cast<const uint8_t *>(&sb),
+                        sizeof(SuperblockSlot) - sizeof(uint32_t));
+}
+
+bool is_valid_superblock_slot(const SuperblockSlot &sb) {
+    return std::memcmp(sb.magic, kFileMagicV3, sizeof(kFileMagicV3)) == 0 &&
+           sb.version == 3u &&
+           sb.ecc_stripe_k <= slab_ecc::kStripeMaxPages &&
+           sb.crc32 == compute_superblock_crc(sb);
 }
 
 uint64_t now_filetime() {
@@ -709,6 +758,24 @@ public:
                 large_blob_threshold_ = static_cast<uint64_t>(kb) * 1024ULL;
             }
         }
+        if (const char *env_ecc = std::getenv("PLYFS_SLAB_DATA_ECC")) {
+            std::string ev(env_ecc);
+            for (char &c : ev) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (ev == "0" || ev == "off" || ev == "none" || ev == "false") {
+                ecc_stripe_k_ = 0;
+            } else if (ev == "6" || ev == "6%" || ev == "32" || ev == "high") {
+                ecc_stripe_k_ = 32;
+            } else if (ev == "3" || ev == "3%" || ev == "64" || ev == "default") {
+                ecc_stripe_k_ = 64;
+            } else {
+                const long v = std::strtol(ev.c_str(), nullptr, 10);
+                if (v >= 4 && v <= static_cast<long>(slab_ecc::kStripeMaxPages)) {
+                    ecc_stripe_k_ = static_cast<uint32_t>(v);
+                }
+            }
+        }
         init_root_locked();
         open_and_replay_slab();
     }
@@ -952,7 +1019,19 @@ public:
                     static_cast<int>(e.stored_length),
                     static_cast<int>(e.block_raw_length));
                 if (dec < 0 || static_cast<uint32_t>(dec) != e.block_raw_length) {
-                    return EIO;
+                    // Attempt live self-healing via covering P+Q ECC stripe!
+                    bool healed = false;
+                    if (try_repair_range_live(e.slab_offset, e.stored_length)) {
+                        if (read_slab_exact(e.slab_offset, comp_buf.data(), e.stored_length)) {
+                            const int dec2 = LZ4_decompress_safe(
+                                reinterpret_cast<const char *>(comp_buf.data()),
+                                reinterpret_cast<char *>(raw_buf.data()),
+                                static_cast<int>(e.stored_length),
+                                static_cast<int>(e.block_raw_length));
+                            healed = (dec2 >= 0 && static_cast<uint32_t>(dec2) == e.block_raw_length);
+                        }
+                    }
+                    if (!healed) return EIO;
                 }
                 const size_t src_off = static_cast<size_t>(e.inner_offset) + rel_in_ext;
                 if (src_off + copy_len > raw_buf.size()) return EIO;
@@ -1434,7 +1513,7 @@ public:
             if (it == checkpoints_.end()) return false;
             target_offset = it->second;
         }
-        if (target_offset < kFileHeaderSize) return false;
+        if (target_offset < data_start_offset_) return false;
 
         std::unique_lock<std::shared_mutex> lk(mu_);
         std::lock_guard<std::mutex> wlk(io_write_mu_);
@@ -1445,6 +1524,13 @@ public:
         }
         slab_end_offset_ = target_offset;
         slab_end_offset_atomic_.store(target_offset, std::memory_order_relaxed);
+        repaired_pages_.clear();
+        has_repaired_pages_.store(false, std::memory_order_release);
+        ecc_stripes_.clear();
+        ecc_covered_end_ = data_start_offset_;
+        last_footer_offset_ = 0;
+        last_footer_end_ = 0;
+        last_footer_body_len_ = 0;
 
         by_id_.clear();
         root_ = nullptr;
@@ -1458,7 +1544,10 @@ public:
         compressed_raw_bytes_.store(0, std::memory_order_relaxed);
         compressed_stored_bytes_.store(0, std::memory_order_relaxed);
         init_root_locked();
-        replay_locked(target_offset);
+        replay_locked(data_start_offset_, target_offset, false);
+        if (format_version_ == 3u) {
+            write_superblock_slot_locked(false);
+        }
         prune_orphan_blobs_locked();
         dirty_since_footer_ = true;
         return true;
@@ -1508,12 +1597,23 @@ public:
             return false;
         };
 
-        uint8_t header[kFileHeaderSize]{};
-        std::memcpy(header, kFileMagic, sizeof(kFileMagic));
-        if (!raw_write_at_handle(h_new, 0, header, kFileHeaderSize)) {
+        // Write initial V3 Dual-Slot Superblock placeholder (128 bytes)
+        SuperblockSlot sb_init{};
+        std::memcpy(sb_init.magic, kFileMagicV3, sizeof(kFileMagicV3));
+        sb_init.version = 3u;
+        sb_init.ecc_stripe_k = ecc_stripe_k_;
+        sb_init.generation = sb_generation_ + 1;
+        sb_init.slab_uuid = slab_uuid_ ? slab_uuid_ : now_filetime();
+        sb_init.crc32 = compute_superblock_crc(sb_init);
+        uint8_t header_v3[kFileHeaderSizeV3]{};
+        std::memcpy(header_v3, &sb_init, sizeof(sb_init));
+        std::memcpy(header_v3 + sizeof(sb_init), &sb_init, sizeof(sb_init));
+        if (!raw_write_at_handle(h_new, 0, header_v3, kFileHeaderSizeV3)) {
             return abort_compact();
         }
-        uint64_t new_off = kFileHeaderSize;
+        uint64_t new_off = kFileHeaderSizeV3;
+        uint64_t new_ecc_covered = kFileHeaderSizeV3;
+        std::vector<EccStripeIndexWire> new_stripes;
         uint64_t new_records = 0;
         uint64_t new_comp_chunks = 0;
         uint64_t new_comp_raw = 0;
@@ -1551,6 +1651,36 @@ public:
             }
             new_off += meta_len + stored_len;
             new_records++;
+            return true;
+        };
+
+        auto emit_compact_stripes = [&](bool force_partial) -> bool {
+            if (ecc_stripe_k_ == 0) return true;
+            const uint64_t full_bytes = static_cast<uint64_t>(ecc_stripe_k_) * slab_ecc::kStripePageSize;
+            while (new_off > new_ecc_covered &&
+                   (force_partial || (new_off - new_ecc_covered) >= full_bytes)) {
+                const uint64_t span = std::min<uint64_t>(new_off - new_ecc_covered, full_bytes);
+                const uint16_t pcnt = static_cast<uint16_t>((span + slab_ecc::kStripePageSize - 1) / slab_ecc::kStripePageSize);
+                std::vector<uint8_t> stripe_payload;
+                if (!build_ecc_stripe_payload_from_handle(h_new, new_ecc_covered, static_cast<uint32_t>(span), pcnt, &stripe_payload)) {
+                    return false;
+                }
+                uint64_t rec_data_off = 0;
+                if (!append_to_new(kOpEccStripe, 0, 0, 0, new_ecc_covered, now_filetime(), 0, {},
+                                   stripe_payload.data(), stripe_payload.size(), stripe_payload.size(),
+                                   &rec_data_off)) {
+                    return false;
+                }
+                EccStripeIndexWire meta{};
+                meta.stripe_start = new_ecc_covered;
+                meta.record_data_off = rec_data_off;
+                meta.raw_span = static_cast<uint32_t>(span);
+                meta.page_count = pcnt;
+                meta.page_size = static_cast<uint16_t>(slab_ecc::kStripePageSize);
+                new_stripes.push_back(meta);
+                new_ecc_covered = new_off;
+                if (force_partial && new_off == new_ecc_covered) break;
+            }
             return true;
         };
 
@@ -1692,14 +1822,33 @@ public:
                 }
             }
             new_extents_map[node->id] = std::move(next_exts);
+            if (!emit_compact_stripes(false)) return abort_compact();
         }
 
-        // Serialize fresh Tail Index Footer directly onto compacted file
+        // Flush final partial data ECC stripe before Footer
+        if (!emit_compact_stripes(true)) return abort_compact();
+
+        // Serialize fresh RS(255,223)-protected Tail Index Footer directly onto compacted file
+        const uint64_t new_footer_off = new_off;
+        uint32_t new_footer_body_len = 0;
         std::vector<uint8_t> footer_payload;
-        serialize_footer_payload_locked(new_extents_map, true, new_off, &footer_payload);
+        serialize_footer_payload_locked(new_extents_map, new_stripes, true, new_footer_off,
+                                        &footer_payload, &new_footer_body_len);
         if (!append_to_new(kOpFooter, 0, next_id_, 0, 0, now_filetime(), 0, {},
                            footer_payload.data(), footer_payload.size(), footer_payload.size(),
                            nullptr)) {
+            return abort_compact();
+        }
+
+        // Commit final Dual-Slot V3 Superblock pointing to the fresh compacted Footer
+        sb_init.last_footer_offset = new_footer_off;
+        sb_init.last_footer_end = new_off;
+        sb_init.valid_wal_end = new_off;
+        sb_init.last_footer_body_len = new_footer_body_len;
+        sb_init.crc32 = compute_superblock_crc(sb_init);
+        std::memcpy(header_v3, &sb_init, sizeof(sb_init));
+        std::memcpy(header_v3 + sizeof(sb_init), &sb_init, sizeof(sb_init));
+        if (!raw_write_at_handle(h_new, 0, header_v3, kFileHeaderSizeV3)) {
             return abort_compact();
         }
 
@@ -1756,6 +1905,17 @@ public:
             }
         }
         checkpoints_.clear();
+        format_version_ = 3u;
+        data_start_offset_ = kFileHeaderSizeV3;
+        sb_generation_ = sb_init.generation;
+        slab_uuid_ = sb_init.slab_uuid;
+        last_footer_offset_ = new_footer_off;
+        last_footer_end_ = new_off;
+        last_footer_body_len_ = new_footer_body_len;
+        ecc_stripes_ = std::move(new_stripes);
+        ecc_covered_end_ = new_off;
+        repaired_pages_.clear();
+        has_repaired_pages_.store(false, std::memory_order_release);
         slab_end_offset_ = new_off;
         slab_end_offset_atomic_.store(new_off, std::memory_order_relaxed);
         record_count_.store(new_records, std::memory_order_relaxed);
@@ -1805,6 +1965,7 @@ public:
         {
             std::unique_lock<std::shared_mutex> lk(mu_);
             if (!flush_all_pending_locked()) return false;
+            if (!maybe_emit_ecc_stripes_locked(true)) return false;
         }
         std::lock_guard<std::mutex> wlk(io_write_mu_);
 #ifdef _WIN32
@@ -1846,6 +2007,78 @@ public:
         out->external_blob_bytes = ext_bytes;
         out->compactions = compactions_.load(std::memory_order_relaxed);
         out->loaded_from_footer = loaded_from_footer_;
+        out->format_version = format_version_;
+        out->ecc_stripe_k = ecc_stripe_k_;
+        out->ecc_stripes = ecc_stripes_.size();
+        out->ecc_repaired_bytes = ecc_repaired_bytes_.load(std::memory_order_relaxed);
+        out->ecc_repaired_pages = ecc_repaired_pages_.load(std::memory_order_relaxed);
+        out->ecc_repaired_footers = ecc_repaired_footers_.load(std::memory_order_relaxed);
+        out->ecc_repaired_superblocks = ecc_repaired_superblocks_.load(std::memory_order_relaxed);
+    }
+
+    bool scrub_and_repair(SlabScrubReport *out, bool repair) {
+        SlabScrubReport rep{};
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        if (!read_only_) {
+            flush_all_pending_locked();
+        }
+        std::lock_guard<std::mutex> wlk(io_write_mu_);
+        std::lock_guard<std::mutex> rlk(io_read_mu_);
+
+        // 1. Check & repair Dual-Slot Superblock (V3)
+        if (format_version_ == 3u) {
+            SuperblockSlot s0{}, s1{};
+            const bool ok0 = read_raw_disk_locked(0, &s0, sizeof(s0)) && is_valid_superblock_slot(s0);
+            const bool ok1 = read_raw_disk_locked(sizeof(s0), &s1, sizeof(s1)) && is_valid_superblock_slot(s1);
+            if (ok0 != ok1) {
+                rep.superblock_repaired = true;
+                if (repair && !read_only_) {
+                    const SuperblockSlot &good = ok0 ? s0 : s1;
+                    write_raw_at_locked(ok0 ? sizeof(s0) : 0, &good, sizeof(good));
+                    ecc_repaired_superblocks_.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else if (!ok0 && !ok1) {
+                if (repair && !read_only_) {
+                    write_superblock_slot_locked(true);
+                    rep.superblock_repaired = true;
+                    ecc_repaired_superblocks_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    rep.healthy = false;
+                }
+            }
+        }
+
+        // 2. Check & repair every Data ECC Stripe (4 KiB page-level CRC32 + P/Q recovery)
+        if (ecc_stripes_.empty() && slab_end_offset_ > data_start_offset_) {
+            discover_ecc_stripes_locked(slab_end_offset_);
+        }
+        for (const EccStripeIndexWire &meta : ecc_stripes_) {
+            rep.stripes_checked++;
+            uint64_t checked = 0, bad = 0, fixed = 0, unrec = 0;
+            scrub_single_stripe_locked(meta, repair, &checked, &bad, &fixed, &unrec);
+            rep.pages_checked += checked;
+            rep.corrupted_pages += bad;
+            rep.repaired_pages += fixed;
+            rep.unrecoverable_pages += unrec;
+            if (unrec > 0) rep.healthy = false;
+            if (bad > 0 && !repair) rep.healthy = false;
+        }
+
+        // 3. Check & repair latest Footer via RS(255,223) if present
+        if (last_footer_offset_ >= data_start_offset_ &&
+            last_footer_end_ > last_footer_offset_ &&
+            last_footer_body_len_ > 0) {
+            size_t fixed_bytes = 0;
+            if (!verify_or_repair_footer_at_locked(last_footer_offset_, last_footer_end_,
+                                                   last_footer_body_len_, repair, &fixed_bytes)) {
+                rep.healthy = false;
+            } else {
+                rep.footer_repaired_bytes = fixed_bytes;
+            }
+        }
+
+        if (out) *out = rep;
+        return rep.healthy;
     }
 
 private:
@@ -2151,7 +2384,325 @@ private:
 #endif
     }
 
-    // ---- Tail Index Footer serialization / deserialization ----
+    // ---- Dual-Slot V3 Superblock & Data ECC Stripe helpers ----
+
+    bool write_superblock_slot_locked(bool write_both_slots) {
+        if (read_only_ || format_version_ != 3u) return false;
+        sb_generation_++;
+        if (slab_uuid_ == 0) slab_uuid_ = now_filetime();
+        SuperblockSlot sb{};
+        std::memcpy(sb.magic, kFileMagicV3, sizeof(kFileMagicV3));
+        sb.version = 3u;
+        sb.ecc_stripe_k = ecc_stripe_k_;
+        sb.generation = sb_generation_;
+        sb.slab_uuid = slab_uuid_;
+        sb.last_footer_offset = last_footer_offset_;
+        sb.last_footer_end = last_footer_end_;
+        sb.valid_wal_end = slab_end_offset_;
+        sb.last_footer_body_len = last_footer_body_len_;
+        sb.crc32 = compute_superblock_crc(sb);
+
+        if (write_both_slots) {
+            uint8_t both[kFileHeaderSizeV3];
+            std::memcpy(both, &sb, sizeof(sb));
+            std::memcpy(both + sizeof(sb), &sb, sizeof(sb));
+            return write_raw_at_locked(0, both, sizeof(both));
+        }
+        const uint64_t slot_off = (sb_generation_ & 1ULL) ? 0ULL : static_cast<uint64_t>(sizeof(SuperblockSlot));
+        return write_raw_at_locked(slot_off, &sb, sizeof(sb));
+    }
+
+    template <typename RawHandleT>
+    static bool build_ecc_stripe_payload_from_handle(RawHandleT h,
+                                                     uint64_t stripe_start,
+                                                     uint32_t raw_span,
+                                                     uint16_t page_count,
+                                                     std::vector<uint8_t> *out) {
+        out->clear();
+        if (page_count == 0 || page_count > slab_ecc::kStripeMaxPages) return false;
+        constexpr size_t kPg = slab_ecc::kStripePageSize;
+        std::vector<uint32_t> crcs(page_count, 0);
+        std::vector<uint8_t> parity_p(kPg, 0);
+        std::vector<uint8_t> parity_q(kPg, 0);
+        std::vector<uint8_t> page_buf(kPg, 0);
+
+        for (uint16_t p = 0; p < page_count; ++p) {
+            const uint64_t off = stripe_start + static_cast<uint64_t>(p) * kPg;
+            const uint32_t rem = raw_span - static_cast<uint32_t>(p) * static_cast<uint32_t>(kPg);
+            const size_t valid = std::min<size_t>(rem, kPg);
+            std::memset(page_buf.data(), 0, kPg);
+            if (valid > 0 && !raw_read_at_handle(h, off, page_buf.data(), valid)) {
+                return false;
+            }
+            crcs[p] = crc32_update(0, page_buf.data(), kPg);
+            slab_ecc::stripe_accumulate_page(p, page_buf.data(), kPg, parity_p.data(), parity_q.data());
+        }
+
+        EccStripeHeaderWire sh{};
+        sh.stripe_start = stripe_start;
+        sh.raw_span = raw_span;
+        sh.page_count = page_count;
+        sh.page_size = static_cast<uint16_t>(kPg);
+
+        out->reserve(sizeof(sh) + page_count * sizeof(uint32_t) + 2 * kPg);
+        push_bytes(*out, &sh, sizeof(sh));
+        push_bytes(*out, crcs.data(), crcs.size() * sizeof(uint32_t));
+        push_bytes(*out, parity_p.data(), kPg);
+        push_bytes(*out, parity_q.data(), kPg);
+        return true;
+    }
+
+    bool maybe_emit_ecc_stripes_locked(bool force_partial) {
+        if (read_only_ || ecc_stripe_k_ == 0 || format_version_ != 3u) return true;
+        const uint64_t full_bytes = static_cast<uint64_t>(ecc_stripe_k_) * slab_ecc::kStripePageSize;
+        while (true) {
+            uint64_t end_now = 0;
+            {
+                std::lock_guard<std::mutex> wlk(io_write_mu_);
+                end_now = slab_end_offset_;
+            }
+            if (end_now <= ecc_covered_end_) break;
+            const uint64_t avail = end_now - ecc_covered_end_;
+            if (!force_partial && avail < full_bytes) break;
+
+            const uint64_t span = std::min<uint64_t>(avail, full_bytes);
+            const uint16_t pcnt = static_cast<uint16_t>(
+                (span + slab_ecc::kStripePageSize - 1) / slab_ecc::kStripePageSize);
+            std::vector<uint8_t> payload;
+            {
+                std::lock_guard<std::mutex> rlk(io_read_mu_);
+#ifdef _WIN32
+                HANDLE rh = (read_handle_ != INVALID_HANDLE_VALUE) ? read_handle_ : write_handle_;
+                if (!build_ecc_stripe_payload_from_handle(rh, ecc_covered_end_, static_cast<uint32_t>(span), pcnt, &payload)) {
+                    return false;
+                }
+#else
+                if (!build_ecc_stripe_payload_from_handle(fd_, ecc_covered_end_, static_cast<uint32_t>(span), pcnt, &payload)) {
+                    return false;
+                }
+#endif
+            }
+            uint64_t rec_data_off = 0;
+            if (!append_record_locked(kOpEccStripe, 0, 0, 0, ecc_covered_end_, now_filetime(), 0, {},
+                                      payload.data(), payload.size(), payload.size(), &rec_data_off)) {
+                return false;
+            }
+            EccStripeIndexWire meta{};
+            meta.stripe_start = ecc_covered_end_;
+            meta.record_data_off = rec_data_off;
+            meta.raw_span = static_cast<uint32_t>(span);
+            meta.page_count = pcnt;
+            meta.page_size = static_cast<uint16_t>(slab_ecc::kStripePageSize);
+            ecc_stripes_.push_back(meta);
+            {
+                std::lock_guard<std::mutex> wlk(io_write_mu_);
+                ecc_covered_end_ = slab_end_offset_;
+            }
+            if (force_partial) break;
+        }
+        return true;
+    }
+
+    bool scrub_single_stripe_locked(const EccStripeIndexWire &meta,
+                                    bool repair,
+                                    uint64_t *pages_checked_out,
+                                    uint64_t *bad_pages_out,
+                                    uint64_t *repaired_pages_out,
+                                    uint64_t *unrec_pages_out) {
+        if (pages_checked_out) *pages_checked_out = 0;
+        if (bad_pages_out) *bad_pages_out = 0;
+        if (repaired_pages_out) *repaired_pages_out = 0;
+        if (unrec_pages_out) *unrec_pages_out = 0;
+        if (meta.page_count == 0 || meta.page_count > slab_ecc::kStripeMaxPages ||
+            meta.page_size != slab_ecc::kStripePageSize) {
+            return false;
+        }
+        const size_t kPg = meta.page_size;
+        const size_t expected_len =
+            sizeof(EccStripeHeaderWire) + meta.page_count * sizeof(uint32_t) + 2u * kPg;
+
+        // Verify the kOpEccStripe RecordHeader + CRC32 itself first!
+        if (meta.record_data_off < data_start_offset_ + sizeof(RecordHeader)) return false;
+        RecordHeader shdr{};
+        if (!read_raw_disk_locked(meta.record_data_off - sizeof(RecordHeader), &shdr, sizeof(shdr))) {
+            return false;
+        }
+        if (shdr.magic != kRecordMagic || shdr.op != kOpEccStripe ||
+            shdr.name_len != 0 || shdr.stored_len != expected_len) {
+            return false;
+        }
+        std::vector<uint8_t> sbuf(expected_len);
+        if (!read_raw_disk_locked(meta.record_data_off, sbuf.data(), sbuf.size())) {
+            return false;
+        }
+        if (compute_record_crc(shdr, nullptr, 0, sbuf.data(), sbuf.size()) != shdr.crc32) {
+            return false;
+        }
+
+        EccStripeHeaderWire sh{};
+        std::memcpy(&sh, sbuf.data(), sizeof(sh));
+        if (sh.stripe_start != meta.stripe_start || sh.raw_span != meta.raw_span ||
+            sh.page_count != meta.page_count || sh.page_size != meta.page_size) {
+            return false;
+        }
+        std::vector<uint32_t> expected_crcs(meta.page_count);
+        std::memcpy(expected_crcs.data(), sbuf.data() + sizeof(sh),
+                    meta.page_count * sizeof(uint32_t));
+        const uint8_t *parity_p = sbuf.data() + sizeof(sh) + meta.page_count * sizeof(uint32_t);
+        const uint8_t *parity_q = parity_p + kPg;
+
+        std::vector<std::vector<uint8_t>> page_data(meta.page_count, std::vector<uint8_t>(kPg, 0));
+        std::vector<const uint8_t *> page_ptrs(meta.page_count, nullptr);
+        std::vector<size_t> bad_indices;
+
+        for (uint16_t p = 0; p < meta.page_count; ++p) {
+            const uint64_t off = meta.stripe_start + static_cast<uint64_t>(p) * kPg;
+            const uint32_t rem = meta.raw_span - static_cast<uint32_t>(p) * static_cast<uint32_t>(kPg);
+            const size_t valid = std::min<size_t>(rem, kPg);
+            if (valid > 0 && !read_raw_locked(off, page_data[p].data(), valid)) {
+                bad_indices.push_back(p);
+                continue;
+            }
+            const uint32_t actual_crc = crc32_update(0, page_data[p].data(), kPg);
+            if (actual_crc != expected_crcs[p]) {
+                bad_indices.push_back(p);
+            }
+            page_ptrs[p] = page_data[p].data();
+        }
+
+        if (pages_checked_out) *pages_checked_out = meta.page_count;
+        if (bad_pages_out) *bad_pages_out = bad_indices.size();
+        if (bad_indices.empty()) return true;
+        if (!repair) return false;
+
+        if (bad_indices.size() > 2) {
+            if (unrec_pages_out) *unrec_pages_out = bad_indices.size();
+            return false;
+        }
+
+        std::vector<std::pair<size_t, std::vector<uint8_t>>> recovered;
+        if (bad_indices.size() == 1) {
+            const size_t a = bad_indices[0];
+            std::vector<uint8_t> out_a(kPg, 0);
+            if (!slab_ecc::stripe_recover_1_page(meta.page_count, kPg, a, page_ptrs, parity_p, out_a.data()) ||
+                crc32_update(0, out_a.data(), kPg) != expected_crcs[a]) {
+                if (unrec_pages_out) *unrec_pages_out = 1;
+                return false;
+            }
+            recovered.emplace_back(a, std::move(out_a));
+        } else {
+            const size_t a = bad_indices[0];
+            const size_t b = bad_indices[1];
+            std::vector<uint8_t> out_a(kPg, 0);
+            std::vector<uint8_t> out_b(kPg, 0);
+            if (!slab_ecc::stripe_recover_2_pages(meta.page_count, kPg, a, b, page_ptrs,
+                                                  parity_p, parity_q, out_a.data(), out_b.data()) ||
+                crc32_update(0, out_a.data(), kPg) != expected_crcs[a] ||
+                crc32_update(0, out_b.data(), kPg) != expected_crcs[b]) {
+                if (unrec_pages_out) *unrec_pages_out = 2;
+                return false;
+            }
+            recovered.emplace_back(a, std::move(out_a));
+            recovered.emplace_back(b, std::move(out_b));
+        }
+
+        for (auto &kv : recovered) {
+            const size_t p = kv.first;
+            const uint64_t off = meta.stripe_start + static_cast<uint64_t>(p) * kPg;
+            const uint32_t rem = meta.raw_span - static_cast<uint32_t>(p) * static_cast<uint32_t>(kPg);
+            const size_t valid = std::min<size_t>(rem, kPg);
+            if (!read_only_) {
+                write_raw_at_locked(off, kv.second.data(), valid);
+            } else {
+                // Store exact repaired slice in memory overlay for read-only salvage!
+                repaired_pages_[off] = std::vector<uint8_t>(kv.second.begin(), kv.second.begin() + valid);
+                has_repaired_pages_.store(true, std::memory_order_release);
+            }
+            ecc_repaired_pages_.fetch_add(1, std::memory_order_relaxed);
+            ecc_repaired_bytes_.fetch_add(valid, std::memory_order_relaxed);
+        }
+        if (repaired_pages_out) *repaired_pages_out = recovered.size();
+        return true;
+    }
+
+    void discover_ecc_stripes_locked(uint64_t file_size) {
+        ecc_stripes_.clear();
+        if (file_size <= data_start_offset_ + sizeof(RecordHeader)) return;
+        std::vector<uint8_t> scan_buf;
+        constexpr size_t kChunk = 256u * 1024u;
+        uint64_t pos = data_start_offset_;
+        while (pos + sizeof(RecordHeader) <= file_size) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, file_size - pos));
+            scan_buf.resize(want);
+            if (!read_raw_disk_locked(pos, scan_buf.data(), want)) break;
+            for (size_t i = 0; i + sizeof(RecordHeader) <= want; ++i) {
+                uint32_t m = 0;
+                std::memcpy(&m, scan_buf.data() + i, sizeof(m));
+                if (m != kRecordMagic) continue;
+                RecordHeader hdr{};
+                std::memcpy(&hdr, scan_buf.data() + i, sizeof(hdr));
+                if (hdr.op != kOpEccStripe || hdr.name_len != 0 ||
+                    hdr.stored_len < sizeof(EccStripeHeaderWire) + 2u * slab_ecc::kStripePageSize ||
+                    hdr.stored_len > 1024u * 1024u) {
+                    continue;
+                }
+                const uint64_t rec_off = pos + i;
+                const uint64_t data_off = rec_off + sizeof(hdr);
+                if (data_off + hdr.stored_len > file_size) continue;
+                std::vector<uint8_t> payload(hdr.stored_len);
+                if (!read_raw_disk_locked(data_off, payload.data(), payload.size())) continue;
+                if (compute_record_crc(hdr, nullptr, 0, payload.data(), payload.size()) != hdr.crc32) {
+                    continue;
+                }
+                EccStripeHeaderWire sh{};
+                std::memcpy(&sh, payload.data(), sizeof(sh));
+                if (sh.page_count == 0 || sh.page_count > slab_ecc::kStripeMaxPages ||
+                    sh.page_size != slab_ecc::kStripePageSize) {
+                    continue;
+                }
+                EccStripeIndexWire meta{};
+                meta.stripe_start = sh.stripe_start;
+                meta.record_data_off = data_off;
+                meta.raw_span = sh.raw_span;
+                meta.page_count = sh.page_count;
+                meta.page_size = sh.page_size;
+                ecc_stripes_.push_back(meta);
+            }
+            if (pos + want >= file_size) break;
+            pos += want - sizeof(RecordHeader) + 1;
+        }
+        std::sort(ecc_stripes_.begin(), ecc_stripes_.end(),
+                  [](const EccStripeIndexWire &a, const EccStripeIndexWire &b) {
+                      return a.stripe_start < b.stripe_start;
+                  });
+    }
+
+    bool try_repair_range_locked(uint64_t bad_offset, uint64_t bad_len, uint64_t file_size) {
+        if (ecc_stripes_.empty() && file_size > data_start_offset_) {
+            discover_ecc_stripes_locked(file_size);
+        }
+        bool any_repaired = false;
+        const uint64_t bad_end = bad_offset + std::max<uint64_t>(bad_len, 1u);
+        for (const EccStripeIndexWire &meta : ecc_stripes_) {
+            const uint64_t s_end = meta.stripe_start + meta.raw_span;
+            if (s_end <= bad_offset) continue;
+            if (meta.stripe_start >= bad_end) break;
+            uint64_t fixed = 0;
+            if (scrub_single_stripe_locked(meta, true, nullptr, nullptr, &fixed, nullptr) && fixed > 0) {
+                any_repaired = true;
+            }
+        }
+        return any_repaired;
+    }
+
+    bool try_repair_range_live(uint64_t bad_offset, uint64_t bad_len) {
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        std::lock_guard<std::mutex> wlk(io_write_mu_);
+        std::lock_guard<std::mutex> rlk(io_read_mu_);
+        return try_repair_range_locked(bad_offset, bad_len, slab_end_offset_);
+    }
+
+    // ---- Tail Index Footer serialization / deserialization (V2 with Interleaved RS(255,223)) ----
 
     static void push_bytes(std::vector<uint8_t> &out, const void *src, size_t len) {
         if (len == 0) return;
@@ -2162,9 +2713,11 @@ private:
 
     void serialize_footer_payload_locked(
         const std::unordered_map<uint64_t, std::vector<SlabExtent>> &ext_override,
+        const std::vector<EccStripeIndexWire> &stripes,
         bool drop_checkpoints,
         uint64_t footer_record_offset,
-        std::vector<uint8_t> *out) const {
+        std::vector<uint8_t> *out,
+        uint32_t *out_body_len = nullptr) const {
         out->clear();
         std::vector<const SlabNode *> order;
         order.reserve(by_id_.size());
@@ -2183,9 +2736,11 @@ private:
 
         const uint32_t node_count = static_cast<uint32_t>(order.size());
         const uint32_t cp_count = drop_checkpoints ? 0u : static_cast<uint32_t>(checkpoints_.size());
+        const uint32_t stripe_count = static_cast<uint32_t>(stripes.size());
         push_bytes(*out, &next_id_, sizeof(next_id_));
         push_bytes(*out, &node_count, sizeof(node_count));
         push_bytes(*out, &cp_count, sizeof(cp_count));
+        push_bytes(*out, &stripe_count, sizeof(stripe_count));
 
         for (const SlabNode *n : order) {
             const std::string name_u8 = wide_to_utf8(n->name);
@@ -2233,10 +2788,22 @@ private:
             }
         }
 
+        for (const EccStripeIndexWire &sm : stripes) {
+            push_bytes(*out, &sm, sizeof(sm));
+        }
+
+        const uint32_t body_len = static_cast<uint32_t>(out->size());
+        if (out_body_len) *out_body_len = body_len;
+
+        // Append interleaved RS(255,223) parity (~14.3% overhead, survives up to 1024B continuous burst!)
+        std::vector<uint8_t> rs_parity;
+        slab_ecc::rs_interleaved_encode(out->data(), body_len, &rs_parity);
+        push_bytes(*out, rs_parity.data(), rs_parity.size());
+
         FooterTrailer tr{};
         tr.footer_record_offset = footer_record_offset;
-        tr.footer_body_len = static_cast<uint32_t>(out->size());
-        tr.footer_version = kFooterVersion;
+        tr.footer_body_len = body_len;
+        tr.footer_version = kFooterVersionV2;
         tr.live_file_count = file_count_;
         tr.trailer_magic = kTrailerMagic;
         tr.trailer_crc32 = compute_trailer_crc(tr);
@@ -2244,60 +2811,43 @@ private:
     }
 
     bool write_footer_locked() {
+        // Seal any unsealed WAL bytes into a P+Q Data ECC stripe before emitting Footer
+        if (!maybe_emit_ecc_stripes_locked(true)) return false;
+
         uint64_t rec_off = 0;
         {
             std::lock_guard<std::mutex> wlk(io_write_mu_);
             rec_off = slab_end_offset_;
         }
         std::vector<uint8_t> payload;
+        uint32_t body_len = 0;
         static const std::unordered_map<uint64_t, std::vector<SlabExtent>> kEmpty;
-        serialize_footer_payload_locked(kEmpty, false, rec_off, &payload);
+        serialize_footer_payload_locked(kEmpty, ecc_stripes_, false, rec_off, &payload, &body_len);
         if (!append_record_locked(kOpFooter, 0, next_id_, 0, 0, now_filetime(), 0, {},
                                   payload.data(), payload.size(), payload.size(), nullptr)) {
             return false;
+        }
+        {
+            std::lock_guard<std::mutex> wlk(io_write_mu_);
+            last_footer_offset_ = rec_off;
+            last_footer_end_ = slab_end_offset_;
+            last_footer_body_len_ = body_len;
+            ecc_covered_end_ = slab_end_offset_;
+            if (format_version_ == 3u) {
+                write_superblock_slot_locked(false);
+            }
         }
         dirty_since_footer_ = false;
         return true;
     }
 
-    bool try_load_from_tail_footer_locked(uint64_t file_size) {
-        if (file_size < kFileHeaderSize + sizeof(RecordHeader) + sizeof(FooterTrailer)) {
-            return false;
-        }
-        FooterTrailer tr{};
-        if (!read_raw_locked(file_size - sizeof(FooterTrailer), &tr, sizeof(tr))) {
-            return false;
-        }
-        if (tr.trailer_magic != kTrailerMagic || tr.footer_version != kFooterVersion ||
-            tr.trailer_crc32 != compute_trailer_crc(tr)) {
-            return false;
-        }
-        if (tr.footer_record_offset < kFileHeaderSize ||
-            tr.footer_record_offset + sizeof(RecordHeader) + tr.footer_body_len + sizeof(FooterTrailer) != file_size) {
-            return false;
-        }
-
-        RecordHeader hdr{};
-        if (!read_raw_locked(tr.footer_record_offset, &hdr, sizeof(hdr))) return false;
-        if (hdr.magic != kRecordMagic || hdr.op != kOpFooter || hdr.name_len != 0 ||
-            hdr.stored_len != tr.footer_body_len + sizeof(FooterTrailer)) {
-            return false;
-        }
-
-        std::vector<uint8_t> buf(hdr.stored_len);
-        if (!read_raw_locked(tr.footer_record_offset + sizeof(hdr), buf.data(), buf.size())) {
-            return false;
-        }
-        if (compute_record_crc(hdr, nullptr, 0, buf.data(), buf.size()) != hdr.crc32) {
-            return false;
-        }
-
-        // Deserialize body [0 .. tr.footer_body_len)
+    bool deserialize_footer_body_locked(const uint8_t *buf, size_t limit,
+                                        uint32_t footer_version,
+                                        uint64_t footer_rec_off) {
         size_t pos = 0;
-        const size_t limit = tr.footer_body_len;
         auto read_pod = [&](void *dst, size_t n) -> bool {
-            if (pos + n > limit) return false;
-            std::memcpy(dst, buf.data() + pos, n);
+            if (n > limit || pos > limit - n) return false;
+            std::memcpy(dst, buf + pos, n);
             pos += n;
             return true;
         };
@@ -2305,15 +2855,22 @@ private:
         uint64_t saved_next_id = 0;
         uint32_t node_count = 0;
         uint32_t cp_count = 0;
+        uint32_t stripe_count = 0;
         if (!read_pod(&saved_next_id, sizeof(saved_next_id)) ||
             !read_pod(&node_count, sizeof(node_count)) ||
             !read_pod(&cp_count, sizeof(cp_count))) {
             return false;
         }
+        if (footer_version >= kFooterVersionV2) {
+            if (!read_pod(&stripe_count, sizeof(stripe_count))) return false;
+        }
+        if (node_count > limit / sizeof(FooterNodeWire)) return false;
+        if (stripe_count > limit / sizeof(EccStripeIndexWire)) return false;
 
         by_id_.clear();
         root_ = nullptr;
         checkpoints_.clear();
+        ecc_stripes_.clear();
         file_count_ = 0;
         dir_count_ = 0;
         init_root_locked();
@@ -2325,13 +2882,17 @@ private:
         for (uint32_t i = 0; i < node_count; ++i) {
             FooterNodeWire nw{};
             if (!read_pod(&nw, sizeof(nw))) return false;
-            if (pos + nw.name_len > limit) return false;
+            if (nw.id <= 1 || nw.id == nw.parent_id || by_id_.find(nw.id) != by_id_.end()) {
+                return false;
+            }
+            if (nw.name_len > limit - pos) return false;
             const std::wstring name_w =
-                utf8_to_wide(reinterpret_cast<const char *>(buf.data() + pos), nw.name_len);
+                utf8_to_wide(reinterpret_cast<const char *>(buf + pos), nw.name_len);
             pos += nw.name_len;
 
             auto pit = by_id_.find(nw.parent_id);
             if (pit == by_id_.end() || !pit->second->is_dir) return false;
+            if (nw.extent_count > (limit - pos) / sizeof(FooterExtentWire)) return false;
 
             auto node = std::make_unique<SlabNode>();
             node->id = nw.id;
@@ -2354,6 +2915,18 @@ private:
             for (uint32_t j = 0; j < nw.extent_count; ++j) {
                 FooterExtentWire ew{};
                 if (!read_pod(&ew, sizeof(ew))) return false;
+                if (ew.slab_offset < data_start_offset_ ||
+                    ew.stored_length > footer_rec_off ||
+                    ew.slab_offset > footer_rec_off - ew.stored_length) {
+                    return false;
+                }
+                if (ew.compressed) {
+                    if (ew.block_raw_length > 16u * 1024u * 1024u ||
+                        ew.inner_offset > ew.block_raw_length ||
+                        ew.raw_length > ew.block_raw_length - ew.inner_offset) {
+                        return false;
+                    }
+                }
                 SlabExtent e{};
                 e.file_offset = ew.file_offset;
                 e.slab_offset = ew.slab_offset;
@@ -2381,11 +2954,22 @@ private:
             uint16_t clen = 0;
             uint64_t coff = 0;
             if (!read_pod(&clen, sizeof(clen)) || !read_pod(&coff, sizeof(coff))) return false;
-            if (pos + clen > limit) return false;
+            if (clen > limit - pos) return false;
             const std::wstring cname =
-                utf8_to_wide(reinterpret_cast<const char *>(buf.data() + pos), clen);
+                utf8_to_wide(reinterpret_cast<const char *>(buf + pos), clen);
             pos += clen;
             checkpoints_[fold_leaf(cname)] = coff;
+        }
+
+        ecc_stripes_.reserve(stripe_count);
+        for (uint32_t i = 0; i < stripe_count; ++i) {
+            EccStripeIndexWire sm{};
+            if (!read_pod(&sm, sizeof(sm))) return false;
+            if (sm.page_count == 0 || sm.page_count > slab_ecc::kStripeMaxPages ||
+                sm.page_size != slab_ecc::kStripePageSize) {
+                return false;
+            }
+            ecc_stripes_.push_back(sm);
         }
 
         if (saved_next_id > next_id_) next_id_ = saved_next_id;
@@ -2394,6 +2978,155 @@ private:
         compressed_stored_bytes_.store(comp_stored, std::memory_order_relaxed);
         loaded_from_footer_ = true;
         return true;
+    }
+
+    bool verify_or_repair_footer_at_locked(uint64_t footer_rec_off,
+                                           uint64_t footer_end,
+                                           uint32_t hint_body_len,
+                                           bool repair_disk,
+                                           size_t *repaired_bytes_out,
+                                           std::vector<uint8_t> *repaired_body_out = nullptr,
+                                           uint32_t *footer_version_out = nullptr) {
+        if (repaired_bytes_out) *repaired_bytes_out = 0;
+        if (footer_rec_off < data_start_offset_ ||
+            footer_end <= footer_rec_off + sizeof(RecordHeader) + sizeof(FooterTrailer)) {
+            return false;
+        }
+        const uint64_t payload_total = footer_end - footer_rec_off - sizeof(RecordHeader);
+        if (payload_total > 64ULL * 1024ULL * 1024ULL) return false;
+
+        RecordHeader hdr{};
+        const bool hdr_read_ok = read_raw_disk_locked(footer_rec_off, &hdr, sizeof(hdr));
+        std::vector<uint8_t> payload(static_cast<size_t>(payload_total));
+        if (!read_raw_disk_locked(footer_rec_off + sizeof(RecordHeader), payload.data(), payload.size())) {
+            return false;
+        }
+
+        FooterTrailer tr{};
+        std::memcpy(&tr, payload.data() + payload.size() - sizeof(FooterTrailer), sizeof(tr));
+        const bool trailer_ok =
+            (tr.trailer_magic == kTrailerMagic &&
+             (tr.footer_version == kFooterVersionV1 || tr.footer_version == kFooterVersionV2) &&
+             tr.trailer_crc32 == compute_trailer_crc(tr) &&
+             tr.footer_record_offset == footer_rec_off);
+
+        const bool rec_crc_ok =
+            hdr_read_ok &&
+            hdr.magic == kRecordMagic &&
+            hdr.op == kOpFooter &&
+            hdr.name_len == 0 &&
+            hdr.stored_len == payload.size() &&
+            compute_record_crc(hdr, nullptr, 0, payload.data(), payload.size()) == hdr.crc32;
+
+        // Fast path: 0 errors -> ZERO RS decoding cost!
+        if (trailer_ok && rec_crc_ok) {
+            const size_t expected_par =
+                (tr.footer_version >= kFooterVersionV2)
+                    ? slab_ecc::rs_interleaved_parity_size(tr.footer_body_len)
+                    : 0u;
+            if (static_cast<uint64_t>(tr.footer_body_len) + expected_par + sizeof(FooterTrailer) == payload.size()) {
+                if (footer_version_out) *footer_version_out = tr.footer_version;
+                if (repaired_body_out) {
+                    repaired_body_out->assign(payload.begin(), payload.begin() + tr.footer_body_len);
+                }
+                return true;
+            }
+        }
+
+        // Self-healing path: determine V2 body_len from either surviving trailer OR Dual-Slot Superblock hint!
+        uint32_t body_len = 0;
+        if (trailer_ok && tr.footer_version >= kFooterVersionV2) {
+            body_len = tr.footer_body_len;
+        } else if (hint_body_len > 0) {
+            body_len = hint_body_len;
+        }
+        if (body_len == 0) return false;
+        const size_t par_len = slab_ecc::rs_interleaved_parity_size(body_len);
+        if (static_cast<uint64_t>(body_len) + par_len + sizeof(FooterTrailer) != payload.size()) {
+            return false;
+        }
+
+        size_t fixed = 0;
+        if (!slab_ecc::rs_interleaved_decode(payload.data(), body_len,
+                                             payload.data() + body_len, par_len, &fixed)) {
+            return false;
+        }
+
+        // Reconstruct clean FooterTrailer + RecordHeader if those were damaged too
+        if (repair_disk && !read_only_) {
+            FooterTrailer clean_tr = tr;
+            clean_tr.footer_record_offset = footer_rec_off;
+            clean_tr.footer_body_len = body_len;
+            clean_tr.footer_version = kFooterVersionV2;
+            clean_tr.trailer_magic = kTrailerMagic;
+            clean_tr.trailer_crc32 = compute_trailer_crc(clean_tr);
+            std::memcpy(payload.data() + body_len + par_len, &clean_tr, sizeof(clean_tr));
+
+            RecordHeader clean_hdr{};
+            clean_hdr.magic = kRecordMagic;
+            clean_hdr.op = kOpFooter;
+            clean_hdr.node_id = hdr_read_ok ? hdr.node_id : next_id_;
+            clean_hdr.timestamp = hdr_read_ok ? hdr.timestamp : now_filetime();
+            clean_hdr.raw_len = static_cast<uint32_t>(payload.size());
+            clean_hdr.stored_len = static_cast<uint32_t>(payload.size());
+            clean_hdr.crc32 = compute_record_crc(clean_hdr, nullptr, 0, payload.data(), payload.size());
+            write_raw_at_locked(footer_rec_off, &clean_hdr, sizeof(clean_hdr));
+            write_raw_at_locked(footer_rec_off + sizeof(clean_hdr), payload.data(), payload.size());
+        }
+
+        const size_t reported_fixed = fixed > 0 ? fixed : 1u; // header/trailer repair counts too
+        ecc_repaired_bytes_.fetch_add(reported_fixed, std::memory_order_relaxed);
+        ecc_repaired_footers_.fetch_add(1, std::memory_order_relaxed);
+        if (repaired_bytes_out) *repaired_bytes_out = reported_fixed;
+        if (footer_version_out) *footer_version_out = kFooterVersionV2;
+        if (repaired_body_out) {
+            repaired_body_out->assign(payload.begin(), payload.begin() + body_len);
+        }
+        return true;
+    }
+
+    bool try_load_from_footer_at_locked(uint64_t footer_rec_off,
+                                        uint64_t footer_end,
+                                        uint32_t hint_body_len) {
+        std::vector<uint8_t> body;
+        uint32_t fver = kFooterVersionV2;
+        size_t fixed = 0;
+        if (!verify_or_repair_footer_at_locked(footer_rec_off, footer_end, hint_body_len,
+                                               !read_only_, &fixed, &body, &fver)) {
+            return false;
+        }
+        if (!deserialize_footer_body_locked(body.data(), body.size(), fver, footer_rec_off)) {
+            return false;
+        }
+        last_footer_offset_ = footer_rec_off;
+        last_footer_end_ = footer_end;
+        last_footer_body_len_ = static_cast<uint32_t>(body.size());
+        ecc_covered_end_ = footer_end;
+        return true;
+    }
+
+    bool try_load_from_tail_footer_locked(uint64_t file_size) {
+        if (file_size < data_start_offset_ + sizeof(RecordHeader) + sizeof(FooterTrailer)) {
+            return false;
+        }
+        FooterTrailer tr{};
+        if (!read_raw_disk_locked(file_size - sizeof(FooterTrailer), &tr, sizeof(tr))) {
+            return false;
+        }
+        if (tr.trailer_magic != kTrailerMagic ||
+            (tr.footer_version != kFooterVersionV1 && tr.footer_version != kFooterVersionV2) ||
+            tr.trailer_crc32 != compute_trailer_crc(tr)) {
+            return false;
+        }
+        const size_t par_len =
+            (tr.footer_version >= kFooterVersionV2)
+                ? slab_ecc::rs_interleaved_parity_size(tr.footer_body_len)
+                : 0u;
+        if (tr.footer_record_offset < data_start_offset_ ||
+            tr.footer_record_offset + sizeof(RecordHeader) + tr.footer_body_len + par_len + sizeof(FooterTrailer) != file_size) {
+            return false;
+        }
+        return try_load_from_footer_at_locked(tr.footer_record_offset, file_size, tr.footer_body_len);
     }
 
     bool write_chunked_wal_locked(SlabNode *node, uint64_t offset,
@@ -2509,100 +3242,333 @@ private:
         file_size = static_cast<uint64_t>(st.st_size);
 #endif
 
-        if (file_size < kFileHeaderSize) {
+        if (file_size == 0) {
             if (read_only_) return;
-            uint8_t header[kFileHeaderSize]{};
-            std::memcpy(header, kFileMagic, sizeof(kFileMagic));
+            format_version_ = 3u;
+            data_start_offset_ = kFileHeaderSizeV3;
+            sb_generation_ = 0;
+            slab_uuid_ = now_filetime();
             truncate_slab_file_locked(0);
-            write_raw_at_locked(0, header, kFileHeaderSize);
-            slab_end_offset_ = kFileHeaderSize;
+            write_superblock_slot_locked(true);
+            slab_end_offset_ = kFileHeaderSizeV3;
+            ecc_covered_end_ = kFileHeaderSizeV3;
             slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
             return;
         }
 
-        uint8_t header[kFileHeaderSize]{};
-        if (!read_raw_locked(0, header, kFileHeaderSize) ||
-            std::memcmp(header, kFileMagic, sizeof(kFileMagic)) != 0) {
-            if (read_only_) return;
-            std::memset(header, 0, sizeof(header));
-            std::memcpy(header, kFileMagic, sizeof(kFileMagic));
-            truncate_slab_file_locked(0);
-            write_raw_at_locked(0, header, kFileHeaderSize);
-            slab_end_offset_ = kFileHeaderSize;
-            slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
-            return;
+        // 1. Validate Dual-Slot V3 Superblock [0..127] (Slot A + Slot B) or legacy V2 header [0..15]
+        bool header_recognized = false;
+        SuperblockSlot active_sb{};
+        bool has_active_sb = false;
+
+        if (file_size >= kFileHeaderSizeV3) {
+            SuperblockSlot s0{}, s1{};
+            const bool ok0 = read_raw_disk_locked(0, &s0, sizeof(s0)) && is_valid_superblock_slot(s0);
+            const bool ok1 = read_raw_disk_locked(sizeof(s0), &s1, sizeof(s1)) && is_valid_superblock_slot(s1);
+            if (ok0 || ok1) {
+                header_recognized = true;
+                has_active_sb = true;
+                if (ok0 && ok1) {
+                    active_sb = (s1.generation > s0.generation) ? s1 : s0;
+                } else {
+                    active_sb = ok0 ? s0 : s1;
+                    ecc_repaired_superblocks_.fetch_add(1, std::memory_order_relaxed);
+                    if (!read_only_) {
+                        write_raw_at_locked(ok0 ? sizeof(s0) : 0, &active_sb, sizeof(active_sb));
+                    }
+                }
+                format_version_ = 3u;
+                data_start_offset_ = kFileHeaderSizeV3;
+                sb_generation_ = active_sb.generation;
+                slab_uuid_ = active_sb.slab_uuid;
+                ecc_stripe_k_ = active_sb.ecc_stripe_k;
+                last_footer_offset_ = active_sb.last_footer_offset;
+                last_footer_end_ = active_sb.last_footer_end;
+                last_footer_body_len_ = active_sb.last_footer_body_len;
+            }
         }
 
-        // Fast path: O(live_nodes) cold reopen from Tail Index Footer!
+        if (!header_recognized && file_size >= kFileHeaderSizeV2) {
+            uint8_t h2[kFileHeaderSizeV2]{};
+            if (read_raw_disk_locked(0, h2, sizeof(h2)) &&
+                std::memcmp(h2, kFileMagicV2, sizeof(kFileMagicV2)) == 0) {
+                header_recognized = true;
+                format_version_ = 2u;
+                data_start_offset_ = kFileHeaderSizeV2;
+                ecc_stripe_k_ = 0; // legacy V2 file
+            }
+        }
+
+        // Anti-Wipe Safety Valve: if BOTH header slots were damaged on a non-empty file,
+        // NEVER blindly truncate(0)! Probe for surviving V3/V2 layout via Footer or SLB2 records.
+        if (!header_recognized) {
+            if (file_size < kFileHeaderSizeV2) {
+                if (read_only_) return;
+                format_version_ = 3u;
+                data_start_offset_ = kFileHeaderSizeV3;
+                sb_generation_ = 0;
+                slab_uuid_ = now_filetime();
+                truncate_slab_file_locked(0);
+                write_superblock_slot_locked(true);
+                slab_end_offset_ = kFileHeaderSizeV3;
+                ecc_covered_end_ = kFileHeaderSizeV3;
+                slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
+                return;
+            }
+            // Probe whether valid SLB2 records start at 128 (V3) or 16 (V2)
+            RecordHeader probe{};
+            if (file_size >= kFileHeaderSizeV3 + sizeof(RecordHeader) &&
+                read_raw_disk_locked(kFileHeaderSizeV3, &probe, sizeof(probe)) &&
+                probe.magic == kRecordMagic) {
+                format_version_ = 3u;
+                data_start_offset_ = kFileHeaderSizeV3;
+                ecc_repaired_superblocks_.fetch_add(1, std::memory_order_relaxed);
+            } else if (file_size >= kFileHeaderSizeV2 + sizeof(RecordHeader) &&
+                       read_raw_disk_locked(kFileHeaderSizeV2, &probe, sizeof(probe)) &&
+                       probe.magic == kRecordMagic) {
+                format_version_ = 2u;
+                data_start_offset_ = kFileHeaderSizeV2;
+                ecc_stripe_k_ = 0;
+            } else {
+                // Try tail footer detection (works even if both superblock slots were wiped!)
+                format_version_ = 3u;
+                data_start_offset_ = kFileHeaderSizeV3;
+                if (!try_load_from_tail_footer_locked(file_size)) {
+                    format_version_ = 2u;
+                    data_start_offset_ = kFileHeaderSizeV2;
+                    if (!try_load_from_tail_footer_locked(file_size)) {
+                        // Unrecognizable non-empty file: keep empty in memory, DO NOT destroy disk bytes!
+                        slab_end_offset_ = file_size;
+                        slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                if (format_version_ == 3u && !read_only_) {
+                    ecc_repaired_superblocks_.fetch_add(1, std::memory_order_relaxed);
+                    write_superblock_slot_locked(true);
+                }
+                slab_end_offset_ = file_size;
+                slab_end_offset_atomic_.store(file_size, std::memory_order_relaxed);
+                return;
+            }
+        }
+
+        // L1 / L2 Fast Path: Tail Index Footer (CRC fast path -> RS(255,223) self-heal!)
         if (try_load_from_tail_footer_locked(file_size)) {
             slab_end_offset_ = file_size;
+            ecc_covered_end_ = file_size;
             slab_end_offset_atomic_.store(file_size, std::memory_order_relaxed);
+            if (!header_recognized && format_version_ == 3u && !read_only_) {
+                write_superblock_slot_locked(true);
+            }
             return;
         }
 
-        // Fallback: full CRC32-verified WAL replay (unclean shutdown / mid-write tail)
+        // L3 Fast-Incremental Path: Superblock points to last valid Footer (survives smashed EOF
+        // trailer, smashed RecordHeader, OR trailing incremental WAL writes appended after Footer!)
+        if (has_active_sb &&
+            active_sb.last_footer_offset >= data_start_offset_ &&
+            active_sb.last_footer_end <= file_size &&
+            active_sb.last_footer_body_len > 0 &&
+            try_load_from_footer_at_locked(active_sb.last_footer_offset,
+                                           active_sb.last_footer_end,
+                                           active_sb.last_footer_body_len)) {
+            uint64_t final_end = active_sb.last_footer_end;
+            if (active_sb.last_footer_end < file_size) {
+                bool had_mid_corrupt = false;
+                final_end = replay_locked(active_sb.last_footer_end, file_size, true, &had_mid_corrupt);
+                if (!read_only_ && !had_mid_corrupt && final_end < file_size) {
+                    truncate_slab_file_locked(final_end);
+                } else if (had_mid_corrupt) {
+                    final_end = file_size;
+                }
+            }
+            slab_end_offset_ = final_end;
+            slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
+            return;
+        }
+
+        // L4 Fallback: Full CRC32-verified WAL replay with P+Q Data Stripe self-heal + SLB2 resync!
         by_id_.clear();
         root_ = nullptr;
         checkpoints_.clear();
+        ecc_stripes_.clear();
         file_count_ = 0;
         dir_count_ = 0;
         init_root_locked();
-        const uint64_t valid_end = replay_locked(file_size);
-        if (!read_only_ && valid_end < file_size) {
+        ecc_covered_end_ = data_start_offset_;
+        if (format_version_ == 3u) {
+            discover_ecc_stripes_locked(file_size);
+        }
+        bool had_mid_corrupt = false;
+        const uint64_t valid_end = replay_locked(data_start_offset_, file_size, true, &had_mid_corrupt);
+        if (!read_only_ && !had_mid_corrupt && valid_end < file_size) {
             truncate_slab_file_locked(valid_end);
         }
-        slab_end_offset_ = valid_end;
+        slab_end_offset_ = had_mid_corrupt ? file_size : valid_end;
         slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
+        if (!header_recognized && format_version_ == 3u && !read_only_) {
+            write_superblock_slot_locked(true);
+        }
     }
 
-    uint64_t replay_locked(uint64_t limit_offset) {
-        uint64_t pos = kFileHeaderSize;
-        std::vector<uint8_t> name_buf;
+    uint64_t find_next_valid_record_locked(uint64_t start_pos, uint64_t limit_offset) {
+        constexpr size_t kScanChunk = 65536u;
+        std::vector<uint8_t> buf;
+        uint64_t pos = start_pos;
         while (pos + sizeof(RecordHeader) <= limit_offset) {
-            RecordHeader hdr{};
-            if (!read_raw_locked(pos, &hdr, sizeof(hdr))) break;
-            if (hdr.magic != kRecordMagic) break;
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(kScanChunk, limit_offset - pos));
+            buf.resize(want);
+            if (!read_raw_locked(pos, buf.data(), want)) break;
+            for (size_t i = 0; i + sizeof(RecordHeader) <= want; ++i) {
+                uint32_t m = 0;
+                std::memcpy(&m, buf.data() + i, sizeof(m));
+                if (m != kRecordMagic) continue;
+                RecordHeader hdr{};
+                std::memcpy(&hdr, buf.data() + i, sizeof(hdr));
+                if (hdr.op < kOpCreateFile || hdr.op > kOpEccStripe) continue;
+                if (hdr.stored_len > 64u * 1024u * 1024u) continue;
+                const uint64_t body_len =
+                    static_cast<uint64_t>(hdr.name_len) + static_cast<uint64_t>(hdr.stored_len);
+                const uint64_t cand = pos + i;
+                if (cand + sizeof(hdr) + body_len > limit_offset) continue;
 
-            const uint64_t body_len =
-                static_cast<uint64_t>(hdr.name_len) + static_cast<uint64_t>(hdr.stored_len);
-            if (pos + sizeof(hdr) + body_len > limit_offset) break;
-
-            name_buf.resize(hdr.name_len);
-            if (hdr.name_len > 0 &&
-                !read_raw_locked(pos + sizeof(hdr), name_buf.data(), hdr.name_len)) {
-                break;
-            }
-
-            const uint64_t data_slab_off = pos + sizeof(hdr) + hdr.name_len;
-            RecordHeader hdr_zero = hdr;
-            hdr_zero.crc32 = 0;
-            uint32_t crc = crc32_update(0, reinterpret_cast<const uint8_t *>(&hdr_zero), sizeof(hdr_zero));
-            if (hdr.name_len > 0) {
-                crc = crc32_update(crc, name_buf.data(), hdr.name_len);
-            }
-            bool io_ok = true;
-            if (hdr.stored_len > 0) {
-                uint8_t chunk[65536];
+                // Verify full CRC32 before accepting resync point!
+                std::vector<uint8_t> nbuf(hdr.name_len);
+                if (hdr.name_len > 0 && !read_raw_locked(cand + sizeof(hdr), nbuf.data(), hdr.name_len)) {
+                    continue;
+                }
+                RecordHeader hz = hdr;
+                hz.crc32 = 0;
+                uint32_t crc = crc32_update(0, reinterpret_cast<const uint8_t *>(&hz), sizeof(hz));
+                if (hdr.name_len > 0) crc = crc32_update(crc, nbuf.data(), hdr.name_len);
+                bool ok = true;
                 uint64_t rem = hdr.stored_len;
-                uint64_t cur = data_slab_off;
+                uint64_t cur = cand + sizeof(hdr) + hdr.name_len;
+                uint8_t chunk[16384];
                 while (rem > 0) {
                     const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, sizeof(chunk)));
-                    if (!read_raw_locked(cur, chunk, n)) {
-                        io_ok = false;
-                        break;
-                    }
+                    if (!read_raw_locked(cur, chunk, n)) { ok = false; break; }
                     crc = crc32_update(crc, chunk, n);
                     cur += n;
                     rem -= n;
                 }
+                if (ok && crc == hdr.crc32) {
+                    return cand;
+                }
             }
-            if (!io_ok || crc != hdr.crc32) break;
+            if (pos + want >= limit_offset) break;
+            pos += want - sizeof(RecordHeader) + 1;
+        }
+        return limit_offset;
+    }
 
-            if (hdr.op != kOpFooter) {
+    uint64_t replay_locked(uint64_t start_offset, uint64_t limit_offset,
+                           bool allow_resync, bool *had_mid_corrupt_out = nullptr) {
+        if (had_mid_corrupt_out) *had_mid_corrupt_out = false;
+        uint64_t pos = start_offset;
+        std::vector<uint8_t> name_buf;
+        while (pos + sizeof(RecordHeader) <= limit_offset) {
+            bool repaired_attempt = false;
+            RecordHeader hdr{};
+            uint64_t data_slab_off = 0;
+            uint64_t body_len = 0;
+            bool record_valid = false;
+
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (!read_raw_locked(pos, &hdr, sizeof(hdr))) break;
+                const bool magic_ok = (hdr.magic == kRecordMagic &&
+                                       hdr.op >= kOpCreateFile && hdr.op <= kOpEccStripe &&
+                                       hdr.stored_len <= 64u * 1024u * 1024u);
+                body_len = static_cast<uint64_t>(hdr.name_len) + static_cast<uint64_t>(hdr.stored_len);
+                if (magic_ok && pos + sizeof(hdr) + body_len <= limit_offset) {
+                    name_buf.resize(hdr.name_len);
+                    bool io_ok = (hdr.name_len == 0) ||
+                                 read_raw_locked(pos + sizeof(hdr), name_buf.data(), hdr.name_len);
+                    data_slab_off = pos + sizeof(hdr) + hdr.name_len;
+                    RecordHeader hdr_zero = hdr;
+                    hdr_zero.crc32 = 0;
+                    uint32_t crc = crc32_update(0, reinterpret_cast<const uint8_t *>(&hdr_zero), sizeof(hdr_zero));
+                    if (io_ok && hdr.name_len > 0) {
+                        crc = crc32_update(crc, name_buf.data(), hdr.name_len);
+                    }
+                    if (io_ok && hdr.stored_len > 0) {
+                        uint8_t chunk[65536];
+                        uint64_t rem = hdr.stored_len;
+                        uint64_t cur = data_slab_off;
+                        while (rem > 0) {
+                            const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, sizeof(chunk)));
+                            if (!read_raw_locked(cur, chunk, n)) {
+                                io_ok = false;
+                                break;
+                            }
+                            crc = crc32_update(crc, chunk, n);
+                            cur += n;
+                            rem -= n;
+                        }
+                    }
+                    if (io_ok && crc == hdr.crc32) {
+                        record_valid = true;
+                        break;
+                    }
+                }
+                // First failure at `pos`: attempt P+Q Data ECC Stripe self-heal before giving up!
+                if (!repaired_attempt && format_version_ == 3u) {
+                    repaired_attempt = true;
+                    const uint64_t span_hint =
+                        (magic_ok && pos + sizeof(hdr) + body_len <= limit_offset)
+                            ? (sizeof(hdr) + body_len)
+                            : slab_ecc::kStripePageSize;
+                    if (try_repair_range_locked(pos, span_hint, limit_offset)) {
+                        continue; // retry reading & verifying healed record!
+                    }
+                }
+                break;
+            }
+
+            if (!record_valid) {
+                if (allow_resync) {
+                    const uint64_t next_ok = find_next_valid_record_locked(pos + 4, limit_offset);
+                    if (next_ok < limit_offset) {
+                        if (had_mid_corrupt_out) *had_mid_corrupt_out = true;
+                        pos = next_ok;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            if (hdr.op == kOpEccStripe) {
+                if (hdr.stored_len >= sizeof(EccStripeHeaderWire)) {
+                    EccStripeHeaderWire sh{};
+                    if (read_raw_locked(data_slab_off, &sh, sizeof(sh)) &&
+                        sh.page_count > 0 && sh.page_count <= slab_ecc::kStripeMaxPages &&
+                        sh.page_size == slab_ecc::kStripePageSize) {
+                        EccStripeIndexWire meta{};
+                        meta.stripe_start = sh.stripe_start;
+                        meta.record_data_off = data_slab_off;
+                        meta.raw_span = sh.raw_span;
+                        meta.page_count = sh.page_count;
+                        meta.page_size = sh.page_size;
+                        bool exists = false;
+                        for (const auto &em : ecc_stripes_) {
+                            if (em.record_data_off == meta.record_data_off) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists) ecc_stripes_.push_back(meta);
+                        ecc_covered_end_ = pos + sizeof(hdr) + body_len;
+                    }
+                }
+                record_count_.fetch_add(1, std::memory_order_relaxed);
+            } else if (hdr.op != kOpFooter) {
                 const std::wstring name_w =
                     utf8_to_wide(reinterpret_cast<const char *>(name_buf.data()), hdr.name_len);
                 apply_replayed_record_locked(hdr, name_w, data_slab_off);
                 record_count_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ecc_covered_end_ = pos + sizeof(hdr) + body_len;
             }
             pos += sizeof(hdr) + body_len;
         }
@@ -2618,6 +3584,10 @@ private:
         switch (hdr.op) {
             case kOpCreateFile:
             case kOpMkdir: {
+                if (hdr.node_id <= 1 || hdr.node_id == hdr.parent_id ||
+                    by_id_.find(hdr.node_id) != by_id_.end()) {
+                    return;
+                }
                 auto pit = by_id_.find(hdr.parent_id);
                 if (pit == by_id_.end() || !pit->second->is_dir) return;
                 const std::wstring folded = fold_leaf(name_w);
@@ -2708,9 +3678,15 @@ private:
             case kOpRename: {
                 auto it = by_id_.find(hdr.node_id);
                 auto tpit = by_id_.find(hdr.parent_id);
-                if (it == by_id_.end() || tpit == by_id_.end() || !tpit->second->is_dir) return;
+                if (it == by_id_.end() || it->second->id == 1 ||
+                    tpit == by_id_.end() || !tpit->second->is_dir) return;
                 SlabNode *node = it->second.get();
                 SlabNode *to_parent = tpit->second.get();
+                if (node->is_dir) {
+                    for (SlabNode *cur = to_parent; cur != nullptr; cur = parent_of_locked(cur)) {
+                        if (cur->id == node->id) return;
+                    }
+                }
                 const std::wstring to_folded = fold_leaf(name_w);
                 const bool same_slot = (to_parent->id == node->parent_id && to_folded == node->folded_name);
                 if (!same_slot) {
@@ -2798,42 +3774,52 @@ private:
 
         const size_t meta_total = sizeof(hdr) + name_utf8.size();
 
-        std::lock_guard<std::mutex> wlk(io_write_mu_);
-        const uint64_t start_off = slab_end_offset_;
-        if (out_data_slab_offset) {
-            *out_data_slab_offset = start_off + meta_total;
+        {
+            std::lock_guard<std::mutex> wlk(io_write_mu_);
+            const uint64_t start_off = slab_end_offset_;
+            if (out_data_slab_offset) {
+                *out_data_slab_offset = start_off + meta_total;
+            }
+
+            if (meta_total + stored_len <= 262144u) {
+                write_scratch_.resize(meta_total + stored_len);
+                std::memcpy(write_scratch_.data(), &hdr, sizeof(hdr));
+                if (!name_utf8.empty()) {
+                    std::memcpy(write_scratch_.data() + sizeof(hdr), name_utf8.data(), name_utf8.size());
+                }
+                if (stored_len > 0) {
+                    std::memcpy(write_scratch_.data() + meta_total, stored_data, stored_len);
+                }
+                if (!write_raw_at_locked(start_off, write_scratch_.data(), write_scratch_.size())) {
+                    return false;
+                }
+            } else {
+                write_scratch_.resize(meta_total);
+                std::memcpy(write_scratch_.data(), &hdr, sizeof(hdr));
+                if (!name_utf8.empty()) {
+                    std::memcpy(write_scratch_.data() + sizeof(hdr), name_utf8.data(), name_utf8.size());
+                }
+                if (!write_raw_at_locked(start_off, write_scratch_.data(), meta_total)) {
+                    return false;
+                }
+                if (stored_len > 0 &&
+                    !write_raw_at_locked(start_off + meta_total, stored_data, stored_len)) {
+                    return false;
+                }
+            }
+
+            slab_end_offset_ = start_off + meta_total + stored_len;
+            slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
+            record_count_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        if (meta_total + stored_len <= 262144u) {
-            write_scratch_.resize(meta_total + stored_len);
-            std::memcpy(write_scratch_.data(), &hdr, sizeof(hdr));
-            if (!name_utf8.empty()) {
-                std::memcpy(write_scratch_.data() + sizeof(hdr), name_utf8.data(), name_utf8.size());
-            }
-            if (stored_len > 0) {
-                std::memcpy(write_scratch_.data() + meta_total, stored_data, stored_len);
-            }
-            if (!write_raw_at_locked(start_off, write_scratch_.data(), write_scratch_.size())) {
-                return false;
-            }
-        } else {
-            write_scratch_.resize(meta_total);
-            std::memcpy(write_scratch_.data(), &hdr, sizeof(hdr));
-            if (!name_utf8.empty()) {
-                std::memcpy(write_scratch_.data() + sizeof(hdr), name_utf8.data(), name_utf8.size());
-            }
-            if (!write_raw_at_locked(start_off, write_scratch_.data(), meta_total)) {
-                return false;
-            }
-            if (stored_len > 0 &&
-                !write_raw_at_locked(start_off + meta_total, stored_data, stored_len)) {
-                return false;
+        // Automatically emit a RAID-6 P+Q Data ECC Stripe whenever a full stripe (default 256 KiB) accumulates!
+        if (op != kOpEccStripe && op != kOpFooter && ecc_stripe_k_ > 0 && format_version_ == 3u) {
+            const uint64_t full_bytes = static_cast<uint64_t>(ecc_stripe_k_) * slab_ecc::kStripePageSize;
+            if (slab_end_offset_atomic_.load(std::memory_order_relaxed) >= ecc_covered_end_ + full_bytes) {
+                maybe_emit_ecc_stripes_locked(false);
             }
         }
-
-        slab_end_offset_ = start_off + meta_total + stored_len;
-        slab_end_offset_atomic_.store(slab_end_offset_, std::memory_order_relaxed);
-        record_count_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -2851,17 +3837,43 @@ private:
         std::lock_guard<std::mutex> rlk(io_read_mu_);
         return read_raw_locked(offset, buf, len);
 #else
-        return read_raw_locked(offset, buf, len);
+        if (has_repaired_pages_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> rlk(io_read_mu_);
+            return read_raw_locked(offset, buf, len);
+        }
+        return read_raw_disk_locked(offset, buf, len);
 #endif
     }
 
-    bool read_raw_locked(uint64_t offset, void *buf, size_t len) {
+    bool read_raw_disk_locked(uint64_t offset, void *buf, size_t len) {
 #ifdef _WIN32
         HANDLE h = (read_handle_ != INVALID_HANDLE_VALUE) ? read_handle_ : write_handle_;
         return raw_read_at_handle(h, offset, buf, len);
 #else
         return raw_read_at_handle(fd_, offset, buf, len);
 #endif
+    }
+
+    bool read_raw_locked(uint64_t offset, void *buf, size_t len) {
+        if (!read_raw_disk_locked(offset, buf, len)) return false;
+        if (!has_repaired_pages_.load(std::memory_order_acquire) || repaired_pages_.empty()) {
+            return true;
+        }
+        // Overlay any in-memory self-healed slices (used in read-only salvage over damaged disk)
+        auto *dst = static_cast<uint8_t *>(buf);
+        const uint64_t req_end = offset + len;
+        for (const auto &kv : repaired_pages_) {
+            const uint64_t p_start = kv.first;
+            const uint64_t p_end = p_start + kv.second.size();
+            const uint64_t ov_s = std::max(offset, p_start);
+            const uint64_t ov_e = std::min(req_end, p_end);
+            if (ov_e > ov_s) {
+                std::memcpy(dst + (ov_s - offset),
+                            kv.second.data() + (ov_s - p_start),
+                            static_cast<size_t>(ov_e - ov_s));
+            }
+        }
+        return true;
     }
 
     bool truncate_slab_file_locked(uint64_t new_size) {
@@ -2902,12 +3914,24 @@ private:
     bool read_only_ = false;
     bool loaded_from_footer_ = false;
     bool dirty_since_footer_ = false;
+    uint32_t format_version_ = 3u;
+    uint32_t data_start_offset_ = kFileHeaderSizeV3;
+    uint32_t ecc_stripe_k_ = kDefaultEccStripeK;
+    uint64_t sb_generation_ = 0;
+    uint64_t slab_uuid_ = 0;
+    uint64_t last_footer_offset_ = 0;
+    uint64_t last_footer_end_ = 0;
+    uint32_t last_footer_body_len_ = 0;
+    uint64_t ecc_covered_end_ = kFileHeaderSizeV3;
     uint64_t large_blob_threshold_ = kDefaultLargeBlobThresholdBytes;
 
     mutable std::shared_mutex mu_;
     SlabNode *root_ = nullptr;
     std::unordered_map<uint64_t, std::unique_ptr<SlabNode>> by_id_;
     std::unordered_map<std::wstring, uint64_t> checkpoints_;
+    std::vector<EccStripeIndexWire> ecc_stripes_;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> repaired_pages_;
+    std::atomic<bool> has_repaired_pages_{false};
     HotReadCache hot_cache_;
     std::vector<uint8_t> lz4_scratch_;
     uint64_t next_id_ = 1;
@@ -2924,6 +3948,10 @@ private:
     std::atomic<uint64_t> compressed_raw_bytes_{0};
     std::atomic<uint64_t> compressed_stored_bytes_{0};
     std::atomic<uint64_t> compactions_{0};
+    std::atomic<uint64_t> ecc_repaired_bytes_{0};
+    std::atomic<uint64_t> ecc_repaired_pages_{0};
+    std::atomic<uint64_t> ecc_repaired_footers_{0};
+    std::atomic<uint64_t> ecc_repaired_superblocks_{0};
 
 #ifdef _WIN32
     HANDLE write_handle_ = INVALID_HANDLE_VALUE;
@@ -3008,6 +4036,14 @@ bool slab_backend_stats(const Backend *backend, SlabStats *out) {
     if (!sb || !out) return false;
     sb->fill_stats(out);
     return true;
+}
+
+bool slab_backend_scrub_and_repair(Backend *backend,
+                                   SlabScrubReport *out,
+                                   bool repair) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb) return false;
+    return sb->scrub_and_repair(out, repair);
 }
 
 int slab_backend_set_attrs(Backend *backend,

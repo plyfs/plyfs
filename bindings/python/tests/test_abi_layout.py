@@ -20,7 +20,7 @@ from plyfs._native import (
 
 
 def test_sdk_version_and_abi_layout() -> None:
-    assert plyfs.sdk_version() == "0.3.5"
+    assert plyfs.sdk_version() == plyfs.__version__
     layout = get_abi_layout()
     assert layout.version == 1
     assert layout.struct_size == ctypes.sizeof(PlyfsSdkAbiLayout)

@@ -37,6 +37,17 @@
 
 /* Include standard C & host POSIX headers BEFORE compatibility macros so host
  * declarations and include guards are established cleanly. */
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -76,20 +87,27 @@ static inline void plyfs_posix_copy_host_stat_(const struct stat *src,
     dst->st_size = (int64_t)src->st_size;
     dst->st_blksize = (int64_t)src->st_blksize;
     dst->st_blocks = (int64_t)src->st_blocks;
-#ifdef __APPLE__
+#if defined(__APPLE__) && (defined(_DARWIN_C_SOURCE) || !defined(_POSIX_C_SOURCE))
     dst->st_atim.tv_sec = (int64_t)src->st_atimespec.tv_sec;
     dst->st_atim.tv_nsec = (int64_t)src->st_atimespec.tv_nsec;
     dst->st_mtim.tv_sec = (int64_t)src->st_mtimespec.tv_sec;
     dst->st_mtim.tv_nsec = (int64_t)src->st_mtimespec.tv_nsec;
     dst->st_ctim.tv_sec = (int64_t)src->st_ctimespec.tv_sec;
     dst->st_ctim.tv_nsec = (int64_t)src->st_ctimespec.tv_nsec;
-#else
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE) || defined(__cplusplus)
     dst->st_atim.tv_sec = (int64_t)src->st_atim.tv_sec;
     dst->st_atim.tv_nsec = (int64_t)src->st_atim.tv_nsec;
     dst->st_mtim.tv_sec = (int64_t)src->st_mtim.tv_sec;
     dst->st_mtim.tv_nsec = (int64_t)src->st_mtim.tv_nsec;
     dst->st_ctim.tv_sec = (int64_t)src->st_ctim.tv_sec;
     dst->st_ctim.tv_nsec = (int64_t)src->st_ctim.tv_nsec;
+#else
+    dst->st_atim.tv_sec = (int64_t)src->st_atime;
+    dst->st_atim.tv_nsec = 0;
+    dst->st_mtim.tv_sec = (int64_t)src->st_mtime;
+    dst->st_mtim.tv_nsec = 0;
+    dst->st_ctim.tv_sec = (int64_t)src->st_ctime;
+    dst->st_ctim.tv_nsec = 0;
 #endif
     dst->st_atime_sec = dst->st_atim.tv_sec;
     dst->st_mtime_sec = dst->st_mtim.tv_sec;

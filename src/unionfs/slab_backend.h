@@ -123,8 +123,33 @@ struct SlabStats {
     uint64_t external_blob_bytes = 0;
     uint64_t compactions = 0;
     bool     loaded_from_footer = false;
+    uint32_t format_version = 3;
+    uint32_t ecc_stripe_k = 64;
+    uint64_t ecc_stripes = 0;
+    uint64_t ecc_repaired_bytes = 0;
+    uint64_t ecc_repaired_pages = 0;
+    uint64_t ecc_repaired_footers = 0;
+    uint64_t ecc_repaired_superblocks = 0;
 };
 
 bool slab_backend_stats(const Backend *backend, SlabStats *out);
+
+/// Result of full-slab ECC scrub and self-healing repair (`slab_backend_scrub_and_repair`).
+struct SlabScrubReport {
+    uint64_t stripes_checked = 0;
+    uint64_t pages_checked = 0;
+    uint64_t corrupted_pages = 0;
+    uint64_t repaired_pages = 0;
+    uint64_t unrecoverable_pages = 0;
+    uint64_t footer_repaired_bytes = 0;
+    bool     superblock_repaired = false;
+    bool     healthy = true;
+};
+
+/// Verify all ECC data stripes, superblock slots, and index footer; when `repair` is true
+/// (and backend is writable), automatically repair damaged pages/superblock/footer in place.
+bool slab_backend_scrub_and_repair(Backend *backend,
+                                   SlabScrubReport *out,
+                                   bool repair = true);
 
 } // namespace plyfs

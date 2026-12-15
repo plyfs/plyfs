@@ -221,11 +221,13 @@ int main() {
             const double wal_ms = std::chrono::duration<double, std::milli>(w1 - w0).count();
             plyfs::SlabStats st{};
             CHECK(plyfs::slab_backend_stats(b.get(), &st));
-            CHECK(!st.loaded_from_footer); // corrupted tail forced full WAL replay
+            // PLYSLAB3: Dual-Slot Superblock locates the intact footer before the corrupt tail
+            // and performs O(1) footer load + incremental tail truncation!
+            CHECK(st.loaded_from_footer);
             CHECK(st.file_count == 10001);
             CHECK(read_all(b.get(), L"items\\post_footer.txt") == "after_footer_alive");
             CHECK(read_all(b.get(), L"items\\d15\\f9999.dat") == payload);
-            std::printf("[test_slab] 10,001-file crash WAL replay fallback: %.2f ms\n", wal_ms);
+            std::printf("[test_slab] 10,001-file superblock-assisted tail recovery: %.2f ms\n", wal_ms);
         }
     }
 

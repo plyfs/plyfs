@@ -151,11 +151,12 @@ jobs:
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
+            test_slab_backend test_slab_fuzz test_cowgit_submount_isolation \
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
           ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
+            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/hello_fuse2.exe" --version
@@ -173,11 +174,12 @@ jobs:
       - name: Run Windows Python SDK & M2/M3 protocol tests
         shell: pwsh
         run: |
-          python -m pip install --quiet pytest
+          $pyExe = (Get-Command python).Source
+          & $pyExe -m pip install --quiet pytest
           $mingwBin = "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
           if (Test-Path $mingwBin) {
             $env:PLYFS_DLL_DIRS = $mingwBin
-            $env:PATH = "$env:PATH;$mingwBin"
+            $env:PATH = "$mingwBin;$env:PATH"
           }
           $env:PYTHONDONTWRITEBYTECODE = "1"
           $env:PYTHONPATH = "$PWD\bindings\python"
@@ -185,7 +187,7 @@ jobs:
           $env:PLYFS_CLI_BIN = "$PWD\bld-cowgit\plyfs.exe"
           $env:PLYFS_FUSE3_DEMOS_DIR = "$PWD\bld-cowgit"
           $env:PLYFS_COWGIT_BIN = "$PWD\bld-cowgit\cowgit.exe"
-          python -m pytest -v -o "cache_dir=$env:RUNNER_TEMP\plyfs_pytest_cache" `
+          & $pyExe -m pytest -v -o "cache_dir=$env:RUNNER_TEMP\plyfs_pytest_cache" `
             bindings/python/tests/test_abi_layout.py `
             bindings/python/tests/test_vfs_open.py `
             bindings/python/tests/test_http_zip.py `

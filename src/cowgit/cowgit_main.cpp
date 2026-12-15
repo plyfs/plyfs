@@ -393,9 +393,11 @@ int cmd_slab(const std::vector<std::string> &args,
              bool as_json) {
     if (args.empty() || args[0] == "-h" || args[0] == "--help") {
         std::printf(
-            "Usage: cowgit slab <stats|compact> <id|path> [--json]\n\n"
-            "  stats <id|path>    Inspect upper.slab size, live bytes, LZ4 ratio, and external blobs\n"
-            "  compact <id|path>  Compact upper.slab (quiesces if mounted) and rewrite Tail Index Footer\n");
+            "Usage: cowgit slab <stats|compact|verify|repair> <id|path> [--json]\n\n"
+            "  stats <id|path>    Inspect upper.slab size, live bytes, LZ4 ratio, ECC stripes, and external blobs\n"
+            "  compact <id|path>  Compact upper.slab (quiesces if mounted) and rewrite RS-protected Footer\n"
+            "  verify <id|path>   Scrub all 4 KiB pages, superblock slots, and RS(255,223) footer (read-only)\n"
+            "  repair <id|path>   Scrub and self-heal damaged superblock/footer/data pages in place via ECC\n");
         return 0;
     }
 #ifndef PLYFS_HAVE_SLAB_BACKEND
@@ -404,7 +406,7 @@ int cmd_slab(const std::vector<std::string> &args,
     return 1;
 #else
     const std::string sub = args[0];
-    if (sub != "stats" && sub != "compact") {
+    if (sub != "stats" && sub != "compact" && sub != "verify" && sub != "repair") {
         print_error(as_json, "unknown slab subcommand: " + sub);
         return 2;
     }
@@ -415,19 +417,34 @@ int cmd_slab(const std::vector<std::string> &args,
     fs::path cg_root;
     StoreEntry entry;
     std::string err;
-    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+    std::error_code ec;
+    fs::path target_path(args[1]);
+    fs::path slab_target;
+    std::string target_id;
+    bool has_entry = false;
+    if (fs::is_regular_file(target_path, ec) && target_path.extension() == ".slab") {
+        slab_target = target_path;
+        target_id = target_path.string();
+    } else if (fs::is_regular_file(target_path / "upper.slab", ec)) {
+        slab_target = target_path / "upper.slab";
+        target_id = target_path.string();
+    } else if (resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        has_entry = true;
+        target_id = entry.id;
+        slab_target = fs::path(entry.cow_dir_abs) / "upper.slab";
+        if (!fs::is_regular_file(slab_target, ec)) {
+            print_error(as_json, "entry does not use SlabUpper (no upper.slab in " + entry.cow_dir_abs + ")");
+            return 1;
+        }
+    } else {
         print_error(as_json, err);
         return 1;
     }
-    std::error_code ec;
-    const fs::path slab_file = fs::path(entry.cow_dir_abs) / "upper.slab";
-    if (!fs::is_regular_file(slab_file, ec)) {
-        print_error(as_json, "entry does not use SlabUpper (no upper.slab in " + entry.cow_dir_abs + ")");
-        return 1;
-    }
+    const fs::path slab_file = slab_target;
+    const std::wstring slab_open_w = slab_file.wstring();
 
     if (sub == "stats") {
-        auto slab = plyfs::make_slab_backend_readonly(fs::path(entry.cow_dir_abs).wstring());
+        auto slab = plyfs::make_slab_backend_readonly(slab_open_w);
         plyfs::SlabStats st{};
         if (!slab || !plyfs::slab_backend_stats(slab.get(), &st)) {
             print_error(as_json, "failed inspecting upper.slab");
@@ -438,12 +455,14 @@ int cmd_slab(const std::vector<std::string> &args,
             : 0.0;
         if (as_json) {
             std::printf(
-                "{\"ok\": true, \"id\": %s, \"slab_bytes\": %llu, \"live_bytes\": %llu, "
+                "{\"ok\": true, \"id\": %s, \"format_version\": %u, \"slab_bytes\": %llu, \"live_bytes\": %llu, "
                 "\"dead_pct\": %.1f, \"file_count\": %llu, \"dir_count\": %llu, "
                 "\"compressed_chunks\": %llu, \"compressed_raw_bytes\": %llu, "
                 "\"compressed_stored_bytes\": %llu, \"external_blob_count\": %llu, "
-                "\"external_blob_bytes\": %llu, \"loaded_from_footer\": %s}\n",
-                json::quote(entry.id).c_str(),
+                "\"external_blob_bytes\": %llu, \"ecc_stripe_k\": %u, \"ecc_stripes\": %llu, "
+                "\"ecc_repaired_pages\": %llu, \"ecc_repaired_footers\": %llu, \"loaded_from_footer\": %s}\n",
+                json::quote(target_id).c_str(),
+                st.format_version,
                 static_cast<unsigned long long>(st.slab_bytes),
                 static_cast<unsigned long long>(st.live_bytes),
                 dead_pct,
@@ -454,14 +473,19 @@ int cmd_slab(const std::vector<std::string> &args,
                 static_cast<unsigned long long>(st.compressed_stored_bytes),
                 static_cast<unsigned long long>(st.external_blob_count),
                 static_cast<unsigned long long>(st.external_blob_bytes),
+                st.ecc_stripe_k,
+                static_cast<unsigned long long>(st.ecc_stripes),
+                static_cast<unsigned long long>(st.ecc_repaired_pages),
+                static_cast<unsigned long long>(st.ecc_repaired_footers),
                 st.loaded_from_footer ? "true" : "false");
         } else {
-            std::printf("SlabUpper stats for %s\n"
+            std::printf("SlabUpper stats for %s (PLYSLAB%u)\n"
                         "  slab file  : %s (%llu B, live %llu B, dead %.1f%%)\n"
                         "  entries    : %llu files, %llu dirs (footer: %s)\n"
                         "  LZ4 chunks : %llu (%llu B -> %llu B)\n"
+                        "  ECC stripes: %llu (K=%u, repaired pages=%llu, footers=%llu)\n"
                         "  ext blobs  : %llu (%llu B)\n",
-                        entry.id.c_str(), slab_file.string().c_str(),
+                        target_id.c_str(), st.format_version, slab_file.string().c_str(),
                         static_cast<unsigned long long>(st.slab_bytes),
                         static_cast<unsigned long long>(st.live_bytes),
                         dead_pct,
@@ -471,14 +495,75 @@ int cmd_slab(const std::vector<std::string> &args,
                         static_cast<unsigned long long>(st.compressed_chunks),
                         static_cast<unsigned long long>(st.compressed_raw_bytes),
                         static_cast<unsigned long long>(st.compressed_stored_bytes),
+                        static_cast<unsigned long long>(st.ecc_stripes),
+                        st.ecc_stripe_k,
+                        static_cast<unsigned long long>(st.ecc_repaired_pages),
+                        static_cast<unsigned long long>(st.ecc_repaired_footers),
                         static_cast<unsigned long long>(st.external_blob_count),
                         static_cast<unsigned long long>(st.external_blob_bytes));
         }
         return 0;
     }
 
+    if (sub == "verify" || sub == "repair") {
+        const bool do_repair = (sub == "repair");
+        const bool was_mounted = do_repair && has_entry && engine_status(entry).mounted;
+        if (was_mounted && !engine_unmount(entry, false, &err)) {
+            print_error(as_json, "failed unmounting before repair: " + err);
+            return 1;
+        }
+        plyfs::SlabScrubReport rep{};
+        bool healthy = false;
+        {
+            auto slab = do_repair ? plyfs::make_slab_backend(slab_open_w)
+                                  : plyfs::make_slab_backend_readonly(slab_open_w);
+            if (!slab) {
+                print_error(as_json, "failed opening upper.slab");
+                return 1;
+            }
+            healthy = plyfs::slab_backend_scrub_and_repair(slab.get(), &rep, do_repair);
+        }
+        if (was_mounted) {
+            MountOptions mopts;
+            mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            std::string merr;
+            engine_mount(entry, mopts, &merr);
+        }
+        if (as_json) {
+            std::printf(
+                "{\"ok\": %s, \"healthy\": %s, \"id\": %s, \"repaired\": %s, "
+                "\"stripes_checked\": %llu, \"pages_checked\": %llu, \"corrupted_pages\": %llu, "
+                "\"repaired_pages\": %llu, \"unrecoverable_pages\": %llu, "
+                "\"footer_repaired_bytes\": %llu, \"superblock_repaired\": %s}\n",
+                healthy ? "true" : "false",
+                rep.healthy ? "true" : "false",
+                json::quote(target_id).c_str(),
+                do_repair ? "true" : "false",
+                static_cast<unsigned long long>(rep.stripes_checked),
+                static_cast<unsigned long long>(rep.pages_checked),
+                static_cast<unsigned long long>(rep.corrupted_pages),
+                static_cast<unsigned long long>(rep.repaired_pages),
+                static_cast<unsigned long long>(rep.unrecoverable_pages),
+                static_cast<unsigned long long>(rep.footer_repaired_bytes),
+                rep.superblock_repaired ? "true" : "false");
+        } else {
+            std::printf("SlabUpper %s for %s: %s\n"
+                        "  stripes=%llu, pages=%llu, corrupted=%llu, repaired=%llu, unrecoverable=%llu\n"
+                        "  footer_repaired_bytes=%llu, superblock_repaired=%s\n",
+                        sub.c_str(), target_id.c_str(), rep.healthy ? "HEALTHY" : "DAMAGED",
+                        static_cast<unsigned long long>(rep.stripes_checked),
+                        static_cast<unsigned long long>(rep.pages_checked),
+                        static_cast<unsigned long long>(rep.corrupted_pages),
+                        static_cast<unsigned long long>(rep.repaired_pages),
+                        static_cast<unsigned long long>(rep.unrecoverable_pages),
+                        static_cast<unsigned long long>(rep.footer_repaired_bytes),
+                        rep.superblock_repaired ? "yes" : "no");
+        }
+        return healthy ? 0 : 1;
+    }
+
     // sub == "compact"
-    const bool was_mounted = engine_status(entry).mounted;
+    const bool was_mounted = has_entry && engine_status(entry).mounted;
     if (was_mounted && !engine_unmount(entry, false, &err)) {
         print_error(as_json, "failed unmounting before compact: " + err);
         return 1;
@@ -487,7 +572,7 @@ int cmd_slab(const std::vector<std::string> &args,
     plyfs::SlabStats before{}, after{};
     bool ok = false;
     {
-        auto slab = plyfs::make_slab_backend(fs::path(entry.cow_dir_abs).wstring());
+        auto slab = plyfs::make_slab_backend(slab_open_w);
         if (slab && plyfs::slab_backend_stats(slab.get(), &before)) {
             ok = plyfs::slab_backend_compact(slab.get()) &&
                  plyfs::slab_backend_stats(slab.get(), &after);

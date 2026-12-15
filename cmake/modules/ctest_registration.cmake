@@ -4,6 +4,7 @@ enable_testing()
 add_test(NAME test_env_parser COMMAND test_env_backend --parser-tests "${CMAKE_BINARY_DIR}/env-tests/parser")
 add_test(NAME test_env_readers COMMAND test_env_backend --reader-tests "${CMAKE_BINARY_DIR}/env-tests/readers")
 add_test(NAME test_slab_backend COMMAND test_slab_backend)
+add_test(NAME test_slab_fuzz COMMAND test_slab_fuzz)
 add_test(NAME test_cowgit_submount_isolation COMMAND test_cowgit_submount_isolation)
 
 # FA11 C0：依赖方向门禁（可移植层与内容库不得反向依赖产品侧）。

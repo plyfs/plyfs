@@ -320,6 +320,13 @@ if(PLYFS_FUSE_BUILD_TESTS)
     target_link_libraries(test_plyfs_fuse_overlay PRIVATE plyfs_fuse_overlay_core)
     add_test(NAME test_plyfs_fuse_overlay COMMAND test_plyfs_fuse_overlay)
 
+    add_executable(test_slab_fuzz
+        "${UNIONFS_ROOT}/tests/test_slab_fuzz.cpp"
+    )
+    target_compile_options(test_slab_fuzz PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(test_slab_fuzz PRIVATE plyfs_slab_backend)
+    add_test(NAME test_slab_fuzz COMMAND test_slab_fuzz)
+
     add_executable(test_fuse3_overlay_matrix
         "${UNIONFS_ROOT}/tests/test_fuse3_overlay_matrix.cpp"
     )
