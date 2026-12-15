@@ -1319,6 +1319,53 @@ void collect_submount_upper_paths(const fs::path &cow_dir,
     }
 }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+std::wstring to_slab_rel_w(const std::string &pfx) {
+    std::wstring w = slab_utf8_to_wide(pfx);
+    std::replace(w.begin(), w.end(), L'/', L'\\');
+    while (!w.empty() && w.front() == L'\\') w.erase(w.begin());
+    while (!w.empty() && w.back() == L'\\') w.pop_back();
+    return w;
+}
+
+void collect_slab_submount_paths(Backend *slab,
+                                 const std::vector<std::string> &targets,
+                                 std::vector<std::wstring> *paths_out) {
+    for (const auto &pfx : targets) {
+        const std::wstring target = to_slab_rel_w(pfx);
+        if (target.empty()) continue;
+        const size_t slash = target.rfind(L'\\');
+        const std::wstring parent = (slash == std::wstring::npos) ? L"" : target.substr(0, slash);
+        const std::wstring leaf = (slash == std::wstring::npos) ? target : target.substr(slash + 1);
+        const std::wstring wh_pre = parent.empty()
+            ? (L".wh." + leaf)
+            : (parent + L"\\.wh." + leaf);
+        const std::wstring wh_suf = target + L".wh";
+        const std::wstring cands[3] = {target, wh_pre, wh_suf};
+        for (const auto &c : cands) {
+            if (slab->path_exists(c)) {
+                paths_out->push_back(c);
+            }
+        }
+    }
+}
+
+bool remove_slab_tree_rec(Backend *slab, const std::wstring &rel_w) {
+    FileStat st{};
+    if (slab->stat(rel_w, &st) != 0) return true;
+    if (!st.is_directory) {
+        return slab->unlink(rel_w) == 0;
+    }
+    std::vector<DirEntry> entries;
+    if (slab->readdir(rel_w, &entries) != 0) return false;
+    for (const auto &de : entries) {
+        const std::wstring child = rel_w.empty() ? de.name : (rel_w + L"\\" + de.name);
+        if (!remove_slab_tree_rec(slab, child)) return false;
+    }
+    return slab->rmdir(rel_w) == 0;
+}
+#endif
+
 } // namespace
 
 bool inspect_env_submount_upper(const fs::path &cow_dir,
@@ -1331,6 +1378,18 @@ bool inspect_env_submount_upper(const fs::path &cow_dir,
     if (!resolve_submount_reset_targets(cow_dir, env_submounts, mount_prefix, &targets, err_out)) {
         return false;
     }
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (is_slab_upper_cow(cow_dir)) {
+        auto slab = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        std::vector<std::wstring> existing_slab;
+        if (slab) {
+            collect_slab_submount_paths(slab.get(), targets, &existing_slab);
+        }
+        if (targets_out) *targets_out = std::move(targets);
+        if (had_changes_out) *had_changes_out = !existing_slab.empty();
+        return true;
+    }
+#endif
     std::vector<fs::path> existing;
     collect_submount_upper_paths(cow_dir, targets, &existing);
     if (targets_out) *targets_out = std::move(targets);
@@ -1352,6 +1411,36 @@ bool detach_env_submount_upper(const fs::path &cow_dir,
         return false;
     }
     out->reset_prefixes = targets;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (is_slab_upper_cow(cow_dir)) {
+        auto slab = plyfs::make_slab_backend(cow_dir.wstring());
+        if (!slab) {
+            if (err_out) *err_out = "failed opening slab upper for env reset: " + cow_dir.string();
+            return false;
+        }
+        std::vector<std::wstring> existing_slab;
+        collect_slab_submount_paths(slab.get(), targets, &existing_slab);
+        if (existing_slab.empty()) {
+            out->had_changes = false;
+            out->stage_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            return true;
+        }
+        for (const auto &rel_w : existing_slab) {
+            if (!remove_slab_tree_rec(slab.get(), rel_w)) {
+                if (err_out) *err_out = "failed clearing slab env submount path";
+                return false;
+            }
+        }
+        out->had_changes = true;
+        out->stage_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        return true;
+    }
+#endif
 
     std::vector<fs::path> existing;
     collect_submount_upper_paths(cow_dir, targets, &existing);

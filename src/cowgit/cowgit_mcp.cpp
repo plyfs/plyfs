@@ -400,9 +400,7 @@ bool create_mcp_sandbox(const std::string &base_repo,
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
     e.frontend = resolved_frontend;
-    if (!upper_mode.empty() && upper_mode != "auto") {
-        e.upper_backend = upper_mode;
-    }
+    e.upper_backend = resolve_upper_backend(upper_mode, rcfg.upper_mode, resolved_frontend);
     e.include_dirty = include_dirty;
     e.env_submounts = rcfg.env_submounts;
     append_submounts_to_git_exclude(git_dir, e.env_submounts);
@@ -612,6 +610,7 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"mountpoint\":" << json::quote(e.mount_point_abs)
            << ",\"base_repo\":" << json::quote(e.base_repo)
            << ",\"frontend\":" << json::quote(e.frontend)
+           << ",\"upper_backend\":" << json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend)
            << ",\"pid\":" << st.pid;
         if (!warn.empty()) os << ",\"warning\":" << json::quote(warn);
         os << "}";
@@ -745,9 +744,7 @@ std::string handle_tool_call(const std::string &tool_name,
         e.branch = branch;
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
-        if (!upper_mode.empty() && upper_mode != "auto") {
-            e.upper_backend = upper_mode;
-        }
+        e.upper_backend = resolve_upper_backend(upper_mode, rcfg.upper_mode, resolved_frontend);
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         e.env_submounts = rcfg.env_submounts;
@@ -781,6 +778,7 @@ std::string handle_tool_call(const std::string &tool_name,
                                 ",\"base_repo\":" + json::quote(e.base_repo) +
                                 ",\"branch\":" + json::quote(e.branch) +
                                 ",\"frontend\":" + json::quote(e.frontend) +
+                                ",\"upper_backend\":" + json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend) +
                                 ",\"pid\":" + std::to_string(st.pid) +
                                 ",\"share_ignored\":" + json::string_array(e.share_ignored) +
                                 (warn.empty() ? "" : ",\"warning\":" + json::quote(warn)) + "}";

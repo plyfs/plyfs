@@ -20,8 +20,14 @@ struct RepoCowgitConfig {
     std::vector<std::string> share_ignored;
     std::vector<std::string> env_submounts; // Normalized "<rel_prefix>=<abs_source_path>" from [env.*]
     std::string mount_base; // Optional non-dot mount root (relative to repo_root or absolute)
+    std::string upper_mode; // Optional "auto" | "slab" | "ntfs" from .cowgit.toml
     std::string source_file;
 };
+
+/// Resolve effective upper backend ("slab" | "ntfs" | "") from CLI/MCP > env > .cowgit.toml > smart default.
+std::string resolve_upper_backend(const std::string &explicit_opt,
+                                  const std::string &repo_cfg_mode,
+                                  const std::string &resolved_frontend);
 
 /// Normalize & validate "<rel_prefix>=<source_path>" specs (expanding `~` and resolving relative paths).
 std::vector<std::string> normalize_env_submounts(const std::vector<std::string> &raw_specs,

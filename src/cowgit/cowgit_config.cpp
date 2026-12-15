@@ -247,6 +247,41 @@ void parse_toml_env_sections(const std::string &content,
 
 } // namespace
 
+std::string resolve_upper_backend(const std::string &explicit_opt,
+                                  const std::string &repo_cfg_mode,
+                                  const std::string &resolved_frontend) {
+    auto norm = [](std::string s) -> std::string {
+        s = trim(std::move(s));
+        for (char &c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (s == "disk") s = "ntfs";
+        return s;
+    };
+    std::string chosen = norm(explicit_opt);
+    if (chosen.empty() || chosen == "auto") {
+        if (const char *env_u = std::getenv("COWGIT_UPPER_BACKEND")) {
+            const std::string ev = norm(env_u);
+            if (!ev.empty() && ev != "auto") chosen = ev;
+        }
+    }
+    if (chosen.empty() || chosen == "auto") {
+        const std::string rc = norm(repo_cfg_mode);
+        if (!rc.empty() && rc != "auto") chosen = rc;
+    }
+    if (chosen.empty() || chosen == "auto") {
+#if defined(_WIN32) && defined(PLYFS_HAVE_SLAB_BACKEND)
+        if (norm(resolved_frontend) == "winfsp") {
+            return "slab";
+        }
+#else
+        (void)resolved_frontend;
+#endif
+        return "";
+    }
+    return chosen;
+}
+
 RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
     RepoCowgitConfig cfg;
     std::string txt;
@@ -255,6 +290,10 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
         cfg.source_file = to_generic_string(toml_path);
         parse_toml_string_array(txt, "share_ignored", &cfg.share_ignored);
         parse_toml_string(txt, "mount_base", &cfg.mount_base);
+        parse_toml_string(txt, "upper_mode", &cfg.upper_mode);
+        if (cfg.upper_mode.empty()) {
+            parse_toml_string(txt, "upper_backend", &cfg.upper_mode);
+        }
         std::vector<std::string> raw_envs;
         parse_toml_env_sections(txt, &raw_envs);
         cfg.env_submounts = normalize_env_submounts(raw_envs, repo_root);

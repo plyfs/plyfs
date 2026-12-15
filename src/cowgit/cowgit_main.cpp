@@ -16,6 +16,9 @@
 #include "runtime/config/plyfs_config.h"
 #include "cowgit_fsmonitor_win.h"
 #endif
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+#include "unionfs/slab_backend.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -50,10 +53,10 @@ void print_usage() {
         "cowgit %s — Instant Copy-on-Write Git Workspaces & AI Agent Sandboxes (powered by PlyFS)\n\n"
         "Usage: cowgit [--store-dir <dir>] [--json] <command> [args...]\n\n"
         "Instant Sandbox Flow:\n"
-        "  run [--name <n>] [--keep] [--no-dirty] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
+        "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
         "                                    Run command/agent in an instant COW sandbox of current repo\n\n"
         "Sandbox Lifecycle:\n"
-        "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>]\n"
+        "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|ntfs]\n"
         "  sandbox list [base]\n"
         "  sandbox snapshot <id> [--label <text>]\n"
         "  sandbox reset <id> [--snapshot <snap_id>]\n"
@@ -75,6 +78,9 @@ void print_usage() {
         "  env prune [--drop <key>...] [--dry-run]\n"
         "  env reset <id|path> [--mount <prefix>]\n"
         "  env capture|list|stats|gc [...]   Single-image env store commands\n\n"
+        "SlabUpper Storage Maintenance:\n"
+        "  slab stats <id|path>              Inspect upper.slab live size, LZ4 ratio, and external blobs\n"
+        "  slab compact <id|path>            Compact upper.slab dead space and rewrite Tail Index Footer\n\n"
         "Managed Repositories & Workspace:\n"
         "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
         "  clone <url> [dir] [--full]        Clone into a .cowgit managed repo\n"
@@ -193,9 +199,7 @@ bool create_sandbox_impl(const fs::path &base_path,
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
     e.frontend = resolved_frontend;
-    if (!upper_backend.empty() && upper_backend != "auto") {
-        e.upper_backend = upper_backend;
-    }
+    e.upper_backend = resolve_upper_backend(upper_backend, rcfg.upper_mode, resolved_frontend);
     e.include_dirty = include_dirty;
 
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
@@ -370,6 +374,148 @@ bool resolve_entry_anywhere(const std::string &id_or_path,
                             fs::path *cowgit_root_out,
                             StoreEntry *entry_out,
                             std::string *err_out);
+
+int cmd_slab(const std::vector<std::string> &args,
+             const std::string &explicit_store_dir,
+             bool as_json) {
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        std::printf(
+            "Usage: cowgit slab <stats|compact> <id|path> [--json]\n\n"
+            "  stats <id|path>    Inspect upper.slab size, live bytes, LZ4 ratio, and external blobs\n"
+            "  compact <id|path>  Compact upper.slab (quiesces if mounted) and rewrite Tail Index Footer\n");
+        return 0;
+    }
+#ifndef PLYFS_HAVE_SLAB_BACKEND
+    (void)explicit_store_dir;
+    print_error(as_json, "SlabUpper backend is not built into this binary");
+    return 1;
+#else
+    const std::string sub = args[0];
+    if (sub != "stats" && sub != "compact") {
+        print_error(as_json, "unknown slab subcommand: " + sub);
+        return 2;
+    }
+    if (args.size() < 2) {
+        print_error(as_json, "usage: cowgit slab " + sub + " <id|path>");
+        return 2;
+    }
+    fs::path cg_root;
+    StoreEntry entry;
+    std::string err;
+    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+    std::error_code ec;
+    const fs::path slab_file = fs::path(entry.cow_dir_abs) / "upper.slab";
+    if (!fs::is_regular_file(slab_file, ec)) {
+        print_error(as_json, "entry does not use SlabUpper (no upper.slab in " + entry.cow_dir_abs + ")");
+        return 1;
+    }
+
+    if (sub == "stats") {
+        auto slab = plyfs::make_slab_backend_readonly(fs::path(entry.cow_dir_abs).wstring());
+        plyfs::SlabStats st{};
+        if (!slab || !plyfs::slab_backend_stats(slab.get(), &st)) {
+            print_error(as_json, "failed inspecting upper.slab");
+            return 1;
+        }
+        const double dead_pct = (st.slab_bytes > 0 && st.slab_bytes > st.live_bytes)
+            ? (100.0 * static_cast<double>(st.slab_bytes - st.live_bytes) / static_cast<double>(st.slab_bytes))
+            : 0.0;
+        if (as_json) {
+            std::printf(
+                "{\"ok\": true, \"id\": %s, \"slab_bytes\": %llu, \"live_bytes\": %llu, "
+                "\"dead_pct\": %.1f, \"file_count\": %llu, \"dir_count\": %llu, "
+                "\"compressed_chunks\": %llu, \"compressed_raw_bytes\": %llu, "
+                "\"compressed_stored_bytes\": %llu, \"external_blob_count\": %llu, "
+                "\"external_blob_bytes\": %llu, \"loaded_from_footer\": %s}\n",
+                json::quote(entry.id).c_str(),
+                static_cast<unsigned long long>(st.slab_bytes),
+                static_cast<unsigned long long>(st.live_bytes),
+                dead_pct,
+                static_cast<unsigned long long>(st.file_count),
+                static_cast<unsigned long long>(st.dir_count),
+                static_cast<unsigned long long>(st.compressed_chunks),
+                static_cast<unsigned long long>(st.compressed_raw_bytes),
+                static_cast<unsigned long long>(st.compressed_stored_bytes),
+                static_cast<unsigned long long>(st.external_blob_count),
+                static_cast<unsigned long long>(st.external_blob_bytes),
+                st.loaded_from_footer ? "true" : "false");
+        } else {
+            std::printf("SlabUpper stats for %s\n"
+                        "  slab file  : %s (%llu B, live %llu B, dead %.1f%%)\n"
+                        "  entries    : %llu files, %llu dirs (footer: %s)\n"
+                        "  LZ4 chunks : %llu (%llu B -> %llu B)\n"
+                        "  ext blobs  : %llu (%llu B)\n",
+                        entry.id.c_str(), slab_file.string().c_str(),
+                        static_cast<unsigned long long>(st.slab_bytes),
+                        static_cast<unsigned long long>(st.live_bytes),
+                        dead_pct,
+                        static_cast<unsigned long long>(st.file_count),
+                        static_cast<unsigned long long>(st.dir_count),
+                        st.loaded_from_footer ? "yes" : "no",
+                        static_cast<unsigned long long>(st.compressed_chunks),
+                        static_cast<unsigned long long>(st.compressed_raw_bytes),
+                        static_cast<unsigned long long>(st.compressed_stored_bytes),
+                        static_cast<unsigned long long>(st.external_blob_count),
+                        static_cast<unsigned long long>(st.external_blob_bytes));
+        }
+        return 0;
+    }
+
+    // sub == "compact"
+    const bool was_mounted = engine_status(entry).mounted;
+    if (was_mounted && !engine_unmount(entry, false, &err)) {
+        print_error(as_json, "failed unmounting before compact: " + err);
+        return 1;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    plyfs::SlabStats before{}, after{};
+    bool ok = false;
+    {
+        auto slab = plyfs::make_slab_backend(fs::path(entry.cow_dir_abs).wstring());
+        if (slab && plyfs::slab_backend_stats(slab.get(), &before)) {
+            ok = plyfs::slab_backend_compact(slab.get()) &&
+                 plyfs::slab_backend_stats(slab.get(), &after);
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    if (was_mounted) {
+        MountOptions mopts;
+        mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+        mopts.upper_backend = entry.upper_backend;
+        std::string rem_err;
+        if (!engine_mount(entry, mopts, &rem_err)) {
+            print_error(as_json, "compacted but remount failed: " + rem_err);
+            return 1;
+        }
+    }
+    if (!ok) {
+        print_error(as_json, "failed compacting upper.slab");
+        return 1;
+    }
+    const double reclaimed_pct = before.slab_bytes > 0
+        ? (100.0 * (1.0 - static_cast<double>(after.slab_bytes) / static_cast<double>(before.slab_bytes)))
+        : 0.0;
+    if (as_json) {
+        std::printf("{\"ok\": true, \"id\": %s, \"before_bytes\": %llu, \"after_bytes\": %llu, "
+                    "\"reclaimed_pct\": %.1f, \"compact_ms\": %.2f}\n",
+                    json::quote(entry.id).c_str(),
+                    static_cast<unsigned long long>(before.slab_bytes),
+                    static_cast<unsigned long long>(after.slab_bytes),
+                    reclaimed_pct, ms);
+    } else {
+        std::printf("Compacted %s: %llu B -> %llu B (%.1f%% reclaimed) in %.2f ms\n",
+                    entry.id.c_str(),
+                    static_cast<unsigned long long>(before.slab_bytes),
+                    static_cast<unsigned long long>(after.slab_bytes),
+                    reclaimed_pct, ms);
+    }
+    return 0;
+#endif
+}
 
 int cmd_env(const std::vector<std::string> &args,
             const std::string &explicit_store_dir,
@@ -572,14 +718,15 @@ int cmd_sandbox(const std::vector<std::string> &args,
         const std::string warn = engine_last_mount_warning();
         if (as_json) {
             std::printf("{\"ok\": true, \"id\": %s, \"name\": %s, \"view_path\": %s, "
-                        "\"base_repo\": %s, \"git_dir\": %s, \"cow_dir\": %s, \"frontend\": %s",
+                        "\"base_repo\": %s, \"git_dir\": %s, \"cow_dir\": %s, \"frontend\": %s, \"upper_backend\": %s",
                         json::quote(e.id).c_str(),
                         json::quote(e.name).c_str(),
                         json::quote(e.mount_point_abs).c_str(),
                         json::quote(e.base_repo).c_str(),
                         json::quote(e.git_dir_abs).c_str(),
                         json::quote(e.cow_dir_abs).c_str(),
-                        json::quote(e.frontend).c_str());
+                        json::quote(e.frontend).c_str(),
+                        json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend).c_str());
             if (!warn.empty()) {
                 std::printf(", \"warning\": %s", json::quote(warn).c_str());
             }
@@ -1124,9 +1271,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.branch = branch;
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
-        if (!upper_backend.empty() && upper_backend != "auto") {
-            e.upper_backend = upper_backend;
-        }
+        e.upper_backend = resolve_upper_backend(upper_backend, rcfg.upper_mode, resolved_frontend);
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         {
@@ -1159,11 +1304,12 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         const std::string warn = engine_last_mount_warning();
         if (as_json) {
-            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"share_ignored\": %s",
+            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"upper_backend\": %s, \"share_ignored\": %s",
                         json::quote(e.id).c_str(),
                         json::quote(e.mount_point_abs).c_str(),
                         json::quote(e.branch).c_str(),
                         json::quote(e.frontend).c_str(),
+                        json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend).c_str(),
                         json::string_array(e.share_ignored).c_str());
             if (!warn.empty()) {
                 std::printf(", \"warning\": %s", json::quote(warn).c_str());
@@ -2109,6 +2255,7 @@ int main(int argc, char **argv) {
     if (cmd == "run") return cmd_run(sub, explicit_store_dir, as_json);
     if (cmd == "worktree") return cmd_worktree(sub, explicit_store_dir, as_json);
     if (cmd == "env") return cmd_env(sub, explicit_store_dir, as_json);
+    if (cmd == "slab") return cmd_slab(sub, explicit_store_dir, as_json);
     if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
