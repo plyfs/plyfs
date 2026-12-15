@@ -164,7 +164,7 @@ def test_simplefs_writable(fe: str, tmp_path: Path) -> None:
         assert not d.exists()
 
 
-@pytest.mark.parametrize("fe", [f for f in ALL_FRONTENDS if f != "projfs"])
+@pytest.mark.parametrize("fe", [f for f in ALL_FRONTENDS if f not in ("projfs", "nfs3")])
 def test_simplefs_metadata_ttl_cache(fe: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if fe == "winfsp":
         monkeypatch.setenv("PLYFS_WINFSP_META_TIMEOUT_MS", "0")

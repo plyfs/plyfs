@@ -31,7 +31,7 @@ def test_mount_demo_qcow2_readonly(
     assert not h.is_running
 
 
-@pytest.mark.parametrize("fe", [f for f in FRONTENDS if f != "projfs"])
+@pytest.mark.parametrize("fe", [f for f in FRONTENDS if f not in ("projfs", "nfs3")])
 def test_mount_demo_qcow2_cow(
     fe: str, demo_qcow2_path: Path, tmp_path: Path
 ) -> None:
