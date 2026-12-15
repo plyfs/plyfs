@@ -1,0 +1,77 @@
+# PLYSLAB3 自愈纠错架构与 CowGit 全栈 Fuzz / 混沌测试报告
+
+> 测试环境：Windows x64（WinFsp 实盘驱动 + MSYS2 MinGW64 GCC 16 / LLD 22）及 GitHub Actions 四平台 CI（`windows-latest`、`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-latest`）  
+> 核心实现：[`src/unionfs/slab_ecc.h`](../../src/unionfs/slab_ecc.h)、[`src/unionfs/slab_backend.h`](../../src/unionfs/slab_backend.h)、[`src/unionfs/slab_backend.cpp`](../../src/unionfs/slab_backend.cpp)、[`src/cowgit/cowgit_main.cpp`](../../src/cowgit/cowgit_main.cpp)  
+> 自动化测试：[`tests/test_slab_fuzz.cpp`](../../tests/test_slab_fuzz.cpp)、[`tests/test_slab_backend.cpp`](../../tests/test_slab_backend.cpp)、[`tools/verify_slab_ecc_and_cowgit_fuzz.py`](../../tools/verify_slab_ecc_and_cowgit_fuzz.py)  
+> 结论：C++ 内核 Fuzz **69,119 / 69,119 项检查全过（0 失败，2.34s）**；Windows 实盘 E2E Fuzz **Suite A+B / C / D 全部通过（47.6s，0 差异、0 数据丢失、0 FSMonitor 漂移）**；四平台 GitHub Actions CI（Run [`49525566848`](https://github.com/plyfs/plyfs/actions/runs/49525566848)）**4 / 4 全部绿灯**。
+
+---
+
+## 1. PLYSLAB3 自愈冗余架构与开销概览
+
+| 保护层 | 物理位置与机制 | 容错上限 | 空间/性能开销 |
+| :--- | :--- | :--- | :--- |
+| **双槽位超级块** | 文件头 `128 B`：`Slot A [0..63]` 与 `Slot B [64..127]` 交替写入，各含魔数 `PLYSLAB3`、单调代次 `generation`、最新 Footer 偏移/长度、ECC 条带参数与独立 CRC32；带**防误清空安全阀**（拒绝盲目截断非空损坏 slab） | 任意单槽位全毁或半写撕裂，无损回退另一有效槽位；完整向后只读兼容 `PLYSLAB2` | 固定 `128 B`（较 v2 仅增 64 B） |
+| **索引 Footer 交织 RS 纠错** | `kFooterVersionV2`：在 Footer 正文后紧邻追加交织系统缩短码 **`RS(255,223)`** 校验段（按 Footer 体积自适应 `1..64` 路交织，独立 `GF(2^8)` `0x11D` 纯 MIT 实现） | 单块容忍最多 **1,024 B 连续突发损坏**；结合超级块元数据同时自愈 `RecordHeader`、`footer_body`、`rs_parity` 与 `FooterTrailer` | ~**14.3%** Footer 体积；**健康热路径零 RS 解码 CPU 开销** |
+| **数据区 RAID-6 `P+Q` 条带** | 流式按 4 KiB 页分条带写入 `kOpEccStripe (op=12)` 双奇偶校验（`P` 异或 + `Q` 伽罗瓦域加权和）；支持 `PLYFS_SLAB_DATA_ECC=off\|3\|6`（默认 `6` 即 `K=64, P=2`） | 单个 `256 KiB` 条带内任意 **1~2 个 4 KiB 扇区（连续 8 KiB）全毁**可 100% 精确重建；支持 `read()` LZ4 失败实时自愈、`replay` 恢复自愈及离线只读/读写 `scrub` | 默认仅 **3.125%**（每 256 KiB 数据附加 8 KiB `P+Q`） |
+| **超限坏道重同步（Resync）** | 当物理坏道超过 `P+Q` 纠错极限（如 `>= 16 KiB` 连续擦除）时，WAL 扫描器按 `SLB2` 记录魔数 + 头部合法性 + 负载 CRC32 自动重同步 | 自动跳过不可恢复坏洞，无损抢救后续全部完整记录 | 仅在超限损坏时触发 |
+| **运维 CLI** | `cowgit slab verify <id\|path>`、`cowgit slab repair <id\|path>`、`cowgit slab stats <id\|path>` | 支持传入工作树 ID、cow 目录或裸 `upper.slab` 文件路径；校验失败返回非零退出码 | 无常驻后台开销 |
+
+---
+
+## 2. 复现方式
+
+### 2.1 C++ 内核单元测试与 Fuzz 套件（CTest）
+
+```powershell
+$env:PATH = "C:\DevTools\Tools\msys64\mingw64\bin;$env:PATH"
+ctest --test-dir build --output-on-failure -R "^(test_slab_backend|test_slab_fuzz|test_cowgit_submount_isolation|test_fuse3_dropin_abi)$"
+```
+
+### 2.2 实盘 WinFsp / FUSE3 + CowGit + ECC 修复 + 混沌强杀 E2E Fuzz
+
+```powershell
+$env:PLYFS_MINGW_BIN = "C:\DevTools\Tools\msys64\mingw64\bin"
+python tools/verify_slab_ecc_and_cowgit_fuzz.py
+# 也可按分组单独运行：--only suite_a | suite_c | suite_d
+```
+
+---
+
+## 3. 测试数据明细
+
+### 3.1 C++ 内核 Fuzz 套件（`test_slab_fuzz`，69,119 / 69,119 通过，2.34s）
+
+| 阶段 | 测试维度与负载 | 校验次数 | 失败数 | 状态 |
+| :--- | :--- | ---: | ---: | :---: |
+| **Part 1** | **ECC 编解码数学穷举**：500 组 `RS(255,223)` 1..16 字节随机翻转 + 50 组超限（17..32 字节）必拒验证 + 80 组 64 路交织连续突发擦除 + 200 组 RAID-6 `P+Q` 4 KiB 单扇区 / 8 KiB 双扇区擦除恢复 | 981 | 0 | PASS |
+| **Part 2** | **2,500 步状态机差分 Oracle**：随机混合创建/随机偏移覆写/LZ4 压缩/稀疏写/截断/`chmod`/符号链接/目录重命名/Checkpoint/Rollback/在线 Compact/冷重启 reopen，全程对比内存 Oracle（峰值 437 节点） | 67,713 | 0 | PASS |
+| **Part 3** | **定向磁盘破坏与抗畸形 Fuzz**：擦除 Slot A / Slot B / 双槽全毁；Footer 160 B 连续 XOR 突发 + 砸毁 `RecordHeader` 与 `FooterTrailer`；8 KiB（2×4 KiB）扇区全零擦除（只读内存覆盖自愈 + 读写就地修复）；`read()` LZ4 失败实时自愈；16 KiB 超限坏洞 `SLB2` 重同步；100 组随机畸形二进制截断/位翻转（零崩溃） | 418 | 0 | PASS |
+| **Part 4** | **5 线程并发压力测试**：多线程并发读写、热路径查询与后台 `compact` / `write_footer` / `scrub` 交错执行 | 7 | 0 | PASS |
+| **合计** | `test_slab_fuzz.exe`（Windows x64 Release，单次运行 `2.34s`） | **69,119** | **0** | **PASS** |
+
+### 3.2 Windows 实盘 E2E Fuzz 套件（`tools/verify_slab_ecc_and_cowgit_fuzz.py`，47.6s）
+
+| 套件 | 真实场景与注入故障 | 核心验证指标与实测结果 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Suite A+B** | **原生 Git vs CowGit+PLYSLAB3+FSMonitor+Shim 差分 Fuzz**：25 轮随机混合跟踪文件修改、未跟踪文件、忽略文件、删除、`clean -fd`/`-fdx`、`reset --hard`、`switch --detach`、`commit`，外加 Shim CLI 路径参数（`checkout -- <path>`）与 dry-run（`clean -nfd`）安全护栏 | 每一步严格对比：`git status`（FSMonitor 开启 vs `core.fsmonitor=false`）**0 漂移**；与原生 `git worktree` 整树文件 SHA-256 哈希 **25/25 轮 0 差异**；`clean -nfd` 零误删 | PASS |
+| **Suite C** | **三重磁盘损坏自愈与离线抢救**：写入 37 个文件（含改写、删除、36 个 12 KiB 混合压缩/不可压缩二进制块，生成 `> 260 KiB` 多条带 `upper.slab`），卸载后同时注入：① 抹除超级块 Slot A `[0..63]`；② 连续 8 KiB（2×4 KiB）坏扇区清零；③ 砸毁 Footer 内部 128 B 连续字节 | `cowgit slab verify` 准确返回非零退出码并检出 `corrupted_pages=2`；`cowgit slab repair` 100% 自愈（`healthy=true, repaired_pages=2, unrecoverable_pages=0`）；`cowgit salvage` 无驱动离线导出全部 37 个文件 + 删除记录 + patch，**逐字节 100% 一致** | PASS |
+| **Suite D** | **8 轮连续 `kill -9` 混沌强杀 + 自动恢复**：每轮在挂载点写入新文件，读取 `cowgit list --tsv` 守护进程 PID 后直接 `taskkill /F` 强杀 WinFsp 挂载进程，随后调用 `cowgit recover` 自动拉起恢复 | **8 / 8 轮强杀恢复全部通过**，历史与当轮全部文件 **0 丢失、0 损坏**，恢复后 FSMonitor 与全量扫描 **0 漂移** | PASS |
+
+### 3.3 四平台 GitHub Actions CI 验证（Run `49525566848`）
+
+| 平台 Job | 耗时 | 关键验证覆盖范围 | 状态 |
+| :--- | ---: | :--- | :---: |
+| `windows` (`windows-latest`) | 6m01s | MSYS2 MinGW64 + LLD 构建全套运行时/SDK/CowGit；10/10 CTest（含 `test_slab_backend`、`test_slab_fuzz`、`test_cowgit_submount_isolation`、`test_plyfs_sdk_c11`、`test_fuse3_dropin_abi` 等）+ Python SDK 测试 | PASS |
+| `posix (ubuntu-24.04)` | 1m53s | 核心库、后端、`plyfs-fuse-overlay`（Linux FUSE3 + `SlabUpper`）、`test_slab_fuzz`、`cowgit` + 实盘 FUSE3 Python E2E（含 `cowgit doctor` & `sandbox` 生命周期） | PASS |
+| `posix (ubuntu-24.04-arm)` | 1m36s | ARM64 Linux 全套构建、FUSE3 实盘挂载、`test_slab_fuzz` 与 Python E2E | PASS |
+| `posix (macos-latest)` | 2m03s | AppleClang ARM64 核心/SDK/Drop-in FUSE ABI、`cowgit`（含 `slab_backend.cpp` + `slab_ecc.h`）、`test_cowgit_posix_e2e.sh`（14 工具 MCP 校验）与 Python 测试 | PASS |
+
+---
+
+## 4. 本轮压测与跨平台 CI 捕获并修复的问题清单
+
+1. **Python ctypes ABI 结构体漂移**（[`bindings/python/plyfs/_native.py`](../../bindings/python/plyfs/_native.py)）：补齐缺失的 `OP_MKNOD` / `mknod` 字段，消除 `PlyfsFuseOperations` `232 != 224` 字节布局错位。
+2. **Linux `cowgit doctor` 发现路径统一**（[`src/cowgit/cowgit_engine_linux.cpp`](../../src/cowgit/cowgit_engine_linux.cpp)、[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)）：`find_overlay_binary()` 新增识别 `PLYFS_FUSE_OVERLAY_BIN` 并在 CI 中将 `plyfs-fuse-overlay` 同步安装到 `$STG/bin`。
+3. **POSIX `-std=c99` 与 macOS Xcode 26 libc++ 头文件兼容**（[`include/plyfs_fuse3/fuse3/fuse.h`](../../include/plyfs_fuse3/fuse3/fuse.h)、[`examples/fuse3-dropin/passthrough_fuse3.c`](../../examples/fuse3-dropin/passthrough_fuse3.c)、[`tests/test_fuse3_dropin_abi.cpp`](../../tests/test_fuse3_dropin_abi.cpp)）：补全 `_POSIX_C_SOURCE`/`_DARWIN_C_SOURCE` 与 `st_atimespec` 适配，并调整 C++ 标准头顺序避免 `timespec` 宏污染 `<__thread/support/pthread.h>`。
+4. **Windows CI 链接稳定性与环境隔离**（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)）：MSYS2 引入 `mingw-w64-x86_64-lld`（`-fuse-ld=lld`）消除 GNU `ld` 链接 `--export-all-symbols` 导入库偶发退出码 `67` 的问题；为 `test_cowgit_submount_isolation` 补充 Git 路径；修正 Windows 无驱动 Runner 与 macOS NFSv3 测试跳过条件。
