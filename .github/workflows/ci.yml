@@ -135,6 +135,9 @@ jobs:
             export PATH="/tmp/plyfs-stg/bin:$PWD/build-fuse:$PATH"
           fi
           "$PY" -m pytest -v -o cache_dir=/tmp/plyfs-pytest-cache bindings/python/tests
+          if [ "$(uname -s)" = "Linux" ] && [ -r /dev/fuse ] && [ -w /dev/fuse ]; then
+            "$PY" tools/verify_slab_ecc_and_cowgit_fuzz.py
+          fi
 
   windows:
     runs-on: windows-latest

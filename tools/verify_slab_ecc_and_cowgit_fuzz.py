@@ -85,7 +85,7 @@ def snapshot_tree(root: Path) -> dict[str, str]:
 
 
 def setup_base_repo(tmp: Path) -> Path:
-    base = tmp / "base_repo"
+    base = tmp / "r"
     base.mkdir(parents=True, exist_ok=True)
     run(["git", "init", "-b", "main"], cwd=base)
     run(["git", "config", "user.name", "FuzzBot"], cwd=base)
@@ -136,10 +136,12 @@ def test_suite_a_differential_git_fsmonitor(tmp: Path) -> None:
 
     # Prepare isolated shim dir containing git shim (copy of cowgit binary)
     git_shim_name = "git.exe" if sys.platform == "win32" else "git"
-    fake_la = tmp / "suite_a" / "localappdata"
-    shim_dir = fake_la / "CowGit" / "shim"
+    fake_la = tmp / "suite_a" / "la"
+    shim_dir = fake_la / ("CowGit" if sys.platform == "win32" else "cowgit") / "shim"
     shim_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(COWGIT, shim_dir / git_shim_name)
+    if sys.platform != "win32":
+        os.chmod(shim_dir / git_shim_name, 0o755)
     (shim_dir / "cowgit.path").write_text(str(COWGIT) + "\n", encoding="utf-8")
     shim_env = BASE_ENV.copy()
     if sys.platform == "win32":
@@ -596,17 +598,174 @@ def test_suite_f_concurrent_multi_worktree(tmp: Path) -> None:
     )
 
 
+def _win_long_path(p: Path) -> str:
+    s = str(p.resolve()) if p.exists() else str(p)
+    if sys.platform == "win32" and not s.startswith("\\\\?\\") and len(s) >= 240:
+        return "\\\\?\\" + s
+    return s
+
+
+def test_suite_g_extreme_boundaries(tmp: Path) -> None:
+    print("\n=== Fuzz Suite G: Extreme Boundaries (Unicode + >260 Long Path + Torn-Write ENOSPC + WinFsp<->Dokan Interop) ===")
+    base = setup_base_repo(tmp / "sg")
+    wt = tmp / "sg" / "wt_g"
+    wt_cmd = [str(COWGIT), "worktree", "add", str(wt), "-b", "ext-br", "main", "--json"]
+    if sys.platform != "win32":
+        wt_cmd.extend(["--upper", "slab"])
+    r = run(wt_cmd, cwd=base)
+    wt_id = json.loads(r.stdout)["id"]
+    wt_store = get_wt_store(base, wt_id)
+    slab_file = wt_store / "cow" / "upper.slab"
+
+    try:
+        # G1: Unicode (CJK + spaces) + Deep Long Path (> 260 chars total path)
+        uni_files = {
+            "中文目录/含 空格 文件.txt": "你好 PLYSLAB3 Unicode 测试\n".encode("utf-8") * 25,
+            "日本語/テスト data.md": "# テスト\nline-2\n".encode("utf-8") * 20,
+        }
+        for rel, payload in uni_files.items():
+            p = wt / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(payload)
+
+        # Build a nested relative path guaranteeing len(str(wt / deep_rel)) > 270 chars
+        segs = [f"seg_{i:02d}_abcdefghijklmnop" for i in range(12)]
+        deep_rel = "/".join(segs) + "/leaf_long_name_0123456789.txt"
+        deep_path = wt / deep_rel
+        assert len(str(deep_path)) > 270, f"expected >270 chars, got {len(str(deep_path))}"
+        deep_payload = b"deep-long-path-payload-survived-plyslab3\n" * 15
+        os.makedirs(_win_long_path(deep_path.parent), exist_ok=True)
+        with open(_win_long_path(deep_path), "wb") as f:
+            f.write(deep_payload)
+        with open(_win_long_path(deep_path), "rb") as f:
+            assert f.read() == deep_payload
+
+        # Unmount, verify slab, and test offline salvage with Unicode + long path
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        vj = json.loads(run([str(COWGIT), "slab", "verify", wt_id, "--json"], cwd=base).stdout)
+        assert vj["healthy"], vj
+
+        salv_out = tmp / "sg" / "salv_g"
+        salv_patch = tmp / "sg" / "salv_g.patch"
+        rs = run(
+            [str(COWGIT), "salvage", str(slab_file),
+             "--base", str(base), "--out", str(salv_out), "--patch", str(salv_patch), "--json"],
+            cwd=base,
+        )
+        sj = json.loads(rs.stdout)
+        assert sj["ok"] and sj["files_exported"] == 3 and sj["files_failed"] == 0, sj
+        for rel, payload in uni_files.items():
+            assert (salv_out / rel).read_bytes() == payload, f"Unicode salvage mismatch: {rel}"
+        with open(_win_long_path(salv_out / deep_rel), "rb") as f:
+            assert f.read() == deep_payload, "Long-path salvage mismatch!"
+
+        # G2: Simulated ENOSPC / Torn-Write Tail (half-written WAL header + truncated ECC stripe payload)
+        #     Must trigger Anti-Wipe Safety Valve & keep ALL prior files intact on RW remount!
+        with open(slab_file, "ab") as f:
+            # Partial fake SLB2 record header claiming 65536 bytes payload, truncated after 37 bytes!
+            f.write(b"SLB2" + b"\x04\x00\x00\x00" + (65536).to_bytes(4, "little") + b"\xAB" * 25)
+        run([str(COWGIT), "mount", wt_id], cwd=base)
+        for rel, payload in uni_files.items():
+            assert (wt / rel).read_bytes() == payload, f"Lost {rel} after torn-write ENOSPC tail!"
+        with open(_win_long_path(wt / deep_rel), "rb") as f:
+            assert f.read() == deep_payload, "Lost deep long-path file after torn-write!"
+        post_enospc = b"written-cleanly-after-enospc-recovery\n" * 10
+        (wt / "post_enospc.txt").write_bytes(post_enospc)
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        vj2 = json.loads(run([str(COWGIT), "slab", "verify", wt_id, "--json"], cwd=base).stdout)
+        assert vj2["healthy"], vj2
+
+        # G3: Windows WinFsp <-> Dokany 2 Cross-Frontend Interop on the EXACT SAME upper.slab!
+        dokan_tested = False
+        if sys.platform == "win32":
+            doc = json.loads(run([str(COWGIT), "doctor", "--json"], cwd=base).stdout)
+            if "dokan" in doc.get("available_frontends", []):
+                # Mount the WinFsp-created upper.slab directly under Dokany 2
+                run([str(COWGIT), "recover", str(base), "--frontend", "dokan", "--json"], cwd=base)
+                for rel, payload in uni_files.items():
+                    assert (wt / rel).read_bytes() == payload, f"Dokan read mismatch on {rel}"
+                assert (wt / "post_enospc.txt").read_bytes() == post_enospc
+                dokan_payload = b"written-via-dokany2-onto-winfsp-plyslab3\n" * 12
+                (wt / "dokan_added.txt").write_bytes(dokan_payload)
+                run([str(COWGIT), "unmount", wt_id], cwd=base)
+
+                # Switch right back to WinFsp and verify Dokany 2's write survived intact
+                run([str(COWGIT), "recover", str(base), "--frontend", "winfsp", "--json"], cwd=base)
+                assert (wt / "dokan_added.txt").read_bytes() == dokan_payload
+                for rel, payload in uni_files.items():
+                    assert (wt / rel).read_bytes() == payload
+                run([str(COWGIT), "unmount", wt_id], cwd=base)
+                vj3 = json.loads(run([str(COWGIT), "slab", "verify", wt_id, "--json"], cwd=base).stdout)
+                assert vj3["healthy"], vj3
+                dokan_tested = True
+
+        extra = " + WinFsp<->Dokany2 cross-frontend" if dokan_tested else " (Dokany2 N/A on this OS)"
+        print(f"  [OK] Suite G: Unicode + >270-char long path + torn-write ENOSPC anti-wipe{extra} passed!")
+    finally:
+        run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
+
+
+def test_suite_h_posix_symlink_chmod(tmp: Path) -> None:
+    if sys.platform == "win32":
+        print("\n=== Fuzz Suite H: Skipped on Windows (POSIX FUSE3 symlink/chmod persistence) ===")
+        return
+    print("\n=== Fuzz Suite H: Linux FUSE3 + PLYSLAB3 Symlink & chmod 0755 Persistence + Salvage ===")
+    base = setup_base_repo(tmp / "sh")
+    wt = tmp / "sh" / "wt_h"
+    r = run([str(COWGIT), "worktree", "add", str(wt), "-b", "posix-br", "main", "--upper", "slab", "--json"], cwd=base)
+    wt_id = json.loads(r.stdout)["id"]
+    wt_store = get_wt_store(base, wt_id)
+    slab_file = wt_store / "cow" / "upper.slab"
+
+    try:
+        (wt / "scripts").mkdir()
+        script_p = wt / "scripts" / "run.sh"
+        script_body = b"#!/bin/sh\necho plyslab3-exec-ok\n"
+        script_p.write_bytes(script_body)
+        os.chmod(script_p, 0o755)
+
+        (wt / "links").mkdir()
+        sym_p = wt / "links" / "sym_a"
+        os.symlink("../src/a.txt", sym_p)
+        assert os.readlink(sym_p) == "../src/a.txt"
+        assert sym_p.read_bytes() == b"main-a-v1\n"
+
+        # Cold unmount + remount via RS Footer -> verify symlink target & 0755 mode persisted!
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        st = json.loads(run([str(COWGIT), "slab", "stats", wt_id, "--json"], cwd=base).stdout)
+        assert st["format_version"] == 3 and st["loaded_from_footer"], st
+
+        run([str(COWGIT), "mount", wt_id], cwd=base)
+        assert os.path.islink(sym_p) and os.readlink(sym_p) == "../src/a.txt"
+        assert sym_p.read_bytes() == b"main-a-v1\n"
+        assert (os.stat(script_p).st_mode & 0o777) == 0o755
+        assert script_p.read_bytes() == script_body
+
+        # Offline salvage MUST preserve symlink + 0755 executable bit
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        salv_out = tmp / "sh" / "salv_h"
+        rs = run([str(COWGIT), "salvage", str(slab_file), "--base", str(base), "--out", str(salv_out), "--json"], cwd=base)
+        sj = json.loads(rs.stdout)
+        assert sj["ok"] and sj["files_exported"] >= 2 and sj["files_failed"] == 0, sj
+        assert os.path.islink(salv_out / "links" / "sym_a")
+        assert os.readlink(salv_out / "links" / "sym_a") == "../src/a.txt"
+        assert (os.stat(salv_out / "scripts" / "run.sh").st_mode & 0o777) == 0o755
+        print("  [OK] Suite H: POSIX symlink & chmod 0755 persisted across cold PLYSLAB3 remount & offline salvage!")
+    finally:
+        run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="PLYSLAB3 + CowGit Real-Mount E2E Fuzz Suite")
     parser.add_argument(
         "--only",
-        choices=["suite_a", "suite_c", "suite_d", "suite_e", "suite_f"],
+        choices=["suite_a", "suite_c", "suite_d", "suite_e", "suite_f", "suite_g", "suite_h"],
         default=None,
         help="Run only a single fuzz suite",
     )
     args = parser.parse_args()
 
-    tmp = Path(tempfile.mkdtemp(prefix="cowgit_fuzz_e2e_"))
+    tmp = Path(tempfile.mkdtemp(prefix="cgf_"))
     t0 = time.time()
     try:
         if args.only in (None, "suite_a"):
@@ -619,6 +778,10 @@ def main() -> None:
             test_suite_e_l2_external_blobs(tmp)
         if args.only in (None, "suite_f"):
             test_suite_f_concurrent_multi_worktree(tmp)
+        if args.only in (None, "suite_g"):
+            test_suite_g_extreme_boundaries(tmp)
+        if args.only in (None, "suite_h"):
+            test_suite_h_posix_symlink_chmod(tmp)
         print(f"\nALL COWGIT E2E FUZZ SUITES PASSED in {time.time() - t0:.1f}s!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

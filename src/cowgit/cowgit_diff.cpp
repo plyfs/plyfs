@@ -23,7 +23,15 @@
 #include "unionfs/slab_backend.h"
 #endif
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
 #endif
 
@@ -878,6 +886,51 @@ void scan_slab_dir_rec(const fs::path &base_dir,
     }
 }
 
+#ifdef _WIN32
+std::wstring win_long_wide_path(const fs::path &p) {
+    std::error_code ec;
+    fs::path abs_p = p.is_absolute() ? p : fs::absolute(p, ec);
+    std::wstring w = abs_p.wstring();
+    std::replace(w.begin(), w.end(), L'/', L'\\');
+    if (w.size() >= 240 && w.rfind(L"\\\\?\\", 0) != 0) {
+        if (w.rfind(L"\\\\", 0) == 0) {
+            w = L"\\\\?\\UNC\\" + w.substr(2);
+        } else {
+            w = L"\\\\?\\" + w;
+        }
+    }
+    return w;
+}
+
+fs::path win_long_fs_path(const fs::path &p) {
+    return fs::path(win_long_wide_path(p));
+}
+
+void win_create_parent_dirs(const std::wstring &file_path) {
+    const std::size_t last_sep = file_path.find_last_of(L'\\');
+    if (last_sep == std::wstring::npos) return;
+    const std::wstring dir = file_path.substr(0, last_sep);
+    // Start after drive prefix ("C:\" or "\\?\C:\")
+    std::size_t start = 0;
+    if (dir.rfind(L"\\\\?\\UNC\\", 0) == 0) start = 8;
+    else if (dir.rfind(L"\\\\?\\", 0) == 0) start = 7;
+    else if (dir.size() >= 3 && dir[1] == L':') start = 3;
+    for (std::size_t pos = start; pos < dir.size(); ) {
+        std::size_t next = dir.find(L'\\', pos);
+        const std::wstring sub = (next == std::wstring::npos) ? dir : dir.substr(0, next);
+        if (!sub.empty()) {
+            CreateDirectoryW(sub.c_str(), nullptr);
+        }
+        if (next == std::wstring::npos) break;
+        pos = next + 1;
+    }
+}
+#else
+const fs::path &win_long_fs_path(const fs::path &p) {
+    return p;
+}
+#endif
+
 bool read_slab_entry_to_file(Backend *slab,
                              const std::string &rel_path,
                              const fs::path &dst,
@@ -889,24 +942,68 @@ bool read_slab_entry_to_file(Backend *slab,
         if (err_out) *err_out = "slab stat failed for " + rel_path;
         return false;
     }
-    std::error_code ec;
-    fs::create_directories(dst.parent_path(), ec);
-#ifndef _WIN32
-    if (plyfs::slab_is_symlink_attrs(st.attributes)) {
-        std::string target;
-        if (plyfs::slab_backend_read_symlink(slab, rel_w, &target) == 0 && !target.empty()) {
-            fs::remove(dst, ec);
-            fs::create_symlink(target, dst, ec);
-            if (!ec) return true;
-        }
-    }
-#endif
+#ifdef _WIN32
+    const std::wstring dst_w = win_long_wide_path(dst);
+    win_create_parent_dirs(dst_w);
     FileHandle fh = nullptr;
     if (slab->open(rel_w, &fh, false) != 0) {
         if (err_out) *err_out = "slab open failed for " + rel_path;
         return false;
     }
-    std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+    HANDLE h_out = CreateFileW(dst_w.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_out == INVALID_HANDLE_VALUE) {
+        slab->close(fh);
+        if (err_out) *err_out = "failed opening output file " + dst.string();
+        return false;
+    }
+    std::vector<char> buf(65536);
+    uint64_t off = 0;
+    while (off < st.file_size) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), st.file_size - off));
+        size_t got = 0;
+        if (slab->read(fh, buf.data(), want, off, &got) != 0) {
+            slab->close(fh);
+            CloseHandle(h_out);
+            DeleteFileW(dst_w.c_str());
+            if (err_out) {
+                *err_out = "slab read failed for " + rel_path +
+                           " (missing external blob in upper.blobs/ or unrecoverable disk corruption)";
+            }
+            return false;
+        }
+        if (got == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(h_out, buf.data(), static_cast<DWORD>(got), &written, nullptr) || written != got) {
+            slab->close(fh);
+            CloseHandle(h_out);
+            DeleteFileW(dst_w.c_str());
+            if (err_out) *err_out = "write failed for " + dst.string();
+            return false;
+        }
+        off += got;
+    }
+    slab->close(fh);
+    CloseHandle(h_out);
+    return true;
+#else
+    const fs::path dst_io = win_long_fs_path(dst);
+    std::error_code ec;
+    fs::create_directories(dst_io.parent_path(), ec);
+    if (plyfs::slab_is_symlink_attrs(st.attributes)) {
+        std::string target;
+        if (plyfs::slab_backend_read_symlink(slab, rel_w, &target) == 0 && !target.empty()) {
+            fs::remove(dst_io, ec);
+            fs::create_symlink(target, dst_io, ec);
+            if (!ec) return true;
+        }
+    }
+    FileHandle fh = nullptr;
+    if (slab->open(rel_w, &fh, false) != 0) {
+        if (err_out) *err_out = "slab open failed for " + rel_path;
+        return false;
+    }
+    std::ofstream ofs(dst_io, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         slab->close(fh);
         if (err_out) *err_out = "failed opening output file " + dst.string();
@@ -920,7 +1017,7 @@ bool read_slab_entry_to_file(Backend *slab,
         if (slab->read(fh, buf.data(), want, off, &got) != 0) {
             slab->close(fh);
             ofs.close();
-            fs::remove(dst, ec);
+            fs::remove(dst_io, ec);
             if (err_out) {
                 *err_out = "slab read failed for " + rel_path +
                            " (missing external blob in upper.blobs/ or unrecoverable disk corruption)";
@@ -932,7 +1029,7 @@ bool read_slab_entry_to_file(Backend *slab,
         if (!ofs) {
             slab->close(fh);
             ofs.close();
-            fs::remove(dst, ec);
+            fs::remove(dst_io, ec);
             if (err_out) *err_out = "write failed for " + dst.string();
             return false;
         }
@@ -940,13 +1037,12 @@ bool read_slab_entry_to_file(Backend *slab,
     }
     slab->close(fh);
     ofs.close();
-#ifndef _WIN32
     if (plyfs::slab_has_posix_mode(st.attributes)) {
         const uint32_t pm = plyfs::slab_decode_posix_mode(st.attributes, false);
-        ::chmod(dst.c_str(), static_cast<mode_t>(pm));
+        ::chmod(dst_io.c_str(), static_cast<mode_t>(pm));
     }
-#endif
     return true;
+#endif
 }
 #endif
 
@@ -1803,7 +1899,8 @@ bool salvage_cow_changes(const fs::path &base_dir,
             if (c.kind == ChangeKind::Deleted) continue;
             ++attempted;
             const fs::path dst = out_dir / fs::u8path(c.rel_path);
-            fs::create_directories(dst.parent_path(), ec);
+            const fs::path dst_io = win_long_fs_path(dst);
+            fs::create_directories(dst_io.parent_path(), ec);
 #ifdef PLYFS_HAVE_SLAB_BACKEND
             if (slab_ro) {
                 std::string f_err;
