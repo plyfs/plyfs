@@ -339,9 +339,9 @@ int main() {
         write_bytes(lower_dir + "/ro.txt", "lower-ro", 8, 0444);
         write_bytes(lower_dir + "/del.txt", "to-delete", 9, 0644);
         write_bytes(lower_dir + "/ldir/a.txt", "inside-ldir", 11, 0644);
-        ::symlink("ro.txt", (lower_dir + "/l_rel").c_str());
-        ::symlink("/etc/hosts", (lower_dir + "/l_abs").c_str());
-        ::symlink("../escape", (lower_dir + "/l_dot").c_str());
+        if (::symlink("ro.txt", (lower_dir + "/l_rel").c_str()) != 0) {}
+        if (::symlink("/etc/hosts", (lower_dir + "/l_abs").c_str()) != 0) {}
+        if (::symlink("../escape", (lower_dir + "/l_dot").c_str()) != 0) {}
 
         // 注入崩溃残留临时文件
         write_bytes(upper_dir + "/stale.copyup.tmp.99", "junk", 4, 0600);
@@ -444,6 +444,157 @@ int main() {
                      store.stat_path("/after.txt", &tmp_st) == -ENOENT);
         store.close();
     }
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    // 2b) SlabUpper OverlayStore: 单文件 WAL + copy-up + whiteout/opaque + chmod/utimens/symlink + snapshot/rollback + auto-detect + 崩溃尾部截断恢复
+    {
+        const std::string slab_upper = base + "/upper_slab";
+        const std::string slab_snaps = base + "/snaps_slab";
+        ::mkdir(slab_upper.c_str(), 0755);
+
+        auto rl = std::make_shared<plyfs_fuse::ReadonlyLower>();
+        st.check("SlabUpper ReadonlyLower::open_root 成功", rl->open_root(lower_dir));
+        auto dl = std::make_shared<plyfs_fuse::DirLowerSource>(rl);
+
+        plyfs_fuse::OverlayStore store;
+        std::string err;
+        st.check("OverlayStore::open(upper_backend='slab') 成功",
+                 store.open(dl, slab_upper,
+                            plyfs_fuse::SymlinkPolicy::RejectEscape, &err, false, "slab") &&
+                     store.is_slab_upper());
+
+        struct stat slab_file_st{};
+        st.check("upper_slab/upper.slab 单文件已创建",
+                 ::lstat((slab_upper + "/upper.slab").c_str(), &slab_file_st) == 0 &&
+                     S_ISREG(slab_file_st.st_mode));
+
+        // 只读打开不触发 copy-up
+        uint64_t h_ro = 0;
+        bool is_up = true;
+        st.check("SlabUpper 只读 open_file('/ro.txt') 不触发 copy-up",
+                 store.open_file("/ro.txt", O_RDONLY, &h_ro, &is_up) == 0 && !is_up);
+        char buf[32]{};
+        st.check("SlabUpper 只读 pread('/ro.txt') == 'lower-ro'",
+                 store.pread_handle(h_ro, buf, sizeof(buf), 0) == 8 &&
+                     std::memcmp(buf, "lower-ro", 8) == 0);
+        store.release_handle(h_ro);
+
+        // 写打开触发 copy-up 到 upper.slab，且 lower 未被修改
+        uint64_t h_rw = 0;
+        is_up = false;
+        st.check("SlabUpper 写 open_file('/ro.txt', O_RDWR) 触发 copy-up",
+                 store.open_file("/ro.txt", O_RDWR, &h_rw, &is_up) == 0 &&
+                     is_up &&
+                     store.pwrite_handle(h_rw, "SLAB!", 5, 0) == 5 &&
+                     store.flush_handle(h_rw) == 0);
+        store.release_handle(h_rw);
+        std::string low_raw;
+        st.check("SlabUpper copy-up 写入后 lower/ro.txt 原文未变",
+                 read_bytes(lower_dir + "/ro.txt", &low_raw) && low_raw == "lower-ro");
+
+        // POSIX 可执行权限、utimens、symlink
+        uint64_t h_sh = 0;
+        st.check("SlabUpper create_file('/run.sh', 0755) + 写入成功",
+                 store.create_file("/run.sh", 0755, O_RDWR | O_TRUNC, &h_sh) == 0 &&
+                     store.pwrite_handle(h_sh, "#!/bin/sh\necho ok\n", 18, 0) == 18);
+        store.release_handle(h_sh);
+        struct stat sh_st{};
+        st.check("SlabUpper 保留 0755 可执行位",
+                 store.stat_path("/run.sh", &sh_st) == 0 &&
+                     S_ISREG(sh_st.st_mode) && ((sh_st.st_mode & 0777) == 0755));
+        st.check("SlabUpper chmod_path('/ro.txt', 0750) 生效",
+                 store.chmod_path("/ro.txt", 0750) == 0 &&
+                     store.stat_path("/ro.txt", &sh_st) == 0 &&
+                     ((sh_st.st_mode & 0777) == 0750));
+        struct timespec tv[2]{};
+        tv[0].tv_sec = 1700000100;
+        tv[1].tv_sec = 1700000200;
+        st.check("SlabUpper utimens_path('/ro.txt') 生效",
+                 store.utimens_path("/ro.txt", tv) == 0 &&
+                     store.stat_path("/ro.txt", &sh_st) == 0 &&
+                     sh_st.st_mtim.tv_sec == 1700000200);
+        std::string sym_tgt;
+        st.check("SlabUpper symlink_path + read_symlink 生效",
+                 store.symlink_path("ro.txt", "/up_link") == 0 &&
+                     store.stat_path("/up_link", &sh_st) == 0 &&
+                     S_ISLNK(sh_st.st_mode) &&
+                     store.read_symlink("/up_link", &sym_tgt) == 0 &&
+                     sym_tgt == "ro.txt");
+
+        // whiteout、opaque、rename
+        struct stat tmp_st{};
+        st.check("SlabUpper unlink('/del.txt') 隐藏 lower 文件",
+                 store.unlink_path("/del.txt") == 0 &&
+                     store.stat_path("/del.txt", &tmp_st) == -ENOENT);
+        st.check("SlabUpper rmdir('/ldir') + mkdir('/ldir') 置 opaque 且不复活旧子项",
+                 store.rmdir_path("/ldir") == -ENOTEMPTY &&
+                     store.unlink_path("/ldir/a.txt") == 0 &&
+                     store.rmdir_path("/ldir") == 0 &&
+                     store.mkdir_path("/ldir", 0755) == 0 &&
+                     store.stat_path("/ldir/a.txt", &tmp_st) == -ENOENT);
+        st.check("SlabUpper rename('/run.sh' -> '/run2.sh') 保留权限与内容",
+                 store.rename_path("/run.sh", "/run2.sh", 0) == 0 &&
+                     store.stat_path("/run.sh", &tmp_st) == -ENOENT &&
+                     store.stat_path("/run2.sh", &sh_st) == 0 &&
+                     ((sh_st.st_mode & 0777) == 0755));
+
+        // snapshot & rollback
+        st.check("SlabUpper create_snapshot('slab_s1') 成功",
+                 store.create_snapshot(slab_snaps, "slab_s1") == 0);
+        uint64_t h_tmp = 0;
+        store.create_file("/transient.txt", 0644, O_WRONLY, &h_tmp);
+        store.pwrite_handle(h_tmp, "bye", 3, 0);
+        store.release_handle(h_tmp);
+        store.unlink_path("/ro.txt");
+        st.check("SlabUpper rollback_snapshot('slab_s1') 恢复 /ro.txt 并移除 /transient.txt",
+                 store.rollback_snapshot(slab_snaps, "slab_s1") == 0 &&
+                     store.stat_path("/ro.txt", &tmp_st) == 0 &&
+                     store.stat_path("/transient.txt", &tmp_st) == -ENOENT);
+        store.close();
+
+        // 关闭后以 upper_backend='auto' 重新打开：验证自动检测 upper.slab + 持久化状态
+        plyfs_fuse::OverlayStore reopened;
+        st.check("SlabUpper upper_backend='auto' 自动识别 upper.slab 并保留内容/权限/symlink/whiteout",
+                 reopened.open(dl, slab_upper,
+                               plyfs_fuse::SymlinkPolicy::RejectEscape, &err, false, "auto") &&
+                     reopened.is_slab_upper() &&
+                     reopened.stat_path("/del.txt", &tmp_st) == -ENOENT &&
+                     reopened.stat_path("/ro.txt", &sh_st) == 0 &&
+                     ((sh_st.st_mode & 0777) == 0750) &&
+                     reopened.stat_path("/run2.sh", &sh_st) == 0 &&
+                     ((sh_st.st_mode & 0777) == 0755) &&
+                     reopened.read_symlink("/up_link", &sym_tgt) == 0 &&
+                     sym_tgt == "ro.txt");
+        uint64_t h_chk = 0;
+        char chk_buf[16]{};
+        st.check("SlabUpper 重开后 /ro.txt 内容为 'SLAB!-ro'",
+                 reopened.open_file("/ro.txt", O_RDONLY, &h_chk) == 0 &&
+                     reopened.pread_handle(h_chk, chk_buf, sizeof(chk_buf), 0) == 8 &&
+                     std::memcmp(chk_buf, "SLAB!-ro", 8) == 0);
+        reopened.release_handle(h_chk);
+        reopened.close();
+
+        // 模拟崩溃残留损坏 WAL 尾部：追加 17 字节垃圾后只读重开仍能完整恢复已提交记录
+        {
+            const int sfd = ::open((slab_upper + "/upper.slab").c_str(), O_WRONLY | O_APPEND);
+            if (sfd >= 0) {
+                const char junk[17] = "CORRUPT_TAIL_123";
+                const ssize_t ignored = ::write(sfd, junk, sizeof(junk));
+                (void)ignored;
+                ::close(sfd);
+            }
+        }
+        plyfs_fuse::OverlayStore salvaged;
+        st.check("SlabUpper 损坏 WAL 尾部后仍可无损回放全部已提交文件与 symlink",
+                 salvaged.open(dl, slab_upper,
+                               plyfs_fuse::SymlinkPolicy::RejectEscape, &err, true, "auto") &&
+                     salvaged.is_slab_upper() &&
+                     salvaged.stat_path("/run2.sh", &sh_st) == 0 &&
+                     salvaged.read_symlink("/up_link", &sym_tgt) == 0 &&
+                     sym_tgt == "ro.txt");
+        salvaged.close();
+    }
+#endif // PLYFS_HAVE_SLAB_BACKEND
 
 #ifdef PLYFS_FUSE_HAS_ARCFMT
     // 3) ArcfmtLowerSource：多格式随机读 + 无缓存禁用 + 宿主注入 sidecar 冷写热命中

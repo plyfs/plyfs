@@ -55,6 +55,26 @@ endif()
 find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FUSE3 REQUIRED IMPORTED_TARGET fuse3)
+pkg_check_modules(LZ4 QUIET IMPORTED_TARGET liblz4)
+
+# Pure-MIT single-file log-structured SlabUpper backend (used by plyfs-fuse-overlay & cowgit)
+add_library(plyfs_slab_backend STATIC
+    "${UNIONFS_ROOT}/src/unionfs/slab_backend.cpp"
+)
+set_target_properties(plyfs_slab_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(plyfs_slab_backend PUBLIC
+    $<BUILD_INTERFACE:${UNIONFS_ROOT}/src>
+)
+target_compile_definitions(plyfs_slab_backend PUBLIC
+    PLYFS_SLAB_STANDALONE=1
+    PLYFS_HAVE_SLAB_BACKEND=1
+)
+target_compile_options(plyfs_slab_backend PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(plyfs_slab_backend PUBLIC Threads::Threads)
+if(LZ4_FOUND AND NOT PLYFS_FUSE_STATIC)
+    target_compile_definitions(plyfs_slab_backend PRIVATE PLYFS_HAVE_LZ4=1)
+    target_link_libraries(plyfs_slab_backend PRIVATE PkgConfig::LZ4)
+endif()
 add_library(plyfs_fuse3_dep INTERFACE)
 if(PLYFS_FUSE_STATIC)
     find_library(FUSE3_STATIC_LIB NAMES libfuse3.a PATHS ${FUSE3_LIBRARY_DIRS} /usr/lib /usr/local/lib)
@@ -221,6 +241,7 @@ target_compile_options(plyfs_fuse_overlay_core PRIVATE -Wall -Wextra -Wno-unused
 target_link_libraries(plyfs_fuse_overlay_core PUBLIC
     plyfs_fuse_ro
     plyfs_fuse_control
+    plyfs_slab_backend
     ZLIB::ZLIB
 )
 if(TARGET arcfmt::arcfmt)
@@ -288,7 +309,7 @@ target_include_directories(cowgit PRIVATE
     "${UNIONFS_ROOT}/src/cowgit"
 )
 target_compile_options(cowgit PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(cowgit PRIVATE Threads::Threads)
+target_link_libraries(cowgit PRIVATE plyfs_slab_backend Threads::Threads)
 list(APPEND PLYFS_FUSE_INSTALL_BINS cowgit)
 
 if(PLYFS_FUSE_BUILD_TESTS)

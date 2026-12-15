@@ -22,11 +22,14 @@
 #include "unionfs/slab_backend.h"
 #endif
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <errno.h>
 #include <sys/clonefile.h>
-#include <sys/stat.h>
 #endif
 
 namespace cowgit {
@@ -723,12 +726,77 @@ bool is_slab_upper_cow(const fs::path &cow_dir) {
 
 std::string slab_wide_to_utf8(const std::wstring &w) {
     if (w.empty()) return {};
+#ifdef _WIN32
     return fs::path(w).u8string();
+#else
+    std::string out;
+    out.reserve(w.size());
+    for (wchar_t wc : w) {
+        uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+#endif
 }
 
 std::wstring slab_utf8_to_wide(const std::string &s) {
     if (s.empty()) return {};
+#ifdef _WIN32
     return fs::u8path(s).wstring();
+#else
+    std::wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t b = static_cast<uint8_t>(s[i]);
+        if (b < 0x80u) {
+            out.push_back(static_cast<wchar_t>(b));
+            ++i;
+        } else if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            uint32_t cp = ((b & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 2;
+        } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            uint32_t cp = ((b & 0x0Fu) << 12) |
+                          ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                          (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 3;
+        } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            uint32_t cp = ((b & 0x07u) << 18) |
+                          ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                          ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                          (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return out;
+#endif
+}
+
+std::wstring slab_path_to_wide(const fs::path &p) {
+#ifdef _WIN32
+    return p.wstring();
+#else
+    return slab_utf8_to_wide(p.string());
+#endif
 }
 
 void scan_slab_dir_rec(const fs::path &base_dir,
@@ -820,13 +888,23 @@ bool read_slab_entry_to_file(Backend *slab,
         if (err_out) *err_out = "slab stat failed for " + rel_path;
         return false;
     }
+    std::error_code ec;
+    fs::create_directories(dst.parent_path(), ec);
+#ifndef _WIN32
+    if (plyfs::slab_is_symlink_attrs(st.attributes)) {
+        std::string target;
+        if (plyfs::slab_backend_read_symlink(slab, rel_w, &target) == 0 && !target.empty()) {
+            fs::remove(dst, ec);
+            fs::create_symlink(target, dst, ec);
+            if (!ec) return true;
+        }
+    }
+#endif
     FileHandle fh = nullptr;
     if (slab->open(rel_w, &fh, false) != 0) {
         if (err_out) *err_out = "slab open failed for " + rel_path;
         return false;
     }
-    std::error_code ec;
-    fs::create_directories(dst.parent_path(), ec);
     std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         slab->close(fh);
@@ -853,6 +931,13 @@ bool read_slab_entry_to_file(Backend *slab,
         off += got;
     }
     slab->close(fh);
+    ofs.close();
+#ifndef _WIN32
+    if (plyfs::slab_has_posix_mode(st.attributes)) {
+        const uint32_t pm = plyfs::slab_decode_posix_mode(st.attributes, false);
+        ::chmod(dst.c_str(), static_cast<mode_t>(pm));
+    }
+#endif
     return true;
 }
 #endif
@@ -903,7 +988,7 @@ bool scan_cow_changes(const fs::path &base_dir,
     }
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (is_slab_upper_cow(cow_dir)) {
-        auto slab = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        auto slab = plyfs::make_slab_backend_readonly(slab_path_to_wide(cow_dir));
         if (!slab) {
             if (err_out) *err_out = "failed opening slab upper: " + cow_dir.string();
             return false;
@@ -959,7 +1044,7 @@ bool format_cow_diff(const fs::path &base_dir,
 #ifdef PLYFS_HAVE_SLAB_BACKEND
         std::unique_ptr<Backend> slab_ro;
         if (is_slab_upper_cow(cow_dir)) {
-            slab_ro = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+            slab_ro = plyfs::make_slab_backend_readonly(slab_path_to_wide(cow_dir));
         }
 #endif
         os << "\n";
@@ -1073,7 +1158,7 @@ bool apply_cow_changes(const fs::path &base_dir,
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     std::unique_ptr<Backend> slab_ro;
     if (is_slab_upper_cow(cow_dir)) {
-        slab_ro = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        slab_ro = plyfs::make_slab_backend_readonly(slab_path_to_wide(cow_dir));
         if (!slab_ro) {
             if (err_out) *err_out = "failed opening slab upper for apply: " + cow_dir.string();
             return false;
@@ -1445,7 +1530,7 @@ bool inspect_env_submount_upper(const fs::path &cow_dir,
     }
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (is_slab_upper_cow(cow_dir)) {
-        auto slab = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        auto slab = plyfs::make_slab_backend_readonly(slab_path_to_wide(cow_dir));
         std::vector<std::wstring> existing_slab;
         if (slab) {
             collect_slab_submount_paths(slab.get(), targets, &existing_slab);
@@ -1479,7 +1564,7 @@ bool detach_env_submount_upper(const fs::path &cow_dir,
 
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (is_slab_upper_cow(cow_dir)) {
-        auto slab = plyfs::make_slab_backend(cow_dir.wstring());
+        auto slab = plyfs::make_slab_backend(slab_path_to_wide(cow_dir));
         if (!slab) {
             if (err_out) *err_out = "failed opening slab upper for env reset: " + cow_dir.string();
             return false;
@@ -1611,7 +1696,7 @@ bool salvage_cow_changes(const fs::path &base_dir,
     std::unique_ptr<Backend> slab_ro;
     if (is_slab_upper_cow(cow_or_slab_path)) {
         out->backend_kind = "slab";
-        slab_ro = plyfs::make_slab_backend_readonly(cow_or_slab_path.wstring());
+        slab_ro = plyfs::make_slab_backend_readonly(slab_path_to_wide(cow_or_slab_path));
         if (!slab_ro) {
             if (err_out) {
                 *err_out = "failed opening SlabUpper for offline salvage: " + cow_or_slab_path.string();
@@ -1881,7 +1966,7 @@ bool prune_upper_paths(const fs::path &cow_dir,
     std::size_t removed = 0;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (is_slab_upper_cow(cow_dir)) {
-        auto slab = plyfs::make_slab_backend(cow_dir.wstring());
+        auto slab = plyfs::make_slab_backend(slab_path_to_wide(cow_dir));
         if (!slab) {
             if (err_out) *err_out = "failed opening SlabUpper for shadow prune: " + cow_dir.string();
             return false;

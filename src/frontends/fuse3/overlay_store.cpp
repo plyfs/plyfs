@@ -265,6 +265,108 @@ plyfs::ViewEntryKind mode_to_view_kind(mode_t mode) {
     return plyfs::ViewEntryKind::Other;
 }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+constexpr uint64_t kWinEpochDiff100Ns = 116444736000000000ULL;
+
+std::wstring utf8_to_wide_ovl(const std::string &s) {
+    std::wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t b = static_cast<uint8_t>(s[i]);
+        if (b < 0x80u) {
+            out.push_back(static_cast<wchar_t>(b));
+            ++i;
+        } else if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            const uint32_t cp =
+                ((b & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 2;
+        } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            const uint32_t cp =
+                ((b & 0x0Fu) << 12) |
+                ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 3;
+        } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            const uint32_t cp =
+                ((b & 0x07u) << 18) |
+                ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+            out.push_back(static_cast<wchar_t>(cp));
+            i += 4;
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+std::string wide_to_utf8_ovl(const std::wstring &w) {
+    std::string out;
+    out.reserve(w.size());
+    for (wchar_t wc : w) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+std::wstring join_slab_segs(const std::vector<std::string> &segs) {
+    if (segs.empty()) return {};
+    std::wstring out;
+    for (std::size_t i = 0; i < segs.size(); ++i) {
+        if (i > 0) out.push_back(L'\\');
+        out += utf8_to_wide_ovl(segs[i]);
+    }
+    return out;
+}
+
+std::wstring join_slab_child(const std::wstring &parent, const std::string &leaf) {
+    const std::wstring wleaf = utf8_to_wide_ovl(leaf);
+    if (parent.empty()) return wleaf;
+    return parent + L"\\" + wleaf;
+}
+
+struct timespec filetime_to_timespec(uint64_t ft) {
+    struct timespec ts{};
+    if (ft <= kWinEpochDiff100Ns) return ts;
+    const uint64_t ticks = ft - kWinEpochDiff100Ns;
+    ts.tv_sec = static_cast<time_t>(ticks / 10000000ULL);
+    ts.tv_nsec = static_cast<long>((ticks % 10000000ULL) * 100ULL);
+    return ts;
+}
+
+uint64_t timespec_to_filetime(const struct timespec &ts) {
+    if (ts.tv_sec < 0) return kWinEpochDiff100Ns;
+    return static_cast<uint64_t>(ts.tv_sec) * 10000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 100ULL +
+           kWinEpochDiff100Ns;
+}
+
+uint64_t now_filetime_ovl() {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    return timespec_to_filetime(ts);
+}
+#endif
+
 } // namespace
 
 OverlayStore::~OverlayStore() {
@@ -282,7 +384,8 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
                         const std::string &upper_dir,
                         SymlinkPolicy symlink_policy,
                         std::string *err_out,
-                        bool read_only) {
+                        bool read_only,
+                        const std::string &upper_backend) {
     std::unique_lock<std::shared_mutex> lk(mu_);
     close();
 
@@ -317,6 +420,32 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
         }
     }
 
+    bool want_slab = false;
+    if (upper_backend == "slab") {
+        want_slab = true;
+    } else if (upper_backend == "posix") {
+        want_slab = false;
+    } else if (upper_backend.empty() || upper_backend == "auto") {
+        struct stat slab_st{};
+        const std::string slab_file = upper_dir + "/upper.slab";
+        if (::lstat(slab_file.c_str(), &slab_st) == 0 && S_ISREG(slab_st.st_mode)) {
+            want_slab = true;
+        }
+    } else {
+        if (err_out) {
+            *err_out = "unsupported upper_backend '" + upper_backend +
+                       "' (expected auto|posix|slab)";
+        }
+        return false;
+    }
+
+#ifndef PLYFS_HAVE_SLAB_BACKEND
+    if (want_slab) {
+        if (err_out) *err_out = "slab upper backend is not enabled in this build";
+        return false;
+    }
+#endif
+
     const int ufd = ::open(
         upper_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (ufd < 0) {
@@ -327,13 +456,33 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
         return false;
     }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    std::unique_ptr<plyfs::Backend> opened_slab;
+    if (want_slab) {
+        const std::wstring wdir = utf8_to_wide_ovl(upper_dir);
+        opened_slab = read_only ? plyfs::make_slab_backend_readonly(wdir)
+                                : plyfs::make_slab_backend(wdir);
+        if (!opened_slab) {
+            ::close(ufd);
+            if (err_out) *err_out = "failed initializing SlabBackend at " + upper_dir;
+            return false;
+        }
+    }
+#endif
+
     lower->set_symlink_policy(symlink_policy);
     lower_ = std::move(lower);
     upper_fd_ = ufd;
+    upper_root_st_ = ust;
+    use_slab_ = want_slab;
+    read_only_ = read_only;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    slab_ = std::move(opened_slab);
+#endif
     upper_dir_ = upper_dir;
     symlink_policy_ = symlink_policy;
     recovered_temp_cleaned_ = 0;
-    if (!read_only) {
+    if (!read_only && !use_slab_) {
         recover_upper_dir_temps(upper_fd_);
     }
     return true;
@@ -346,6 +495,11 @@ void OverlayStore::close() noexcept {
         drained.swap(open_handles_);
     }
     drained.clear();
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    slab_.reset();
+#endif
+    use_slab_ = false;
+    read_only_ = false;
     if (upper_fd_ >= 0) {
         ::close(upper_fd_);
         upper_fd_ = -1;
@@ -427,10 +581,300 @@ std::string OverlayStore::join_fuse_path(
     return out;
 }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+void OverlayStore::slab_stat_to_posix_locked(const plyfs::FileStat &fst,
+                                             struct stat *st_out) const {
+    std::memset(st_out, 0, sizeof(*st_out));
+    st_out->st_dev = upper_root_st_.st_dev;
+    st_out->st_ino = fst.index_number ? static_cast<ino_t>(fst.index_number) : static_cast<ino_t>(1);
+    st_out->st_uid = upper_root_st_.st_uid;
+    st_out->st_gid = upper_root_st_.st_gid;
+    st_out->st_blksize = 4096;
+    if (fst.is_directory) {
+        const uint32_t pm = plyfs::slab_decode_posix_mode(fst.attributes, true);
+        st_out->st_mode = S_IFDIR | static_cast<mode_t>(pm);
+        st_out->st_nlink = 2;
+        st_out->st_size = 4096;
+        st_out->st_blocks = 8;
+    } else if (plyfs::slab_is_symlink_attrs(fst.attributes)) {
+        st_out->st_mode = S_IFLNK | 0777;
+        st_out->st_nlink = 1;
+        st_out->st_size = static_cast<off_t>(fst.file_size);
+        st_out->st_blocks = static_cast<blkcnt_t>((fst.file_size + 511u) / 512u);
+    } else {
+        const uint32_t pm = plyfs::slab_decode_posix_mode(fst.attributes, false);
+        st_out->st_mode = S_IFREG | static_cast<mode_t>(pm);
+        st_out->st_nlink = 1;
+        st_out->st_size = static_cast<off_t>(fst.file_size);
+        st_out->st_blocks = static_cast<blkcnt_t>((fst.file_size + 511u) / 512u);
+    }
+    st_out->st_atim = filetime_to_timespec(fst.last_access_time ? fst.last_access_time : fst.last_write_time);
+    st_out->st_mtim = filetime_to_timespec(fst.last_write_time);
+    st_out->st_ctim = st_out->st_mtim;
+}
+
+int OverlayStore::slab_create_empty_marker_locked(const std::wstring &wpath) {
+    if (!slab_) return -EBADF;
+    if (slab_->path_exists(wpath)) return 0;
+    plyfs::FileHandle fh = nullptr;
+    const int rc = slab_->create(wpath, plyfs::kSlabAttrArchive, &fh);
+    if (rc == EEXIST) return 0;
+    if (rc != 0) return -rc;
+    slab_->close(fh);
+    return 0;
+}
+
+int OverlayStore::slab_ensure_dir_locked(const std::vector<std::string> &dir_segs,
+                                         bool create_missing) {
+    if (!slab_) return -EBADF;
+    std::wstring cur_w;
+    for (std::size_t i = 0; i < dir_segs.size(); ++i) {
+        const std::string &seg = dir_segs[i];
+        const std::wstring wh_w = join_slab_child(cur_w, seg + kWhiteoutSuffix);
+        if (slab_->path_exists(wh_w)) return -ENOENT;
+        const std::wstring next_w = join_slab_child(cur_w, seg);
+        plyfs::FileStat fst{};
+        const int src = slab_->stat(next_w, &fst);
+        if (src != 0) {
+            if (src != ENOENT || !create_missing) return -src;
+            const std::vector<std::string> prefix(
+                dir_segs.begin(), dir_segs.begin() + static_cast<std::ptrdiff_t>(i + 1));
+            const std::string fp = join_fuse_path(prefix);
+            struct stat lst{};
+            if (lower_->stat_path(fp.c_str(), &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+                return -ENOENT;
+            }
+            const int mrc = slab_->mkdir(next_w);
+            if (mrc != 0 && mrc != EEXIST) return -mrc;
+            const mode_t dmode = (lst.st_mode & 0777) | 0700;
+            plyfs::slab_backend_set_attrs(
+                slab_.get(), next_w,
+                true, plyfs::slab_encode_posix_attrs(plyfs::kSlabAttrDirectory, dmode),
+                false, 0, false, 0);
+        } else if (!fst.is_directory) {
+            return -ENOTDIR;
+        }
+        cur_w = next_w;
+    }
+    return 0;
+}
+
+int OverlayStore::slab_remove_dir_contents_locked(const std::wstring &dir_w,
+                                                  bool only_markers) {
+    if (!slab_) return -EBADF;
+    std::vector<plyfs::DirEntry> ents;
+    const int rc = slab_->readdir(dir_w, &ents);
+    if (rc != 0) return -rc;
+
+    for (const auto &de : ents) {
+        const std::string name = wide_to_utf8_ovl(de.name);
+        if (only_markers && name != kOpaqueMarker &&
+            !(name.size() > 3 && ends_with(name, kWhiteoutSuffix)) &&
+            !is_copyup_temp_name(name)) {
+            return -ENOTEMPTY;
+        }
+    }
+    for (const auto &de : ents) {
+        const std::wstring child_w = dir_w.empty() ? de.name : (dir_w + L"\\" + de.name);
+        const bool is_dir = (de.attributes & plyfs::kSlabAttrDirectory) != 0;
+        if (is_dir) {
+            const int sub_rc = slab_remove_dir_contents_locked(child_w, only_markers);
+            if (sub_rc != 0) return sub_rc;
+            const int rrc = slab_->rmdir(child_w);
+            if (rrc != 0 && rrc != ENOENT) return -rrc;
+        } else {
+            const int urc = slab_->unlink(child_w);
+            if (urc != 0 && urc != ENOENT) return -urc;
+        }
+    }
+    return 0;
+}
+
+int OverlayStore::slab_copy_up_locked(const std::vector<std::string> &segs) {
+    if (!slab_) return -EBADF;
+    if (segs.empty()) return 0;
+
+    LookupResult res;
+    const int lr = lookup_locked(segs, &res);
+    if (lr != 0) return lr;
+    if (res.in_upper) return 0;
+
+    const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+    const int pr = slab_ensure_dir_locked(parent_segs, true);
+    if (pr != 0) return pr;
+
+    const std::wstring wpath = join_slab_segs(segs);
+    if (slab_->path_exists(wpath)) return 0;
+
+    const std::string fp = join_fuse_path(segs);
+    struct stat lst{};
+    const int lstat_rc = lower_->stat_path(fp.c_str(), &lst);
+    if (lstat_rc != 0) return lstat_rc;
+
+    if (S_ISDIR(lst.st_mode)) {
+        const int mrc = slab_->mkdir(wpath);
+        if (mrc != 0 && mrc != EEXIST) return -mrc;
+        const mode_t dmode = (lst.st_mode & 0777) | 0700;
+        plyfs::slab_backend_set_attrs(
+            slab_.get(), wpath,
+            true, plyfs::slab_encode_posix_attrs(plyfs::kSlabAttrDirectory, dmode),
+            true, timespec_to_filetime(lst.st_mtim),
+            true, timespec_to_filetime(lst.st_atim));
+        return 0;
+    }
+
+    if (S_ISLNK(lst.st_mode)) {
+        std::string target;
+        const int rrc = lower_->read_symlink(fp.c_str(), &target);
+        if (rrc != 0) return rrc;
+        const int src = plyfs::slab_backend_create_symlink(slab_.get(), wpath, target);
+        return src == 0 ? 0 : -src;
+    }
+
+    if (!S_ISREG(lst.st_mode)) return -EIO;
+
+    uint64_t lh = 0;
+    uint64_t lsize = 0;
+    const int orc = lower_->open_readonly_file(fp.c_str(), &lh, &lsize);
+    if (orc != 0) return orc;
+
+    const uint64_t seq = tmp_seq_.fetch_add(1, std::memory_order_relaxed);
+    const std::wstring parent_w = join_slab_segs(parent_segs);
+    const std::wstring tmp_w = join_slab_child(
+        parent_w, segs.back() + kCopyupTempToken + std::to_string(seq));
+    const mode_t fmode = (lst.st_mode & 0777) | 0600;
+    const uint32_t fattrs = plyfs::slab_encode_posix_attrs(plyfs::kSlabAttrArchive, fmode);
+
+    plyfs::FileHandle sfh = nullptr;
+    const int crc = slab_->create(tmp_w, fattrs, &sfh);
+    if (crc != 0) {
+        lower_->close_handle(lh);
+        return -crc;
+    }
+
+    std::vector<uint8_t> buf(65536);
+    uint64_t off = 0;
+    int copy_err = 0;
+    while (off < lsize) {
+        const size_t chunk = static_cast<size_t>(
+            (std::min)(static_cast<uint64_t>(buf.size()), lsize - off));
+        const ssize_t got = lower_->pread_handle(lh, buf.data(), chunk, off);
+        if (got < 0) {
+            copy_err = static_cast<int>(got);
+            break;
+        }
+        if (got == 0) break;
+        size_t written = 0;
+        const int wrc = slab_->write(sfh, buf.data(), static_cast<size_t>(got), off, &written);
+        if (wrc != 0 || written != static_cast<size_t>(got)) {
+            copy_err = wrc != 0 ? -wrc : -EIO;
+            break;
+        }
+        off += static_cast<uint64_t>(got);
+    }
+    lower_->close_handle(lh);
+    slab_->close(sfh);
+
+    if (copy_err != 0) {
+        slab_->unlink(tmp_w);
+        return copy_err;
+    }
+
+    plyfs::slab_backend_set_attrs(
+        slab_.get(), tmp_w,
+        false, 0,
+        true, timespec_to_filetime(lst.st_mtim),
+        true, timespec_to_filetime(lst.st_atim));
+
+    const int rrc = slab_->rename(tmp_w, wpath);
+    if (rrc != 0) {
+        slab_->unlink(tmp_w);
+        return -rrc;
+    }
+    return 0;
+}
+#endif
+
 int OverlayStore::lookup_locked(const std::vector<std::string> &segs,
                                 LookupResult *out) const {
     if (!out || upper_fd_ < 0 || !lower_) return -EBADF;
     *out = LookupResult{};
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        if (!slab_) return -EBADF;
+        if (segs.empty()) {
+            plyfs::FileStat fst{};
+            if (slab_->stat(L"", &fst) != 0) return -EIO;
+            slab_stat_to_posix_locked(fst, &out->st);
+            out->exists = true;
+            out->in_upper = true;
+            out->lower_blocked = slab_->path_exists(utf8_to_wide_ovl(kOpaqueMarker));
+            out->in_lower = !out->lower_blocked;
+            return 0;
+        }
+
+        bool lower_blocked = slab_->path_exists(utf8_to_wide_ovl(kOpaqueMarker));
+        bool in_upper = false;
+        struct stat ust{};
+        std::wstring cur_w;
+
+        for (std::size_t i = 0; i < segs.size(); ++i) {
+            const std::string &seg = segs[i];
+            const std::wstring wh_w = join_slab_child(cur_w, seg + kWhiteoutSuffix);
+            if (slab_->path_exists(wh_w)) {
+                out->whited_out = true;
+                out->lower_blocked = true;
+                return -ENOENT;
+            }
+            const std::wstring next_w = join_slab_child(cur_w, seg);
+            plyfs::FileStat fst{};
+            const int src = slab_->stat(next_w, &fst);
+            if (src == 0) {
+                slab_stat_to_posix_locked(fst, &ust);
+                if (i + 1 == segs.size()) {
+                    in_upper = true;
+                    break;
+                }
+                if (!fst.is_directory) return -ENOTDIR;
+                cur_w = next_w;
+                if (slab_->path_exists(join_slab_child(cur_w, kOpaqueMarker))) {
+                    lower_blocked = true;
+                }
+            } else if (src == ENOENT) {
+                break;
+            } else {
+                return -src;
+            }
+        }
+
+        const std::string fuse_path = join_fuse_path(segs);
+        struct stat lst{};
+        const bool has_lower =
+            (!lower_blocked && lower_->stat_path(fuse_path.c_str(), &lst) == 0);
+        out->lower_blocked = lower_blocked;
+        out->in_lower = has_lower;
+
+        if (in_upper) {
+            out->exists = true;
+            out->in_upper = true;
+            out->st = ust;
+            return 0;
+        }
+        if (has_lower) {
+            out->exists = true;
+            out->in_upper = false;
+            out->st = lst;
+            if (S_ISREG(out->st.st_mode)) {
+                out->st.st_mode |= 0200;
+            } else if (S_ISDIR(out->st.st_mode)) {
+                out->st.st_mode |= 0700;
+            }
+            return 0;
+        }
+        return -ENOENT;
+    }
+#endif
 
     if (segs.empty()) {
         if (::fstat(upper_fd_, &out->st) != 0) return -errno;
@@ -535,6 +979,99 @@ int OverlayStore::list_dir_locked(
     if (!S_ISDIR(dir_res.st.st_mode)) return -ENOTDIR;
 
     std::vector<plyfs::ViewLayerSnapshot> layers;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        if (!slab_) return -EBADF;
+        bool opaque_dir = dir_res.lower_blocked;
+        bool upper_has_dir = true;
+        std::wstring cur_w;
+        if (slab_->path_exists(utf8_to_wide_ovl(kOpaqueMarker))) opaque_dir = true;
+        for (const auto &seg : segs) {
+            if (slab_->path_exists(join_slab_child(cur_w, seg + kWhiteoutSuffix))) {
+                return -ENOENT;
+            }
+            const std::wstring next_w = join_slab_child(cur_w, seg);
+            plyfs::FileStat fst{};
+            if (slab_->stat(next_w, &fst) != 0) {
+                upper_has_dir = false;
+                break;
+            }
+            if (!fst.is_directory) return -ENOTDIR;
+            cur_w = next_w;
+            if (slab_->path_exists(join_slab_child(cur_w, kOpaqueMarker))) {
+                opaque_dir = true;
+            }
+        }
+
+        if (!opaque_dir && dir_res.in_lower) {
+            const std::string fuse_path = join_fuse_path(segs);
+            std::vector<plyfs::ViewEntry> lower_ents;
+            const int lrc = lower_->list_dir(fuse_path.c_str(), &lower_ents);
+            if (lrc == 0) {
+                plyfs::ViewLayerSnapshot low_snap;
+                low_snap.layer_name = "lower";
+                low_snap.entries = std::move(lower_ents);
+                layers.push_back(std::move(low_snap));
+            }
+        }
+
+        if (upper_has_dir) {
+            plyfs::ViewLayerSnapshot up_snap;
+            up_snap.layer_name = "upper";
+            up_snap.opaque = slab_->path_exists(join_slab_child(cur_w, kOpaqueMarker));
+            std::vector<plyfs::DirEntry> dents;
+            const int rrc = slab_->readdir(cur_w, &dents);
+            if (rrc != 0) return -rrc;
+            for (const auto &de : dents) {
+                const std::string name = wide_to_utf8_ovl(de.name);
+                if (name.empty() || name == "." || name == ".." || name == kOpaqueMarker) {
+                    continue;
+                }
+                if (is_copyup_temp_name(name) || name.find('\\') != std::string::npos) {
+                    continue;
+                }
+                if (name.size() > 3 && ends_with(name, kWhiteoutSuffix)) {
+                    up_snap.whiteouts.push_back(name.substr(0, name.size() - 3));
+                    continue;
+                }
+                plyfs::ViewEntry ve;
+                ve.name = name;
+                const bool is_dir = (de.attributes & plyfs::kSlabAttrDirectory) != 0;
+                const bool is_lnk = !is_dir && plyfs::slab_is_symlink_attrs(de.attributes);
+                if (is_dir) {
+                    ve.kind = plyfs::ViewEntryKind::Directory;
+                    ve.size = 0;
+                    ve.has_data = false;
+                } else if (is_lnk) {
+                    ve.kind = plyfs::ViewEntryKind::Symlink;
+                    ve.size = 0;
+                    ve.has_data = false;
+                } else {
+                    ve.kind = plyfs::ViewEntryKind::File;
+                    ve.size = de.file_size;
+                    ve.has_data = true;
+                }
+                ve.mtime_ns = timespec_to_ns(filetime_to_timespec(de.last_write_time));
+                up_snap.entries.push_back(std::move(ve));
+            }
+            layers.push_back(std::move(up_snap));
+        }
+
+        if (layers.empty()) return 0;
+        plyfs::OverlayMergeOptions opts;
+        opts.case_policy = plyfs::CasePolicy::Sensitive;
+        opts.host_platform = plyfs::HostPlatform::Posix;
+        opts.filter_other_kinds = true;
+        opts.enable_candidate_whiteout_opaque = true;
+        plyfs::MergeDirectoryResult merged;
+        if (plyfs::merge_directory_layers(layers, opts, &merged) != plyfs::Error::Ok) {
+            return -EIO;
+        }
+        *entries_out = std::move(merged.entries);
+        return 0;
+    }
+#endif
 
     // 无论 lower 是否被祖先/自身 .wh..opq 阻断，均须沿 upper_fd_ 打开 upper 目录枚举
     ScopedFd upper_dir_fd;
@@ -671,20 +1208,29 @@ int OverlayStore::read_symlink_locked(const std::vector<std::string> &segs,
 
     std::string raw_target;
     if (res.in_upper) {
-        ScopedFd cur(::openat(upper_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (cur.get() < 0) return -errno;
-        for (std::size_t i = 0; i + 1 < segs.size(); ++i) {
-            ScopedFd next(::openat(
-                cur.get(), segs[i].c_str(),
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-            if (next.get() < 0) return -errno;
-            cur.reset(next.release());
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        if (use_slab_) {
+            const int rrc = plyfs::slab_backend_read_symlink(
+                slab_.get(), join_slab_segs(segs), &raw_target);
+            if (rrc != 0) return -rrc;
+        } else
+#endif
+        {
+            ScopedFd cur(::openat(upper_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (cur.get() < 0) return -errno;
+            for (std::size_t i = 0; i + 1 < segs.size(); ++i) {
+                ScopedFd next(::openat(
+                    cur.get(), segs[i].c_str(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                if (next.get() < 0) return -errno;
+                cur.reset(next.release());
+            }
+            char buf[4096];
+            const ssize_t n = ::readlinkat(cur.get(), segs.back().c_str(), buf,
+                                           sizeof(buf) - 1);
+            if (n < 0) return -errno;
+            raw_target.assign(buf, static_cast<std::size_t>(n));
         }
-        char buf[4096];
-        const ssize_t n = ::readlinkat(cur.get(), segs.back().c_str(), buf,
-                                       sizeof(buf) - 1);
-        if (n < 0) return -errno;
-        raw_target.assign(buf, static_cast<std::size_t>(n));
     } else {
         const std::string fp = join_fuse_path(segs);
         return lower_->read_symlink(fp.c_str(), target_out);
@@ -771,6 +1317,9 @@ int OverlayStore::open_upper_dir_locked(const std::vector<std::string> &dir_segs
 
 int OverlayStore::copy_up_locked(const std::vector<std::string> &segs) {
     if (segs.empty()) return 0;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) return slab_copy_up_locked(segs);
+#endif
 
     LookupResult res;
     const int lr = lookup_locked(segs, &res);
@@ -903,19 +1452,32 @@ int OverlayStore::open_file(const char *fuse_path,
         auto oh = std::make_shared<OpenHandle>();
         oh->fuse_path = join_fuse_path(segs);
         if (res.in_upper) {
-            const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
-            int pfd = -1;
-            const int or_rc =
-                const_cast<OverlayStore *>(this)->open_upper_dir_locked(
-                    parent_segs, false, &pfd);
-            if (or_rc != 0) return or_rc;
-            ScopedFd pguard(pfd);
-            const int ufd = ::openat(
-                pguard.get(), segs.back().c_str(),
-                O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (ufd < 0) return -errno;
-            oh->is_upper = true;
-            oh->upper_fd = ufd;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (use_slab_) {
+                plyfs::FileHandle sfh = nullptr;
+                const int src = slab_->open(join_slab_segs(segs), &sfh, false);
+                if (src != 0) return -src;
+                oh->is_upper = true;
+                oh->is_slab = true;
+                oh->slab_backend = slab_.get();
+                oh->slab_handle = sfh;
+            } else
+#endif
+            {
+                const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+                int pfd = -1;
+                const int or_rc =
+                    const_cast<OverlayStore *>(this)->open_upper_dir_locked(
+                        parent_segs, false, &pfd);
+                if (or_rc != 0) return or_rc;
+                ScopedFd pguard(pfd);
+                const int ufd = ::openat(
+                    pguard.get(), segs.back().c_str(),
+                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (ufd < 0) return -errno;
+                oh->is_upper = true;
+                oh->upper_fd = ufd;
+            }
         } else {
             uint64_t lh = 0;
             const int orc = lower_->open_readonly_file(oh->fuse_path.c_str(), &lh);
@@ -949,6 +1511,35 @@ int OverlayStore::open_file(const char *fuse_path,
 
     const int crc = copy_up_locked(segs);
     if (crc != 0) return crc;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const std::wstring wpath = join_slab_segs(segs);
+        if ((flags & O_TRUNC) != 0) {
+            const int trc = slab_->truncate(wpath, 0);
+            if (trc != 0) return -trc;
+        }
+        plyfs::FileHandle sfh = nullptr;
+        const int orc = slab_->open(wpath, &sfh, true);
+        if (orc != 0) return -orc;
+
+        auto oh = std::make_shared<OpenHandle>();
+        oh->is_upper = true;
+        oh->is_slab = true;
+        oh->slab_backend = slab_.get();
+        oh->slab_handle = sfh;
+        oh->fuse_path = join_fuse_path(segs);
+
+        const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> hlk(handles_mu_);
+            open_handles_.emplace_back(hid, std::move(oh));
+        }
+        *handle_out = hid;
+        if (is_upper_out) *is_upper_out = true;
+        return 0;
+    }
+#endif
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
     int pfd = -1;
@@ -1016,6 +1607,49 @@ int OverlayStore::create_file(const char *fuse_path,
         }
     }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int pr_dir = slab_ensure_dir_locked(parent_segs, true);
+        if (pr_dir != 0) return pr_dir;
+
+        const std::wstring parent_w = join_slab_segs(parent_segs);
+        const std::wstring wh_w = join_slab_child(parent_w, segs.back() + kWhiteoutSuffix);
+        slab_->unlink(wh_w);
+
+        const std::wstring wpath = join_slab_segs(segs);
+        plyfs::FileHandle sfh = nullptr;
+        if (slab_->path_exists(wpath)) {
+            if ((flags & O_EXCL) != 0) return -EEXIST;
+            if ((flags & O_TRUNC) != 0) {
+                const int trc = slab_->truncate(wpath, 0);
+                if (trc != 0) return -trc;
+            }
+            const int orc = slab_->open(wpath, &sfh, true);
+            if (orc != 0) return -orc;
+        } else {
+            const uint32_t attrs = plyfs::slab_encode_posix_attrs(
+                plyfs::kSlabAttrArchive, create_mode);
+            const int crc = slab_->create(wpath, attrs, &sfh);
+            if (crc != 0) return -crc;
+        }
+
+        auto oh = std::make_shared<OpenHandle>();
+        oh->is_upper = true;
+        oh->is_slab = true;
+        oh->slab_backend = slab_.get();
+        oh->slab_handle = sfh;
+        oh->fuse_path = join_fuse_path(segs);
+
+        const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> hlk(handles_mu_);
+            open_handles_.emplace_back(hid, std::move(oh));
+        }
+        *handle_out = hid;
+        return 0;
+    }
+#endif
+
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1068,6 +1702,14 @@ ssize_t OverlayStore::pread_handle(uint64_t handle,
                          : -EBADF;
     }
     if (size == 0) return 0;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (oh->is_slab) {
+        if (!oh->slab_backend || !oh->slab_handle) return -EBADF;
+        size_t got = 0;
+        const int rc = oh->slab_backend->read(oh->slab_handle, buf, size, offset, &got);
+        return rc == 0 ? static_cast<ssize_t>(got) : -rc;
+    }
+#endif
     uint8_t *dst = static_cast<uint8_t *>(buf);
     size_t done = 0;
     while (done < size) {
@@ -1098,7 +1740,17 @@ ssize_t OverlayStore::pwrite_handle(uint64_t handle,
             }
         }
     }
-    if (!oh || !oh->is_upper || oh->upper_fd < 0) return -EROFS;
+    if (!oh || !oh->is_upper) return -EROFS;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (oh->is_slab) {
+        if (!oh->slab_backend || !oh->slab_handle) return -EBADF;
+        if (size == 0) return 0;
+        size_t written = 0;
+        const int rc = oh->slab_backend->write(oh->slab_handle, buf, size, offset, &written);
+        return rc == 0 ? static_cast<ssize_t>(written) : -rc;
+    }
+#endif
+    if (oh->upper_fd < 0) return -EROFS;
     if (size == 0) return 0;
 
     const uint8_t *src = static_cast<const uint8_t *>(buf);
@@ -1129,6 +1781,13 @@ int OverlayStore::flush_handle(uint64_t handle) {
         }
     }
     if (!oh) return -EBADF;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (oh->is_upper && oh->is_slab) {
+        if (!oh->slab_backend || !oh->slab_handle) return -EBADF;
+        const int rc = oh->slab_backend->flush(oh->slab_handle);
+        return rc == 0 ? 0 : -rc;
+    }
+#endif
     if (oh->is_upper && oh->upper_fd >= 0) {
         if (::fsync(oh->upper_fd) != 0 && errno != EINVAL) return -errno;
     }
@@ -1171,6 +1830,13 @@ int OverlayStore::truncate_path(const char *fuse_path, off_t size) {
     const int crc = copy_up_locked(segs);
     if (crc != 0) return crc;
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int trc = slab_->truncate(join_slab_segs(segs), static_cast<uint64_t>(size));
+        return trc == 0 ? 0 : -trc;
+    }
+#endif
+
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, false, &pfd);
@@ -1201,11 +1867,38 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
     if (lr != 0) return lr;
 
     if (segs.empty()) {
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        if (use_slab_) {
+            const uint32_t attrs = plyfs::slab_encode_posix_attrs(
+                plyfs::kSlabAttrDirectory, mode & 07777u);
+            const int src = plyfs::slab_backend_set_attrs(
+                slab_.get(), L"", true, attrs, false, 0, false, 0);
+            return src == 0 ? 0 : -src;
+        }
+#endif
         return ::fchmod(upper_fd_, mode & 07777) == 0 ? 0 : -errno;
     }
 
     const int crc = copy_up_locked(segs);
     if (crc != 0) return crc;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const std::wstring wpath = join_slab_segs(segs);
+        plyfs::FileStat fst{};
+        const int gsrc = slab_->stat(wpath, &fst);
+        if (gsrc != 0) return -gsrc;
+        const uint32_t base_attrs = fst.is_directory
+            ? plyfs::kSlabAttrDirectory
+            : (plyfs::slab_is_symlink_attrs(fst.attributes)
+                   ? (plyfs::kSlabAttrArchive | plyfs::kSlabAttrSymlink)
+                   : plyfs::kSlabAttrArchive);
+        const uint32_t attrs = plyfs::slab_encode_posix_attrs(base_attrs, mode & 07777u);
+        const int src = plyfs::slab_backend_set_attrs(
+            slab_.get(), wpath, true, attrs, false, 0, false, 0);
+        return src == 0 ? 0 : -src;
+    }
+#endif
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
     int pfd = -1;
@@ -1235,11 +1928,44 @@ int OverlayStore::utimens_path(const char *fuse_path,
     if (lr != 0) return lr;
 
     if (segs.empty()) {
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        if (use_slab_) {
+            const uint64_t now_ft = now_filetime_ovl();
+            bool upd_a = true, upd_m = true;
+            uint64_t atime_ft = now_ft, mtime_ft = now_ft;
+            if (tv != nullptr) {
+                if (tv[0].tv_nsec == UTIME_OMIT) upd_a = false;
+                else if (tv[0].tv_nsec != UTIME_NOW) atime_ft = timespec_to_filetime(tv[0]);
+                if (tv[1].tv_nsec == UTIME_OMIT) upd_m = false;
+                else if (tv[1].tv_nsec != UTIME_NOW) mtime_ft = timespec_to_filetime(tv[1]);
+            }
+            const int src = plyfs::slab_backend_set_attrs(
+                slab_.get(), L"", false, 0, upd_m, mtime_ft, upd_a, atime_ft);
+            return src == 0 ? 0 : -src;
+        }
+#endif
         return ::futimens(upper_fd_, tv) == 0 ? 0 : -errno;
     }
 
     const int crc = copy_up_locked(segs);
     if (crc != 0) return crc;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const uint64_t now_ft = now_filetime_ovl();
+        bool upd_a = true, upd_m = true;
+        uint64_t atime_ft = now_ft, mtime_ft = now_ft;
+        if (tv != nullptr) {
+            if (tv[0].tv_nsec == UTIME_OMIT) upd_a = false;
+            else if (tv[0].tv_nsec != UTIME_NOW) atime_ft = timespec_to_filetime(tv[0]);
+            if (tv[1].tv_nsec == UTIME_OMIT) upd_m = false;
+            else if (tv[1].tv_nsec != UTIME_NOW) mtime_ft = timespec_to_filetime(tv[1]);
+        }
+        const int src = plyfs::slab_backend_set_attrs(
+            slab_.get(), join_slab_segs(segs), false, 0, upd_m, mtime_ft, upd_a, atime_ft);
+        return src == 0 ? 0 : -src;
+    }
+#endif
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
     int pfd = -1;
@@ -1272,6 +1998,41 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
     if (plr != 0) return plr;
     if (!S_ISDIR(parent_res.st.st_mode)) return -ENOTDIR;
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int pr_dir = slab_ensure_dir_locked(parent_segs, true);
+        if (pr_dir != 0) return pr_dir;
+
+        const std::wstring parent_w = join_slab_segs(parent_segs);
+        const std::wstring wh_w = join_slab_child(parent_w, segs.back() + kWhiteoutSuffix);
+        const bool had_wh = slab_->path_exists(wh_w);
+
+        struct stat lst{};
+        const std::string fp = join_fuse_path(segs);
+        const bool in_lower =
+            (!parent_res.lower_blocked && lower_->stat_path(fp.c_str(), &lst) == 0);
+        const bool need_opaque = (had_wh || in_lower);
+
+        const std::wstring wpath = join_slab_segs(segs);
+        const int mrc = slab_->mkdir(wpath);
+        if (mrc != 0) return -mrc;
+
+        const mode_t target_mode = mode & 0777;
+        plyfs::slab_backend_set_attrs(
+            slab_.get(), wpath,
+            true, plyfs::slab_encode_posix_attrs(plyfs::kSlabAttrDirectory, target_mode),
+            false, 0, false, 0);
+
+        if (need_opaque) {
+            slab_create_empty_marker_locked(join_slab_child(wpath, kOpaqueMarker));
+        }
+        if (had_wh) {
+            slab_->unlink(wh_w);
+        }
+        return 0;
+    }
+#endif
+
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1301,7 +2062,9 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
         }
     }
     if ((target_mode & 0700) != 0700) {
-        ::fchmodat(pguard.get(), leaf.c_str(), target_mode, 0);
+        if (::fchmodat(pguard.get(), leaf.c_str(), target_mode, 0) != 0) {
+            // best effort
+        }
     }
     if (had_wh) {
         ::unlinkat(pguard.get(), wh.c_str(), 0);
@@ -1325,6 +2088,23 @@ int OverlayStore::unlink_path(const char *fuse_path) {
     if (S_ISDIR(res.st.st_mode)) return -EISDIR;
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int pr_dir = slab_ensure_dir_locked(parent_segs, true);
+        if (pr_dir != 0) return pr_dir;
+        if (res.in_upper) {
+            const int urc = slab_->unlink(join_slab_segs(segs));
+            if (urc != 0) return -urc;
+        }
+        if (res.in_lower) {
+            const std::wstring parent_w = join_slab_segs(parent_segs);
+            const int wrc = slab_create_empty_marker_locked(
+                join_slab_child(parent_w, segs.back() + kWhiteoutSuffix));
+            if (wrc != 0) return wrc;
+        }
+        return 0;
+    }
+#endif
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1414,6 +2194,26 @@ int OverlayStore::rmdir_path(const char *fuse_path) {
     if (!entries.empty()) return -ENOTEMPTY;
 
     const std::vector<std::string> parent_segs(segs.begin(), segs.end() - 1);
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int pr_dir = slab_ensure_dir_locked(parent_segs, true);
+        if (pr_dir != 0) return pr_dir;
+        if (res.in_upper) {
+            const std::wstring wpath = join_slab_segs(segs);
+            const int rmc = slab_remove_dir_contents_locked(wpath, true);
+            if (rmc != 0) return rmc;
+            const int rrc = slab_->rmdir(wpath);
+            if (rrc != 0) return -rrc;
+        }
+        if (res.in_lower) {
+            const std::wstring parent_w = join_slab_segs(parent_segs);
+            const int wrc = slab_create_empty_marker_locked(
+                join_slab_child(parent_w, segs.back() + kWhiteoutSuffix));
+            if (wrc != 0) return wrc;
+        }
+        return 0;
+    }
+#endif
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
     if (pr_dir != 0) return pr_dir;
@@ -1459,6 +2259,18 @@ int OverlayStore::symlink_path(const char *target, const char *linkpath) {
     const int plr = lookup_locked(parent_segs, &parent_res);
     if (plr != 0) return plr;
     if (!S_ISDIR(parent_res.st.st_mode)) return -ENOTDIR;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int pr_dir = slab_ensure_dir_locked(parent_segs, true);
+        if (pr_dir != 0) return pr_dir;
+        const std::wstring parent_w = join_slab_segs(parent_segs);
+        slab_->unlink(join_slab_child(parent_w, segs.back() + kWhiteoutSuffix));
+        const int src = plyfs::slab_backend_create_symlink(
+            slab_.get(), join_slab_segs(segs), target);
+        return src == 0 ? 0 : -src;
+    }
+#endif
 
     int pfd = -1;
     const int pr_dir = open_upper_dir_locked(parent_segs, true, &pfd);
@@ -1562,6 +2374,36 @@ int OverlayStore::rename_path(const char *from_path,
     const int mat_rc = from_is_dir ? materialize_subtree_locked(from_segs)
                                    : copy_up_locked(from_segs);
     if (mat_rc != 0) return mat_rc;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        const int tpr = slab_ensure_dir_locked(to_parent_segs, true);
+        if (tpr != 0) return tpr;
+        const std::wstring from_w = join_slab_segs(from_segs);
+        const std::wstring to_w = join_slab_segs(to_segs);
+        const std::wstring to_parent_w = join_slab_segs(to_parent_segs);
+        const std::wstring from_parent_w = join_slab_segs(from_parent_segs);
+
+        if (to_exists && S_ISDIR(to_res.st.st_mode) && to_res.in_upper) {
+            const int rmc = slab_remove_dir_contents_locked(to_w, true);
+            if (rmc != 0) return rmc;
+            const int rrc = slab_->rmdir(to_w);
+            if (rrc != 0 && rrc != ENOENT) return -rrc;
+        }
+        const int ren_rc = slab_->rename(from_w, to_w);
+        if (ren_rc != 0) return -ren_rc;
+
+        slab_->unlink(join_slab_child(to_parent_w, to_segs.back() + kWhiteoutSuffix));
+        if (from_is_dir) {
+            slab_create_empty_marker_locked(join_slab_child(to_w, kOpaqueMarker));
+        }
+        if (from_res.in_lower) {
+            slab_create_empty_marker_locked(
+                join_slab_child(from_parent_w, from_segs.back() + kWhiteoutSuffix));
+        }
+        return 0;
+    }
+#endif
 
     int fpfd = -1, tpfd = -1;
     const int fpr = open_upper_dir_locked(from_parent_segs, false, &fpfd);
@@ -1687,6 +2529,13 @@ int OverlayStore::create_snapshot(const std::string &snapshots_dir,
         return -saved;
     }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_ && slab_) {
+        plyfs::slab_backend_sync(slab_.get());
+        plyfs::slab_backend_write_footer(slab_.get());
+    }
+#endif
+
     const int crc = copy_dir_tree_fd(upper_fd_, dst_upper_fd.get());
     dst_upper_fd.reset(-1);
     if (crc != 0) {
@@ -1783,6 +2632,26 @@ int OverlayStore::rollback_snapshot(const std::string &snapshots_dir,
     ScopedFd snap_upper_fd(::open(
         snap_upper.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (snap_upper_fd.get() < 0) return -errno;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_) {
+        std::vector<std::pair<uint64_t, std::shared_ptr<OpenHandle>>> drained;
+        {
+            std::lock_guard<std::mutex> hlk(handles_mu_);
+            drained.swap(open_handles_);
+        }
+        drained.clear();
+        slab_.reset();
+        const int clr_rc = clear_dir_tree_fd(upper_fd_);
+        if (clr_rc != 0) return clr_rc;
+        const int cp_rc = copy_dir_tree_fd(snap_upper_fd.get(), upper_fd_);
+        if (cp_rc != 0) return cp_rc;
+        const std::wstring wdir = utf8_to_wide_ovl(upper_dir_);
+        slab_ = read_only_ ? plyfs::make_slab_backend_readonly(wdir)
+                           : plyfs::make_slab_backend(wdir);
+        return slab_ ? 0 : -EIO;
+    }
+#endif
 
     const int clr_rc = clear_dir_tree_fd(upper_fd_);
     if (clr_rc != 0) return clr_rc;

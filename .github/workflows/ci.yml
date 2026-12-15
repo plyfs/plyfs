@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libfuse3-dev fuse3 zlib1g-dev libzstd-dev python3-pytest
+            cmake ninja-build pkg-config libfuse3-dev fuse3 zlib1g-dev libzstd-dev liblz4-dev python3-pytest
       - name: Build and test core, backends, FUSE3, SDK, NFSv3, and CowGit
         run: |
           set -euo pipefail
@@ -121,7 +121,8 @@ jobs:
         with:
           repository: plyfs/plyfs-backends
           path: _ci-backends
-      - uses: msys2/setup-msys2@v2
+      - id: msys2
+        uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: >-
@@ -173,6 +174,11 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --quiet pytest
+          $mingwBin = "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
+          if (Test-Path $mingwBin) {
+            $env:PLYFS_DLL_DIRS = $mingwBin
+            $env:PATH = "$env:PATH;$mingwBin"
+          }
           $env:PYTHONDONTWRITEBYTECODE = "1"
           $env:PYTHONPATH = "$PWD\bindings\python"
           $env:PLYFS_SDK_LIB = "$PWD\bld-cowgit\plyfs-sdk.dll"

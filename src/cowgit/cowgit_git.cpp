@@ -13,7 +13,9 @@
 #include <unordered_set>
 
 #ifndef _WIN32
+#include <csignal>
 #include <fcntl.h>
+#include <mutex>
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -79,14 +81,27 @@ bool copy_dir_recursive_small(const fs::path &src, const fs::path &dst, std::str
 
 #ifndef _WIN32
 
-ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
+namespace {
+
+ProcessResult run_process_posix(const std::vector<std::string> &argv,
+                                const fs::path &cwd,
+                                const std::string *input) {
     ProcessResult res;
     if (argv.empty()) return res;
 
+    static std::once_flag sigpipe_once;
+    std::call_once(sigpipe_once, []() { ::signal(SIGPIPE, SIG_IGN); });
+
+    int in_pipe[2]{-1, -1};
     int out_pipe[2]{-1, -1};
     int err_pipe[2]{-1, -1};
-    if (::pipe(out_pipe) != 0) return res;
+    if (input != nullptr && ::pipe(in_pipe) != 0) return res;
+    if (::pipe(out_pipe) != 0) {
+        if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
+        return res;
+    }
     if (::pipe(err_pipe) != 0) {
+        if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
         return res;
@@ -94,11 +109,17 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
 
     const pid_t pid = ::fork();
     if (pid < 0) {
+        if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
         ::close(out_pipe[0]); ::close(out_pipe[1]);
         ::close(err_pipe[0]); ::close(err_pipe[1]);
         return res;
     }
     if (pid == 0) {
+        if (in_pipe[0] >= 0) {
+            ::dup2(in_pipe[0], STDIN_FILENO);
+            ::close(in_pipe[0]);
+            ::close(in_pipe[1]);
+        }
         ::dup2(out_pipe[1], STDOUT_FILENO);
         ::dup2(err_pipe[1], STDERR_FILENO);
         ::close(out_pipe[0]); ::close(out_pipe[1]);
@@ -117,17 +138,32 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
         _exit(127);
     }
 
+    if (in_pipe[0] >= 0) ::close(in_pipe[0]);
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
 
-    // Read both pipes concurrently via poll() to avoid deadlocks on large output
-    struct pollfd pfds[2];
+    int stdin_fd = -1;
+    std::size_t in_off = 0;
+    bool input_failed = false;
+    if (input != nullptr) {
+        if (input->empty()) {
+            ::close(in_pipe[1]);
+        } else {
+            const int fl = ::fcntl(in_pipe[1], F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK);
+            stdin_fd = in_pipe[1];
+        }
+    }
+
+    // Pump stdin + drain stdout/stderr concurrently via poll() to avoid deadlocks on large I/O
+    struct pollfd pfds[3];
     pfds[0] = {out_pipe[0], POLLIN, 0};
     pfds[1] = {err_pipe[0], POLLIN, 0};
-    int open_cnt = 2;
+    pfds[2] = {stdin_fd, POLLOUT, 0};
+    int open_cnt = 2 + (stdin_fd >= 0 ? 1 : 0);
     char buf[4096];
     while (open_cnt > 0) {
-        const int prc = ::poll(pfds, 2, -1);
+        const int prc = ::poll(pfds, 3, -1);
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
@@ -146,9 +182,28 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
                 }
             }
         }
+        if (pfds[2].fd >= 0 && (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            const ssize_t n = ::write(pfds[2].fd, input->data() + in_off, input->size() - in_off);
+            if (n > 0) {
+                in_off += static_cast<std::size_t>(n);
+                if (in_off >= input->size()) {
+                    ::close(pfds[2].fd);
+                    pfds[2].fd = -1;
+                    --open_cnt;
+                }
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                // Retry on next poll
+            } else {
+                input_failed = true;
+                ::close(pfds[2].fd);
+                pfds[2].fd = -1;
+                --open_cnt;
+            }
+        }
     }
     if (pfds[0].fd >= 0) ::close(pfds[0].fd);
     if (pfds[1].fd >= 0) ::close(pfds[1].fd);
+    if (pfds[2].fd >= 0) ::close(pfds[2].fd);
 
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -157,7 +212,20 @@ ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &
     } else if (WIFSIGNALED(status)) {
         res.exit_code = 128 + WTERMSIG(status);
     }
+    if (input_failed && res.exit_code == 0) {
+        res.exit_code = -1;
+    }
     return res;
+}
+
+} // namespace
+
+ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
+    return run_process_posix(argv, cwd, nullptr);
+}
+
+ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input) {
+    return run_process_posix(argv, {}, &input);
 }
 
 int run_interactive_process(const std::vector<std::string> &argv, const fs::path &cwd) {

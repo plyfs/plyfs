@@ -215,8 +215,21 @@ bool engine_mount(const StoreEntry &entry,
         argv.insert(argv.end(), {"--submount", sm});
     }
 
+    std::string upper_backend = "auto";
+    if (entry.upper_backend == "slab") {
+        upper_backend = "slab";
+    } else if (entry.upper_backend == "posix" || entry.upper_backend == "ntfs" ||
+               entry.upper_backend == "dir") {
+        upper_backend = "posix";
+    } else if (const char *env_ub = std::getenv("COWGIT_UPPER_BACKEND"); env_ub && *env_ub) {
+        const std::string ev(env_ub);
+        if (ev == "slab") upper_backend = "slab";
+        else if (ev == "posix" || ev == "ntfs" || ev == "dir") upper_backend = "posix";
+    }
+
     argv.insert(argv.end(), {
         "--upper", entry.cow_dir_abs,
+        "--upper-backend", upper_backend,
         "--snapshots", entry.snapshots_dir_abs,
         "--mount", entry.mount_point_abs,
         "--ready-file", ready_file.string(),

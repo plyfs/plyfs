@@ -78,7 +78,7 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
         "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
-        "--upper <dir> --mount <dir> "
+        "--upper <dir> [--upper-backend auto|posix|slab] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
         "[--http-cache sparse|none|full] [--fallback-download] "
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
@@ -243,6 +243,7 @@ private:
         resp.error_code = "OK";
         if (req.cmd == "PING") {
             resp.fields["lower_kind"] = lower_->kind_name();
+            resp.fields["upper_backend"] = store_->upper_backend_name();
             resp.fields["mount"] = mount_dir_;
             resp.fields["snapshots_dir"] = snapshots_dir_;
             resp.fields["sidecar_loaded"] = lower_->sidecar_loaded() ? "1" : "0";
@@ -313,6 +314,7 @@ int main(int argc, char **argv) {
     std::string lower_path;
     std::string lower_type = "auto";
     std::string upper_dir;
+    std::string upper_backend = "auto";
     std::string mount_dir;
     std::string snapshots_dir;
     std::string cache_dir;
@@ -342,6 +344,8 @@ int main(int argc, char **argv) {
             lower_type = argv[++i];
         } else if (std::strcmp(arg, "--upper") == 0 && i + 1 < argc) {
             upper_dir = argv[++i];
+        } else if (std::strcmp(arg, "--upper-backend") == 0 && i + 1 < argc) {
+            upper_backend = argv[++i];
         } else if (std::strcmp(arg, "--mount") == 0 && i + 1 < argc) {
             mount_dir = argv[++i];
         } else if (std::strcmp(arg, "--snapshots") == 0 && i + 1 < argc) {
@@ -742,7 +746,7 @@ int main(int argc, char **argv) {
 
     plyfs_fuse::OverlayStore store;
     std::string store_err;
-    if (!store.open(lower, upper_dir, symlink_policy, &store_err)) {
+    if (!store.open(lower, upper_dir, symlink_policy, &store_err, false, upper_backend)) {
         std::fprintf(stderr, "open OverlayStore failed: %s\n",
                      store_err.c_str());
         plyfs_instance_close(inst);

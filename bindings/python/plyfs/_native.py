@@ -578,6 +578,14 @@ def _register_win32_dll_dirs(sdk_path: Path) -> None:
     mingw_bin = Path(r"C:\msys64\mingw64\bin")
     if mingw_bin.is_dir() and not (sdk_path.parent / "libstdc++-6.dll").is_file():
         dirs.append(mingw_bin)
+    if not (sdk_path.parent / "libstdc++-6.dll").is_file():
+        for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+            if not raw_dir:
+                continue
+            p = Path(raw_dir)
+            if (p / "libstdc++-6.dll").is_file() and p not in dirs:
+                dirs.append(p)
+                break
     for d in dirs:
         if d.is_dir():
             _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))

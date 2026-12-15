@@ -41,16 +41,31 @@ set(COWGIT_SOURCES
     "${PLYFS_ROOT}/src/cowgit/cowgit_shim.cpp"
     "${COWGIT_ENGINE_SOURCE}"
     "${PLYFS_ROOT}/src/cowgit/cowgit_main.cpp"
+    "${PLYFS_ROOT}/src/unionfs/slab_backend.cpp"
 )
 
 add_executable(cowgit ${COWGIT_SOURCES})
-target_include_directories(cowgit PRIVATE "${PLYFS_ROOT}/src/cowgit")
+target_include_directories(cowgit PRIVATE
+    "${PLYFS_ROOT}/src/cowgit"
+    "${PLYFS_ROOT}/src"
+)
 target_compile_definitions(cowgit PRIVATE
     COWGIT_VERSION_STRING="${PROJECT_VERSION}"
     PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+    PLYFS_SLAB_STANDALONE=1
+    PLYFS_HAVE_SLAB_BACKEND=1
 )
 target_compile_options(cowgit PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(cowgit PRIVATE Threads::Threads)
+
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(LZ4 QUIET IMPORTED_TARGET liblz4)
+endif()
+if(LZ4_FOUND)
+    target_compile_definitions(cowgit PRIVATE PLYFS_HAVE_LZ4=1)
+    target_link_libraries(cowgit PRIVATE PkgConfig::LZ4)
+endif()
 
 if(APPLE)
     target_link_options(cowgit PRIVATE -Wl,-dead_strip)

@@ -2832,7 +2832,7 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
     const int rc = mnt->start();
     if (rc != 0) {
         std::fprintf(stderr, "%s: NFSv3 mount failed: %s\n", prog,
-                     mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error());
+                     mnt->last_error().empty() ? std::strerror(rc) : mnt->last_error().c_str());
         return 1;
     }
     handle = new plyfs_mount_handle_t();

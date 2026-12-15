@@ -14,6 +14,9 @@
 #pragma once
 
 #include "lower_source.h"
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+#include "unionfs/slab_backend.h"
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -37,14 +40,18 @@ public:
     OverlayStore &operator=(const OverlayStore &) = delete;
 
     /// 打开独立可写 upper 目录并绑定只读 lower；read_only=true 时不修改/清理 upper。
+    /// upper_backend 支持 "auto"（若 upper_dir/upper.slab 已存在则自动启用 slab，否则 posix）、"posix"、"slab"。
     bool open(std::shared_ptr<LowerSource> lower,
               const std::string &upper_dir,
               SymlinkPolicy symlink_policy = SymlinkPolicy::RejectEscape,
               std::string *err_out = nullptr,
-              bool read_only = false);
+              bool read_only = false,
+              const std::string &upper_backend = "auto");
 
     void close() noexcept;
     bool is_open() const noexcept { return upper_fd_ >= 0 && lower_ != nullptr; }
+    bool is_slab_upper() const noexcept { return use_slab_; }
+    const char *upper_backend_name() const noexcept { return use_slab_ ? "slab" : "posix"; }
 
     std::size_t recovered_temp_files_cleaned() const noexcept {
         return recovered_temp_cleaned_;
@@ -107,12 +114,24 @@ private:
 
     struct OpenHandle {
         bool is_upper = false;
+        bool is_slab = false;
         int upper_fd = -1;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        plyfs::Backend *slab_backend = nullptr;
+        plyfs::FileHandle slab_handle = nullptr;
+#endif
         uint64_t lower_handle = 0;
         std::shared_ptr<LowerSource> lower;
         std::string fuse_path;
 
         ~OpenHandle() noexcept {
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (is_upper && is_slab && slab_handle && slab_backend) {
+                slab_backend->close(slab_handle);
+                slab_handle = nullptr;
+                slab_backend = nullptr;
+            } else
+#endif
             if (is_upper && upper_fd >= 0) {
                 ::close(upper_fd);
                 upper_fd = -1;
@@ -139,6 +158,16 @@ private:
     int open_upper_dir_locked(const std::vector<std::string> &segs,
                               bool create_missing,
                               int *dir_fd_out);
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    int slab_ensure_dir_locked(const std::vector<std::string> &dir_segs,
+                               bool create_missing);
+    int slab_create_empty_marker_locked(const std::wstring &wpath);
+    int slab_remove_dir_contents_locked(const std::wstring &dir_w,
+                                        bool only_markers);
+    int slab_copy_up_locked(const std::vector<std::string> &segs);
+    void slab_stat_to_posix_locked(const plyfs::FileStat &fst,
+                                   struct stat *st_out) const;
+#endif
     int copy_up_locked(const std::vector<std::string> &segs);
     int materialize_subtree_locked(const std::vector<std::string> &segs);
     int remove_upper_dir_contents_locked(int dir_fd, bool only_markers);
@@ -147,6 +176,12 @@ private:
     mutable std::shared_mutex mu_;
     std::shared_ptr<LowerSource> lower_;
     int upper_fd_ = -1;
+    struct stat upper_root_st_{};
+    bool use_slab_ = false;
+    bool read_only_ = false;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    std::unique_ptr<plyfs::Backend> slab_;
+#endif
     std::string upper_dir_;
     SymlinkPolicy symlink_policy_ = SymlinkPolicy::RejectEscape;
     std::size_t recovered_temp_cleaned_ = 0;

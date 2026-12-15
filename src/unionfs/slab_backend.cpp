@@ -67,13 +67,17 @@ constexpr uint32_t kAttrDirectory = 0x10u;
 constexpr uint32_t kAttrArchive = 0x20u;
 
 constexpr uint8_t  kFlagCompressedLz4 = 1u << 0;
-constexpr size_t   kLz4MinBytes = 4096u;
+[[maybe_unused]] constexpr size_t   kLz4MinBytes = 4096u;
 constexpr size_t   kLz4ChunkBytes = 65536u;
 constexpr size_t   kCoalesceMaxBytes = 65536u;
 constexpr size_t   kHotCacheMaxFileBytes = 65536u;
 constexpr size_t   kDefaultHotCacheBudgetBytes = 64u * 1024u * 1024u;
 constexpr uint64_t kDefaultLargeBlobThresholdBytes = 8ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kAutoCompactMinSlabBytes = 32ULL * 1024ULL * 1024ULL;
+
+constexpr uint8_t  kSetAttrFlagAttrs = 1u << 0;
+constexpr uint8_t  kSetAttrFlagMtime = 1u << 1;
+constexpr uint8_t  kSetAttrFlagAtime = 1u << 2;
 
 enum RecordOp : uint8_t {
     kOpCreateFile = 1,
@@ -86,6 +90,7 @@ enum RecordOp : uint8_t {
     kOpCheckpoint = 8,
     kOpBlobPromote = 9,
     kOpFooter = 10,
+    kOpSetAttr = 11,
 };
 
 #pragma pack(push, 1)
@@ -272,6 +277,23 @@ std::wstring utf8_to_wide(const char *data, size_t len) {
         }
     }
     return out;
+#endif
+}
+
+std::filesystem::path make_fs_path(const std::wstring &w) {
+#ifdef _WIN32
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(wide_to_utf8(w));
+#endif
+}
+
+std::wstring fs_path_to_wide(const std::filesystem::path &p) {
+#ifdef _WIN32
+    return p.wstring();
+#else
+    const std::string s = p.string();
+    return utf8_to_wide(s.data(), s.size());
 #endif
 }
 
@@ -649,8 +671,8 @@ public:
     SlabBackend(const std::wstring &base, bool read_only)
         : base_path_(base), read_only_(read_only) {
         namespace fs = std::filesystem;
-        fs::path p(base);
-        const std::wstring ext = p.extension().wstring();
+        fs::path p = make_fs_path(base);
+        const std::wstring ext = fs_path_to_wide(p.extension());
         const bool is_slab_file =
             (ext.size() == 5 &&
              ext[0] == L'.' &&
@@ -659,8 +681,8 @@ public:
              (ext[3] == L'a' || ext[3] == L'A') &&
              (ext[4] == L'b' || ext[4] == L'B'));
         if (is_slab_file) {
-            slab_file_path_ = p.wstring();
-            blobs_dir_path_ = (p.parent_path() / (p.stem().wstring() + L".blobs")).wstring();
+            slab_file_path_ = fs_path_to_wide(p);
+            blobs_dir_path_ = fs_path_to_wide(p.parent_path() / make_fs_path(fs_path_to_wide(p.stem()) + L".blobs"));
             if (!read_only_) {
                 std::error_code ec;
                 if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
@@ -670,8 +692,8 @@ public:
                 std::error_code ec;
                 fs::create_directories(p, ec);
             }
-            slab_file_path_ = (p / L"upper.slab").wstring();
-            blobs_dir_path_ = (p / L"upper.blobs").wstring();
+            slab_file_path_ = fs_path_to_wide(p / "upper.slab");
+            blobs_dir_path_ = fs_path_to_wide(p / "upper.blobs");
         }
         if (const char *env_mb = std::getenv("PLYFS_SLAB_HOT_CACHE_MB")) {
             const long mb = std::strtol(env_mb, nullptr, 10);
@@ -900,8 +922,10 @@ public:
 
         auto *dst = static_cast<uint8_t *>(buf);
         const uint64_t req_end = offset + to_read;
+#ifdef PLYFS_HAVE_LZ4
         std::vector<uint8_t> comp_buf;
         std::vector<uint8_t> raw_buf;
+#endif
 
         for (const SlabExtent &e : slice) {
             const uint64_t s = std::max(offset, e.file_offset);
@@ -1449,7 +1473,6 @@ public:
 
     bool compact_slab() {
         if (read_only_) return false;
-        namespace fs = std::filesystem;
 
         std::unique_lock<std::shared_mutex> lk(mu_);
         if (!flush_all_pending_locked()) return false;
@@ -1549,7 +1572,9 @@ public:
 
         std::unordered_map<uint64_t, std::vector<SlabExtent>> new_extents_map;
         std::vector<uint8_t> copy_buf;
+#ifdef PLYFS_HAVE_LZ4
         std::vector<uint8_t> raw_buf;
+#endif
 
         for (SlabNode *node : order) {
             const std::string name_u8 = wide_to_utf8(node->name);
@@ -1558,6 +1583,15 @@ public:
                                    node->stat.creation_time, node->stat.attributes,
                                    name_u8, nullptr, 0, 0, nullptr)) {
                     return abort_compact();
+                }
+                if (node->stat.last_write_time != node->stat.creation_time ||
+                    node->stat.last_access_time != node->stat.creation_time) {
+                    const uint8_t sflags = kSetAttrFlagMtime | kSetAttrFlagAtime;
+                    if (!append_to_new(kOpSetAttr, sflags, node->id, 0,
+                                       node->stat.last_access_time, node->stat.last_write_time,
+                                       node->stat.attributes, {}, nullptr, 0, 0, nullptr)) {
+                        return abort_compact();
+                    }
                 }
                 continue;
             }
@@ -1648,6 +1682,15 @@ public:
                     return abort_compact();
                 }
             }
+            if (node->stat.last_write_time != node->stat.creation_time ||
+                node->stat.last_access_time != node->stat.creation_time) {
+                const uint8_t sflags = kSetAttrFlagMtime | kSetAttrFlagAtime;
+                if (!append_to_new(kOpSetAttr, sflags, node->id, 0,
+                                   node->stat.last_access_time, node->stat.last_write_time,
+                                   node->stat.attributes, {}, nullptr, 0, 0, nullptr)) {
+                    return abort_compact();
+                }
+            }
             new_extents_map[node->id] = std::move(next_exts);
         }
 
@@ -1723,6 +1766,38 @@ public:
         dirty_since_footer_ = false;
         prune_orphan_blobs_locked();
         return true;
+    }
+
+    int set_node_attrs(const std::wstring &path,
+                       bool update_attrs, uint32_t attrs,
+                       bool update_mtime, uint64_t mtime_ft,
+                       bool update_atime, uint64_t atime_ft) {
+        if (read_only_) return EROFS;
+        uint8_t sflags = 0;
+        if (update_attrs) sflags |= kSetAttrFlagAttrs;
+        if (update_mtime) sflags |= kSetAttrFlagMtime;
+        if (update_atime) sflags |= kSetAttrFlagAtime;
+        if (sflags == 0) return 0;
+
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        SlabNode *node = resolve_locked(path);
+        if (!node) return ENOENT;
+
+        const uint32_t new_attrs = update_attrs
+            ? (node->is_dir ? (attrs | kAttrDirectory) : (attrs & ~kAttrDirectory))
+            : node->stat.attributes;
+        const uint64_t new_mtime = update_mtime ? mtime_ft : node->stat.last_write_time;
+        const uint64_t new_atime = update_atime ? atime_ft : node->stat.last_access_time;
+
+        if (!append_record_locked(kOpSetAttr, sflags, node->id, 0, new_atime, new_mtime,
+                                  new_attrs, {}, nullptr, 0, 0, nullptr)) {
+            return EIO;
+        }
+        node->stat.attributes = new_attrs;
+        node->stat.last_write_time = new_mtime;
+        node->stat.last_access_time = new_atime;
+        dirty_since_footer_ = true;
+        return 0;
     }
 
     bool sync_slab() {
@@ -1869,22 +1944,22 @@ private:
 
     void ensure_blobs_dir() const {
         std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(blobs_dir_path_), ec);
+        std::filesystem::create_directories(make_fs_path(blobs_dir_path_), ec);
     }
 
     void remove_external_blob_file(uint64_t node_id) const {
         std::error_code ec;
-        std::filesystem::remove(std::filesystem::path(blob_path_for(node_id)), ec);
+        std::filesystem::remove(make_fs_path(blob_path_for(node_id)), ec);
     }
 
     void prune_orphan_blobs_locked() const {
         namespace fs = std::filesystem;
         std::error_code ec;
-        const fs::path bdir(blobs_dir_path_);
+        const fs::path bdir = make_fs_path(blobs_dir_path_);
         if (!fs::is_directory(bdir, ec)) return;
         for (const auto &it : fs::directory_iterator(bdir, ec)) {
             if (!it.is_regular_file(ec)) continue;
-            const std::wstring stem = it.path().stem().wstring();
+            const std::string stem = it.path().stem().string();
             uint64_t nid = 0;
             try {
                 nid = std::stoull(stem);
@@ -1913,7 +1988,9 @@ private:
         if (hb < 0) return false;
 #endif
         bool ok = true;
+#ifdef PLYFS_HAVE_LZ4
         std::vector<uint8_t> comp_buf;
+#endif
         std::vector<uint8_t> raw_buf;
         for (const SlabExtent &e : node->extents) {
             if (!e.compressed) {
@@ -2666,6 +2743,23 @@ private:
                 }
                 break;
             }
+            case kOpSetAttr: {
+                auto it = by_id_.find(hdr.node_id);
+                if (it == by_id_.end()) return;
+                SlabNode *node = it->second.get();
+                if ((hdr.flags & kSetAttrFlagAttrs) != 0) {
+                    node->stat.attributes = node->is_dir
+                        ? (hdr.attrs | kAttrDirectory)
+                        : (hdr.attrs & ~kAttrDirectory);
+                }
+                if ((hdr.flags & kSetAttrFlagMtime) != 0) {
+                    node->stat.last_write_time = hdr.timestamp;
+                }
+                if ((hdr.flags & kSetAttrFlagAtime) != 0) {
+                    node->stat.last_access_time = hdr.offset;
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -2914,6 +3008,60 @@ bool slab_backend_stats(const Backend *backend, SlabStats *out) {
     if (!sb || !out) return false;
     sb->fill_stats(out);
     return true;
+}
+
+int slab_backend_set_attrs(Backend *backend,
+                           const std::wstring &path,
+                           bool update_attrs, uint32_t attrs,
+                           bool update_mtime, uint64_t mtime_ft,
+                           bool update_atime, uint64_t atime_ft) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb) return EINVAL;
+    return sb->set_node_attrs(path, update_attrs, attrs, update_mtime, mtime_ft, update_atime, atime_ft);
+}
+
+int slab_backend_create_symlink(Backend *backend,
+                                const std::wstring &path,
+                                const std::string &target) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb || target.empty()) return EINVAL;
+    const uint32_t attrs = slab_encode_posix_attrs(kSlabAttrArchive | kSlabAttrSymlink, 0777u);
+    FileHandle fh = nullptr;
+    int rc = sb->create(path, attrs, &fh);
+    if (rc != 0) return rc;
+    size_t written = 0;
+    rc = sb->write(fh, target.data(), target.size(), 0, &written);
+    sb->close(fh);
+    if (rc != 0 || written != target.size()) {
+        sb->unlink(path);
+        return rc != 0 ? rc : EIO;
+    }
+    return 0;
+}
+
+int slab_backend_read_symlink(Backend *backend,
+                              const std::wstring &path,
+                              std::string *target_out) {
+    auto *sb = dynamic_cast<SlabBackend *>(backend);
+    if (!sb || !target_out) return EINVAL;
+    target_out->clear();
+    FileStat st{};
+    int rc = sb->stat(path, &st);
+    if (rc != 0) return rc;
+    if (st.is_directory || !slab_is_symlink_attrs(st.attributes)) return EINVAL;
+    if (st.file_size == 0) return 0;
+    if (st.file_size > 65536u) return EIO;
+    FileHandle fh = nullptr;
+    rc = sb->open(path, &fh, false);
+    if (rc != 0) return rc;
+    std::string buf(static_cast<size_t>(st.file_size), '\0');
+    size_t got = 0;
+    rc = sb->read(fh, buf.data(), buf.size(), 0, &got);
+    sb->close(fh);
+    if (rc != 0) return rc;
+    buf.resize(got);
+    *target_out = std::move(buf);
+    return 0;
 }
 
 } // namespace plyfs
