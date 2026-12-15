@@ -61,7 +61,7 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 | **Suite E** | **L2 外部大文件 Blob（`> 8 MiB`）实盘全生命周期**：写入 `9.5 MiB` + `8.5 MiB` 双大文件与小文件 → 卸载核验 `upper.blobs/`（2 文件 / `18 MiB`）与全量 `salvage` SHA-256 一致 → 重挂执行 4 MiB 处 64 KiB 覆写 + 删除第 2 个大文件 + `slab compact` 孤儿回收（缩减为 1 文件）→ 删空 `upper.blobs/` 测 `cowgit salvage` 降级抢救 | `5.5s` 全部通过：双大文件 `salvage` 逐字节一致；`compact` 精确回收孤儿 Blob；删空 `upper.blobs/` 后 `salvage` 准确告警 `files_failed=1`、清理半截输出、`SALVAGE_MANIFEST.txt` 标记 `[FAILED]`，且 **100% 无损抢救全部健康小文件与 `.patch`** | PASS |
 | **Suite F** | **4 路并发 `cowgit worktree` 实盘 WinFsp 多工作树压测**：4 线程同时并发 `worktree add --fsmonitor`、各写 120 个文件（共 480 文件）、核验 FSMonitor、`git commit` 到共享 `.git`、卸载并执行 `cowgit slab verify`、最后并发 `worktree remove --force` | `4.1s` 全部通过：4 路分支均完整提交、`registry.json` 归零无泄漏、基线仓工作区 100% 未受污染、4 个 `upper.slab` ECC 全部健康 | PASS |
 | **Suite G** | **极端边界组合（Unicode + `>270` 超长路径 + `ENOSPC` 半写截断 + WinFsp ↔ Dokany 2 跨前端互通）**：写入中/日文/空格路径及 `>270` 字符嵌套路径并离线 `salvage` 核验；尾部追加截断 `SLB2` 模拟 `ENOSPC` 验证防误清空安全阀；将同一 `upper.slab` 依次在 **WinFsp → Dokany 2 → WinFsp** 间切换挂载读写 | `16.3s` 全部通过：Unicode 与 `>270` 字符超长路径 100% 读写与 `salvage` 导出；半写尾记录不触发误清空且新写正常；WinFsp 与 Dokany 2 跨前端挂载同一 `upper.slab` 双向读写逐字节一致、ECC 校验健康 | PASS |
-| **Suite H** | **Linux FUSE3 + `PLYSLAB3` POSIX 符号链接与 `chmod 0755` 持久化**（Linux x86_64 & ARM64 CI 实盘挂载运行）：创建 `scripts/run.sh`（`0755`）与 `links/sym_a -> ../src/a.txt`，卸载后冷重启重挂 + 离线 `cowgit salvage` 验证 | 符号链接目标与 `0755` 可执行位跨冷重启 Footer 重载及离线 `salvage` 导出 100% 保留（随 Suites A–H 纳入 Linux CI 长期门禁） | PASS |
+| **Suite H** | **Linux FUSE3 + `PLYSLAB3` POSIX 符号链接与 `chmod 0755` 持久化**（Linux x86_64 & ARM64 CI 实盘挂载运行）：创建 `scripts/run.sh`（`0755`）与 `links/sym_a -> ../src/a.txt`，卸载后冷重启重挂 + 离线 `cowgit salvage` 验证 | Run `49614965442` 实测：**Linux x86_64 全套 A–H 仅 `8.5s` 全过（4 并发工作树 `0.7s`）**、**Linux ARM64 全套 A–H 仅 `8.4s` 全过（4 并发工作树 `0.8s`）**，符号链接与 `0755` 权限跨冷重启及离线 `salvage` 100% 保留 | PASS |
 
 ### 3.5 大规模 10,000 文件 / `> 100 MiB` 冷启动对比与 82% 死空间在线 Compact 并发浸泡（`bench_slab_scale_soak`）
 
@@ -77,14 +77,14 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 | **82% 死空间 + 4 线程在线 Compact 浸泡** | 5 轮覆写删除制造 `103.9 MiB` slab / `18.8 MiB` 活数据（**82.0% 死空间**），2 连续校验读线程 + 2 写线程全速轰炸期间连续执行 3 次在线 `compact()` | 首次在线 `compact` **`160.8 ms`**，空间从 `103.9 MiB` 降至 `19.7 MiB`（**回收 81.1%**）；并发期间 **`1,024` 次哈希校验读（0 错误）+ `1,354` 次写校验（0 错误）**，冷重启全部 200 活文件 100% 一致 | PASS |
 | **Linux Alpine 交叉对照（GCC 14 + `_GLIBCXX_ASSERTIONS`）** | 同套 10k 文件 / `107.4 MiB` + 82% 死空间并发 Compact（总耗时 `5.08s`，`14,988/14,988`） | 健康 Footer 冷启动 **`7.25 ms`**、256 B RS 自愈 **`74.52 ms`**、全量 WAL 重放 **`328.78 ms`**（45.4x）；全盘 Scrub **`362 MiB/s`**；并发读 `2,332` 次 + 写 `1,283` 次 **0 错误** | PASS |
 
-### 3.3 四平台 GitHub Actions CI 验证（Run `49583737260`）
+### 3.3 四平台 GitHub Actions CI 验证（Run `49614965442`）
 
 | 平台 Job | 耗时 | 关键验证覆盖范围 | 状态 |
 | :--- | ---: | :--- | :---: |
-| `windows` (`windows-latest`) | 6m08s | MSYS2 MinGW64 + LLD 构建全套运行时/SDK/CowGit；10/10 CTest（含 `test_slab_backend`、`test_slab_fuzz`、`test_cowgit_submount_isolation`、`test_plyfs_sdk_c11`、`test_fuse3_dropin_abi` 等）+ Python SDK 测试 | PASS |
-| `posix (ubuntu-24.04)` | 2m47s | 核心库、后端、`plyfs-fuse-overlay`（Linux FUSE3 + `SlabUpper`）、`test_slab_fuzz` + **ASan/UBSan/LSan + TSan**、`cowgit` + 实盘 FUSE3 Python E2E | PASS |
-| `posix (ubuntu-24.04-arm)` | 2m26s | ARM64 Linux 全套构建、FUSE3 实盘挂载、`test_slab_fuzz` + **ASan/UBSan/LSan + TSan** 与 Python E2E | PASS |
-| `posix (macos-latest)` | 2m16s | AppleClang ARM64 核心/SDK/Drop-in FUSE ABI、`cowgit`（含 `slab_backend.cpp` + `slab_ecc.h`）、`test_cowgit_posix_e2e.sh`（14 工具 MCP 校验）与 Python 测试 | PASS |
+| `windows` (`windows-latest`) | 5m58s | MSYS2 MinGW64 + LLD 构建全套运行时/SDK/CowGit；10/10 CTest（含 `test_slab_backend`、`test_slab_fuzz` 5 部分、`test_cowgit_submount_isolation`、`test_plyfs_sdk_c11`、`test_fuse3_dropin_abi` 等）+ Python SDK 测试 | PASS |
+| `posix (ubuntu-24.04)` | 3m06s | 核心库、后端、`plyfs-fuse-overlay`（Linux FUSE3 + `SlabUpper`）、`test_slab_fuzz` + **ASan/UBSan/LSan + TSan**、`cowgit` + 实盘 FUSE3 Python E2E + **全套 Suite A–H（`8.5s`）** | PASS |
+| `posix (ubuntu-24.04-arm)` | 2m52s | ARM64 Linux 全套构建、FUSE3 实盘挂载、`test_slab_fuzz` + **ASan/UBSan/LSan + TSan** + Python E2E + **全套 Suite A–H（`8.4s`）** | PASS |
+| `posix (macos-latest)` | 2m27s | AppleClang ARM64 核心/SDK/Drop-in FUSE ABI、`cowgit`（含 `slab_backend.cpp` + `slab_ecc.h`）、`test_cowgit_posix_e2e.sh`（14 工具 MCP 校验）与 Python 测试 | PASS |
 
 ### 3.4 Sanitizer 内存、未定义行为与并发竞争验证（已纳入 Linux CI 长期门禁）
 
