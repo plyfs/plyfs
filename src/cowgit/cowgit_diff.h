@@ -178,4 +178,12 @@ bool salvage_cow_changes(const fs::path &base_dir,
                          std::string *err_out = nullptr,
                          const std::vector<std::string> &exclude_prefixes = {});
 
+/// Remove specific relative file paths (plus their whiteout markers `.wh.<name>` / `<name>.wh`
+/// and `.cowmap` sidecars, and any newly empty parent directories) from an unmounted `cow_dir`
+/// (`upper.slab` or loose NTFS/POSIX directory) without touching untracked files or submounts.
+bool prune_upper_paths(const fs::path &cow_dir,
+                       const std::vector<std::string> &rel_paths,
+                       std::size_t *removed_count_out = nullptr,
+                       std::string *err_out = nullptr);
+
 } // namespace cowgit

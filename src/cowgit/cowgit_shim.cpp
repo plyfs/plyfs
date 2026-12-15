@@ -489,6 +489,116 @@ bool parse_managed_worktree_remove(int argc, char **argv, int start_idx, const f
     return false;
 }
 
+bool find_enclosing_managed_entry(const fs::path &dir, fs::path *cg_root_out, StoreEntry *entry_out) {
+    std::error_code ec;
+    const fs::path norm_dir = normalize_abs_path(dir);
+    std::string dir_s = to_generic_string(norm_dir);
+#ifdef _WIN32
+    dir_s = to_lower_ascii(dir_s);
+#endif
+    std::vector<fs::path> roots;
+    auto push_root = [&](const fs::path &r) {
+        if (!r.empty() && fs::is_directory(r, ec)) {
+            roots.push_back(r);
+        }
+    };
+    push_root(resolve_cowgit_root(norm_dir, ""));
+    push_root(norm_dir / kCowgitDirName);
+    // Also check if `.git` file points inside a `.cowgit` or shared repo with a sibling `.cowgit`
+    for (const auto &root : roots) {
+        std::vector<StoreEntry> entries;
+        if (!load_registry(root, &entries)) continue;
+        for (const auto &e : entries) {
+            if (e.kind != EntryKind::Worktree && e.kind != EntryKind::Repo) continue;
+            if (e.mount_point_abs.empty()) continue;
+            std::string mp = to_generic_string(normalize_abs_path(e.mount_point_abs));
+#ifdef _WIN32
+            mp = to_lower_ascii(mp);
+#endif
+            if (dir_s == mp ||
+                (dir_s.size() > mp.size() && dir_s.compare(0, mp.size(), mp) == 0 && dir_s[mp.size()] == '/')) {
+                if (cg_root_out) *cg_root_out = root;
+                if (entry_out) *entry_out = e;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool build_virtual_switch_or_reset_args(const fs::path &cowgit_cli,
+                                        const fs::path &cg_root,
+                                        const StoreEntry &entry,
+                                        const fs::path &target_cwd,
+                                        const std::string &git_cmd,
+                                        int argc, char **argv, int start_idx,
+                                        std::vector<std::string> *args_out) {
+    if (git_cmd == "reset") {
+        bool saw_hard = false;
+        std::string ref;
+        for (int i = start_idx; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--hard") {
+                saw_hard = true;
+            } else if (!a.empty() && a[0] == '-') {
+                return false; // --soft, --mixed, -q, --, etc. pass through
+            } else if (ref.empty()) {
+                ref = a;
+            } else {
+                return false; // pathspec reset passes through
+            }
+        }
+        if (!saw_hard) return false;
+        *args_out = {cowgit_cli.string(), "--cowgit-cli", "--store-dir", cg_root.string(),
+                     "worktree", "reset", entry.id, "--hard"};
+        if (!ref.empty()) args_out->push_back(ref);
+        return true;
+    }
+
+    if (git_cmd == "switch" || git_cmd == "checkout") {
+        std::string new_branch;
+        std::string target_ref;
+        bool detach = false;
+        bool force = false;
+        for (int i = start_idx; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--") return false; // file checkout passes through
+            if (((git_cmd == "switch" && (a == "-c" || a == "--create")) ||
+                 (git_cmd == "checkout" && a == "-b")) && i + 1 < argc) {
+                if (!new_branch.empty()) return false;
+                new_branch = argv[++i];
+            } else if (a == "-d" || a == "--detach") {
+                detach = true;
+            } else if (a == "-f" || a == "--force") {
+                force = true;
+            } else if (!a.empty() && a[0] == '-') {
+                return false; // unsupported flag (-B, -C, -m, --orphan, -t, etc.) passes through
+            } else if (target_ref.empty()) {
+                target_ref = a;
+            } else {
+                return false; // multiple positionals (e.g. `git checkout ref file.txt`) pass through
+            }
+        }
+        if (target_ref.empty() && new_branch.empty()) return false;
+        if (git_cmd == "checkout" && new_branch.empty() && !target_ref.empty()) {
+            // Never intercept `git checkout <existing-file>`!
+            std::error_code ec;
+            if (fs::exists(target_cwd / fs::u8path(target_ref), ec)) return false;
+        }
+        *args_out = {cowgit_cli.string(), "--cowgit-cli", "--store-dir", cg_root.string(),
+                     "worktree", "switch", entry.id};
+        if (!target_ref.empty()) args_out->push_back(target_ref);
+        if (!new_branch.empty()) {
+            args_out->push_back("-c");
+            args_out->push_back(new_branch);
+        }
+        if (detach) args_out->push_back("--detach");
+        if (force) args_out->push_back("--force");
+        return true;
+    }
+    return false;
+}
+
 int exec_passthrough(const fs::path &real_git, int argc, char **argv, int next_hop) {
     // Preserve basename "git"/"git.exe" for argv[0] even when real_git is named git-real[.exe],
     // because native git inspects argv[0] for multicall `git-<builtin>` dispatch.
@@ -641,6 +751,27 @@ int run_git_shim_dispatch(int argc, char **argv) {
         if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
         if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
         return r.exit_code;
+    }
+
+    // 4. O(1) virtual lower hot-swap for `git switch`, branch-only `git checkout`, and `git reset --hard`
+    //    inside a managed CowGit worktree or repo. Exit code 3 triggers transparent fallback to real git.
+    if (cmd_idx < argc) {
+        const std::string git_cmd = argv[cmd_idx];
+        if (git_cmd == "switch" || git_cmd == "checkout" || git_cmd == "reset") {
+            fs::path cg_root;
+            StoreEntry entry;
+            std::vector<std::string> vargs;
+            if (find_enclosing_managed_entry(target_cwd, &cg_root, &entry) &&
+                build_virtual_switch_or_reset_args(cowgit_cli, cg_root, entry, target_cwd,
+                                                   git_cmd, argc, argv, cmd_idx + 1, &vargs)) {
+                auto r = run_process(vargs, target_cwd);
+                if (r.exit_code != 3) {
+                    if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
+                    if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);
+                    return r.exit_code;
+                }
+            }
+        }
     }
 
     return exec_passthrough(real_git, argc, argv, hop + 1);

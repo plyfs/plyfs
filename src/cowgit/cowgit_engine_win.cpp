@@ -626,6 +626,7 @@ int engine_run_worker(const std::vector<std::string> &args) {
     std::string stop_event_name;
     std::string dokan_session_file;
     std::string entry_id_arg;
+    std::string index_cache_dir_arg;
     bool need_git = false;
     bool seed_index = false;
     bool bind_monitor = false;
@@ -676,6 +677,8 @@ int engine_run_worker(const std::vector<std::string> &args) {
             bind_monitor = true;
         } else if (a == "--seed-fresh-index") {
             seed_index = true;
+        } else if (a == "--index-cache-dir") {
+            index_cache_dir_arg = next();
         } else if (a == "--need-git") {
             need_git = true;
         }
@@ -733,6 +736,9 @@ int engine_run_worker(const std::vector<std::string> &args) {
         cfg.extra_lower_path.empty() && cfg.submounts.empty() && cfg.exclude_top_names.empty()) {
         std::error_code ec;
         if (fs::is_empty(cfg.upper_path, ec) && !ec) {
+            if (!index_cache_dir_arg.empty()) {
+                set_index_seed_cache_dir(fs::path(index_cache_dir_arg));
+            }
             // Private to this one-mount worker. Use the backend that WinFsp
             // will actually mount, before it can serve any user writes.
             BackendDescriptor fresh;
@@ -1097,7 +1103,14 @@ bool engine_mount(const StoreEntry &entry,
             fs::is_regular_file(fs::path(entry.git_dir_abs) / kCheckoutClockMarker, ec);
         wargs.push_back(reuse_clock ? "gitfs-detached" : "gitfs");
         if (opts.fsmonitor) wargs.push_back("--bind-fsmonitor");
-        if (checkout_clock && opts.fresh_worktree) wargs.push_back("--seed-fresh-index");
+        if (checkout_clock && opts.fresh_worktree) {
+            wargs.push_back("--seed-fresh-index");
+            if (!entry.store_dir_abs.empty()) {
+                const fs::path cache_dir = fs::path(entry.store_dir_abs).parent_path().parent_path() / "cache" / "index";
+                wargs.push_back("--index-cache-dir");
+                wargs.push_back(to_generic_string(cache_dir));
+            }
+        }
         if (!entry.share_ignored.empty()) {
             wargs.push_back("--extra-lower");
             wargs.push_back(entry.base_repo);

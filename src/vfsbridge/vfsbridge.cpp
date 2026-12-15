@@ -174,7 +174,7 @@ void vfsbridge_register_backend(BackendType type, BackendCreator creator) {
         break;
     case BackendType::GitFs:
         desc.plugin_dll = L"git-backend.dll";
-        desc.capabilities = BACKEND_CAP_READONLY;
+        desc.capabilities = BACKEND_CAP_READONLY | BACKEND_CAP_DYNAMIC_METADATA;
         desc.probe_priority = 190;
         break;
     default:

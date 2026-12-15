@@ -71,6 +71,8 @@ void print_usage() {
         "  worktree remove <id|path> [--force]\n"
         "  worktree mount <id|path>%s\n"
         "  worktree unmount <id|path>\n"
+        "  worktree switch <id|path> [ref] [-c <branch>] [--detach] [--force]\n"
+        "  worktree reset <id|path> [--hard] [ref]\n"
         "  worktree reset-env <id|path> [--mount <prefix>]\n\n"
         "Env Store (Indexed DwarFS Dependency Snapshots):\n"
         "  env seal <dir> [--bind <repo>] [--mount <rel>] [--name <n>]\n"
@@ -1321,10 +1323,12 @@ int cmd_worktree(const std::vector<std::string> &args,
             "  remove <id|path> [--force]\n"
             "  mount <id|path>%s\n"
             "  unmount <id|path>\n"
+            "  switch <id|path> [ref] [-c <new-branch>] [--detach] [--force]\n"
+            "  reset <id|path> [--hard] [ref]\n"
             "  reset-env <id|path> [--mount <prefix>]\n", kMonitorOption, kMonitorOption);
 #ifdef _WIN32
-        std::printf("\n  --fsmonitor  Experimental WinFsp hook for this mount only. Requires a detached\n"
-            "               checkout and existing extensions.worktreeConfig=true.\n");
+        std::printf("\n  --fsmonitor  WinFsp FSMonitor v2 hook for this mount (supports branched &\n"
+            "               detached worktrees; requires extensions.worktreeConfig=true).\n");
 #endif
         return args.empty() ? 2 : 0;
     }
@@ -1616,6 +1620,303 @@ int cmd_worktree(const std::vector<std::string> &args,
             }
         }
         return reset_env_entry_impl(entry, mount_prefix, as_json);
+    }
+
+    if (sub == "switch" || sub == "reset") {
+        const bool is_reset = (sub == "reset");
+        if (entry.kind != EntryKind::Worktree && entry.kind != EntryKind::Repo) {
+            print_error(as_json, "virtual " + sub + " is only supported for CowGit worktrees and managed repos");
+            return 3;
+        }
+        std::string target_ref;
+        std::string new_branch;
+        bool detach = false;
+        bool force = false;
+        bool hard = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            const auto &a = args[i];
+            if (!is_reset && (a == "-c" || a == "-b" || a == "--create") && i + 1 < args.size()) {
+                new_branch = args[++i];
+            } else if (!is_reset && (a == "-d" || a == "--detach")) {
+                detach = true;
+            } else if (a == "-f" || a == "--force") {
+                force = true;
+            } else if (is_reset && a == "--hard") {
+                hard = true;
+            } else if (!a.empty() && a[0] != '-' && target_ref.empty()) {
+                target_ref = a;
+            } else {
+                print_error(as_json, "unsupported option for worktree " + sub + ": " + a);
+                return 3;
+            }
+        }
+        if (is_reset && !hard) {
+            print_error(as_json, "virtual worktree reset currently accelerates `--hard` (use native git for --soft/--mixed)");
+            return 3;
+        }
+        if (!is_reset && target_ref.empty() && new_branch.empty()) {
+            print_error(as_json, "usage: cowgit worktree switch <id|path> [ref] [-c <new-branch>] [--detach] [--force]");
+            return 2;
+        }
+        if (target_ref.empty()) target_ref = "HEAD";
+
+        const auto t_start = std::chrono::steady_clock::now();
+        auto trim_str = [](std::string s) {
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            return s;
+        };
+        const std::string gitdir_s = entry.git_dir_abs;
+
+        // 1. Resolve current HEAD and target commit
+        auto old_rv = run_process({"git", "--git-dir", gitdir_s, "rev-parse", "--verify", "HEAD^{commit}"});
+        if (old_rv.exit_code != 0) {
+            print_error(as_json, "cannot resolve current HEAD: " + trim_str(old_rv.stderr_str));
+            return 3;
+        }
+        const std::string old_sha = trim_str(old_rv.stdout_str);
+
+        auto tgt_rv = run_process({"git", "--git-dir", gitdir_s, "rev-parse", "--verify", target_ref + "^{commit}"});
+        if (tgt_rv.exit_code != 0) {
+            print_error(as_json, "invalid ref '" + target_ref + "': " + trim_str(tgt_rv.stderr_str));
+            return 1;
+        }
+        const std::string target_sha = trim_str(tgt_rv.stdout_str);
+
+        // 2. Determine target branch / HEAD content & enforce Git worktree branch exclusivity
+        std::string final_branch;
+        std::string head_content;
+        std::string current_head_raw;
+        read_text_file(fs::path(gitdir_s) / "HEAD", &current_head_raw);
+        current_head_raw = trim_str(current_head_raw);
+        std::string current_symref;
+        if (current_head_raw.rfind("ref: ", 0) == 0) {
+            current_symref = trim_str(current_head_raw.substr(5));
+        }
+
+        if (is_reset) {
+            if (!current_symref.empty() && current_symref.rfind("refs/heads/", 0) == 0) {
+                final_branch = current_symref.substr(11);
+            }
+        } else if (!new_branch.empty()) {
+            const std::string full_ref = "refs/heads/" + new_branch;
+            auto chk = run_process({"git", "--git-dir", gitdir_s, "show-ref", "--verify", "--quiet", full_ref});
+            if (chk.exit_code == 0) {
+                print_error(as_json, "branch already exists: " + new_branch);
+                return 1;
+            }
+            final_branch = new_branch;
+            head_content = "ref: " + full_ref + "\n";
+        } else if (!detach) {
+            const std::string cand_ref = "refs/heads/" + target_ref;
+            auto chk = run_process({"git", "--git-dir", gitdir_s, "show-ref", "--verify", "--quiet", cand_ref});
+            if (chk.exit_code == 0) {
+                if (current_symref != cand_ref) {
+                    auto wtl = run_process({"git", "--git-dir", gitdir_s, "worktree", "list", "--porcelain"});
+                    if (wtl.exit_code == 0) {
+                        std::istringstream iss(wtl.stdout_str);
+                        std::string line, cur_wt;
+                        const std::string self_mp = to_generic_string(normalize_abs_path(entry.mount_point_abs));
+                        while (std::getline(iss, line)) {
+                            line = trim_str(line);
+                            if (line.rfind("worktree ", 0) == 0) {
+                                cur_wt = to_generic_string(normalize_abs_path(line.substr(9)));
+                            } else if (line == ("branch " + cand_ref)) {
+#ifdef _WIN32
+                                auto low = [](std::string s) {
+                                    for (char &c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                                    return s;
+                                };
+                                const bool same_wt = (low(cur_wt) == low(self_mp));
+#else
+                                const bool same_wt = (cur_wt == self_mp);
+#endif
+                                if (!same_wt) {
+                                    print_error(as_json, "'" + target_ref + "' is already used by worktree at '" + cur_wt + "'");
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                final_branch = target_ref;
+                head_content = "ref: " + cand_ref + "\n";
+            } else {
+                head_content = target_sha + "\n";
+            }
+        } else {
+            head_content = target_sha + "\n";
+        }
+
+        // 3. Safety check for uncommitted tracked changes on `switch` without `--force`
+        const bool was_mounted = engine_status(entry).mounted;
+        if (!is_reset && !force && was_mounted) {
+            auto dst = run_process({"git", "--git-dir", gitdir_s, "--work-tree", entry.mount_point_abs,
+                                    "status", "--porcelain=v1", "-z", "--untracked-files=no"});
+            if (dst.exit_code != 0) {
+                print_error(as_json, "git status check failed before virtual switch");
+                return 3;
+            }
+            if (!dst.stdout_str.empty()) {
+                print_error(as_json, "local tracked modifications present (commit, stash, or pass --force)");
+                return 3;
+            }
+        }
+
+        // 4. Inspect upper layer (O(upper_entries), NOT O(repo_size)) to classify shadows vs untracked files
+        SalvageResult upper_scan;
+        if (!salvage_cow_changes({}, entry.cow_dir_abs, {}, {}, false, &upper_scan, &err, entry.env_submounts)) {
+            print_error(as_json, "failed inspecting upper layer before virtual " + sub + ": " + err);
+            return 3;
+        }
+
+        std::vector<std::string> shadows_to_prune;
+        if (!upper_scan.changes.empty()) {
+            std::string batch_in;
+            batch_in.reserve(upper_scan.changes.size() * 128);
+            for (const auto &c : upper_scan.changes) {
+                batch_in += old_sha + ":" + c.rel_path + "\n";
+                batch_in += target_sha + ":" + c.rel_path + "\n";
+            }
+            auto cf = run_process_with_input(
+                {"git", "--git-dir", gitdir_s, "cat-file", "--batch-check=%(objecttype)"}, batch_in);
+            if (cf.exit_code != 0) {
+                print_error(as_json, "git cat-file check failed before virtual " + sub);
+                return 3;
+            }
+            std::istringstream iss(cf.stdout_str);
+            for (const auto &c : upper_scan.changes) {
+                std::string old_line, tgt_line;
+                if (!std::getline(iss, old_line) || !std::getline(iss, tgt_line)) {
+                    print_error(as_json, "unexpected cat-file output during virtual " + sub);
+                    return 3;
+                }
+                old_line = trim_str(old_line);
+                tgt_line = trim_str(tgt_line);
+                const bool in_old = (old_line == "blob" || old_line == "tree");
+                const bool in_tgt = (tgt_line == "blob" || tgt_line == "tree");
+                if (!in_old && in_tgt && c.kind != ChangeKind::Deleted) {
+                    if (!is_reset && !force) {
+                        print_error(as_json, "untracked working tree file '" + c.rel_path +
+                                             "' would be overwritten by " + sub);
+                        return 1;
+                    }
+                    shadows_to_prune.push_back(c.rel_path);
+                } else if (in_old || (in_tgt && c.kind == ChangeKind::Deleted)) {
+                    shadows_to_prune.push_back(c.rel_path);
+                }
+            }
+        }
+
+        // 5. Perform O(1) virtual lower hot-swap (in-place when zero shadows; brief quiesce when pruning shadows)
+        std::error_code ec;
+        const bool had_fsmonitor = fs::is_regular_file(fs::path(gitdir_s) / "cowgit-fsmonitor-v1", ec);
+        bool did_unmount = false;
+        std::size_t pruned_count = 0;
+
+        if (!shadows_to_prune.empty()) {
+            if (was_mounted) {
+                std::string uerr;
+                if (!engine_unmount(entry, false, &uerr)) {
+                    print_error(as_json, "cannot quiesce mountpoint to prune tracked upper shadows: " + uerr);
+                    return 3;
+                }
+                did_unmount = true;
+            }
+            if (!prune_upper_paths(entry.cow_dir_abs, shadows_to_prune, &pruned_count, &err)) {
+                if (did_unmount) {
+                    MountOptions rm_opts;
+                    rm_opts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+                    rm_opts.upper_backend = entry.upper_backend;
+                    rm_opts.fsmonitor = had_fsmonitor;
+                    engine_mount(entry, rm_opts, nullptr);
+                }
+                print_error(as_json, err);
+                return 1;
+            }
+        }
+
+        // 6. Atomically update Git refs/HEAD + populate clean index from HEAD-keyed cache
+        if (is_reset) {
+            if (!current_symref.empty()) {
+                auto ur = run_process({"git", "--git-dir", gitdir_s, "update-ref", current_symref, target_sha});
+                if (ur.exit_code != 0) {
+                    print_error(as_json, "failed updating ref " + current_symref + ": " + trim_str(ur.stderr_str));
+                    return 1;
+                }
+            } else {
+                if (!write_text_file_atomic(fs::path(gitdir_s) / "HEAD", target_sha + "\n", &err)) {
+                    print_error(as_json, err);
+                    return 1;
+                }
+            }
+        } else {
+            if (!new_branch.empty()) {
+                auto ur = run_process({"git", "--git-dir", gitdir_s, "update-ref",
+                                       "refs/heads/" + new_branch, target_sha});
+                if (ur.exit_code != 0) {
+                    print_error(as_json, "failed creating branch '" + new_branch + "': " + trim_str(ur.stderr_str));
+                    return 1;
+                }
+            }
+            if (!write_text_file_atomic(fs::path(gitdir_s) / "HEAD", head_content, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+        }
+
+        const fs::path idx_cache = cg_root / "cache" / "index";
+        if (!populate_index_for_commit(gitdir_s, target_sha, idx_cache, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+
+        entry.branch = final_branch;
+        write_entry_state(entry);
+        upsert_registry_entry(cg_root, entry);
+
+        if (did_unmount) {
+            MountOptions rm_opts;
+            rm_opts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            rm_opts.upper_backend = entry.upper_backend;
+            rm_opts.fsmonitor = had_fsmonitor;
+            if (!engine_mount(entry, rm_opts, &err)) {
+                print_error(as_json, "virtual " + sub + " updated HEAD/index but remount failed: " + err);
+                return 1;
+            }
+        }
+
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"op\": %s, \"branch\": %s, \"commit\": %s, "
+                        "\"in_place\": %s, \"pruned_shadows\": %llu, \"elapsed_ms\": %.2f}\n",
+                        json::quote(entry.id).c_str(),
+                        json::quote(sub).c_str(),
+                        json::quote(final_branch).c_str(),
+                        json::quote(target_sha).c_str(),
+                        did_unmount ? "false" : "true",
+                        static_cast<unsigned long long>(pruned_count),
+                        elapsed_ms);
+        } else {
+            if (is_reset) {
+                std::printf("HEAD is now at %s (virtual reset --hard in %.1f ms, in_place=%s, pruned=%llu)\n",
+                            target_sha.substr(0, 7).c_str(), elapsed_ms,
+                            did_unmount ? "no" : "yes",
+                            static_cast<unsigned long long>(pruned_count));
+            } else if (!final_branch.empty()) {
+                std::printf("Switched to %sbranch '%s' at %s (virtual hot-swap in %.1f ms, in_place=%s, pruned=%llu)\n",
+                            new_branch.empty() ? "" : "a new ",
+                            final_branch.c_str(), target_sha.substr(0, 7).c_str(), elapsed_ms,
+                            did_unmount ? "no" : "yes",
+                            static_cast<unsigned long long>(pruned_count));
+            } else {
+                std::printf("HEAD is now at %s (detached, virtual hot-swap in %.1f ms, in_place=%s, pruned=%llu)\n",
+                            target_sha.substr(0, 7).c_str(), elapsed_ms,
+                            did_unmount ? "no" : "yes",
+                            static_cast<unsigned long long>(pruned_count));
+            }
+        }
+        return 0;
     }
 
     print_error(as_json, "unknown worktree subcommand: " + sub);

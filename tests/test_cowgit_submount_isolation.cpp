@@ -546,7 +546,28 @@ void test_offline_salvage(const fs::path &root) {
           "raw slab salvage recovered exact bytes past corrupt tail");
     check(read_file(sres.manifest_file).find("D  src/del.txt") != std::string::npos,
           "raw slab salvage manifest records whiteout deletion");
+
+    // Verify prune_upper_paths removes only specified tracked shadows & whiteouts,
+    // leaving untracked files untouched in both SlabUpper and loose NTFS upper.
+    std::size_t pruned_n = 0;
+    err.clear();
+    check(cowgit::prune_upper_paths(slab_cow, {"src/a.txt", "src/del.txt"}, &pruned_n, &err) && pruned_n >= 2,
+          "prune_upper_paths removed tracked shadow & whiteout from SlabUpper: " + err);
+    cowgit::SalvageResult after_prune;
+    check(cowgit::salvage_cow_changes({}, slab_cow, {}, {}, false, &after_prune, &err),
+          "salvage after prune succeeds");
+    check(after_prune.changes.size() == 1 && after_prune.changes[0].rel_path == "src/new.txt",
+          "prune_upper_paths preserved untracked src/new.txt in SlabUpper");
 #endif
+
+    std::size_t ntfs_pruned = 0;
+    err.clear();
+    check(cowgit::prune_upper_paths(ntfs_cow, {"src/a.txt", "src/del.txt"}, &ntfs_pruned, &err) && ntfs_pruned >= 2,
+          "prune_upper_paths removed tracked shadow & whiteout from NTFS upper: " + err);
+    check(!fs::exists(ntfs_cow / "src/a.txt", ec) &&
+              !fs::exists(ntfs_cow / "src/.wh.del.txt", ec) &&
+              fs::exists(ntfs_cow / "src/new.txt", ec),
+          "prune_upper_paths preserved untracked src/new.txt in NTFS upper");
 }
 
 } // namespace

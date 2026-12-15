@@ -1837,4 +1837,94 @@ bool salvage_cow_changes(const fs::path &base_dir,
     return true;
 }
 
+bool prune_upper_paths(const fs::path &cow_dir,
+                       const std::vector<std::string> &rel_paths,
+                       std::size_t *removed_count_out,
+                       std::string *err_out) {
+    if (removed_count_out) *removed_count_out = 0;
+    if (rel_paths.empty() || cow_dir.empty()) return true;
+    std::error_code ec;
+    if (!fs::exists(cow_dir, ec)) return true;
+
+    std::size_t removed = 0;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (is_slab_upper_cow(cow_dir)) {
+        auto slab = plyfs::make_slab_backend(cow_dir.wstring());
+        if (!slab) {
+            if (err_out) *err_out = "failed opening SlabUpper for shadow prune: " + cow_dir.string();
+            return false;
+        }
+        auto prune_empty_slab_parents = [&](std::wstring parent_w) {
+            while (!parent_w.empty()) {
+                std::vector<DirEntry> entries;
+                if (slab->readdir(parent_w, &entries) != 0 || !entries.empty()) break;
+                if (slab->rmdir(parent_w) != 0) break;
+                const size_t sep = parent_w.find_last_of(L'\\');
+                if (sep == std::wstring::npos) break;
+                parent_w.resize(sep);
+            }
+        };
+        for (const auto &raw_rel : rel_paths) {
+            const std::string norm = normalize_rel_prefix(raw_rel);
+            if (norm.empty() || norm == ".git" || norm.rfind(".git/", 0) == 0) continue;
+            std::wstring rel_w = slab_utf8_to_wide(norm);
+            std::replace(rel_w.begin(), rel_w.end(), L'/', L'\\');
+            const size_t sep = rel_w.find_last_of(L'\\');
+            const std::wstring parent_w = (sep == std::wstring::npos) ? L"" : rel_w.substr(0, sep);
+            const std::wstring leaf_w = (sep == std::wstring::npos) ? rel_w : rel_w.substr(sep + 1);
+            const std::wstring wh_prefix = parent_w.empty() ? (L".wh." + leaf_w) : (parent_w + L"\\.wh." + leaf_w);
+            const std::wstring wh_suffix = rel_w + L".wh";
+            const std::wstring cowmap_w = rel_w + L".cowmap";
+
+            bool touched = false;
+            if (slab->unlink(rel_w) == 0) { ++removed; touched = true; }
+            if (slab->unlink(wh_prefix) == 0) { ++removed; touched = true; }
+            if (slab->unlink(wh_suffix) == 0) { ++removed; touched = true; }
+            (void)slab->unlink(cowmap_w);
+            if (touched && !parent_w.empty()) {
+                prune_empty_slab_parents(parent_w);
+            }
+        }
+        (void)plyfs::slab_backend_write_footer(slab.get());
+        if (removed_count_out) *removed_count_out = removed;
+        return true;
+    }
+#endif
+
+    for (const auto &raw_rel : rel_paths) {
+        const std::string norm = normalize_rel_prefix(raw_rel);
+        if (norm.empty() || norm == ".git" || norm.rfind(".git/", 0) == 0) continue;
+        const fs::path rel_p = fs::u8path(norm);
+        const fs::path target = cow_dir / rel_p;
+        const fs::path parent = target.parent_path();
+        const std::string leaf = rel_p.filename().string();
+        const fs::path wh_prefix = parent / (std::string(kWhiteoutPrefix) + leaf);
+        const fs::path wh_suffix = parent / (leaf + kWhiteoutSuffix);
+        const fs::path cowmap = target.string() + ".cowmap";
+
+        auto rm_one = [&](const fs::path &p) -> bool {
+            std::error_code rec;
+            if (!fs::exists(fs::symlink_status(p, rec))) return false;
+            remove_all_force(p, rec);
+            return !rec;
+        };
+        bool touched = false;
+        if (rm_one(target)) { ++removed; touched = true; }
+        if (rm_one(wh_prefix)) { ++removed; touched = true; }
+        if (rm_one(wh_suffix)) { ++removed; touched = true; }
+        (void)rm_one(cowmap);
+        if (touched) {
+            fs::path cur = parent;
+            while (!cur.empty() && cur != cow_dir) {
+                std::error_code rec;
+                if (!fs::is_empty(cur, rec) || rec) break;
+                if (!fs::remove(cur, rec) || rec) break;
+                cur = cur.parent_path();
+            }
+        }
+    }
+    if (removed_count_out) *removed_count_out = removed;
+    return true;
+}
+
 } // namespace cowgit

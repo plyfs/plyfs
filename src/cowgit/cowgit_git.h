@@ -77,6 +77,13 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
                           std::string *err_out = nullptr,
                           bool disable_symlinks = false);
 
+/// Populate `<git_dir>/index` cleanly for `commit_sha` using a HEAD-keyed `.raw.idx`
+/// template cache in `index_cache_dir` (when non-empty), falling back to `git read-tree`.
+bool populate_index_for_commit(const fs::path &git_dir,
+                               const std::string &commit_sha,
+                               const fs::path &index_cache_dir,
+                               std::string *err_out = nullptr);
+
 /// Create standard `git worktree` metadata (without checking out files!)
 /// and return the created worktree gitdir path (`<common_git_dir>/worktrees/<wt_name>`).
 bool create_worktree_metadata(const BaseRepoInfo &base,

@@ -656,13 +656,149 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
 
     // If clean sandbox (!include_dirty) and base has HEAD, populate clean index from HEAD
     if (!include_dirty && !base.head_commit.empty()) {
-        auto rt = run_process({"git", "--git-dir", sandbox_git_dir.string(), "read-tree", "HEAD"});
-        if (rt.exit_code != 0) {
-            if (err_out) *err_out = "git read-tree HEAD failed: " + trim_ws(rt.stderr_str);
+        const fs::path idx_cache = base.cowgit_root.empty() ? fs::path{} : (base.cowgit_root / "cache" / "index");
+        if (!populate_index_for_commit(sandbox_git_dir, base.head_commit, idx_cache, err_out)) {
             return false;
         }
     }
 
+    return true;
+}
+
+namespace {
+
+bool is_valid_raw_dirc_file(const fs::path &p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) return false;
+    ifs.seekg(0, std::ios::end);
+    const auto sz = ifs.tellg();
+    if (sz < 32) return false;
+    ifs.seekg(0, std::ios::beg);
+    char hdr[4]{};
+    ifs.read(hdr, 4);
+    return ifs.gcount() == 4 && std::memcmp(hdr, "DIRC", 4) == 0;
+}
+
+void prune_index_cache_dir(const fs::path &cache_dir, size_t max_entries = 16) {
+    std::error_code ec;
+    if (cache_dir.empty() || !fs::is_directory(cache_dir, ec)) return;
+    struct Item {
+        fs::path path;
+        fs::file_time_type mtime;
+    };
+    std::vector<Item> items;
+    for (const auto &e : fs::directory_iterator(cache_dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        const auto name = e.path().filename().string();
+        if (name.size() > 8 && name.compare(name.size() - 8, 8, ".raw.idx") == 0) {
+            items.push_back({e.path(), e.last_write_time(ec)});
+        }
+    }
+    if (items.size() <= max_entries) return;
+    std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
+        return a.mtime > b.mtime; // newest first
+    });
+    for (size_t i = max_entries; i < items.size(); ++i) {
+        const fs::path &raw_p = items[i].path;
+        std::string stem = raw_p.filename().string();
+        stem = stem.substr(0, stem.size() - 8);
+        fs::remove(raw_p, ec);
+        fs::remove(cache_dir / (stem + ".seed.v1"), ec);
+    }
+}
+
+bool atomic_copy_file(const fs::path &src, const fs::path &dst, std::string *err_out) {
+    std::error_code ec;
+    if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
+    const fs::path tmp = dst.string() + ".tmp." + generate_short_id(dst.string());
+    fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed copying cached index: " + ec.message();
+        fs::remove(tmp, ec);
+        return false;
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.wstring().c_str(), dst.wstring().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD e = GetLastError();
+        fs::remove(tmp, ec);
+        if (err_out) *err_out = "MoveFileExW failed for index (err=" + std::to_string(e) + ")";
+        return false;
+    }
+#else
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        if (err_out) *err_out = "rename failed for index: " + ec.message();
+        return false;
+    }
+#endif
+    return true;
+}
+
+#ifdef _WIN32
+void backdate_file_mtime_seconds(const fs::path &p, uint64_t seconds) {
+    HANDLE h = CreateFileW(p.wstring().c_str(), FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILETIME ft{};
+    if (GetFileTime(h, nullptr, nullptr, &ft)) {
+        uint64_t ticks = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        const uint64_t delta = seconds * 10000000ULL;
+        if (ticks > delta) {
+            ticks -= delta;
+            ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+            ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+            SetFileTime(h, nullptr, nullptr, &ft);
+        }
+    }
+    CloseHandle(h);
+}
+#endif
+
+} // namespace
+
+bool populate_index_for_commit(const fs::path &git_dir,
+                               const std::string &commit_sha,
+                               const fs::path &index_cache_dir,
+                               std::string *err_out) {
+    const fs::path dst_index = git_dir / "index";
+    const bool usable_sha = commit_sha.size() == 40 &&
+                            commit_sha.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+    if (!index_cache_dir.empty() && usable_sha) {
+        std::string sha_low = commit_sha;
+        for (char &c : sha_low) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+        const fs::path cached = index_cache_dir / (sha_low + ".raw.idx");
+        std::error_code ec;
+        if (fs::is_regular_file(cached, ec) && is_valid_raw_dirc_file(cached)) {
+            if (atomic_copy_file(cached, dst_index, nullptr)) {
+                return true;
+            }
+        }
+    }
+
+    const std::string tree_ref = usable_sha ? commit_sha : std::string("HEAD");
+    auto rt = run_process({"git", "--git-dir", git_dir.string(), "read-tree", tree_ref});
+    if (rt.exit_code != 0) {
+        if (err_out) *err_out = "git read-tree " + tree_ref + " failed: " + trim_ws(rt.stderr_str);
+        return false;
+    }
+
+    if (!index_cache_dir.empty() && usable_sha && is_valid_raw_dirc_file(dst_index)) {
+        std::string sha_low = commit_sha;
+        for (char &c : sha_low) {
+            if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+        }
+        std::error_code ec;
+        fs::create_directories(index_cache_dir, ec);
+        const fs::path cached = index_cache_dir / (sha_low + ".raw.idx");
+        if (!fs::is_regular_file(cached, ec)) {
+            (void)atomic_copy_file(dst_index, cached, nullptr);
+            prune_index_cache_dir(index_cache_dir);
+        }
+    }
     return true;
 }
 
@@ -739,12 +875,19 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
         fs::remove_all(wt_git_dir, ec);
         return false;
     }
+#ifdef _WIN32
+    // The worktree is not mounted yet so no user writes exist. Backdating the
+    // freshly written detached HEAD by 2s keeps fast cached index seeding strictly
+    // non-racy without sleeping a wall-clock second.
+    if (branch.empty()) {
+        backdate_file_mtime_seconds(wt_git_dir / "HEAD", 2);
+    }
+#endif
 
-    // Build clean index for the worktree from HEAD (no checkout I/O!)
-    auto rt = run_process({"git", "--git-dir", wt_git_dir.string(), "read-tree", "HEAD"});
-    if (rt.exit_code != 0) {
+    // Build clean index for the worktree from HEAD (no checkout I/O! Uses HEAD-keyed cache when warm)
+    const fs::path idx_cache = base.cowgit_root.empty() ? fs::path{} : (base.cowgit_root / "cache" / "index");
+    if (!populate_index_for_commit(wt_git_dir, commit_sha, idx_cache, err_out)) {
         fs::remove_all(wt_git_dir, ec);
-        if (err_out) *err_out = "git read-tree HEAD for worktree failed: " + trim_ws(rt.stderr_str);
         return false;
     }
 
