@@ -457,7 +457,7 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
     }
 
 #ifdef PLYFS_HAVE_SLAB_BACKEND
-    std::unique_ptr<plyfs::Backend> opened_slab;
+    std::unique_ptr<::Backend> opened_slab;
     if (want_slab) {
         const std::wstring wdir = utf8_to_wide_ovl(upper_dir);
         opened_slab = read_only ? plyfs::make_slab_backend_readonly(wdir)
@@ -582,7 +582,7 @@ std::string OverlayStore::join_fuse_path(
 }
 
 #ifdef PLYFS_HAVE_SLAB_BACKEND
-void OverlayStore::slab_stat_to_posix_locked(const plyfs::FileStat &fst,
+void OverlayStore::slab_stat_to_posix_locked(const ::FileStat &fst,
                                              struct stat *st_out) const {
     std::memset(st_out, 0, sizeof(*st_out));
     st_out->st_dev = upper_root_st_.st_dev;
@@ -616,7 +616,7 @@ void OverlayStore::slab_stat_to_posix_locked(const plyfs::FileStat &fst,
 int OverlayStore::slab_create_empty_marker_locked(const std::wstring &wpath) {
     if (!slab_) return -EBADF;
     if (slab_->path_exists(wpath)) return 0;
-    plyfs::FileHandle fh = nullptr;
+    ::FileHandle fh = nullptr;
     const int rc = slab_->create(wpath, plyfs::kSlabAttrArchive, &fh);
     if (rc == EEXIST) return 0;
     if (rc != 0) return -rc;
@@ -633,7 +633,7 @@ int OverlayStore::slab_ensure_dir_locked(const std::vector<std::string> &dir_seg
         const std::wstring wh_w = join_slab_child(cur_w, seg + kWhiteoutSuffix);
         if (slab_->path_exists(wh_w)) return -ENOENT;
         const std::wstring next_w = join_slab_child(cur_w, seg);
-        plyfs::FileStat fst{};
+        ::FileStat fst{};
         const int src = slab_->stat(next_w, &fst);
         if (src != 0) {
             if (src != ENOENT || !create_missing) return -src;
@@ -662,7 +662,7 @@ int OverlayStore::slab_ensure_dir_locked(const std::vector<std::string> &dir_seg
 int OverlayStore::slab_remove_dir_contents_locked(const std::wstring &dir_w,
                                                   bool only_markers) {
     if (!slab_) return -EBADF;
-    std::vector<plyfs::DirEntry> ents;
+    std::vector<::DirEntry> ents;
     const int rc = slab_->readdir(dir_w, &ents);
     if (rc != 0) return -rc;
 
@@ -745,7 +745,7 @@ int OverlayStore::slab_copy_up_locked(const std::vector<std::string> &segs) {
     const mode_t fmode = (lst.st_mode & 0777) | 0600;
     const uint32_t fattrs = plyfs::slab_encode_posix_attrs(plyfs::kSlabAttrArchive, fmode);
 
-    plyfs::FileHandle sfh = nullptr;
+    ::FileHandle sfh = nullptr;
     const int crc = slab_->create(tmp_w, fattrs, &sfh);
     if (crc != 0) {
         lower_->close_handle(lh);
@@ -804,7 +804,7 @@ int OverlayStore::lookup_locked(const std::vector<std::string> &segs,
     if (use_slab_) {
         if (!slab_) return -EBADF;
         if (segs.empty()) {
-            plyfs::FileStat fst{};
+            ::FileStat fst{};
             if (slab_->stat(L"", &fst) != 0) return -EIO;
             slab_stat_to_posix_locked(fst, &out->st);
             out->exists = true;
@@ -828,7 +828,7 @@ int OverlayStore::lookup_locked(const std::vector<std::string> &segs,
                 return -ENOENT;
             }
             const std::wstring next_w = join_slab_child(cur_w, seg);
-            plyfs::FileStat fst{};
+            ::FileStat fst{};
             const int src = slab_->stat(next_w, &fst);
             if (src == 0) {
                 slab_stat_to_posix_locked(fst, &ust);
@@ -992,7 +992,7 @@ int OverlayStore::list_dir_locked(
                 return -ENOENT;
             }
             const std::wstring next_w = join_slab_child(cur_w, seg);
-            plyfs::FileStat fst{};
+            ::FileStat fst{};
             if (slab_->stat(next_w, &fst) != 0) {
                 upper_has_dir = false;
                 break;
@@ -1020,7 +1020,7 @@ int OverlayStore::list_dir_locked(
             plyfs::ViewLayerSnapshot up_snap;
             up_snap.layer_name = "upper";
             up_snap.opaque = slab_->path_exists(join_slab_child(cur_w, kOpaqueMarker));
-            std::vector<plyfs::DirEntry> dents;
+            std::vector<::DirEntry> dents;
             const int rrc = slab_->readdir(cur_w, &dents);
             if (rrc != 0) return -rrc;
             for (const auto &de : dents) {
@@ -1454,7 +1454,7 @@ int OverlayStore::open_file(const char *fuse_path,
         if (res.in_upper) {
 #ifdef PLYFS_HAVE_SLAB_BACKEND
             if (use_slab_) {
-                plyfs::FileHandle sfh = nullptr;
+                ::FileHandle sfh = nullptr;
                 const int src = slab_->open(join_slab_segs(segs), &sfh, false);
                 if (src != 0) return -src;
                 oh->is_upper = true;
@@ -1519,7 +1519,7 @@ int OverlayStore::open_file(const char *fuse_path,
             const int trc = slab_->truncate(wpath, 0);
             if (trc != 0) return -trc;
         }
-        plyfs::FileHandle sfh = nullptr;
+        ::FileHandle sfh = nullptr;
         const int orc = slab_->open(wpath, &sfh, true);
         if (orc != 0) return -orc;
 
@@ -1617,7 +1617,7 @@ int OverlayStore::create_file(const char *fuse_path,
         slab_->unlink(wh_w);
 
         const std::wstring wpath = join_slab_segs(segs);
-        plyfs::FileHandle sfh = nullptr;
+        ::FileHandle sfh = nullptr;
         if (slab_->path_exists(wpath)) {
             if ((flags & O_EXCL) != 0) return -EEXIST;
             if ((flags & O_TRUNC) != 0) {
@@ -1885,7 +1885,7 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
 #ifdef PLYFS_HAVE_SLAB_BACKEND
     if (use_slab_) {
         const std::wstring wpath = join_slab_segs(segs);
-        plyfs::FileStat fst{};
+        ::FileStat fst{};
         const int gsrc = slab_->stat(wpath, &fst);
         if (gsrc != 0) return -gsrc;
         const uint32_t base_attrs = fst.is_directory

@@ -117,8 +117,8 @@ private:
         bool is_slab = false;
         int upper_fd = -1;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
-        plyfs::Backend *slab_backend = nullptr;
-        plyfs::FileHandle slab_handle = nullptr;
+        ::Backend *slab_backend = nullptr;
+        ::FileHandle slab_handle = nullptr;
 #endif
         uint64_t lower_handle = 0;
         std::shared_ptr<LowerSource> lower;
@@ -165,7 +165,7 @@ private:
     int slab_remove_dir_contents_locked(const std::wstring &dir_w,
                                         bool only_markers);
     int slab_copy_up_locked(const std::vector<std::string> &segs);
-    void slab_stat_to_posix_locked(const plyfs::FileStat &fst,
+    void slab_stat_to_posix_locked(const ::FileStat &fst,
                                    struct stat *st_out) const;
 #endif
     int copy_up_locked(const std::vector<std::string> &segs);
@@ -180,7 +180,7 @@ private:
     bool use_slab_ = false;
     bool read_only_ = false;
 #ifdef PLYFS_HAVE_SLAB_BACKEND
-    std::unique_ptr<plyfs::Backend> slab_;
+    std::unique_ptr<::Backend> slab_;
 #endif
     std::string upper_dir_;
     SymlinkPolicy symlink_policy_ = SymlinkPolicy::RejectEscape;
