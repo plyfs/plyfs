@@ -8,6 +8,9 @@
 #include "cowgit/cowgit_diff.h"
 #include "cowgit/cowgit_git.h"
 #include "cowgit/cowgit_store.h"
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+#include "unionfs/slab_backend.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -471,6 +474,81 @@ void test_concurrent_registry_updates(const fs::path &root) {
     check(all_odd_present, "exact odd-indexed entries survived concurrent deletes");
 }
 
+void test_offline_salvage(const fs::path &root) {
+    const fs::path base = root / "salv_base";
+    const fs::path ntfs_cow = root / "salv_ntfs_cow";
+    const fs::path ntfs_out = root / "salv_ntfs_out";
+    std::error_code ec;
+    fs::create_directories(base, ec);
+    fs::create_directories(ntfs_cow, ec);
+
+    write_file(base / "src/a.txt", "base-a\n");
+    write_file(base / "src/del.txt", "to-delete\n");
+    write_file(ntfs_cow / "src/a.txt", "edited-a\n");
+    write_file(ntfs_cow / "src/new.txt", "brand-new\n");
+    write_file(ntfs_cow / "src/.wh.del.txt", "");
+
+    cowgit::SalvageResult nres;
+    std::string err;
+    check(cowgit::salvage_cow_changes(base, ntfs_cow, ntfs_out, {}, false, &nres, &err),
+          "offline salvage of loose NTFS upper succeeds: " + err);
+    check(nres.backend_kind == "ntfs" && nres.files_exported == 2 && nres.deletions_recorded == 1,
+          "NTFS salvage exported 2 files and recorded 1 deletion");
+    check(read_file(ntfs_out / "src/a.txt") == "edited-a\n" &&
+              read_file(ntfs_out / "src/new.txt") == "brand-new\n",
+          "NTFS salvage preserved exact file contents");
+    check(read_file(nres.manifest_file).find("D  src/del.txt") != std::string::npos,
+          "NTFS salvage manifest records deleted path");
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    const fs::path slab_cow = root / "salv_slab_cow";
+    const fs::path slab_out = root / "salv_slab_out";
+    fs::create_directories(slab_cow, ec);
+    {
+        auto slab = plyfs::make_slab_backend(slab_cow.wstring());
+        check(slab != nullptr, "create SlabBackend for salvage test");
+        if (slab) {
+            slab->mkdir(L"src");
+            FileHandle fh = nullptr;
+            if (slab->create(L"src\\a.txt", 0x80, &fh) == 0) {
+                const std::string data = "slab-edited-a\n";
+                size_t wr = 0;
+                slab->write(fh, data.data(), data.size(), 0, &wr);
+                slab->close(fh);
+            }
+            if (slab->create(L"src\\new.txt", 0x80, &fh) == 0) {
+                const std::string data = "slab-new\n";
+                size_t wr = 0;
+                slab->write(fh, data.data(), data.size(), 0, &wr);
+                slab->close(fh);
+            }
+            if (slab->create(L"src\\.wh.del.txt", 0x80, &fh) == 0) {
+                slab->close(fh);
+            }
+            plyfs::slab_backend_sync(slab.get());
+        }
+    }
+    // Simulate crash corruption by appending garbage bytes to the WAL tail
+    {
+        std::ofstream ofs(slab_cow / "upper.slab", std::ios::binary | std::ios::app);
+        const char junk[29] = "CORRUPT_TAIL_SIMULATION_1234";
+        ofs.write(junk, sizeof(junk));
+    }
+
+    cowgit::SalvageResult sres;
+    err.clear();
+    check(cowgit::salvage_cow_changes({}, slab_cow / "upper.slab", slab_out, {}, false, &sres, &err),
+          "driver-free raw upper.slab salvage survives corrupt tail: " + err);
+    check(sres.backend_kind == "slab" && sres.files_exported == 2 && sres.deletions_recorded == 1,
+          "raw slab salvage exported 2 files and recorded 1 deletion without base_dir");
+    check(read_file(slab_out / "src/a.txt") == "slab-edited-a\n" &&
+              read_file(slab_out / "src/new.txt") == "slab-new\n",
+          "raw slab salvage recovered exact bytes past corrupt tail");
+    check(read_file(sres.manifest_file).find("D  src/del.txt") != std::string::npos,
+          "raw slab salvage manifest records whiteout deletion");
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -486,6 +564,7 @@ int main() {
     test_env_submount_fast_reset(root);
     test_env_tool_discovery(root);
     test_concurrent_registry_updates(root);
+    test_offline_salvage(root);
 
     cowgit::remove_all_force(root, ec);
     if (g_failed != 0) {

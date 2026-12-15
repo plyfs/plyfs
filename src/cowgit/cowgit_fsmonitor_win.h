@@ -20,7 +20,7 @@ struct WorktreeMonitor {
 
 std::unique_ptr<WorktreeMonitor> start_worktree_monitor(
     VfsFrontend &frontend, const std::wstring &mount, const std::wstring &upper,
-    const std::wstring &gitdir, bool fresh_cursor);
+    const std::wstring &gitdir, bool fresh_cursor, bool detached_clock = true);
 
 // Check before preparing a fresh index; recheck conflicts under the config lock.
 std::string check_worktree_monitor(const std::filesystem::path &dir,

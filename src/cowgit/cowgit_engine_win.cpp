@@ -714,8 +714,9 @@ int engine_run_worker(const std::vector<std::string> &args) {
     }
     std::string warning;
     if (bind_monitor) {
-        if (!seed_index && cfg.lower_backend_name != "gitfs-detached")
-            warning = "requires a seeded, detached WinFsp worktree without shares or submounts";
+        if (fe_lower != "winfsp" || !cfg.extra_lower_path.empty() ||
+            (cfg.lower_backend_name != "gitfs" && cfg.lower_backend_name != "gitfs-detached"))
+            warning = "requires a WinFsp Git worktree without mutable --share-ignored";
         else
             warning = check_worktree_monitor(cfg.lower_path, self_exe_path());
         if (!warning.empty()) {
@@ -849,14 +850,16 @@ int engine_run_worker(const std::vector<std::string> &args) {
     }
 
     std::unique_ptr<WorktreeMonitor> monitor;
+    const bool detached_clock =
+        (cfg.lower_backend_name == "cowgit-fresh" || cfg.lower_backend_name == "gitfs-detached");
     if (monitor_enabled &&
-        (cfg.lower_backend_name == "cowgit-fresh" || cfg.lower_backend_name == "gitfs-detached")) {
+        (detached_clock || cfg.lower_backend_name == "gitfs")) {
         monitor = start_worktree_monitor(*fe, cfg.mount_point, cfg.upper_path, cfg.lower_path,
-                                         fresh_cursor);
+                                         fresh_cursor, detached_clock);
     }
     if (bind_monitor) {
         warning = monitor ? bind_worktree_monitor(cfg.lower_path, self_exe_path())
-                          : "no eligible seeded WinFsp monitor (check checkout and Git settings)";
+                          : "no eligible WinFsp monitor (check checkout and Git settings)";
     }
     if (!warning.empty()) warning = "FSMonitor not configured: " + warning;
     signal_ready_file("ok\n" + warning);

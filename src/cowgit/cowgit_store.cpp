@@ -770,6 +770,11 @@ bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out) {
         if (err_out) *err_out = "failed creating mountpoint for sentinel: " + ec.message();
         return false;
     }
+    const fs::path cow_dir(entry.cow_dir_abs);
+    const fs::path slab_path = cow_dir / "upper.slab";
+    const bool has_slab = !entry.cow_dir_abs.empty() && fs::is_regular_file(slab_path, ec);
+    const std::string salvage_out = entry.mount_point_abs + ".salvaged";
+
     std::ostringstream os;
     os << "================================================================\n"
        << "  CowGit Virtual Workspace (Not Currently Mounted)\n"
@@ -778,12 +783,18 @@ bool write_unmounted_sentinel(const StoreEntry &entry, std::string *err_out) {
        << "  Kind           : " << entry_kind_name(entry.kind) << "\n"
        << "  ID             : " << entry.id << "\n"
        << "  Git metadata   : " << entry.git_dir_abs << "\n"
-       << "  Your edits/COW : " << entry.cow_dir_abs << "\n\n"
-       << "To remount the live workspace:\n"
-       << "  cowgit mount \"" << entry.mount_point_abs << "\"\n";
+       << "  Upper storage  : " << (has_slab ? "SlabUpper (upper.slab WAL + CRC32)" : "Loose upper directory") << "\n"
+       << "  Your edits/COW : " << (has_slab ? to_generic_string(slab_path) : entry.cow_dir_abs) << "\n\n"
+       << "1) To remount the live workspace:\n"
+       << "   cowgit mount \"" << entry.mount_point_abs << "\"\n"
+       << "   (or recover all disconnected workspaces: cowgit recover)\n\n"
+       << "2) Driver-free offline data salvage (works even if WinFsp/FUSE is unavailable):\n"
+       << "   cowgit salvage \"" << entry.id << "\" --out \"" << salvage_out << "\"\n"
+       << "   cowgit salvage \"" << (has_slab ? to_generic_string(slab_path) : entry.cow_dir_abs)
+       << "\" --out \"" << salvage_out << "\"\n";
     if (entry.kind == EntryKind::Repo) {
-        os << "\nTo convert back to a standard standalone Git repository:\n"
-           << "  cowgit restore \"" << entry.mount_point_abs << "\"\n";
+        os << "\n3) To convert back to a standard standalone Git repository:\n"
+           << "   cowgit restore \"" << entry.mount_point_abs << "\"\n";
     }
     os << "================================================================\n";
     return write_text_file_atomic(mp / kSentinelFileName, os.str(), err_out);

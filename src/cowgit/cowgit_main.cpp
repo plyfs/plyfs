@@ -78,9 +78,11 @@ void print_usage() {
         "  env prune [--drop <key>...] [--dry-run]\n"
         "  env reset <id|path> [--mount <prefix>]\n"
         "  env capture|list|stats|gc [...]   Single-image env store commands\n\n"
-        "SlabUpper Storage Maintenance:\n"
+        "SlabUpper Storage Maintenance & Offline Salvage:\n"
         "  slab stats <id|path>              Inspect upper.slab live size, LZ4 ratio, and external blobs\n"
-        "  slab compact <id|path>            Compact upper.slab dead space and rewrite Tail Index Footer\n\n"
+        "  slab compact <id|path>            Compact upper.slab dead space and rewrite Tail Index Footer\n"
+        "  salvage <id|path|upper.slab> [--out <dir>] [--patch <file>] [--include-submounts]\n"
+        "                                    Driver-free offline recovery from upper.slab or cow/ dir\n\n"
         "Managed Repositories & Workspace:\n"
         "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
         "  clone <url> [dir] [--full]        Clone into a .cowgit managed repo\n"
@@ -515,6 +517,188 @@ int cmd_slab(const std::vector<std::string> &args,
     }
     return 0;
 #endif
+}
+
+int cmd_salvage(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json) {
+    if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+        std::printf(
+            "Usage: cowgit salvage <id|mount_path|cow_dir|upper.slab> [options]\n\n"
+            "Driver-free offline recovery from SlabUpper (upper.slab) or loose cow/ upper layers.\n"
+            "Works even if WinFsp/FUSE is uninstalled, the mount worker crashed, or the registry is missing.\n\n"
+            "Options:\n"
+            "  --out <dir>            Export all Added/Modified files + SALVAGE_MANIFEST.txt to <dir>\n"
+            "  --patch <file>         Write a unified diff .patch file (applicable with `git apply`)\n"
+            "  --base <dir>           Override base repository directory for diff/modified classification\n"
+            "  --include-submounts    Include upper writes under env submounts (excluded by default)\n"
+            "  --json                 Machine-readable JSON output\n");
+        return 0;
+    }
+
+    std::string target;
+    std::string out_dir_str;
+    std::string patch_file_str;
+    std::string base_override;
+    bool include_submounts = false;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto &a = args[i];
+        if (a == "--out" && i + 1 < args.size()) {
+            out_dir_str = args[++i];
+        } else if (a == "--patch" && i + 1 < args.size()) {
+            patch_file_str = args[++i];
+        } else if (a == "--base" && i + 1 < args.size()) {
+            base_override = args[++i];
+        } else if (a == "--include-submounts") {
+            include_submounts = true;
+        } else if (!a.empty() && a[0] != '-' && target.empty()) {
+            target = a;
+        } else {
+            print_error(as_json, "unknown or incomplete option for salvage: " + a);
+            return 2;
+        }
+    }
+    if (target.empty()) {
+        print_error(as_json, "usage: cowgit salvage <id|mount_path|cow_dir|upper.slab> [--out <dir>] [--patch <file>]");
+        return 2;
+    }
+
+    fs::path cow_source;
+    fs::path base_dir;
+    std::vector<std::string> submounts;
+    std::string resolved_id;
+
+    // 1. Prefer raw file/dir if target directly points at an upper.slab file or cow/ dir
+    std::error_code ec;
+    const fs::path raw_cand = normalize_abs_path(target);
+    bool resolved_from_registry = false;
+    if (fs::is_regular_file(raw_cand, ec) &&
+        (raw_cand.extension() == ".slab" || raw_cand.filename() == "upper.slab")) {
+        cow_source = raw_cand;
+        resolved_id = raw_cand.filename().string();
+    } else {
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string rerr;
+        if (resolve_entry_anywhere(target, explicit_store_dir, &cg_root, &entry, &rerr)) {
+            resolved_from_registry = true;
+            resolved_id = entry.id;
+            cow_source = fs::path(entry.cow_dir_abs);
+            if (!entry.base_repo.empty()) base_dir = fs::path(entry.base_repo);
+            submounts = entry.env_submounts;
+        } else if (fs::is_directory(raw_cand, ec)) {
+            // Allow pointing directly at a cow/ directory or an entry store dir containing cow/
+            if (fs::is_regular_file(raw_cand / "upper.slab", ec)) {
+                cow_source = raw_cand;
+            } else if (fs::is_directory(raw_cand / "cow", ec)) {
+                cow_source = raw_cand / "cow";
+            } else {
+                cow_source = raw_cand;
+            }
+            resolved_id = raw_cand.filename().string();
+        } else {
+            print_error(as_json, rerr.empty() ? ("cannot resolve salvage target: " + target) : rerr);
+            return 1;
+        }
+    }
+
+    if (!base_override.empty()) {
+        base_dir = normalize_abs_path(base_override);
+    }
+
+    const fs::path out_dir = out_dir_str.empty() ? fs::path{} : normalize_abs_path(out_dir_str);
+    const fs::path patch_file = patch_file_str.empty() ? fs::path{} : normalize_abs_path(patch_file_str);
+
+    SalvageResult res;
+    std::string err;
+    if (!salvage_cow_changes(base_dir, cow_source, out_dir, patch_file,
+                             include_submounts, &res, &err, submounts)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
+    const bool preview_only = out_dir.empty() && patch_file.empty();
+    if (as_json) {
+        std::ostringstream files_json;
+        files_json << "[";
+        for (std::size_t i = 0; i < res.changes.size(); ++i) {
+            if (i > 0) files_json << ",";
+            const auto &c = res.changes[i];
+            files_json << "{\"path\":" << json::quote(c.rel_path)
+                       << ",\"kind\":" << json::quote(change_kind_name(c.kind))
+                       << ",\"size\":" << c.size << "}";
+        }
+        files_json << "]";
+        std::printf(
+            "{\"ok\": true, \"id\": %s, \"from_registry\": %s, \"source\": %s, "
+            "\"backend\": %s, \"loaded_from_footer\": %s, \"preview_only\": %s, "
+            "\"change_count\": %llu, \"files_exported\": %llu, \"total_bytes\": %llu, "
+            "\"deletions_recorded\": %llu, \"out_dir\": %s, \"manifest_file\": %s, "
+            "\"patch_written\": %s, \"patch_file\": %s, \"changes\": %s}\n",
+            json::quote(resolved_id).c_str(),
+            resolved_from_registry ? "true" : "false",
+            json::quote(to_generic_string(cow_source)).c_str(),
+            json::quote(res.backend_kind).c_str(),
+            res.loaded_from_footer ? "true" : "false",
+            preview_only ? "true" : "false",
+            static_cast<unsigned long long>(res.changes.size()),
+            static_cast<unsigned long long>(res.files_exported),
+            static_cast<unsigned long long>(res.total_bytes),
+            static_cast<unsigned long long>(res.deletions_recorded),
+            json::quote(out_dir.empty() ? std::string{} : to_generic_string(out_dir)).c_str(),
+            json::quote(res.manifest_file.empty() ? std::string{} : to_generic_string(res.manifest_file)).c_str(),
+            res.patch_written ? "true" : "false",
+            json::quote(patch_file.empty() ? std::string{} : to_generic_string(patch_file)).c_str(),
+            files_json.str().c_str());
+        return 0;
+    }
+
+    if (preview_only) {
+        std::printf("CowGit Offline Salvage Preview (%s, backend=%s):\n",
+                    resolved_id.c_str(), res.backend_kind.c_str());
+        std::printf("  source : %s\n", to_generic_string(cow_source).c_str());
+        if (res.changes.empty()) {
+            std::printf("  (no uncommitted changes found in upper layer)\n");
+        } else {
+            uint64_t preview_bytes = 0;
+            for (const auto &c : res.changes) {
+                const char tag = (c.kind == ChangeKind::Added) ? 'A'
+                                 : (c.kind == ChangeKind::Deleted ? 'D' : 'M');
+                std::printf("  %c  %s", tag, c.rel_path.c_str());
+                if (c.kind != ChangeKind::Deleted) {
+                    std::printf(" (%llu B)", static_cast<unsigned long long>(c.size));
+                    preview_bytes += c.size;
+                }
+                std::printf("\n");
+            }
+            std::printf("\nTotal: %llu change(s), %llu bytes recoverable.\n"
+                        "To export files: cowgit salvage \"%s\" --out \"./salvaged-%s\"\n"
+                        "To write patch : cowgit salvage \"%s\" --patch \"./salvaged-%s.patch\"\n",
+                        static_cast<unsigned long long>(res.changes.size()),
+                        static_cast<unsigned long long>(preview_bytes),
+                        target.c_str(), sanitize_slug(resolved_id, "work").c_str(),
+                        target.c_str(), sanitize_slug(resolved_id, "work").c_str());
+        }
+        return 0;
+    }
+
+    std::printf("CowGit Offline Salvage Complete (%s, backend=%s):\n",
+                resolved_id.c_str(), res.backend_kind.c_str());
+    if (!out_dir.empty()) {
+        std::printf("  exported : %llu file(s) (%llu B) -> %s\n",
+                    static_cast<unsigned long long>(res.files_exported),
+                    static_cast<unsigned long long>(res.total_bytes),
+                    to_generic_string(out_dir).c_str());
+        std::printf("  manifest : %s\n", to_generic_string(res.manifest_file).c_str());
+    }
+    if (res.deletions_recorded > 0) {
+        std::printf("  deletions: %llu path(s) recorded\n",
+                    static_cast<unsigned long long>(res.deletions_recorded));
+    }
+    if (res.patch_written) {
+        std::printf("  patch    : %s\n", to_generic_string(patch_file).c_str());
+    }
+    return 0;
 }
 
 int cmd_env(const std::vector<std::string> &args,
@@ -2256,6 +2440,7 @@ int main(int argc, char **argv) {
     if (cmd == "worktree") return cmd_worktree(sub, explicit_store_dir, as_json);
     if (cmd == "env") return cmd_env(sub, explicit_store_dir, as_json);
     if (cmd == "slab") return cmd_slab(sub, explicit_store_dir, as_json);
+    if (cmd == "salvage") return cmd_salvage(sub, explicit_store_dir, as_json);
     if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);

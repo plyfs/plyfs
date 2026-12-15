@@ -151,4 +151,31 @@ bool reclaim_detached_submount(const fs::path &reclaim_dir,
                                double *reclaim_ms_out = nullptr,
                                std::string *err_out = nullptr);
 
+struct SalvageResult {
+    std::string backend_kind;          // "slab", "ntfs", or "empty"
+    bool loaded_from_footer = false;   // true when SlabUpper fast-loaded from Tail Index Footer
+    uint64_t files_exported = 0;
+    uint64_t total_bytes = 0;
+    uint64_t deletions_recorded = 0;
+    bool patch_written = false;
+    fs::path out_dir;
+    fs::path patch_file;
+    fs::path manifest_file;
+    std::vector<CowChange> changes;
+};
+
+/// Driver-free offline recovery from a CowGit upper layer (`cow/` dir or raw `upper.slab` file).
+/// Never touches the VFS mountpoint or WinFsp/FUSE driver. Exports Added/Modified files to
+/// `out_dir` (when non-empty), writes `SALVAGE_MANIFEST.txt`, and optionally writes a unified
+/// diff to `patch_file`. When both `out_dir` and `patch_file` are empty, performs a read-only
+/// inspection and populates `out->changes`.
+bool salvage_cow_changes(const fs::path &base_dir,
+                         const fs::path &cow_or_slab_path,
+                         const fs::path &out_dir,
+                         const fs::path &patch_file,
+                         bool include_submounts,
+                         SalvageResult *out,
+                         std::string *err_out = nullptr,
+                         const std::vector<std::string> &exclude_prefixes = {});
+
 } // namespace cowgit

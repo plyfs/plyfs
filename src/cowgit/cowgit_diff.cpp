@@ -14,6 +14,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <unordered_set>
 
@@ -713,6 +714,10 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
 #ifdef PLYFS_HAVE_SLAB_BACKEND
 bool is_slab_upper_cow(const fs::path &cow_dir) {
     std::error_code ec;
+    if (fs::is_regular_file(cow_dir, ec)) {
+        const std::string ext = cow_dir.extension().string();
+        if (ext == ".slab" || cow_dir.filename().string() == "upper.slab") return true;
+    }
     return fs::is_regular_file(cow_dir / "upper.slab", ec);
 }
 
@@ -731,14 +736,20 @@ void scan_slab_dir_rec(const fs::path &base_dir,
                        const std::wstring &rel_w,
                        const std::string &rel_prefix,
                        const std::vector<std::string> &excludes,
-                       std::vector<CowChange> *out) {
+                       std::vector<CowChange> *out,
+                       bool record_unverified_deletes = false) {
     std::vector<DirEntry> entries;
     if (slab->readdir(rel_w, &entries) != 0) return;
     std::error_code ec;
+    bool is_opaque = false;
+    std::unordered_set<std::string> present_names;
     for (const auto &de : entries) {
         const std::string fname = slab_wide_to_utf8(de.name);
         if (fname.empty()) continue;
-        if (fname == ".opaque" || fname == kOpaqueWhiteout) continue;
+        if (fname == ".opaque" || fname == kOpaqueWhiteout) {
+            is_opaque = true;
+            continue;
+        }
         if (fname.find(".cowtmp.") != std::string::npos) continue;
         if (fname.size() > 7 && fname.compare(fname.size() - 7, 7, ".cowmap") == 0) continue;
 
@@ -746,12 +757,18 @@ void scan_slab_dir_rec(const fs::path &base_dir,
         const std::string child_rel = rel_prefix.empty() ? fname : (rel_prefix + "/" + fname);
         if (child_rel == ".git" || child_rel.rfind(".git/", 0) == 0) continue;
 
-        // Whiteout suffix (<name>.wh)
-        if (!is_dir && fname.size() > 3 && fname.compare(fname.size() - 3, 3, kWhiteoutSuffix) == 0) {
-            const std::string orig_name = fname.substr(0, fname.size() - 3);
+        // Whiteout prefix (.wh.<name>) or suffix (<name>.wh)
+        std::string orig_name;
+        if (!is_dir && fname.rfind(kWhiteoutPrefix, 0) == 0 && fname.size() > 4) {
+            orig_name = fname.substr(4);
+        } else if (!is_dir && fname.size() > 3 && fname.compare(fname.size() - 3, 3, kWhiteoutSuffix) == 0) {
+            orig_name = fname.substr(0, fname.size() - 3);
+        }
+        if (!orig_name.empty()) {
             const std::string orig_rel = rel_prefix.empty() ? orig_name : (rel_prefix + "/" + orig_name);
             if (is_under_submount_prefix(orig_rel, excludes)) continue;
-            if (!base_dir.empty() && fs::exists(fs::symlink_status(base_dir / orig_rel, ec))) {
+            if (record_unverified_deletes ||
+                (!base_dir.empty() && fs::exists(fs::symlink_status(base_dir / orig_rel, ec)))) {
                 CowChange ch;
                 ch.rel_path = orig_rel;
                 ch.kind = ChangeKind::Deleted;
@@ -760,10 +777,11 @@ void scan_slab_dir_rec(const fs::path &base_dir,
             continue;
         }
         if (is_under_submount_prefix(child_rel, excludes)) continue;
+        present_names.insert(fname);
 
         const std::wstring child_w = rel_w.empty() ? de.name : (rel_w + L"\\" + de.name);
         if (is_dir) {
-            scan_slab_dir_rec(base_dir, slab, child_w, child_rel, excludes, out);
+            scan_slab_dir_rec(base_dir, slab, child_w, child_rel, excludes, out, record_unverified_deletes);
         } else {
             CowChange ch;
             ch.rel_path = child_rel;
@@ -772,6 +790,21 @@ void scan_slab_dir_rec(const fs::path &base_dir,
                 !base_dir.empty() && fs::exists(fs::symlink_status(base_dir / child_rel, ec));
             ch.kind = exists_in_base ? ChangeKind::Modified : ChangeKind::Added;
             out->push_back(std::move(ch));
+        }
+    }
+
+    if (is_opaque && !base_dir.empty()) {
+        const fs::path cur_base = rel_prefix.empty() ? base_dir : (base_dir / rel_prefix);
+        if (fs::is_directory(cur_base, ec)) {
+            for (const auto &be : fs::directory_iterator(cur_base, ec)) {
+                const std::string bname = be.path().filename().string();
+                if (rel_prefix.empty() && (bname == ".git" || bname == ".GIT")) continue;
+                if (present_names.count(bname) == 0) {
+                    const std::string orig_rel = rel_prefix.empty() ? bname : (rel_prefix + "/" + bname);
+                    if (is_under_submount_prefix(orig_rel, excludes)) continue;
+                    out->push_back({orig_rel, ChangeKind::Deleted, 0});
+                }
+            }
         }
     }
 }
@@ -1513,6 +1546,294 @@ bool reclaim_detached_submount(const fs::path &reclaim_dir,
                               std::chrono::steady_clock::now() - t0)
                               .count();
     }
+    return true;
+}
+
+bool salvage_cow_changes(const fs::path &base_dir,
+                         const fs::path &cow_or_slab_path,
+                         const fs::path &out_dir,
+                         const fs::path &patch_file,
+                         bool include_submounts,
+                         SalvageResult *out,
+                         std::string *err_out,
+                         const std::vector<std::string> &exclude_prefixes) {
+    if (!out) return false;
+    *out = {};
+    out->out_dir = out_dir;
+    out->patch_file = patch_file;
+
+    std::error_code ec;
+    if (cow_or_slab_path.empty() || !fs::exists(cow_or_slab_path, ec)) {
+        if (err_out) *err_out = "salvage source does not exist: " + cow_or_slab_path.string();
+        return false;
+    }
+
+    const fs::path effective_cow_dir =
+        fs::is_regular_file(cow_or_slab_path, ec) ? cow_or_slab_path.parent_path() : cow_or_slab_path;
+    const std::vector<std::string> excludes =
+        include_submounts ? std::vector<std::string>{}
+                          : resolve_effective_excludes(effective_cow_dir, exclude_prefixes);
+
+    std::vector<CowChange> changes;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    std::unique_ptr<Backend> slab_ro;
+    if (is_slab_upper_cow(cow_or_slab_path)) {
+        out->backend_kind = "slab";
+        slab_ro = plyfs::make_slab_backend_readonly(cow_or_slab_path.wstring());
+        if (!slab_ro) {
+            if (err_out) {
+                *err_out = "failed opening SlabUpper for offline salvage: " + cow_or_slab_path.string();
+            }
+            return false;
+        }
+        plyfs::SlabStats st{};
+        if (plyfs::slab_backend_stats(slab_ro.get(), &st)) {
+            out->loaded_from_footer = st.loaded_from_footer;
+        }
+        scan_slab_dir_rec(base_dir, slab_ro.get(), L"", {}, excludes, &changes, base_dir.empty());
+    } else
+#endif
+    if (fs::is_directory(cow_or_slab_path, ec)) {
+        if (has_block_overlay_file(cow_or_slab_path)) {
+            if (err_out) {
+                *err_out = "block-overlay image cannot be salvaged driver-free; mount it first and use `cowgit restore`";
+            }
+            return false;
+        }
+        out->backend_kind = "ntfs";
+        // For raw loose-dir salvage without base_dir, also capture whiteouts directly
+        if (base_dir.empty()) {
+            // Walk manually so whiteouts are recorded even without base_dir
+            std::function<void(const fs::path &)> walk = [&](const fs::path &rel_dir) {
+                const fs::path cur = rel_dir.empty() ? cow_or_slab_path : (cow_or_slab_path / rel_dir);
+                std::error_code wec;
+                for (const auto &e : fs::directory_iterator(cur, wec)) {
+                    const std::string name = e.path().filename().string();
+                    if (rel_dir.empty() && (name == ".git" || name == ".GIT")) continue;
+                    if (name == kOpaqueWhiteout || name == ".opaque") continue;
+                    if (name.find(".cowtmp.") != std::string::npos) continue;
+                    if (name.size() > 7 && name.compare(name.size() - 7, 7, ".cowmap") == 0) continue;
+                    std::string wh_target;
+                    if (name.rfind(kWhiteoutPrefix, 0) == 0 && name.size() > 4) {
+                        wh_target = name.substr(4);
+                    } else if (name.size() > 3 && name.compare(name.size() - 3, 3, kWhiteoutSuffix) == 0) {
+                        wh_target = name.substr(0, name.size() - 3);
+                    }
+                    if (!wh_target.empty()) {
+                        const fs::path target_rel = rel_dir.empty() ? fs::path(wh_target) : (rel_dir / wh_target);
+                        const std::string target_str = to_generic_string(target_rel);
+                        if (!is_under_submount_prefix(target_str, excludes)) {
+                            changes.push_back({target_str, ChangeKind::Deleted, 0});
+                        }
+                        continue;
+                    }
+                    const fs::path child_rel = rel_dir.empty() ? fs::path(name) : (rel_dir / name);
+                    const std::string child_str = to_generic_string(child_rel);
+                    if (is_under_submount_prefix(child_str, excludes)) continue;
+                    const auto st = fs::symlink_status(e.path(), wec);
+                    if (fs::is_directory(st)) {
+                        walk(child_rel);
+                    } else {
+                        const uint64_t sz = fs::is_regular_file(st) ? fs::file_size(e.path(), wec) : 0;
+                        changes.push_back({child_str, ChangeKind::Added, sz});
+                    }
+                }
+            };
+            walk({});
+        } else {
+            scan_dir_rec(base_dir, cow_or_slab_path, {}, excludes, &changes);
+        }
+    } else {
+        if (err_out) {
+            *err_out = "unsupported salvage target (expected cow directory or upper.slab): " +
+                       cow_or_slab_path.string();
+        }
+        return false;
+    }
+
+    std::sort(changes.begin(), changes.end(), [](const CowChange &a, const CowChange &b) {
+        return a.rel_path < b.rel_path;
+    });
+    if (changes.empty() && out->backend_kind.empty()) {
+        out->backend_kind = "empty";
+    }
+
+    for (const auto &c : changes) {
+        if (c.kind == ChangeKind::Deleted) {
+            ++out->deletions_recorded;
+        }
+    }
+
+    // Export files when out_dir is requested
+    if (!out_dir.empty()) {
+        fs::create_directories(out_dir, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed creating salvage output dir: " + ec.message();
+            return false;
+        }
+        for (const auto &c : changes) {
+            if (c.kind == ChangeKind::Deleted) continue;
+            const fs::path dst = out_dir / fs::u8path(c.rel_path);
+            fs::create_directories(dst.parent_path(), ec);
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (slab_ro) {
+                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, dst, err_out)) {
+                    return false;
+                }
+                ++out->files_exported;
+                out->total_bytes += c.size;
+                continue;
+            }
+#endif
+            const fs::path src = cow_or_slab_path / fs::u8path(c.rel_path);
+            fs::path cowmap_p;
+            if (has_cowmap_sidecar(src, &cowmap_p)) {
+                const fs::path base_f = base_dir.empty() ? fs::path{} : (base_dir / fs::u8path(c.rel_path));
+                if (!materialize_sparse_cow_to_file(base_f, src, cowmap_p, dst, err_out)) {
+                    return false;
+                }
+            } else {
+                const auto st = fs::symlink_status(src, ec);
+                if (fs::is_symlink(st)) {
+                    const fs::path target = fs::read_symlink(src, ec);
+                    fs::remove(dst, ec);
+                    fs::create_symlink(target, dst, ec);
+                } else {
+                    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+                }
+                if (ec) {
+                    if (err_out) *err_out = "failed exporting " + c.rel_path + ": " + ec.message();
+                    return false;
+                }
+            }
+            ++out->files_exported;
+            out->total_bytes += c.size;
+        }
+
+        // Write human-readable manifest recording all exported files and deletions
+        out->manifest_file = out_dir / "SALVAGE_MANIFEST.txt";
+        std::ostringstream man;
+        man << "# CowGit Offline Salvage Manifest\n"
+            << "# Generated : " << now_utc_str() << "\n"
+            << "# Source    : " << to_generic_string(cow_or_slab_path) << "\n"
+            << "# Backend   : " << out->backend_kind << "\n"
+            << "# Exported  : " << out->files_exported << " file(s) (" << out->total_bytes << " bytes)\n"
+            << "# Deletions : " << out->deletions_recorded << " path(s) (recorded below; not auto-deleted)\n\n";
+        for (const auto &c : changes) {
+            const char tag = (c.kind == ChangeKind::Added) ? 'A'
+                             : (c.kind == ChangeKind::Deleted ? 'D' : 'M');
+            man << tag << "  " << c.rel_path;
+            if (c.kind != ChangeKind::Deleted) {
+                man << "  (" << c.size << " B)";
+            }
+            man << "\n";
+        }
+        if (!write_text_file_atomic(out->manifest_file, man.str(), err_out)) {
+            return false;
+        }
+    }
+
+    // Generate unified .patch file when requested
+    if (!patch_file.empty()) {
+        std::ostringstream patch;
+        for (const auto &c : changes) {
+            if (c.kind == ChangeKind::Deleted) {
+                const fs::path old_p = (!base_dir.empty() && fs::is_regular_file(base_dir / fs::u8path(c.rel_path), ec))
+                                           ? (base_dir / fs::u8path(c.rel_path))
+                                           : fs::path{};
+                if (!old_p.empty()) {
+#ifdef _WIN32
+                    const std::string devnull = "NUL";
+#else
+                    const std::string devnull = "/dev/null";
+#endif
+                    auto dr = run_process({"git", "diff", "--no-index", "--", old_p.string(), devnull});
+                    if (!dr.stdout_str.empty()) {
+                        std::istringstream iss(dr.stdout_str);
+                        std::string line;
+                        while (std::getline(iss, line)) {
+                            if (line.rfind("diff --git ", 0) == 0) {
+                                patch << "diff --git a/" << c.rel_path << " b/" << c.rel_path << "\n";
+                            } else if (line.rfind("--- ", 0) == 0) {
+                                patch << "--- a/" << c.rel_path << "\n";
+                            } else if (line.rfind("+++ ", 0) == 0) {
+                                patch << "+++ /dev/null\n";
+                            } else {
+                                patch << line << "\n";
+                            }
+                        }
+                        continue;
+                    }
+                }
+                patch << "--- a/" << c.rel_path << "\n+++ /dev/null\n";
+                continue;
+            }
+            const bool has_old = !base_dir.empty() &&
+                                 fs::is_regular_file(base_dir / fs::u8path(c.rel_path), ec);
+            const fs::path old_p = has_old ? (base_dir / fs::u8path(c.rel_path))
+#ifdef _WIN32
+                                           : fs::path("NUL");
+#else
+                                           : fs::path("/dev/null");
+#endif
+            fs::path new_p;
+            fs::path tmp_cleanup;
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (slab_ro) {
+                std::error_code tec;
+                tmp_cleanup = fs::temp_directory_path(tec) /
+                              ("cowgit_salvage_patch_" + generate_short_id(c.rel_path));
+                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, tmp_cleanup, err_out)) {
+                    return false;
+                }
+                new_p = tmp_cleanup;
+            } else
+#endif
+            {
+                const fs::path src = cow_or_slab_path / fs::u8path(c.rel_path);
+                fs::path cowmap_p;
+                if (has_cowmap_sidecar(src, &cowmap_p)) {
+                    std::error_code tec;
+                    tmp_cleanup = fs::temp_directory_path(tec) /
+                                  ("cowgit_salvage_patch_" + generate_short_id(c.rel_path));
+                    const fs::path base_f = base_dir.empty() ? fs::path{} : (base_dir / fs::u8path(c.rel_path));
+                    if (!materialize_sparse_cow_to_file(base_f, src, cowmap_p, tmp_cleanup, err_out)) {
+                        return false;
+                    }
+                    new_p = tmp_cleanup;
+                } else {
+                    new_p = src;
+                }
+            }
+            auto dr = run_process({"git", "diff", "--no-index", "--", old_p.string(), new_p.string()});
+            if (!tmp_cleanup.empty()) {
+                std::error_code rec;
+                fs::remove(tmp_cleanup, rec);
+            }
+            if (!dr.stdout_str.empty()) {
+                // Rewrite absolute paths in git diff --no-index headers to clean a/<rel> b/<rel>
+                std::istringstream iss(dr.stdout_str);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    if (line.rfind("diff --git ", 0) == 0) {
+                        patch << "diff --git a/" << c.rel_path << " b/" << c.rel_path << "\n";
+                    } else if (line.rfind("--- ", 0) == 0) {
+                        patch << "--- " << (has_old ? ("a/" + c.rel_path) : "/dev/null") << "\n";
+                    } else if (line.rfind("+++ ", 0) == 0) {
+                        patch << "+++ b/" << c.rel_path << "\n";
+                    } else {
+                        patch << line << "\n";
+                    }
+                }
+            }
+        }
+        if (!write_text_file_atomic(patch_file, patch.str(), err_out)) {
+            return false;
+        }
+        out->patch_written = true;
+    }
+
+    out->changes = std::move(changes);
     return true;
 }
 
