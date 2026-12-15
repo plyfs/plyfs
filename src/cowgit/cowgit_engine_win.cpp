@@ -637,6 +637,8 @@ int engine_run_worker(const std::vector<std::string> &args) {
         };
         if (a == "--upper") {
             cfg.upper_path = to_win_path(next());
+        } else if (a == "--upper-backend") {
+            cfg.upper_backend_name = next();
         } else if (a == "--lower") {
             cfg.lower_paths.push_back(to_win_path(next()));
         } else if (a == "--lower-backend") {
@@ -738,6 +740,14 @@ int engine_run_worker(const std::vector<std::string> &args) {
             fresh.creator = fresh_cursor ? create_monitored_git_lower : create_fresh_git_lower;
             vfsbridge_register_backend_desc(fresh);
             cfg.lower_backend_name = fresh.name;
+        }
+    }
+
+    if (cfg.upper_backend_name.empty()) {
+        wchar_t ub_buf[64]{};
+        const DWORD ub_n = GetEnvironmentVariableW(L"COWGIT_UPPER_BACKEND", ub_buf, 64);
+        if (ub_n > 0 && ub_n < 64) {
+            cfg.upper_backend_name = to_lower_ascii_str(wide_to_utf8(ub_buf));
         }
     }
 
@@ -1016,6 +1026,16 @@ bool engine_mount(const StoreEntry &entry,
     wargs.push_back(frontend);
     wargs.push_back("--upper");
     wargs.push_back(entry.cow_dir_abs);
+    {
+        std::string upper_bk = !opts.upper_backend.empty() ? opts.upper_backend : entry.upper_backend;
+        if (upper_bk.empty() && fs::is_regular_file(fs::path(entry.cow_dir_abs) / "upper.slab", ec)) {
+            upper_bk = "slab";
+        }
+        if (!upper_bk.empty() && upper_bk != "ntfs" && upper_bk != "auto") {
+            wargs.push_back("--upper-backend");
+            wargs.push_back(upper_bk);
+        }
+    }
     wargs.push_back("--mount");
     wargs.push_back(entry.mount_point_abs);
     wargs.push_back("--ready-file");

@@ -127,7 +127,8 @@ bool create_sandbox_impl(const fs::path &base_path,
                          const std::string &frontend,
                          StoreEntry *entry_out,
                          std::string *err_out,
-                         const std::vector<std::string> &cli_submounts = {}) {
+                         const std::vector<std::string> &cli_submounts = {},
+                         const std::string &upper_backend = "") {
     BaseRepoInfo base;
     if (!detect_base_repo(base_path, explicit_store_dir, &base, err_out)) {
         return false;
@@ -192,6 +193,9 @@ bool create_sandbox_impl(const fs::path &base_path,
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
     e.frontend = resolved_frontend;
+    if (!upper_backend.empty() && upper_backend != "auto") {
+        e.upper_backend = upper_backend;
+    }
     e.include_dirty = include_dirty;
 
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
@@ -213,6 +217,7 @@ bool create_sandbox_impl(const fs::path &base_path,
 
     MountOptions mopts;
     mopts.frontend = frontend;
+    mopts.upper_backend = e.upper_backend;
     mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
     if (mopts.base_is_managed_repo) {
         mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
@@ -534,16 +539,19 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::string base_path = ".";
         std::string name;
         std::string frontend = "auto";
+        std::string upper_backend;
         bool include_dirty = true;
         std::vector<std::string> cli_submounts;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--submount <rel=src>]\n");
+                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|ntfs] [--submount <rel=src>]\n");
                 return 0;
             } else if (args[i] == "--name" && i + 1 < args.size()) {
                 name = args[++i];
             } else if (args[i] == "--frontend" && i + 1 < args.size()) {
                 frontend = args[++i];
+            } else if ((args[i] == "--upper" || args[i] == "--upper-backend") && i + 1 < args.size()) {
+                upper_backend = args[++i];
             } else if (args[i] == "--submount" && i + 1 < args.size()) {
                 cli_submounts.push_back(args[++i]);
             } else if (args[i] == "--no-dirty") {
@@ -557,7 +565,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
         }
         StoreEntry e;
         if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty,
-                                 frontend, &e, &err, cli_submounts)) {
+                                 frontend, &e, &err, cli_submounts, upper_backend)) {
             print_error(as_json, err);
             return 1;
         }
@@ -847,6 +855,7 @@ int cmd_run(const std::vector<std::string> &args,
             const std::string &explicit_store_dir,
             bool as_json) {
     std::string name;
+    std::string upper_backend;
     bool keep = false;
     bool include_dirty = true;
     std::string on_exit = "ask"; // ask | apply | discard | keep
@@ -859,13 +868,15 @@ int cmd_run(const std::vector<std::string> &args,
         }
         if (args[i] == "-h" || args[i] == "--help") {
             std::printf(
-                "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] "
+                "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] "
                 "[--on-exit ask|apply|discard|keep] [--] <cmd...>\n\n"
                 "Runs <cmd...> inside an isolated Copy-on-Write sandbox of the current Git repository.\n");
             return 0;
         }
         if (args[i] == "--name" && i + 1 < args.size()) {
             name = args[++i];
+        } else if ((args[i] == "--upper" || args[i] == "--upper-backend") && i + 1 < args.size()) {
+            upper_backend = args[++i];
         } else if (args[i] == "--keep") {
             keep = true;
             on_exit = "keep";
@@ -879,14 +890,14 @@ int cmd_run(const std::vector<std::string> &args,
         }
     }
     if (cmd_argv.empty()) {
-        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
+        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
         return 2;
     }
 
     StoreEntry sb;
     std::string err;
     if (!create_sandbox_impl(".", explicit_store_dir, name.empty() ? "run" : name,
-                             include_dirty, "auto", &sb, &err)) {
+                             include_dirty, "auto", &sb, &err, {}, upper_backend)) {
         print_error(as_json, err);
         return 1;
     }
@@ -997,12 +1008,13 @@ int cmd_worktree(const std::vector<std::string> &args,
         bool fsmonitor = false;
         std::string base_opt = ".";
         std::string frontend = "auto";
+        std::string upper_backend;
         std::vector<std::string> cli_share;
         std::vector<std::string> cli_submounts;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--submount <rel=src>]%s\n", kMonitorOption);
+                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--upper slab|ntfs] [--submount <rel=src>]%s\n", kMonitorOption);
                 return 0;
 #ifdef _WIN32
             } else if (args[i] == "--fsmonitor") {
@@ -1015,6 +1027,8 @@ int cmd_worktree(const std::vector<std::string> &args,
                 base_opt = args[++i];
             } else if (args[i] == "--frontend" && i + 1 < args.size()) {
                 frontend = args[++i];
+            } else if ((args[i] == "--upper" || args[i] == "--upper-backend") && i + 1 < args.size()) {
+                upper_backend = args[++i];
             } else if (args[i] == "--share-ignored" && i + 1 < args.size()) {
                 cli_share.push_back(args[++i]);
             } else if (args[i] == "--submount" && i + 1 < args.size()) {
@@ -1110,6 +1124,9 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.branch = branch;
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
+        if (!upper_backend.empty() && upper_backend != "auto") {
+            e.upper_backend = upper_backend;
+        }
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         {
@@ -1127,6 +1144,7 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         MountOptions mopts;
         mopts.frontend = frontend;
+        mopts.upper_backend = e.upper_backend;
         mopts.fresh_worktree = true;
         mopts.fsmonitor = fsmonitor;
         if (!engine_mount(e, mopts, &err)) {

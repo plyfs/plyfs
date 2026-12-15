@@ -17,6 +17,10 @@
 #include <sstream>
 #include <unordered_set>
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+#include "unionfs/slab_backend.h"
+#endif
+
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <errno.h>
@@ -706,6 +710,120 @@ bool apply_staged_restore_changes(const fs::path &stage_dir,
     return true;
 }
 
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+bool is_slab_upper_cow(const fs::path &cow_dir) {
+    std::error_code ec;
+    return fs::is_regular_file(cow_dir / "upper.slab", ec);
+}
+
+std::string slab_wide_to_utf8(const std::wstring &w) {
+    if (w.empty()) return {};
+    return fs::path(w).u8string();
+}
+
+std::wstring slab_utf8_to_wide(const std::string &s) {
+    if (s.empty()) return {};
+    return fs::u8path(s).wstring();
+}
+
+void scan_slab_dir_rec(const fs::path &base_dir,
+                       Backend *slab,
+                       const std::wstring &rel_w,
+                       const std::string &rel_prefix,
+                       const std::vector<std::string> &excludes,
+                       std::vector<CowChange> *out) {
+    std::vector<DirEntry> entries;
+    if (slab->readdir(rel_w, &entries) != 0) return;
+    std::error_code ec;
+    for (const auto &de : entries) {
+        const std::string fname = slab_wide_to_utf8(de.name);
+        if (fname.empty()) continue;
+        if (fname == ".opaque" || fname == kOpaqueWhiteout) continue;
+        if (fname.find(".cowtmp.") != std::string::npos) continue;
+        if (fname.size() > 7 && fname.compare(fname.size() - 7, 7, ".cowmap") == 0) continue;
+
+        const bool is_dir = (de.attributes & 0x10u) != 0;
+        const std::string child_rel = rel_prefix.empty() ? fname : (rel_prefix + "/" + fname);
+        if (child_rel == ".git" || child_rel.rfind(".git/", 0) == 0) continue;
+
+        // Whiteout suffix (<name>.wh)
+        if (!is_dir && fname.size() > 3 && fname.compare(fname.size() - 3, 3, kWhiteoutSuffix) == 0) {
+            const std::string orig_name = fname.substr(0, fname.size() - 3);
+            const std::string orig_rel = rel_prefix.empty() ? orig_name : (rel_prefix + "/" + orig_name);
+            if (is_under_submount_prefix(orig_rel, excludes)) continue;
+            if (!base_dir.empty() && fs::exists(fs::symlink_status(base_dir / orig_rel, ec))) {
+                CowChange ch;
+                ch.rel_path = orig_rel;
+                ch.kind = ChangeKind::Deleted;
+                out->push_back(std::move(ch));
+            }
+            continue;
+        }
+        if (is_under_submount_prefix(child_rel, excludes)) continue;
+
+        const std::wstring child_w = rel_w.empty() ? de.name : (rel_w + L"\\" + de.name);
+        if (is_dir) {
+            scan_slab_dir_rec(base_dir, slab, child_w, child_rel, excludes, out);
+        } else {
+            CowChange ch;
+            ch.rel_path = child_rel;
+            ch.size = de.file_size;
+            const bool exists_in_base =
+                !base_dir.empty() && fs::exists(fs::symlink_status(base_dir / child_rel, ec));
+            ch.kind = exists_in_base ? ChangeKind::Modified : ChangeKind::Added;
+            out->push_back(std::move(ch));
+        }
+    }
+}
+
+bool read_slab_entry_to_file(Backend *slab,
+                             const std::string &rel_path,
+                             const fs::path &dst,
+                             std::string *err_out) {
+    std::wstring rel_w = slab_utf8_to_wide(rel_path);
+    std::replace(rel_w.begin(), rel_w.end(), L'/', L'\\');
+    FileStat st{};
+    if (slab->stat(rel_w, &st) != 0) {
+        if (err_out) *err_out = "slab stat failed for " + rel_path;
+        return false;
+    }
+    FileHandle fh = nullptr;
+    if (slab->open(rel_w, &fh, false) != 0) {
+        if (err_out) *err_out = "slab open failed for " + rel_path;
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(dst.parent_path(), ec);
+    std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        slab->close(fh);
+        if (err_out) *err_out = "failed opening output file " + dst.string();
+        return false;
+    }
+    std::vector<char> buf(65536);
+    uint64_t off = 0;
+    while (off < st.file_size) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), st.file_size - off));
+        size_t got = 0;
+        if (slab->read(fh, buf.data(), want, off, &got) != 0) {
+            slab->close(fh);
+            if (err_out) *err_out = "slab read failed for " + rel_path;
+            return false;
+        }
+        if (got == 0) break;
+        ofs.write(buf.data(), static_cast<std::streamsize>(got));
+        if (!ofs) {
+            slab->close(fh);
+            if (err_out) *err_out = "write failed for " + dst.string();
+            return false;
+        }
+        off += got;
+    }
+    slab->close(fh);
+    return true;
+}
+#endif
+
 bool scan_cow_changes(const fs::path &base_dir,
                       const fs::path &cow_dir,
                       std::vector<CowChange> *out,
@@ -750,6 +868,20 @@ bool scan_cow_changes(const fs::path &base_dir,
         });
         return true;
     }
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (is_slab_upper_cow(cow_dir)) {
+        auto slab = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        if (!slab) {
+            if (err_out) *err_out = "failed opening slab upper: " + cow_dir.string();
+            return false;
+        }
+        scan_slab_dir_rec(base_dir, slab.get(), L"", {}, excludes, out);
+        std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
+            return a.rel_path < b.rel_path;
+        });
+        return true;
+    }
+#endif
     if (!fs::is_directory(cow_dir, ec)) return true;
     scan_dir_rec(base_dir, cow_dir, {}, excludes, out);
     std::sort(out->begin(), out->end(), [](const CowChange &a, const CowChange &b) {
@@ -791,13 +923,18 @@ bool format_cow_diff(const fs::path &base_dir,
                 src_root = bctx.view_dir;
             }
         }
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+        std::unique_ptr<Backend> slab_ro;
+        if (is_slab_upper_cow(cow_dir)) {
+            slab_ro = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        }
+#endif
         os << "\n";
         for (const auto &c : changes) {
             if (c.kind == ChangeKind::Deleted) {
                 os << "--- a/" << c.rel_path << "\n+++ /dev/null\n@@ deleted @@\n";
                 continue;
             }
-            const fs::path new_p = src_root / c.rel_path;
             const fs::path old_p = (c.kind == ChangeKind::Modified && !old_root.empty())
                                        ? (old_root / c.rel_path)
 #ifdef _WIN32
@@ -805,6 +942,23 @@ bool format_cow_diff(const fs::path &base_dir,
 #else
                                        : fs::path("/dev/null");
 #endif
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (slab_ro) {
+                std::error_code tec;
+                const fs::path tmp_diff =
+                    fs::temp_directory_path(tec) / ("cowgit_slab_diff_" + generate_short_id(c.rel_path));
+                if (read_slab_entry_to_file(slab_ro.get(), c.rel_path, tmp_diff, err_out)) {
+                    auto r = run_process({"git", "diff", "--no-index", "--no-color",
+                                          old_p.string(), tmp_diff.string()});
+                    if (!r.stdout_str.empty()) {
+                        os << r.stdout_str;
+                    }
+                    fs::remove(tmp_diff, tec);
+                }
+                continue;
+            }
+#endif
+            const fs::path new_p = src_root / c.rel_path;
             fs::path cm_path;
             if (has_cowmap_sidecar(new_p, &cm_path)) {
                 os << "--- a/" << c.rel_path << "\n+++ b/" << c.rel_path
@@ -883,6 +1037,16 @@ bool apply_cow_changes(const fs::path &base_dir,
             src_root = bctx.view_dir;
         }
     }
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    std::unique_ptr<Backend> slab_ro;
+    if (is_slab_upper_cow(cow_dir)) {
+        slab_ro = plyfs::make_slab_backend_readonly(cow_dir.wstring());
+        if (!slab_ro) {
+            if (err_out) *err_out = "failed opening slab upper for apply: " + cow_dir.string();
+            return false;
+        }
+    }
+#endif
     for (const auto &c : changes) {
         if (c.rel_path == ".git" || c.rel_path.rfind(".git/", 0) == 0) continue;
         if (is_under_submount_prefix(c.rel_path, excludes)) continue;
@@ -896,6 +1060,15 @@ bool apply_cow_changes(const fs::path &base_dir,
                 return false;
             }
         } else {
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+            if (slab_ro) {
+                if (fs::exists(dst, ec)) remove_all_force(dst, ec);
+                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, dst, err_out)) {
+                    return false;
+                }
+                continue;
+            }
+#endif
             const fs::path src = src_root / c.rel_path;
             const auto st = fs::symlink_status(src, ec);
             fs::create_directories(dst.parent_path(), ec);

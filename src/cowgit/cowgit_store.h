@@ -43,6 +43,7 @@ struct StoreEntry {
     std::string branch;
     std::string base_commit;
     std::string frontend;
+    std::string upper_backend; // "" / "ntfs" | "slab"
     bool include_dirty = true;
     std::vector<std::string> share_ignored;
     std::vector<std::string> env_submounts; // "<rel_prefix>=<abs_source_path>"

@@ -381,6 +381,7 @@ target_include_directories(cowgit_core PUBLIC
 target_compile_definitions(cowgit_core PUBLIC
     COWGIT_VERSION_STRING="${PROJECT_VERSION}"
     PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+    PLYFS_HAVE_SLAB_BACKEND=1
 )
 if(UNIONFS_PACKAGE_MODE STREQUAL "mit-only")
     target_compile_definitions(cowgit_core PRIVATE UNIONFS_PACKAGE_MIT_ONLY=1)

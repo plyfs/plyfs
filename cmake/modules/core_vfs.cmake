@@ -210,6 +210,7 @@ add_library(unionfs_shared SHARED
     src/unionfs/overlayfs.cpp
     src/unionfs/overlay_filters.cpp
     src/unionfs/env_backend.cpp
+    src/unionfs/slab_backend.cpp
     src/unionfs/overlay_view_source.cpp
     "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend_registry.cpp"
@@ -219,6 +220,14 @@ target_include_directories(unionfs_shared PRIVATE
     ${PLYFS_BACKENDS_DIR}/src
 )
 target_link_libraries(unionfs_shared PRIVATE vfsbridge)
+
+find_path(PLYFS_LZ4_INCLUDE_DIR lz4.h)
+find_library(PLYFS_LZ4_LIBRARY NAMES lz4 liblz4)
+if(PLYFS_LZ4_INCLUDE_DIR AND PLYFS_LZ4_LIBRARY)
+    target_include_directories(unionfs_shared PRIVATE "${PLYFS_LZ4_INCLUDE_DIR}")
+    target_link_libraries(unionfs_shared PRIVATE "${PLYFS_LZ4_LIBRARY}")
+    target_compile_definitions(unionfs_shared PRIVATE PLYFS_HAVE_LZ4=1)
+endif()
 
 # 导出全部符号（WinFsp 插件需要链接 Overlay Engine 的 C++ 符号）
 target_link_options(unionfs_shared PRIVATE -Wl,--export-all-symbols)

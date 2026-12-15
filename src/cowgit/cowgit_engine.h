@@ -18,6 +18,7 @@ namespace cowgit {
 
 struct MountOptions {
     std::string frontend = "auto"; // auto | fuse3 | dokan | winfsp | apfs
+    std::string upper_backend;     // "" / "auto" / "ntfs" | "slab"
     bool base_is_managed_repo = false;
     std::string base_repo_cow_dir; // if base is a managed repo with existing cow/
     int timeout_ms = 10000;

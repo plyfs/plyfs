@@ -145,7 +145,8 @@ std::string build_tools_list_json() {
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository (defaults to current working directory).\"},"
         "\"name\":{\"type\":\"string\",\"description\":\"Optional short slug name for the sandbox.\"},"
         "\"include_dirty\":{\"type\":\"boolean\",\"description\":\"Include uncommitted edits and gitignored dependencies (default true).\"},"
-        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"},"
+        "\"upper_mode\":{\"type\":\"string\",\"description\":\"Optional upper storage mode (auto|slab|ntfs). Use 'slab' for single-file log-structured high-speed small-file I/O and O(1) rollback/destroy.\"}"
         "}}},"
         "{\"name\":\"sandbox_list\","
         "\"description\":\"List active and unmounted CowGit sandboxes in the repository store (useful after context compaction or session resume).\","
@@ -235,7 +236,8 @@ std::string build_tools_list_json() {
 #ifdef _WIN32
         "\"fsmonitor\":{\"type\":\"boolean\",\"description\":\"Experimental WinFsp monitor for this mount only. Requires a detached worktree and existing extensions.worktreeConfig=true.\"},"
 #endif
-        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"},"
+        "\"upper_mode\":{\"type\":\"string\",\"description\":\"Optional upper storage mode (auto|slab|ntfs). Use 'slab' for single-file log-structured high-speed small-file I/O and O(1) rollback/destroy.\"}"
         "}}},"
         "{\"name\":\"worktree_list\","
         "\"description\":\"List CowGit COW worktrees and their mount status.\","
@@ -340,7 +342,8 @@ bool create_mcp_sandbox(const std::string &base_repo,
                         const std::string &explicit_store_dir,
                         fs::path *cg_root_out,
                         StoreEntry *entry_out,
-                        std::string *err_out) {
+                        std::string *err_out,
+                        const std::string &upper_mode = "") {
     const fs::path base_p = base_repo.empty() ? fs::current_path() : fs::path(base_repo);
     BaseRepoInfo base;
     if (!detect_base_repo(base_p, explicit_store_dir, &base, err_out)) {
@@ -397,6 +400,9 @@ bool create_mcp_sandbox(const std::string &base_repo,
     e.branch = base.head_branch;
     e.base_commit = base.head_commit;
     e.frontend = resolved_frontend;
+    if (!upper_mode.empty() && upper_mode != "auto") {
+        e.upper_backend = upper_mode;
+    }
     e.include_dirty = include_dirty;
     e.env_submounts = rcfg.env_submounts;
     append_submounts_to_git_exclude(git_dir, e.env_submounts);
@@ -404,6 +410,7 @@ bool create_mcp_sandbox(const std::string &base_repo,
 
     MountOptions mopts;
     mopts.frontend = frontend.empty() ? "auto" : frontend;
+    mopts.upper_backend = e.upper_backend;
     mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
     if (mopts.base_is_managed_repo) {
         mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
@@ -582,17 +589,19 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string base_repo;
         std::string name;
         std::string frontend = "auto";
+        std::string upper_mode;
         bool include_dirty = true;
         json::get_string(args_json, "base_repo", &base_repo);
         json::get_string(args_json, "name", &name);
         json::get_string(args_json, "frontend", &frontend);
+        json::get_string(args_json, "upper_mode", &upper_mode);
         json::get_bool(args_json, "include_dirty", &include_dirty);
 
         fs::path cg_root;
         StoreEntry e;
         std::string err;
         if (!create_mcp_sandbox(base_repo, name, frontend, include_dirty,
-                                explicit_store_dir, &cg_root, &e, &err)) {
+                                explicit_store_dir, &cg_root, &e, &err, upper_mode)) {
             return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
         }
         const MountStatus st = engine_status(e);
@@ -645,12 +654,14 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string start_ref = "HEAD";
         std::string explicit_path;
         std::string frontend = "auto";
+        std::string upper_mode;
         std::vector<std::string> req_share;
         json::get_string(args_json, "base_repo", &base_repo);
         json::get_string(args_json, "branch", &branch);
         json::get_string(args_json, "start_ref", &start_ref);
         json::get_string(args_json, "path", &explicit_path);
         json::get_string(args_json, "frontend", &frontend);
+        json::get_string(args_json, "upper_mode", &upper_mode);
         json::get_string_array(args_json, "share_ignored", &req_share);
         bool create_branch = !branch.empty();
         json::get_bool(args_json, "create_branch", &create_branch);
@@ -734,6 +745,9 @@ std::string handle_tool_call(const std::string &tool_name,
         e.branch = branch;
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
+        if (!upper_mode.empty() && upper_mode != "auto") {
+            e.upper_backend = upper_mode;
+        }
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         e.env_submounts = rcfg.env_submounts;
@@ -746,6 +760,7 @@ std::string handle_tool_call(const std::string &tool_name,
 
         MountOptions mopts;
         mopts.frontend = frontend;
+        mopts.upper_backend = e.upper_backend;
         mopts.fresh_worktree = true;
 #ifdef _WIN32
         json::get_bool(args_json, "fsmonitor", &mopts.fsmonitor);

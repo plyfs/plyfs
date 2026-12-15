@@ -1015,6 +1015,12 @@ target_link_libraries(test_env_backend PRIVATE unionfs_shared vfsbridge)
 target_link_options(test_env_backend PRIVATE -municode)
 unionfs_copy_runtime_dlls(test_env_backend)
 
+# Single-file log-structured SlabUpper backend unit & crash-recovery tests.
+add_executable(test_slab_backend tests/test_slab_backend.cpp)
+target_include_directories(test_slab_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_slab_backend PRIVATE unionfs_shared vfsbridge)
+unionfs_copy_runtime_dlls(test_slab_backend)
+
 # CowGit env submount isolation across diff, apply, sandbox exclude, and promote.
 add_executable(test_cowgit_submount_isolation tests/test_cowgit_submount_isolation.cpp)
 target_include_directories(test_cowgit_submount_isolation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
