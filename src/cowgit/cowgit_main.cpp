@@ -15,6 +15,10 @@
 #ifdef _WIN32
 #include "runtime/config/plyfs_config.h"
 #include "cowgit_fsmonitor_win.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 #ifdef PLYFS_HAVE_SLAB_BACKEND
 #include "unionfs/slab_backend.h"
@@ -28,6 +32,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
@@ -73,6 +78,8 @@ void print_usage() {
         "  worktree unmount <id|path>\n"
         "  worktree switch <id|path> [ref] [-c <branch>] [--detach] [--force]\n"
         "  worktree reset <id|path> [--hard] [ref]\n"
+        "  worktree clean <id|path> -f [-d] [-x] [-n|--dry-run]\n"
+        "  worktree stash <push|list|pop|apply|drop> <id|path> [-m <msg>] [-u]\n"
         "  worktree reset-env <id|path> [--mount <prefix>]\n\n"
         "Env Store (Indexed DwarFS Dependency Snapshots):\n"
         "  env seal <dir> [--bind <repo>] [--mount <rel>] [--name <n>]\n"
@@ -95,8 +102,10 @@ void print_usage() {
         "  status [id|path]                  Inspect entry status (or list all entries if omitted)\n"
         "  restore <id|path>                 Convert managed repo back to standard standalone Git\n"
         "  list [dir]                        List all entries in nearest .cowgit/ store\n"
-        "  recover [dir] [--frontend <f>] [--dry-run]\n"
+        "  recover [dir] [--all] [--frontend <f>] [--dry-run]\n"
         "                                    Clean dangling mounts and re-mount disconnected entries\n"
+        "  service <install|uninstall|status|run>\n"
+        "                                    Manage zero-admin boot/logon auto-recover service\n"
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
         "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
@@ -1325,6 +1334,8 @@ int cmd_worktree(const std::vector<std::string> &args,
             "  unmount <id|path>\n"
             "  switch <id|path> [ref] [-c <new-branch>] [--detach] [--force]\n"
             "  reset <id|path> [--hard] [ref]\n"
+            "  clean <id|path> -f [-d] [-x] [-n|--dry-run]\n"
+            "  stash <push|list|pop|apply|drop> <id|path> [-m <msg>] [-u]\n"
             "  reset-env <id|path> [--mount <prefix>]\n", kMonitorOption, kMonitorOption);
 #ifdef _WIN32
         std::printf("\n  --fsmonitor  WinFsp FSMonitor v2 hook for this mount (supports branched &\n"
@@ -1460,6 +1471,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.base_commit = base.head_commit;
         e.frontend = resolved_frontend;
         e.upper_backend = resolve_upper_backend(upper_backend, rcfg.upper_mode, resolved_frontend);
+        e.fsmonitor = fsmonitor;
         e.include_dirty = false;
         e.share_ignored = share_ignored;
         {
@@ -1554,6 +1566,259 @@ int cmd_worktree(const std::vector<std::string> &args,
         return 0;
     }
 
+    if (sub == "stash") {
+        auto is_stash_action = [](const std::string &s) {
+            return s == "push" || s == "list" || s == "pop" || s == "apply" || s == "drop";
+        };
+        if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
+            std::printf(
+                "Usage: cowgit worktree stash <push|list|pop|apply|drop> <id|path> [options]\n\n"
+                "O(1) SlabUpper snapshot-backed worktree stash (preserves branch refs & FSMonitor):\n"
+                "  push <id|path> [-m <msg>] [-u|--include-untracked]   Snapshot upper layer and clean tracked shadows\n"
+                "  list <id|path>                                       List stashed snapshots (newest = stash@{0})\n"
+                "  pop <id|path> [stash@{n}|snap_id]                    Restore snapshot and drop it\n"
+                "  apply <id|path> [stash@{n}|snap_id]                  Restore snapshot without dropping it\n"
+                "  drop <id|path> [stash@{n}|snap_id]                   Delete a stashed snapshot\n");
+            return 0;
+        }
+        std::string action = "push";
+        std::string target_arg;
+        std::size_t opt_start = 2;
+        if (is_stash_action(args[1])) {
+            action = args[1];
+            if (args.size() < 3) {
+                print_error(as_json, "usage: cowgit worktree stash " + action + " <id|path>");
+                return 2;
+            }
+            target_arg = args[2];
+            opt_start = 3;
+        } else {
+            target_arg = args[1];
+            if (args.size() >= 3 && is_stash_action(args[2])) {
+                action = args[2];
+                opt_start = 3;
+            }
+        }
+        fs::path s_cg_root;
+        StoreEntry s_entry;
+        if (!resolve_entry_anywhere(target_arg, explicit_store_dir, &s_cg_root, &s_entry, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        std::string label;
+        std::string ref_spec;
+        bool include_untracked = false;
+        for (std::size_t i = opt_start; i < args.size(); ++i) {
+            const auto &a = args[i];
+            if ((a == "-m" || a == "--message" || a == "--label") && i + 1 < args.size()) {
+                label = args[++i];
+            } else if (a == "-u" || a == "--include-untracked") {
+                include_untracked = true;
+            } else if (!a.empty() && a[0] != '-' && ref_spec.empty()) {
+                ref_spec = a;
+            }
+        }
+        const fs::path stash_dir = fs::path(s_entry.snapshots_dir_abs) / "stash";
+        auto resolve_stash_id = [&](const std::string &spec, SnapshotInfo *out_info) -> bool {
+            std::vector<SnapshotInfo> snaps;
+            list_cow_snapshots(stash_dir, &snaps);
+            if (snaps.empty()) return false;
+            if (spec.empty() || spec == "stash@{0}") {
+                if (out_info) *out_info = snaps.back();
+                return true;
+            }
+            if (spec.rfind("stash@{", 0) == 0 && spec.back() == '}') {
+                const std::string num_s = spec.substr(7, spec.size() - 8);
+                try {
+                    const std::size_t idx = static_cast<std::size_t>(std::stoul(num_s));
+                    if (idx < snaps.size()) {
+                        if (out_info) *out_info = snaps[snaps.size() - 1 - idx];
+                        return true;
+                    }
+                } catch (...) {}
+                return false;
+            }
+            for (auto it = snaps.rbegin(); it != snaps.rend(); ++it) {
+                if (it->id == spec || (!it->label.empty() && it->label == spec)) {
+                    if (out_info) *out_info = *it;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (action == "list") {
+            std::vector<SnapshotInfo> snaps;
+            list_cow_snapshots(stash_dir, &snaps);
+            if (as_json) {
+                std::printf("{\"ok\": true, \"id\": %s, \"stashes\": [", json::quote(s_entry.id).c_str());
+                for (std::size_t i = 0; i < snaps.size(); ++i) {
+                    const auto &sn = snaps[snaps.size() - 1 - i];
+                    if (i > 0) std::printf(", ");
+                    std::printf("{\"ref\": \"stash@{%zu}\", \"id\": %s, \"label\": %s, \"created_at\": %s, \"head_commit\": %s}",
+                                i, json::quote(sn.id).c_str(), json::quote(sn.label).c_str(),
+                                json::quote(sn.created_at).c_str(), json::quote(sn.head_commit).c_str());
+                }
+                std::printf("]}\n");
+            } else if (snaps.empty()) {
+                std::printf("No stashes for %s\n", s_entry.id.c_str());
+            } else {
+                for (std::size_t i = 0; i < snaps.size(); ++i) {
+                    const auto &sn = snaps[snaps.size() - 1 - i];
+                    std::printf("stash@{%zu}: %s  [%s]  %s\n",
+                                i, sn.id.c_str(),
+                                sn.head_commit.size() >= 7 ? sn.head_commit.substr(0, 7).c_str() : sn.head_commit.c_str(),
+                                sn.label.empty() ? "(no message)" : sn.label.c_str());
+                }
+            }
+            return 0;
+        }
+
+        if (action == "drop") {
+            SnapshotInfo chosen;
+            if (!resolve_stash_id(ref_spec, &chosen)) {
+                print_error(as_json, "stash entry not found" + (ref_spec.empty() ? std::string{} : (": " + ref_spec)));
+                return 1;
+            }
+            if (!delete_cow_snapshot(stash_dir, chosen.id, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            if (as_json) std::printf("{\"ok\": true, \"dropped\": %s}\n", json::quote(chosen.id).c_str());
+            else std::printf("Dropped stash %s\n", chosen.id.c_str());
+            return 0;
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        const bool was_mounted = engine_status(s_entry).mounted;
+        std::error_code ec;
+        const bool want_fsmonitor = s_entry.fsmonitor ||
+            fs::is_regular_file(fs::path(s_entry.git_dir_abs) / "cowgit-fsmonitor-v1", ec);
+
+        if (action == "push") {
+            SalvageResult upper_scan;
+            if (!salvage_cow_changes({}, s_entry.cow_dir_abs, {}, {}, false, &upper_scan, &err, s_entry.env_submounts)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            if (upper_scan.changes.empty()) {
+                if (as_json) std::printf("{\"ok\": true, \"id\": %s, \"stashed\": false, \"reason\": \"clean\"}\n",
+                                         json::quote(s_entry.id).c_str());
+                else std::printf("No local upper changes to stash in %s\n", s_entry.id.c_str());
+                return 0;
+            }
+
+            std::vector<std::string> to_prune;
+            if (!include_untracked) {
+                auto rv = run_process({"git", "--git-dir", s_entry.git_dir_abs, "rev-parse", "--verify", "HEAD^{commit}"});
+                std::string head_sha = rv.stdout_str;
+                while (!head_sha.empty() && (head_sha.back() == '\n' || head_sha.back() == '\r' || head_sha.back() == ' ')) head_sha.pop_back();
+                if (rv.exit_code == 0 && !head_sha.empty()) {
+                    std::string batch_in;
+                    for (const auto &c : upper_scan.changes) batch_in += head_sha + ":" + c.rel_path + "\n";
+                    auto cf = run_process_with_input(
+                        {"git", "--git-dir", s_entry.git_dir_abs, "cat-file", "--batch-check=%(objecttype)"}, batch_in);
+                    if (cf.exit_code == 0) {
+                        std::istringstream iss(cf.stdout_str);
+                        for (const auto &c : upper_scan.changes) {
+                            std::string l;
+                            if (std::getline(iss, l)) {
+                                while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+                                if (l == "blob" || l == "tree") to_prune.push_back(c.rel_path);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (was_mounted && !engine_unmount(s_entry, false, &err)) {
+                print_error(as_json, err);
+                return 1;
+            }
+            SnapshotInfo snap;
+            bool ok = create_cow_snapshot(s_entry.cow_dir_abs, stash_dir, s_entry.git_dir_abs,
+                                          label.empty() ? "WIP" : label, &snap, &err);
+            if (ok) {
+                if (include_untracked && s_entry.env_submounts.empty()) {
+                    ok = wipe_upper_fast(s_entry.cow_dir_abs, &err);
+                } else if (include_untracked) {
+                    std::vector<std::string> all_rel;
+                    for (const auto &c : upper_scan.changes) all_rel.push_back(c.rel_path);
+                    ok = prune_upper_paths(s_entry.cow_dir_abs, all_rel, nullptr, &err);
+                } else if (!to_prune.empty()) {
+                    ok = prune_upper_paths(s_entry.cow_dir_abs, to_prune, nullptr, &err);
+                }
+            }
+            if (was_mounted) {
+                MountOptions mopts;
+                mopts.frontend = s_entry.frontend.empty() ? "auto" : s_entry.frontend;
+                mopts.upper_backend = s_entry.upper_backend;
+                mopts.fsmonitor = want_fsmonitor;
+                std::string merr;
+                if (!engine_mount(s_entry, mopts, &merr) && ok) {
+                    ok = false;
+                    err = merr;
+                }
+            }
+            if (!ok) {
+                print_error(as_json, err);
+                return 1;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            if (as_json) {
+                std::printf("{\"ok\": true, \"id\": %s, \"stashed\": true, \"snapshot_id\": %s, "
+                            "\"label\": %s, \"include_untracked\": %s, \"elapsed_ms\": %.2f}\n",
+                            json::quote(s_entry.id).c_str(), json::quote(snap.id).c_str(),
+                            json::quote(snap.label).c_str(), include_untracked ? "true" : "false", ms);
+            } else {
+                std::printf("Saved COW stash %s (%s) in %.1f ms\n",
+                            snap.id.c_str(), snap.label.c_str(), ms);
+            }
+            return 0;
+        }
+
+        SnapshotInfo chosen;
+        if (!resolve_stash_id(ref_spec, &chosen)) {
+            print_error(as_json, "stash entry not found" + (ref_spec.empty() ? std::string{} : (": " + ref_spec)));
+            return 1;
+        }
+        if (was_mounted && !engine_unmount(s_entry, false, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        bool ok = reset_cow_to_snapshot(s_entry.cow_dir_abs, stash_dir, s_entry.git_dir_abs,
+                                        chosen.id, &err, /*restore_head=*/false);
+        if (ok && action == "pop") {
+            (void)delete_cow_snapshot(stash_dir, chosen.id, nullptr);
+        }
+        if (was_mounted) {
+            MountOptions mopts;
+            mopts.frontend = s_entry.frontend.empty() ? "auto" : s_entry.frontend;
+            mopts.upper_backend = s_entry.upper_backend;
+            mopts.fsmonitor = want_fsmonitor;
+            std::string merr;
+            if (!engine_mount(s_entry, mopts, &merr) && ok) {
+                ok = false;
+                err = merr;
+            }
+        }
+        if (!ok) {
+            print_error(as_json, err);
+            return 1;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"op\": %s, \"snapshot_id\": %s, \"elapsed_ms\": %.2f}\n",
+                        json::quote(s_entry.id).c_str(), json::quote(action).c_str(),
+                        json::quote(chosen.id).c_str(), ms);
+        } else {
+            std::printf("%s COW stash %s (%s) in %.1f ms\n",
+                        action == "pop" ? "Popped" : "Applied",
+                        chosen.id.c_str(), chosen.label.c_str(), ms);
+        }
+        return 0;
+    }
+
     if (args.size() < 2) {
         print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
         return 2;
@@ -1581,10 +1846,14 @@ int cmd_worktree(const std::vector<std::string> &args,
     if (sub == "mount") {
         MountOptions mopts;
         mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+        mopts.upper_backend = entry.upper_backend;
 #ifdef _WIN32
-        mopts.fsmonitor = args.size() == 3 && args[2] == "--fsmonitor";
+        const bool cli_fsm = args.size() == 3 && args[2] == "--fsmonitor";
+        mopts.fsmonitor = cli_fsm || entry.fsmonitor;
+#else
+        const bool cli_fsm = false;
 #endif
-        if (args.size() > 2 && !mopts.fsmonitor) {
+        if (args.size() > 2 && !cli_fsm) {
             print_error(as_json, std::string("usage: cowgit worktree mount <id|path>") + kMonitorOption);
             return 2;
         }
@@ -1592,6 +1861,13 @@ int cmd_worktree(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+#ifdef _WIN32
+        if (cli_fsm && !entry.fsmonitor) {
+            entry.fsmonitor = true;
+            write_entry_state(entry);
+            upsert_registry_entry(cg_root, entry);
+        }
+#endif
         const auto warn = engine_last_mount_warning();
         if (as_json) {
             std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
@@ -1610,6 +1886,186 @@ int cmd_worktree(const std::vector<std::string> &args,
         }
         if (as_json) std::printf("{\"ok\": true, \"unmounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
         else std::printf("Unmounted worktree %s\n", entry.id.c_str());
+        return 0;
+    }
+
+    if (sub == "clean") {
+        if (entry.kind != EntryKind::Worktree && entry.kind != EntryKind::Repo) {
+            print_error(as_json, "virtual clean is only supported for CowGit worktrees and managed repos");
+            return 3;
+        }
+        bool force = false;
+        bool include_dirs = false;
+        bool include_ignored = false;
+        bool dry_run = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            const auto &a = args[i];
+            if (a == "--force") force = true;
+            else if (a == "--dry-run") dry_run = true;
+            else if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                for (std::size_t k = 1; k < a.size(); ++k) {
+                    if (a[k] == 'f') force = true;
+                    else if (a[k] == 'd') include_dirs = true;
+                    else if (a[k] == 'x') include_ignored = true;
+                    else if (a[k] == 'n') dry_run = true;
+                    else {
+                        print_error(as_json, "unsupported clean flag: " + a);
+                        return 3;
+                    }
+                }
+            } else {
+                print_error(as_json, "unsupported clean argument: " + a);
+                return 3;
+            }
+        }
+        if (!force && !dry_run) {
+            print_error(as_json, "refusing to clean without -f/--force or -n/--dry-run");
+            return 1;
+        }
+        const auto t_start = std::chrono::steady_clock::now();
+        auto trim_str = [](std::string s) {
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            return s;
+        };
+        const std::string gitdir_s = entry.git_dir_abs;
+        auto rv = run_process({"git", "--git-dir", gitdir_s, "rev-parse", "--verify", "HEAD^{commit}"});
+        if (rv.exit_code != 0) {
+            print_error(as_json, "cannot resolve HEAD before virtual clean");
+            return 3;
+        }
+        const std::string head_sha = trim_str(rv.stdout_str);
+
+        SalvageResult upper_scan;
+        if (!salvage_cow_changes({}, entry.cow_dir_abs, {}, {}, false, &upper_scan, &err, entry.env_submounts)) {
+            print_error(as_json, "failed inspecting upper layer: " + err);
+            return 3;
+        }
+
+        std::vector<std::string> untracked_candidates;
+        bool has_tracked_upper = false;
+        if (!upper_scan.changes.empty()) {
+            std::string batch_in;
+            batch_in.reserve(upper_scan.changes.size() * 80);
+            for (const auto &c : upper_scan.changes) {
+                batch_in += head_sha + ":" + c.rel_path + "\n";
+            }
+            auto cf = run_process_with_input(
+                {"git", "--git-dir", gitdir_s, "cat-file", "--batch-check=%(objecttype)"}, batch_in);
+            if (cf.exit_code != 0) {
+                print_error(as_json, "git cat-file check failed before virtual clean");
+                return 3;
+            }
+            std::istringstream iss(cf.stdout_str);
+            for (const auto &c : upper_scan.changes) {
+                std::string l;
+                if (!std::getline(iss, l)) return 3;
+                l = trim_str(l);
+                const bool in_head = (l == "blob" || l == "tree");
+                if (in_head || c.kind == ChangeKind::Deleted) {
+                    has_tracked_upper = true;
+                } else {
+                    if (!include_dirs && c.rel_path.find('/') != std::string::npos) {
+                        has_tracked_upper = true;
+                        continue;
+                    }
+                    untracked_candidates.push_back(c.rel_path);
+                }
+            }
+        }
+
+        std::vector<std::string> to_clean;
+        if (!include_ignored && !untracked_candidates.empty()) {
+            std::string ci_in;
+            for (const auto &p : untracked_candidates) {
+                ci_in += p;
+                ci_in.push_back('\0');
+            }
+            auto ci = run_process_with_input(
+                {"git", "--git-dir", gitdir_s, "--work-tree", entry.mount_point_abs,
+                 "check-ignore", "--stdin", "-z"}, ci_in);
+            std::unordered_set<std::string> ignored;
+            std::size_t pos = 0;
+            while (pos < ci.stdout_str.size()) {
+                std::size_t nul = ci.stdout_str.find('\0', pos);
+                if (nul == std::string::npos) nul = ci.stdout_str.size();
+                if (nul > pos) ignored.insert(ci.stdout_str.substr(pos, nul - pos));
+                pos = nul + 1;
+            }
+            for (const auto &p : untracked_candidates) {
+                if (ignored.count(p) == 0) to_clean.push_back(p);
+                else has_tracked_upper = true;
+            }
+        } else {
+            to_clean = std::move(untracked_candidates);
+        }
+
+        if (dry_run || to_clean.empty()) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            if (as_json) {
+                std::printf("{\"ok\": true, \"id\": %s, \"dry_run\": %s, \"removed_count\": %llu, "
+                            "\"whole_slab_wipe\": false, \"elapsed_ms\": %.2f, \"paths\": %s}\n",
+                            json::quote(entry.id).c_str(), dry_run ? "true" : "false",
+                            static_cast<unsigned long long>(to_clean.size()), ms,
+                            json::string_array(to_clean).c_str());
+            } else {
+                for (const auto &p : to_clean) {
+                    std::printf("Would remove %s\n", p.c_str());
+                }
+            }
+            return 0;
+        }
+
+        const bool was_mounted = engine_status(entry).mounted;
+        std::error_code ec;
+        const bool want_fsmonitor = entry.fsmonitor ||
+            fs::is_regular_file(fs::path(gitdir_s) / "cowgit-fsmonitor-v1", ec);
+        if (was_mounted) {
+            std::string uerr;
+            if (!engine_unmount(entry, false, &uerr)) {
+                print_error(as_json, "cannot quiesce mountpoint for virtual clean: " + uerr);
+                return 3;
+            }
+        }
+
+        const bool can_whole_wipe = !has_tracked_upper && entry.env_submounts.empty() &&
+                                    (to_clean.size() == upper_scan.changes.size());
+        bool ok = false;
+        std::size_t removed_count = 0;
+        if (can_whole_wipe) {
+            ok = wipe_upper_fast(entry.cow_dir_abs, &err);
+            if (ok) removed_count = to_clean.size();
+        } else {
+            ok = prune_upper_paths(entry.cow_dir_abs, to_clean, &removed_count, &err);
+        }
+
+        if (was_mounted) {
+            MountOptions rm_opts;
+            rm_opts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            rm_opts.upper_backend = entry.upper_backend;
+            rm_opts.fsmonitor = want_fsmonitor;
+            std::string merr;
+            if (!engine_mount(entry, rm_opts, &merr) && ok) {
+                ok = false;
+                err = "cleaned upper but remount failed: " + merr;
+            }
+        }
+        if (!ok) {
+            print_error(as_json, err);
+            return 1;
+        }
+
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"id\": %s, \"dry_run\": false, \"removed_count\": %llu, "
+                        "\"whole_slab_wipe\": %s, \"elapsed_ms\": %.2f}\n",
+                        json::quote(entry.id).c_str(),
+                        static_cast<unsigned long long>(removed_count),
+                        can_whole_wipe ? "true" : "false", ms);
+        } else {
+            std::printf("Removed %llu untracked file(s) via virtual clean in %.1f ms (%s)\n",
+                        static_cast<unsigned long long>(removed_count), ms,
+                        can_whole_wipe ? "O(1) slab wipe" : "in-memory slab prune");
+        }
         return 0;
     }
     if (sub == "reset-env") {
@@ -2386,18 +2842,22 @@ int cmd_recover(const std::vector<std::string> &args,
     bool dry_run = false;
     bool resume_dokan = false;
     bool cleanup_only = false;
+    bool recover_all = false;
     std::string frontend_override;
     std::string target_dir;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
         if (a == "-h" || a == "--help") {
             std::printf(
-                "Usage: cowgit recover [dir] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
-                "Scans the nearest .cowgit/ registry, cleans dangling mount junctions,\n"
-                "and re-mounts any entries whose worker exited after a crash or upgrade.\n"
+                "Usage: cowgit recover [dir] [--all] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
+                "Scans the nearest .cowgit/ registry (or all known roots with --all), cleans dangling mount junctions,\n"
+                "and re-mounts any entries whose worker exited after a crash, reboot, or upgrade.\n"
+                "  --all            Recover across all known .cowgit/ roots in the machine-wide workspace index\n"
                 "  --cleanup-only   Clean dangling mountpoints and write sentinels without mounting any driver\n"
                 "  --resume-dokan   Clear Dokany unclean-reboot quarantine and resume Dokany mounts serially\n");
             return 0;
+        } else if (a == "--all" || a == "--global" || a == "-g") {
+            recover_all = true;
         } else if (a == "--dry-run") {
             dry_run = true;
         } else if (a == "--resume-dokan" || a == "--clear-quarantine") {
@@ -2414,11 +2874,28 @@ int cmd_recover(const std::vector<std::string> &args,
         }
     }
 
-    const fs::path base_p = target_dir.empty() ? fs::current_path() : fs::path(target_dir);
-    const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
-    std::vector<StoreEntry> entries;
-    load_registry(cg_root, &entries);
+    std::vector<fs::path> target_roots;
+    if (recover_all) {
+        target_roots = load_global_cowgit_roots();
+        std::error_code ec;
+        bool found_local = false;
+        const fs::path local_root = resolve_cowgit_root(
+            target_dir.empty() ? fs::current_path(ec) : fs::path(target_dir),
+            explicit_store_dir, &found_local, true);
+        if (found_local) {
+            const std::string ls = to_generic_string(normalize_abs_path(local_root));
+            bool present = false;
+            for (const auto &r : target_roots) {
+                if (to_generic_string(normalize_abs_path(r)) == ls) { present = true; break; }
+            }
+            if (!present) target_roots.push_back(local_root);
+        }
+    } else {
+        const fs::path base_p = target_dir.empty() ? fs::current_path() : fs::path(target_dir);
+        target_roots.push_back(resolve_cowgit_root(base_p, explicit_store_dir));
+    }
 
+    const fs::path cg_root = target_roots.empty() ? fs::path{} : target_roots.front();
     const EngineDoctorInfo doc = engine_doctor();
     bool dokan_available = false;
     bool winfsp_available = false;
@@ -2427,184 +2904,414 @@ int cmd_recover(const std::vector<std::string> &args,
         if (fe == "winfsp") winfsp_available = true;
     }
 
-    DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cg_root, entries);
-    if (resume_dokan && quarantine.tripped && !dry_run) {
-        engine_clear_dokan_quarantine(cg_root);
-        quarantine.tripped = false;
-        if (!as_json) {
-            std::printf("  [recover]   Cleared Dokany unclean-reboot quarantine; mounting Dokany entries serially.\n");
-        }
-    }
-
     std::size_t already_mounted = 0;
     std::size_t recovered = 0;
     std::size_t quarantined = 0;
     std::size_t cleaned = 0;
     std::size_t failed = 0;
     std::size_t dokan_mounts_done = 0;
+    std::size_t total_entries = 0;
+    bool any_quarantined = false;
     std::ostringstream items_json;
     bool first = true;
 
-    for (auto &e : entries) {
-        const MountStatus st = engine_status(e);
-        if (st.mounted) {
-            ++already_mounted;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"already_mounted\""
-                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
-            } else {
-                std::printf("  [ok]        %s (already mounted at %s)\n",
-                            e.id.c_str(), e.mount_point_abs.c_str());
-            }
-            continue;
-        }
+    for (const auto &cur_root : target_roots) {
+        std::vector<StoreEntry> entries;
+        load_registry(cur_root, &entries);
+        total_entries += entries.size();
 
-        if (cleanup_only) {
-            std::string cerr;
-            if (!dry_run) {
-                (void)engine_cleanup_dangling_entry(e, true, &cerr);
-            }
-            ++cleaned;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"" << (dry_run ? "would_clean" : "cleaned") << "\""
-                           << ",\"path\":" << json::quote(e.mount_point_abs)
-                           << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
-                           << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
-            } else {
-                std::printf("  [%s]   %s -> safe unmounted at %s (upper=%s)\n",
-                            dry_run ? "dry-run" : "cleaned",
-                            e.id.c_str(), e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
-            }
-            continue;
-        }
-
-        MountOptions mopts;
-        bool fell_back_from_dokan = false;
-        if (!frontend_override.empty()) {
-            mopts.frontend = frontend_override;
-        } else if ((e.frontend == "dokan" || e.frontend == "dokany") &&
-                   (!dokan_available || (quarantine.tripped && winfsp_available)) && doc.ready) {
-            mopts.frontend = "auto";
-            fell_back_from_dokan = true;
+        DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cur_root, entries);
+        if (resume_dokan && quarantine.tripped && !dry_run) {
+            engine_clear_dokan_quarantine(cur_root);
+            quarantine.tripped = false;
             if (!as_json) {
-                std::printf("  [recover]   %s: switching from Dokany 2 to '%s'\n",
-                            e.id.c_str(), doc.default_frontend.c_str());
+                std::printf("  [recover]   Cleared Dokany unclean-reboot quarantine; mounting Dokany entries serially.\n");
             }
-        } else {
-            mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
         }
+        if (quarantine.tripped) any_quarantined = true;
 
-        const bool will_use_dokan =
-            (mopts.frontend == "dokan" || mopts.frontend == "dokany") ||
-            (mopts.frontend == "auto" && doc.default_frontend == "dokan");
-
-        if (quarantine.tripped && will_use_dokan) {
-            if (!dry_run) {
-                (void)engine_cleanup_dangling_entry(e, true, nullptr);
+        for (auto &e : entries) {
+            const MountStatus st = engine_status(e);
+            if (st.mounted) {
+                ++already_mounted;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"already_mounted\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+                } else {
+                    std::printf("  [ok]        %s (already mounted at %s)\n",
+                                e.id.c_str(), e.mount_point_abs.c_str());
+                }
+                continue;
             }
-            ++quarantined;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"quarantined\""
-                           << ",\"reason\":" << json::quote(quarantine.reason)
-                           << ",\"path\":" << json::quote(e.mount_point_abs)
-                           << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
-                           << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
+
+            if (cleanup_only) {
+                std::string cerr;
+                if (!dry_run) {
+                    (void)engine_cleanup_dangling_entry(e, true, &cerr);
+                }
+                ++cleaned;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"" << (dry_run ? "would_clean" : "cleaned") << "\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs)
+                               << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
+                               << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
+                } else {
+                    std::printf("  [%s]   %s -> safe unmounted at %s (upper=%s)\n",
+                                dry_run ? "dry-run" : "cleaned",
+                                e.id.c_str(), e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
+                }
+                continue;
+            }
+
+            MountOptions mopts;
+            bool fell_back_from_dokan = false;
+            if (!frontend_override.empty()) {
+                mopts.frontend = frontend_override;
+            } else if ((e.frontend == "dokan" || e.frontend == "dokany") &&
+                       (!dokan_available || (quarantine.tripped && winfsp_available)) && doc.ready) {
+                mopts.frontend = "auto";
+                fell_back_from_dokan = true;
+                if (!as_json) {
+                    std::printf("  [recover]   %s: switching from Dokany 2 to '%s'\n",
+                                e.id.c_str(), doc.default_frontend.c_str());
+                }
             } else {
-                std::printf("  [quarantine] %s: paused Dokany auto-remount after unclean reboot (%s)\n"
-                            "               cleaned dangling mountpoint at %s\n"
-                            "               your uncommitted data is intact at: %s\n"
-                            "               recommended: install WinFsp (https://winfsp.dev/rel/) or update Dokany 2 (https://github.com/dokan-dev/dokany/releases)\n"
-                            "               or resume Dokany once system is idle: `cowgit recover --resume-dokan`\n",
-                            e.id.c_str(), quarantine.reason.c_str(),
-                            e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
+                mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
             }
-            continue;
-        }
+            mopts.upper_backend = e.upper_backend;
+#ifdef _WIN32
+            mopts.fsmonitor = e.fsmonitor;
+#endif
 
-        if (dry_run) {
-            ++recovered;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"would_recover\""
-                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
-            } else {
-                std::printf("  [dry-run]   %s (%s) -> would re-mount at %s\n",
-                            e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
-            }
-            continue;
-        }
+            const bool will_use_dokan =
+                (mopts.frontend == "dokan" || mopts.frontend == "dokany") ||
+                (mopts.frontend == "auto" && doc.default_frontend == "dokan");
 
-        if (will_use_dokan && dokan_mounts_done > 0) {
-            // Pace consecutive Dokany mounts to avoid kernel/minifilter burst storms.
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        }
+            if (quarantine.tripped && will_use_dokan) {
+                if (!dry_run) {
+                    (void)engine_cleanup_dangling_entry(e, true, nullptr);
+                }
+                ++quarantined;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"quarantined\""
+                               << ",\"reason\":" << json::quote(quarantine.reason)
+                               << ",\"path\":" << json::quote(e.mount_point_abs)
+                               << ",\"cow_dir\":" << json::quote(e.cow_dir_abs)
+                               << ",\"git_dir\":" << json::quote(e.git_dir_abs) << "}";
+                } else {
+                    std::printf("  [quarantine] %s: paused Dokany auto-remount after unclean reboot (%s)\n"
+                                "               cleaned dangling mountpoint at %s\n"
+                                "               your uncommitted data is intact at: %s\n"
+                                "               recommended: install WinFsp (https://winfsp.dev/rel/) or update Dokany 2 (https://github.com/dokan-dev/dokany/releases)\n"
+                                "               or resume Dokany once system is idle: `cowgit recover --resume-dokan`\n",
+                                e.id.c_str(), quarantine.reason.c_str(),
+                                e.mount_point_abs.c_str(), e.cow_dir_abs.c_str());
+                }
+                continue;
+            }
 
-        std::string err;
-        if (engine_mount(e, mopts, &err)) {
-            if (will_use_dokan) ++dokan_mounts_done;
-            if (fell_back_from_dokan) {
-                e.frontend = doc.default_frontend;
-                write_entry_state(e, nullptr);
-                upsert_registry_entry(cg_root, e);
+            if (dry_run) {
+                ++recovered;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"would_recover\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+                } else {
+                    std::printf("  [dry-run]   %s (%s) -> would re-mount at %s\n",
+                                e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
+                }
+                continue;
             }
-            ++recovered;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"recovered\""
-                           << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
-            } else {
-                std::printf("  [recovered] %s (%s) -> %s\n",
-                            e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
+
+            if (will_use_dokan && dokan_mounts_done > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
             }
-        } else {
-            ++failed;
-            if (as_json) {
-                if (!first) items_json << ",";
-                first = false;
-                items_json << "{\"id\":" << json::quote(e.id)
-                           << ",\"status\":\"failed\""
-                           << ",\"path\":" << json::quote(e.mount_point_abs)
-                           << ",\"error\":" << json::quote(err) << "}";
+
+            std::string err;
+            if (engine_mount(e, mopts, &err)) {
+                if (will_use_dokan) ++dokan_mounts_done;
+                if (fell_back_from_dokan) {
+                    e.frontend = doc.default_frontend;
+                    write_entry_state(e, nullptr);
+                    upsert_registry_entry(cur_root, e);
+                }
+                ++recovered;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"recovered\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+                } else {
+                    std::printf("  [recovered] %s (%s) -> %s\n",
+                                e.id.c_str(), entry_kind_name(e.kind), e.mount_point_abs.c_str());
+                }
             } else {
-                std::fprintf(stderr, "  [failed]    %s (%s): %s\n",
-                             e.id.c_str(), e.mount_point_abs.c_str(), err.c_str());
+                ++failed;
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"failed\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs)
+                               << ",\"error\":" << json::quote(err) << "}";
+                } else {
+                    std::fprintf(stderr, "  [failed]    %s (%s): %s\n",
+                                 e.id.c_str(), e.mount_point_abs.c_str(), err.c_str());
+                }
             }
         }
     }
 
     if (as_json) {
-        std::printf("{\"ok\": %s, \"dry_run\": %s, \"cleanup_only\": %s, \"cowgit_root\": %s, "
-                    "\"dokan_quarantined\": %s, \"already_mounted\": %zu, \"recovered\": %zu, "
-                    "\"quarantined\": %zu, \"cleaned\": %zu, \"failed\": %zu, "
+        std::printf("{\"ok\": %s, \"all\": %s, \"roots_scanned\": %zu, \"dry_run\": %s, \"cleanup_only\": %s, "
+                    "\"cowgit_root\": %s, \"dokan_quarantined\": %s, \"already_mounted\": %zu, "
+                    "\"recovered\": %zu, \"quarantined\": %zu, \"cleaned\": %zu, \"failed\": %zu, "
                     "\"results\": [%s]}\n",
                     (failed == 0) ? "true" : "false",
+                    recover_all ? "true" : "false",
+                    target_roots.size(),
                     dry_run ? "true" : "false",
                     cleanup_only ? "true" : "false",
-                    json::quote(to_generic_string(cg_root)).c_str(),
-                    quarantine.tripped ? "true" : "false",
+                    json::quote(cg_root.empty() ? std::string{} : to_generic_string(cg_root)).c_str(),
+                    any_quarantined ? "true" : "false",
                     already_mounted, recovered, quarantined, cleaned, failed,
                     items_json.str().c_str());
-    } else if (entries.empty()) {
-        std::printf("No registered cowgit entries in %s\n", to_generic_string(cg_root).c_str());
+    } else if (total_entries == 0) {
+        if (recover_all) {
+            std::printf("No registered cowgit entries across %zu known root(s).\n", target_roots.size());
+        } else {
+            std::printf("No registered cowgit entries in %s\n", to_generic_string(cg_root).c_str());
+        }
     } else {
-        std::printf("Recover summary: %zu already mounted, %zu %s, %zu quarantined, %zu cleaned, %zu failed.\n",
-                    already_mounted, recovered,
+        std::printf("Recover summary (%zu root(s)): %zu already mounted, %zu %s, %zu quarantined, %zu cleaned, %zu failed.\n",
+                    target_roots.size(), already_mounted, recovered,
                     dry_run ? "would recover" : "recovered", quarantined, cleaned, failed);
     }
     return failed == 0 ? 0 : 1;
+}
+
+int cmd_service(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json) {
+    const std::string sub = args.empty() ? "status" : args[0];
+    if (sub == "-h" || sub == "--help") {
+        std::printf(
+            "Usage: cowgit service <install|uninstall|status|run> [--json]\n\n"
+            "Manages zero-admin user logon auto-recover so CowGit mounts come back online\n"
+            "automatically after a reboot or crash (Windows HKCU Run / Linux systemd --user / macOS LaunchAgent).\n");
+        return 0;
+    }
+    if (sub == "run") {
+        std::vector<std::string> rargs = {"--all"};
+        for (std::size_t i = 1; i < args.size(); ++i) rargs.push_back(args[i]);
+        return cmd_recover(rargs, explicit_store_dir, as_json);
+    }
+
+    const fs::path self_exe = current_executable_path();
+    const std::vector<fs::path> known_roots = load_global_cowgit_roots();
+    std::size_t known_entries = 0;
+    for (const auto &r : known_roots) {
+        std::vector<StoreEntry> entries;
+        load_registry(r, &entries);
+        known_entries += entries.size();
+    }
+
+#ifdef _WIN32
+    const char *env_val_name = std::getenv("COWGIT_SERVICE_REG_VALUE");
+    const std::string val_name_utf8 = (env_val_name && *env_val_name) ? std::string(env_val_name) : std::string("CowGitAutoRecover");
+    const std::wstring val_name_w = fs::u8path(val_name_utf8).wstring();
+    const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const std::wstring desired_cmd_w = L"\"" + self_exe.wstring() + L"\" service run";
+
+    auto query_installed = [&](std::string *cmd_out) -> bool {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS) {
+            return false;
+        }
+        DWORD type = 0, cb = 0;
+        bool ok = (RegQueryValueExW(hk, val_name_w.c_str(), nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+                   (type == REG_SZ || type == REG_EXPAND_SZ) && cb > 0);
+        if (ok && cmd_out) {
+            std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
+            if (RegQueryValueExW(hk, val_name_w.c_str(), nullptr, &type,
+                                 reinterpret_cast<BYTE *>(buf.data()), &cb) == ERROR_SUCCESS) {
+                while (!buf.empty() && buf.back() == L'\0') buf.pop_back();
+                *cmd_out = fs::path(buf).u8string();
+            }
+        }
+        RegCloseKey(hk);
+        return ok;
+    };
+
+    if (sub == "status") {
+        std::string reg_cmd;
+        const bool installed = query_installed(&reg_cmd);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"platform\": \"windows\", \"mechanism\": \"hkcu_run\", "
+                        "\"value_name\": %s, \"installed\": %s, \"command\": %s, "
+                        "\"known_roots\": %zu, \"known_entries\": %zu}\n",
+                        json::quote(val_name_utf8).c_str(),
+                        installed ? "true" : "false",
+                        json::quote(reg_cmd).c_str(),
+                        known_roots.size(), known_entries);
+        } else {
+            std::printf("CowGit Auto-Recover Service (Windows HKCU\\...\\Run)\n"
+                        "  status        : %s\n"
+                        "  registry key  : %s\n"
+                        "  command       : %s\n"
+                        "  tracked roots : %zu (%zu workspace(s))\n",
+                        installed ? "installed" : "not installed",
+                        val_name_utf8.c_str(),
+                        installed ? reg_cmd.c_str() : "(none)",
+                        known_roots.size(), known_entries);
+        }
+        return 0;
+    }
+
+    if (sub == "install") {
+        if (self_exe.empty()) {
+            print_error(as_json, "cannot resolve cowgit executable path");
+            return 1;
+        }
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0,
+                            KEY_SET_VALUE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+            print_error(as_json, "failed opening HKCU Run registry key");
+            return 1;
+        }
+        const DWORD cb = static_cast<DWORD>((desired_cmd_w.size() + 1) * sizeof(wchar_t));
+        const LSTATUS rc = RegSetValueExW(hk, val_name_w.c_str(), 0, REG_SZ,
+                                          reinterpret_cast<const BYTE *>(desired_cmd_w.c_str()), cb);
+        RegCloseKey(hk);
+        if (rc != ERROR_SUCCESS) {
+            print_error(as_json, "failed writing HKCU Run entry (code=" + std::to_string(rc) + ")");
+            return 1;
+        }
+        const std::string cmd_utf8 = fs::path(desired_cmd_w).u8string();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"installed\": true, \"value_name\": %s, \"command\": %s, "
+                        "\"known_roots\": %zu, \"known_entries\": %zu}\n",
+                        json::quote(val_name_utf8).c_str(),
+                        json::quote(cmd_utf8).c_str(),
+                        known_roots.size(), known_entries);
+        } else {
+            std::printf("Installed CowGit logon auto-recover (%s -> %s).\n"
+                        "All %zu workspace(s) across %zu root(s) will remount automatically on sign-in.\n",
+                        val_name_utf8.c_str(), cmd_utf8.c_str(), known_entries, known_roots.size());
+        }
+        return 0;
+    }
+
+    if (sub == "uninstall") {
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+            (void)RegDeleteValueW(hk, val_name_w.c_str());
+            RegCloseKey(hk);
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"installed\": false, \"value_name\": %s}\n",
+                        json::quote(val_name_utf8).c_str());
+        } else {
+            std::printf("Uninstalled CowGit logon auto-recover (%s).\n", val_name_utf8.c_str());
+        }
+        return 0;
+    }
+#elif defined(__APPLE__)
+    const fs::path plist = get_user_home_dir() / "Library" / "LaunchAgents" / "dev.plyfs.cowgit.recover.plist";
+    std::error_code ec;
+    if (sub == "status") {
+        const bool installed = fs::is_regular_file(plist, ec);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"platform\": \"macos\", \"mechanism\": \"launchd_agent\", "
+                        "\"installed\": %s, \"unit_path\": %s, \"known_roots\": %zu, \"known_entries\": %zu}\n",
+                        installed ? "true" : "false", json::quote(to_generic_string(plist)).c_str(),
+                        known_roots.size(), known_entries);
+        } else {
+            std::printf("CowGit Auto-Recover Service (macOS LaunchAgent): %s (%s)\n",
+                        installed ? "installed" : "not installed", to_generic_string(plist).c_str());
+        }
+        return 0;
+    }
+    if (sub == "install") {
+        std::ostringstream xml;
+        xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            << "<plist version=\"1.0\"><dict>\n"
+            << "  <key>Label</key><string>dev.plyfs.cowgit.recover</string>\n"
+            << "  <key>ProgramArguments</key><array><string>" << to_generic_string(self_exe)
+            << "</string><string>service</string><string>run</string></array>\n"
+            << "  <key>RunAtLoad</key><true/>\n"
+            << "</dict></plist>\n";
+        std::string werr;
+        if (!write_text_file_atomic(plist, xml.str(), &werr)) {
+            print_error(as_json, werr);
+            return 1;
+        }
+        if (as_json) std::printf("{\"ok\": true, \"installed\": true, \"unit_path\": %s}\n", json::quote(to_generic_string(plist)).c_str());
+        else std::printf("Installed macOS LaunchAgent at %s\n", to_generic_string(plist).c_str());
+        return 0;
+    }
+    if (sub == "uninstall") {
+        fs::remove(plist, ec);
+        if (as_json) std::printf("{\"ok\": true, \"installed\": false, \"unit_path\": %s}\n", json::quote(to_generic_string(plist)).c_str());
+        else std::printf("Uninstalled macOS LaunchAgent (%s)\n", to_generic_string(plist).c_str());
+        return 0;
+    }
+#else
+    const fs::path unit = get_user_home_dir() / ".config" / "systemd" / "user" / "cowgit-recover.service";
+    std::error_code ec;
+    if (sub == "status") {
+        const bool installed = fs::is_regular_file(unit, ec);
+        if (as_json) {
+            std::printf("{\"ok\": true, \"platform\": \"linux\", \"mechanism\": \"systemd_user\", "
+                        "\"installed\": %s, \"unit_path\": %s, \"known_roots\": %zu, \"known_entries\": %zu}\n",
+                        installed ? "true" : "false", json::quote(to_generic_string(unit)).c_str(),
+                        known_roots.size(), known_entries);
+        } else {
+            std::printf("CowGit Auto-Recover Service (systemd --user): %s (%s)\n",
+                        installed ? "installed" : "not installed", to_generic_string(unit).c_str());
+        }
+        return 0;
+    }
+    if (sub == "install") {
+        std::ostringstream ini;
+        ini << "[Unit]\nDescription=CowGit Auto-Recover Virtual Workspaces\nAfter=default.target\n\n"
+            << "[Service]\nType=oneshot\nExecStart=\"" << to_generic_string(self_exe) << "\" service run\n\n"
+            << "[Install]\nWantedBy=default.target\n";
+        std::string werr;
+        if (!write_text_file_atomic(unit, ini.str(), &werr)) {
+            print_error(as_json, werr);
+            return 1;
+        }
+        (void)run_process({"systemctl", "--user", "daemon-reload"});
+        (void)run_process({"systemctl", "--user", "enable", "cowgit-recover.service"});
+        if (as_json) std::printf("{\"ok\": true, \"installed\": true, \"unit_path\": %s}\n", json::quote(to_generic_string(unit)).c_str());
+        else std::printf("Installed systemd user service at %s\n", to_generic_string(unit).c_str());
+        return 0;
+    }
+    if (sub == "uninstall") {
+        (void)run_process({"systemctl", "--user", "disable", "cowgit-recover.service"});
+        fs::remove(unit, ec);
+        (void)run_process({"systemctl", "--user", "daemon-reload"});
+        if (as_json) std::printf("{\"ok\": true, \"installed\": false, \"unit_path\": %s}\n", json::quote(to_generic_string(unit)).c_str());
+        else std::printf("Uninstalled systemd user service (%s)\n", to_generic_string(unit).c_str());
+        return 0;
+    }
+#endif
+    print_error(as_json, "unknown service subcommand: " + sub + " (expected install|uninstall|status|run)");
+    return 2;
 }
 
 int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
@@ -2747,6 +3454,7 @@ int main(int argc, char **argv) {
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
     if (cmd == "list") return cmd_list(sub, explicit_store_dir, as_json);
     if (cmd == "recover") return cmd_recover(sub, explicit_store_dir, as_json);
+    if (cmd == "service") return cmd_service(sub, explicit_store_dir, as_json);
     if (cmd == "prune") return cmd_prune(sub, explicit_store_dir, as_json);
     if (cmd == "doctor") return cmd_doctor(explicit_store_dir, as_json);
 
@@ -2857,6 +3565,10 @@ int main(int argc, char **argv) {
         if (cmd == "mount") {
             MountOptions mopts;
             mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
+            mopts.upper_backend = entry.upper_backend;
+#ifdef _WIN32
+            mopts.fsmonitor = entry.fsmonitor;
+#endif
             if (!engine_mount(entry, mopts, &err)) {
                 print_error(as_json, err);
                 return 1;

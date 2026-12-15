@@ -1208,7 +1208,8 @@ bool reset_cow_to_snapshot(const fs::path &cow_dir,
                            const fs::path &snapshots_dir,
                            const fs::path &git_dir,
                            const std::string &snapshot_id,
-                           std::string *err_out) {
+                           std::string *err_out,
+                           bool restore_head) {
     std::error_code ec;
 #ifdef __APPLE__
     fs::path apfs_view, apfs_base;
@@ -1280,12 +1281,43 @@ bool reset_cow_to_snapshot(const fs::path &cow_dir,
 
     // Optionally reset sandbox HEAD if snapshot recorded a commit
     std::string txt;
-    if (!git_dir.empty() && read_text_file(snap_dir / "meta.json", &txt)) {
+    if (restore_head && !git_dir.empty() && read_text_file(snap_dir / "meta.json", &txt)) {
         std::string hc;
         if (json::get_string(txt, "head_commit", &hc) && !hc.empty()) {
             run_process({"git", "--git-dir", git_dir.string(), "update-ref", "--no-deref", "HEAD", hc});
             run_process({"git", "--git-dir", git_dir.string(), "read-tree", "HEAD"});
         }
+    }
+    return true;
+}
+
+bool delete_cow_snapshot(const fs::path &snapshots_dir,
+                         const std::string &snapshot_id,
+                         std::string *err_out) {
+    if (snapshot_id.empty()) {
+        if (err_out) *err_out = "missing snapshot id";
+        return false;
+    }
+    std::error_code ec;
+    fs::path snap_dir = snapshots_dir / snapshot_id;
+    if (!fs::is_directory(snap_dir, ec)) {
+        std::vector<SnapshotInfo> snaps;
+        list_cow_snapshots(snapshots_dir, &snaps);
+        for (auto it = snaps.rbegin(); it != snaps.rend(); ++it) {
+            if (!it->label.empty() && it->label == snapshot_id) {
+                snap_dir = snapshots_dir / it->id;
+                break;
+            }
+        }
+    }
+    if (!fs::is_directory(snap_dir, ec)) {
+        if (err_out) *err_out = "snapshot not found: " + snapshot_id;
+        return false;
+    }
+    remove_all_force(snap_dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed deleting snapshot: " + ec.message();
+        return false;
     }
     return true;
 }
@@ -1925,6 +1957,11 @@ bool prune_upper_paths(const fs::path &cow_dir,
     }
     if (removed_count_out) *removed_count_out = removed;
     return true;
+}
+
+bool wipe_upper_fast(const fs::path &cow_dir, std::string *err_out) {
+    if (cow_dir.empty()) return true;
+    return clear_directory_contents(cow_dir, err_out);
 }
 
 } // namespace cowgit

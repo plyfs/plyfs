@@ -118,7 +118,13 @@ bool reset_cow_to_snapshot(const fs::path &cow_dir,
                            const fs::path &snapshots_dir,
                            const fs::path &git_dir,
                            const std::string &snapshot_id,
-                           std::string *err_out = nullptr);
+                           std::string *err_out = nullptr,
+                           bool restore_head = true);
+
+/// Delete a named snapshot (by ID or label) from `snapshots_dir`.
+bool delete_cow_snapshot(const fs::path &snapshots_dir,
+                         const std::string &snapshot_id,
+                         std::string *err_out = nullptr);
 
 struct SubmountResetResult {
     std::vector<std::string> reset_prefixes;
@@ -185,5 +191,9 @@ bool prune_upper_paths(const fs::path &cow_dir,
                        const std::vector<std::string> &rel_paths,
                        std::size_t *removed_count_out = nullptr,
                        std::string *err_out = nullptr);
+
+/// O(1) wipe of an unmounted `cow_dir` (`upper.slab` + `upper.blobs/` or loose directory contents).
+bool wipe_upper_fast(const fs::path &cow_dir,
+                     std::string *err_out = nullptr);
 
 } // namespace cowgit

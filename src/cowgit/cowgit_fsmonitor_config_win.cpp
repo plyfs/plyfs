@@ -30,9 +30,9 @@ bool plain_file(const fs::path &path) {
            !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
-std::string monitor_conflict(const std::string &gitdir) {
+std::string monitor_conflict(const fs::path &dir, const std::string &gitdir) {
     auto current = run_process({"git", "--git-dir", gitdir, "config", "--includes",
-                                "--get-regexp", R"(^core\.(fsmonitor|fsmonitorhookversion)$)"});
+                                "--get-regexp", R"(^core\.(fsmonitor|fsmonitorhookversion)$)"}, dir);
     if (current.exit_code == 0)
         return "existing core.fsmonitor or core.fsmonitorHookVersion takes precedence";
     if (current.exit_code != 1 || !current.stderr_str.empty())
@@ -51,11 +51,11 @@ std::string check_worktree_monitor(const fs::path &dir, const fs::path &exe) {
     // Git can use the shared config when per-worktree config is disabled.
     const auto gitdir = dir.generic_u8string();
     const auto ext = run_process({"git", "--git-dir", gitdir, "config", "--local",
-                                  "--bool", "--get", "extensions.worktreeConfig"});
+                                  "--bool", "--get", "extensions.worktreeConfig"}, dir);
     if (ext.exit_code != 0 || (ext.stdout_str != "true\n" && ext.stdout_str != "true\r\n"))
         return "requires extensions.worktreeConfig already enabled in the shared repository";
 
-    return monitor_conflict(gitdir);
+    return monitor_conflict(dir, gitdir);
 }
 
 std::string bind_worktree_monitor(const fs::path &dir, const fs::path &exe) {
@@ -71,12 +71,12 @@ std::string bind_worktree_monitor(const fs::path &dir, const fs::path &exe) {
         fs::path path;
         ~Unlock() { if (!path.empty()) DeleteFileW(path.c_str()); }
     } unlock{lock};
-    const auto conflict = monitor_conflict(gitdir);
+    const auto conflict = monitor_conflict(dir, gitdir);
     if (!conflict.empty()) return conflict;
 
     const auto hook = hook_command(exe);
     auto edit = run_process({"git", "config", "--file", lock.generic_u8string(),
-                             "--add", "core.fsmonitor", hook});
+                             "--add", "core.fsmonitor", hook}, dir);
     if (edit.exit_code != 0) return "Git could not prepare the worktree hook";
     // Save the exact value for shutdown and for recovery after a worker crash.
     if (GetFileAttributesW(owner.c_str()) != INVALID_FILE_ATTRIBUTES ||
@@ -88,7 +88,7 @@ std::string bind_worktree_monitor(const fs::path &dir, const fs::path &exe) {
     }
     unlock.path.clear();
     auto effective = run_process({"git", "--git-dir", gitdir, "config", "--includes",
-                                  "--get", "core.fsmonitor"});
+                                  "--get", "core.fsmonitor"}, dir);
     if (effective.exit_code != 0 ||
         (effective.stdout_str != hook + "\n" && effective.stdout_str != hook + "\r\n")) {
         if (!unbind_worktree_monitor(dir))

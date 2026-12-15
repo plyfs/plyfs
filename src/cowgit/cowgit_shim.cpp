@@ -596,6 +596,34 @@ bool build_virtual_switch_or_reset_args(const fs::path &cowgit_cli,
         if (force) args_out->push_back("--force");
         return true;
     }
+
+    if (git_cmd == "clean") {
+        bool has_action = false;
+        std::vector<std::string> pass_flags;
+        for (int i = start_idx; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--force") {
+                has_action = true;
+                pass_flags.push_back(a);
+            } else if (a == "--dry-run") {
+                has_action = true;
+                pass_flags.push_back(a);
+            } else if (a.size() >= 2 && a[0] == '-' && a[1] != '-') {
+                for (std::size_t k = 1; k < a.size(); ++k) {
+                    if (a[k] == 'f' || a[k] == 'n') has_action = true;
+                    else if (a[k] != 'd' && a[k] != 'x') return false; // -i, -e, -X, -q pass through
+                }
+                pass_flags.push_back(a);
+            } else {
+                return false; // pathspecs or unsupported flags pass through to real git
+            }
+        }
+        if (!has_action) return false;
+        *args_out = {cowgit_cli.string(), "--cowgit-cli", "--store-dir", cg_root.string(),
+                     "worktree", "clean", entry.id};
+        for (const auto &f : pass_flags) args_out->push_back(f);
+        return true;
+    }
     return false;
 }
 
@@ -753,18 +781,21 @@ int run_git_shim_dispatch(int argc, char **argv) {
         return r.exit_code;
     }
 
-    // 4. O(1) virtual lower hot-swap for `git switch`, branch-only `git checkout`, and `git reset --hard`
-    //    inside a managed CowGit worktree or repo. Exit code 3 triggers transparent fallback to real git.
+    // 4. O(1) virtual lower hot-swap / clean for `git switch`, branch-only `git checkout`,
+    //    `git reset --hard`, and `git clean -fd[x]` inside a managed CowGit worktree or repo.
+    //    Exit code 3 triggers transparent fallback to real git.
     if (cmd_idx < argc) {
         const std::string git_cmd = argv[cmd_idx];
-        if (git_cmd == "switch" || git_cmd == "checkout" || git_cmd == "reset") {
+        if (git_cmd == "switch" || git_cmd == "checkout" || git_cmd == "reset" || git_cmd == "clean") {
             fs::path cg_root;
             StoreEntry entry;
             std::vector<std::string> vargs;
             if (find_enclosing_managed_entry(target_cwd, &cg_root, &entry) &&
                 build_virtual_switch_or_reset_args(cowgit_cli, cg_root, entry, target_cwd,
                                                    git_cmd, argc, argv, cmd_idx + 1, &vargs)) {
-                auto r = run_process(vargs, target_cwd);
+                // Run cowgit from outside the mountpoint so quiesce/remount never invalidates its CWD.
+                const fs::path safe_cwd = cg_root.has_parent_path() ? cg_root.parent_path() : fs::path{};
+                auto r = run_process(vargs, safe_cwd);
                 if (r.exit_code != 3) {
                     if (!r.stdout_str.empty()) std::fwrite(r.stdout_str.data(), 1, r.stdout_str.size(), stdout);
                     if (!r.stderr_str.empty()) std::fwrite(r.stderr_str.data(), 1, r.stderr_str.size(), stderr);

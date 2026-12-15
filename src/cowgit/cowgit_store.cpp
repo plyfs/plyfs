@@ -212,6 +212,7 @@ std::string serialize_entry_json(const StoreEntry &e) {
        << "  \"base_commit\": " << json::quote(e.base_commit) << ",\n"
        << "  \"frontend\": " << json::quote(e.frontend) << ",\n"
        << "  \"upper_backend\": " << json::quote(e.upper_backend) << ",\n"
+       << "  \"fsmonitor\": " << (e.fsmonitor ? "true" : "false") << ",\n"
        << "  \"include_dirty\": " << (e.include_dirty ? "true" : "false") << ",\n"
        << "  \"share_ignored\": " << json::string_array(e.share_ignored) << ",\n"
        << "  \"env_submounts\": " << json::string_array(e.env_submounts) << ",\n"
@@ -242,6 +243,7 @@ bool deserialize_entry_json(const std::string &obj, StoreEntry *out) {
     json::get_string(obj, "base_commit", &e.base_commit);
     json::get_string(obj, "frontend", &e.frontend);
     json::get_string(obj, "upper_backend", &e.upper_backend);
+    json::get_bool(obj, "fsmonitor", &e.fsmonitor);
     json::get_bool(obj, "include_dirty", &e.include_dirty);
     json::get_string_array(obj, "share_ignored", &e.share_ignored);
     json::get_string_array(obj, "env_submounts", &e.env_submounts);
