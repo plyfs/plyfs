@@ -51,6 +51,8 @@ jobs:
               -DPLYFS_FUSE_REQUIRE_BACKENDS=ON -DCMAKE_PREFIX_PATH="$STG"
             cmake --build build-fuse --parallel
             ctest --test-dir build-fuse --output-on-failure
+            mkdir -p "$STG/bin"
+            cp build-fuse/plyfs-fuse-overlay "$STG/bin/plyfs-fuse-overlay"
           fi
 
           # 4. plyfs-sdk (C11 VFS/Mount ABI, Drop-in FUSE2/FUSE3 HL+LL demos, loopback NFSv3, L2 wire tests)
@@ -110,6 +112,7 @@ jobs:
             export PLYFS_SDK_LIB="$PWD/build-sdk/libplyfs-sdk.so"
             export PLYFS_FUSE_OVERLAY_BIN="$PWD/build-fuse/plyfs-fuse-overlay"
             export LD_LIBRARY_PATH="/tmp/plyfs-stg/lib:$PWD/build-sdk"
+            export PATH="/tmp/plyfs-stg/bin:$PWD/build-fuse:$PATH"
           fi
           "$PY" -m pytest -v -o cache_dir=/tmp/plyfs-pytest-cache bindings/python/tests
 
@@ -127,6 +130,7 @@ jobs:
           msystem: MINGW64
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-lld
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-zlib
@@ -147,7 +151,7 @@ jobs:
           cmake --build build-ex --parallel
           PATH="$PWD/inst/bin:$PATH" ctest --test-dir build-ex --output-on-failure
 
-          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends"
+          cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \

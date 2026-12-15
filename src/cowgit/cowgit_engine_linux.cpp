@@ -28,8 +28,10 @@ namespace cowgit {
 namespace {
 
 std::string find_overlay_binary() {
-    if (const char *env = std::getenv("COWGIT_OVERLAY_BIN"); env && *env) {
-        if (::access(env, X_OK) == 0) return env;
+    for (const char *var : {"COWGIT_OVERLAY_BIN", "PLYFS_FUSE_OVERLAY_BIN"}) {
+        if (const char *env = std::getenv(var); env && *env) {
+            if (::access(env, X_OK) == 0) return env;
+        }
     }
     char self_buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", self_buf, sizeof(self_buf) - 1);
