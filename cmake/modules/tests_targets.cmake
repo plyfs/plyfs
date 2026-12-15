@@ -1027,6 +1027,12 @@ target_include_directories(test_slab_fuzz PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sr
 target_link_libraries(test_slab_fuzz PRIVATE unionfs_shared vfsbridge)
 unionfs_copy_runtime_dlls(test_slab_fuzz)
 
+# PLYSLAB3 10k-file / >100MiB scale, cold-open benchmark & high-dead-space concurrent compact soak.
+add_executable(bench_slab_scale_soak tests/bench_slab_scale_soak.cpp)
+target_include_directories(bench_slab_scale_soak PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(bench_slab_scale_soak PRIVATE unionfs_shared vfsbridge psapi)
+unionfs_copy_runtime_dlls(bench_slab_scale_soak)
+
 # CowGit env submount isolation across diff, apply, sandbox exclude, and promote.
 add_executable(test_cowgit_submount_isolation tests/test_cowgit_submount_isolation.cpp)
 target_include_directories(test_cowgit_submount_isolation PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

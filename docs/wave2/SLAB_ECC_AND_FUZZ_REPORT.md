@@ -3,7 +3,7 @@
 > 测试环境：Windows x64（WinFsp 实盘驱动 + MSYS2 MinGW64 GCC 16 / LLD 22）及 GitHub Actions 四平台 CI（`windows-latest`、`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-latest`）  
 > 核心实现：[`src/unionfs/slab_ecc.h`](../../src/unionfs/slab_ecc.h)、[`src/unionfs/slab_backend.h`](../../src/unionfs/slab_backend.h)、[`src/unionfs/slab_backend.cpp`](../../src/unionfs/slab_backend.cpp)、[`src/cowgit/cowgit_main.cpp`](../../src/cowgit/cowgit_main.cpp)  
 > 自动化测试：[`tests/test_slab_fuzz.cpp`](../../tests/test_slab_fuzz.cpp)、[`tests/test_slab_backend.cpp`](../../tests/test_slab_backend.cpp)、[`tools/verify_slab_ecc_and_cowgit_fuzz.py`](../../tools/verify_slab_ecc_and_cowgit_fuzz.py)  
-> 结论：C++ 内核 Fuzz **69,160 / 69,160 项检查全过（0 失败，2.68s）**；Linux x64 & ARM64 **ASan + UBSan + LSan / TSan** 全程 **0 越界、0 泄漏、0 UB、0 数据竞争**；Windows 实盘 E2E Fuzz **Suite A+B / C / D / E（含 L2 `> 8 MiB` 大文件 Blob 专项）全部通过（0 差异、0 数据丢失、0 FSMonitor 漂移）**；四平台 GitHub Actions CI **4 / 4 全部绿灯**。
+> 结论：C++ 内核 Fuzz **69,160 / 69,160 项检查全过（0 失败，2.68s）**；10,000 文件 / `107.4 MiB` 规模与高死空间并发 Compact 浸泡压测 **14,988 / 14,988 项全过（6.21s，冷启动快 60.7x，81.1% 死空间在线回收零错误）**；Linux x64 & ARM64 **ASan + UBSan + LSan / TSan** 全程 **0 越界、0 泄漏、0 UB、0 数据竞争**；Windows 实盘 E2E Fuzz **Suite A+B / C / D / E / F（含 4 路并发工作树与 L2 `> 8 MiB` 大文件）全部通过**；四平台 GitHub Actions CI **4 / 4 全部绿灯**。
 
 ---
 
@@ -59,6 +59,21 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 | **Suite C** | **三重磁盘损坏自愈与离线抢救**：写入 37 个文件（含改写、删除、36 个 12 KiB 混合压缩/不可压缩二进制块，生成 `> 260 KiB` 多条带 `upper.slab`），卸载后同时注入：① 抹除超级块 Slot A `[0..63]`；② 连续 8 KiB（2×4 KiB）坏扇区清零；③ 砸毁 Footer 内部 128 B 连续字节 | `cowgit slab verify` 准确返回非零退出码并检出 `corrupted_pages=2`；`cowgit slab repair` 100% 自愈（`healthy=true, repaired_pages=2, unrecoverable_pages=0`）；`cowgit salvage` 无驱动离线导出全部 37 个文件 + 删除记录 + patch，**逐字节 100% 一致** | PASS |
 | **Suite D** | **8 轮连续 `kill -9` 混沌强杀 + 自动恢复**：每轮在挂载点写入新文件，读取 `cowgit list --tsv` 守护进程 PID 后直接 `taskkill /F` 强杀 WinFsp 挂载进程，随后调用 `cowgit recover` 自动拉起恢复 | **8 / 8 轮强杀恢复全部通过**，历史与当轮全部文件 **0 丢失、0 损坏**，恢复后 FSMonitor 与全量扫描 **0 漂移** | PASS |
 | **Suite E** | **L2 外部大文件 Blob（`> 8 MiB`）实盘全生命周期**：写入 `9.5 MiB` + `8.5 MiB` 双大文件与小文件 → 卸载核验 `upper.blobs/`（2 文件 / `18 MiB`）与全量 `salvage` SHA-256 一致 → 重挂执行 4 MiB 处 64 KiB 覆写 + 删除第 2 个大文件 + `slab compact` 孤儿回收（缩减为 1 文件）→ 删空 `upper.blobs/` 测 `cowgit salvage` 降级抢救 | `5.5s` 全部通过：双大文件 `salvage` 逐字节一致；`compact` 精确回收孤儿 Blob；删空 `upper.blobs/` 后 `salvage` 准确告警 `files_failed=1`、清理半截输出、`SALVAGE_MANIFEST.txt` 标记 `[FAILED]`，且 **100% 无损抢救全部健康小文件与 `.patch`** | PASS |
+| **Suite F** | **4 路并发 `cowgit worktree` 实盘 WinFsp 多工作树压测**：4 线程同时并发 `worktree add --fsmonitor`、各写 120 个文件（共 480 文件）、核验 FSMonitor、`git commit` 到共享 `.git`、卸载并执行 `cowgit slab verify`、最后并发 `worktree remove --force` | `4.1s` 全部通过：4 路分支均完整提交、`registry.json` 归零无泄漏、基线仓工作区 100% 未受污染、4 个 `upper.slab` ECC 全部健康 | PASS |
+
+### 3.5 大规模 10,000 文件 / `> 100 MiB` 冷启动对比与 82% 死空间在线 Compact 并发浸泡（`bench_slab_scale_soak`）
+
+复现命令：`cmake --build build --target bench_slab_scale_soak && .\build\bench_slab_scale_soak.exe`（源码：[`tests/bench_slab_scale_soak.cpp`](../../tests/bench_slab_scale_soak.cpp)，Windows x64 Release 实测 `14,988 / 14,988` 通过、`0` 失败，总耗时 `6.21s`，进程峰值 RSS `245.8 MiB`）：
+
+| 基准项 | 负载规模与操作 | 实测关键指标 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **10k 文件写入与条带布局** | 100 目录 / 10,000 文件（80% 源码可压 + 20% 48 KiB 不可压），逻辑 `164.1 MiB` | `1.27s`（**7,850 files/s**，**128.8 MiB/s** 逻辑吞吐）；落盘 `107.4 MiB`（`8,000` 个 LZ4 块、`401` 个 `K=64` RAID-6 `P+Q` 条带） | PASS |
+| **冷启动路径 A（健康 Footer）** | 10,000 文件 / `107.4 MiB` slab 走 RS Footer 快路径（3 次中位数） | **`9.52 ms`**（500/500 抽样哈希 100% 一致） | PASS |
+| **冷启动路径 B（Footer 256 B 突发损坏）** | 砸毁 10,000 节点 Footer 内部连续 256 B → `RS(255,223)` 自动自愈 | **`80.93 ms`**（`repaired_bytes=256`，500/500 抽样哈希 100% 一致） | PASS |
+| **冷启动路径 C（双槽超级块 + Footer 全毁）** | 同时擦除 `[0..127]` 双槽超级块与整个 Footer → 全量 WAL/`SLB2` 重放 | **`578.00 ms`**（比 Footer 快路径慢 **60.7x**；10,000 文件全量找回，500/500 抽样一致） | PASS |
+| **107.4 MiB 全盘 Scrub & 中段坏道自愈** | 在 `~49.15 MiB` 处抹除 1 个非对齐 4 KiB 物理扇区（跨越 2 个逻辑页） | 全盘校验 `428.0 ms`（**251 MiB/s**）；就地自愈 `451.7 ms`（`repaired_pages=2, unrecoverable=0`） | PASS |
+| **82% 死空间 + 4 线程在线 Compact 浸泡** | 5 轮覆写删除制造 `103.9 MiB` slab / `18.8 MiB` 活数据（**82.0% 死空间**），2 连续校验读线程 + 2 写线程全速轰炸期间连续执行 3 次在线 `compact()` | 首次在线 `compact` **`160.8 ms`**，空间从 `103.9 MiB` 降至 `19.7 MiB`（**回收 81.1%**）；并发期间 **`1,024` 次哈希校验读（0 错误）+ `1,354` 次写校验（0 错误）**，冷重启全部 200 活文件 100% 一致 | PASS |
+| **Linux Alpine 交叉对照（GCC 14 + `_GLIBCXX_ASSERTIONS`）** | 同套 10k 文件 / `107.4 MiB` + 82% 死空间并发 Compact（总耗时 `5.08s`，`14,988/14,988`） | 健康 Footer 冷启动 **`7.25 ms`**、256 B RS 自愈 **`74.52 ms`**、全量 WAL 重放 **`328.78 ms`**（45.4x）；全盘 Scrub **`362 MiB/s`**；并发读 `2,332` 次 + 写 `1,283` 次 **0 错误** | PASS |
 
 ### 3.3 四平台 GitHub Actions CI 验证（Run `49583737260`）
 

@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -529,11 +530,77 @@ def test_suite_e_l2_external_blobs(tmp: Path) -> None:
         run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
 
 
+def test_suite_f_concurrent_multi_worktree(tmp: Path) -> None:
+    print("\n=== Fuzz Suite F: 4-Way Concurrent CowGit Worktrees (Real-Mount + Git + Registry + Slab Verify) ===")
+    base = setup_base_repo(tmp / "suite_f")
+    base_snapshot_before = snapshot_tree(base)
+
+    def worker(idx: int) -> dict:
+        wt = tmp / "suite_f" / f"wt_par_{idx}"
+        br = f"par-br-{idx}"
+        wt_cmd = [str(COWGIT), "worktree", "add", str(wt), "-b", br, "main", "--json"]
+        if sys.platform == "win32":
+            wt_cmd.append("--fsmonitor")
+        else:
+            wt_cmd.extend(["--upper-backend", "slab"])
+        r = run(wt_cmd, cwd=base)
+        wt_id = json.loads(r.stdout)["id"]
+        try:
+            # Write 120 files (mix of tracked edit + new subdir files) + commit + verify FSMonitor
+            (wt / "src" / "a.txt").write_bytes(f"worker-{idx}-edit\n".encode("utf-8") * 30)
+            pkg = wt / f"worker_{idx}_pkg"
+            pkg.mkdir(parents=True, exist_ok=True)
+            for j in range(120):
+                (pkg / f"f_{j:03d}.txt").write_bytes(
+                    (f"w={idx} file={j} payload=" + ("xyz123" * 40) + "\n").encode("utf-8")
+                )
+
+            st_fsm = run(["git", "status", "--porcelain=v1", "-uall"], cwd=wt).stdout
+            st_raw = run(["git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-uall"], cwd=wt).stdout
+            assert st_fsm == st_raw, f"worker {idx}: FSMonitor drift before commit"
+
+            run(["git", "add", "-A"], cwd=wt)
+            run(["git", "commit", "-m", f"worker-{idx}-commit"], cwd=wt)
+            st_clean = run(["git", "status", "--porcelain=v1"], cwd=wt).stdout
+            assert st_clean == "", f"worker {idx}: dirty after commit: {st_clean}"
+
+            # Unmount and verify upper.slab ECC health
+            run([str(COWGIT), "unmount", wt_id], cwd=base)
+            vj = json.loads(run([str(COWGIT), "slab", "verify", wt_id, "--json"], cwd=base).stdout)
+            assert vj["healthy"] and vj["corrupted_pages"] == 0, (idx, vj)
+            stj = json.loads(run([str(COWGIT), "slab", "stats", wt_id, "--json"], cwd=base).stdout)
+            assert stj["format_version"] == 3, (idx, stj)
+            return {"idx": idx, "wt_id": wt_id, "slab_bytes": stj["slab_bytes"], "files": stj["file_count"]}
+        finally:
+            run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
+
+    t0 = time.time()
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(worker, i) for i in range(4)]
+        for f in futs:
+            results.append(f.result())
+
+    # Verify registry is clean (0 leftover entries) and base working tree is 100% untouched!
+    lst = json.loads(run([str(COWGIT), "list", "--json"], cwd=base).stdout)
+    assert lst["ok"] and len(lst["entries"]) == 0, lst
+    assert snapshot_tree(base) == base_snapshot_before, "Base repo working tree was mutated!"
+    # Verify all 4 worker branches were cleanly committed into shared .git
+    branches = run(["git", "branch", "--list", "par-br-*"], cwd=base).stdout
+    for i in range(4):
+        assert f"par-br-{i}" in branches, f"Missing branch par-br-{i} in {branches}"
+
+    print(
+        f"  [OK] Suite F: 4 concurrent worktrees (480 files + 4 Git commits + 4 ECC verifies) "
+        f"passed in {time.time() - t0:.1f}s (0 registry leaks, base untouched)!"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="PLYSLAB3 + CowGit Real-Mount E2E Fuzz Suite")
     parser.add_argument(
         "--only",
-        choices=["suite_a", "suite_c", "suite_d", "suite_e"],
+        choices=["suite_a", "suite_c", "suite_d", "suite_e", "suite_f"],
         default=None,
         help="Run only a single fuzz suite",
     )
@@ -550,6 +617,8 @@ def main() -> None:
             test_suite_d_chaos_kill9_recovery(tmp)
         if args.only in (None, "suite_e"):
             test_suite_e_l2_external_blobs(tmp)
+        if args.only in (None, "suite_f"):
+            test_suite_f_concurrent_multi_worktree(tmp)
         print(f"\nALL COWGIT E2E FUZZ SUITES PASSED in {time.time() - t0:.1f}s!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
