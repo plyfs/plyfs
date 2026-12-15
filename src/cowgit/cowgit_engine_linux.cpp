@@ -337,9 +337,15 @@ bool engine_unmount(const StoreEntry &entry,
     }
 
     if (has_pid && pid_alive(pid)) {
-        ::kill(static_cast<pid_t>(pid), SIGTERM);
-        for (int i = 0; i < 40 && pid_alive(pid); ++i) {
+        // Wait for graceful exit after fusermount3 -u so SlabUpper finishes flushing P+Q stripes & RS Footer
+        for (int i = 0; i < 60 && pid_alive(pid); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (pid_alive(pid)) {
+            ::kill(static_cast<pid_t>(pid), SIGTERM);
+            for (int i = 0; i < 40 && pid_alive(pid); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
         }
     }
 

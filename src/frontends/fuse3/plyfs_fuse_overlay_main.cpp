@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -799,6 +800,9 @@ int main(int argc, char **argv) {
     const bool sig_ok = (se != nullptr && fuse_set_signal_handlers(se) == 0);
     const int loop_rc = single_thread ? fuse_loop(fuse) : fuse_loop_mt(fuse, 0);
     if (sig_ok) fuse_remove_signal_handlers(se);
+    // Shield graceful teardown (SlabUpper Footer/ECC flush & fsync) from follow-up SIGTERM/SIGINT
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
     fuse_unmount(fuse);
     fuse_destroy(fuse);
 
