@@ -15,6 +15,7 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 
@@ -918,13 +919,20 @@ bool read_slab_entry_to_file(Backend *slab,
         size_t got = 0;
         if (slab->read(fh, buf.data(), want, off, &got) != 0) {
             slab->close(fh);
-            if (err_out) *err_out = "slab read failed for " + rel_path;
+            ofs.close();
+            fs::remove(dst, ec);
+            if (err_out) {
+                *err_out = "slab read failed for " + rel_path +
+                           " (missing external blob in upper.blobs/ or unrecoverable disk corruption)";
+            }
             return false;
         }
         if (got == 0) break;
         ofs.write(buf.data(), static_cast<std::streamsize>(got));
         if (!ofs) {
             slab->close(fh);
+            ofs.close();
+            fs::remove(dst, ec);
             if (err_out) *err_out = "write failed for " + dst.string();
             return false;
         }
@@ -1781,21 +1789,30 @@ bool salvage_cow_changes(const fs::path &base_dir,
         }
     }
 
-    // Export files when out_dir is requested
+    // Export files when out_dir is requested (best-effort: continue salvaging healthy files even if one external blob is missing)
+    std::set<std::string> failed_paths;
     if (!out_dir.empty()) {
         fs::create_directories(out_dir, ec);
         if (ec) {
             if (err_out) *err_out = "failed creating salvage output dir: " + ec.message();
             return false;
         }
+        uint64_t attempted = 0;
+        std::string last_file_err;
         for (const auto &c : changes) {
             if (c.kind == ChangeKind::Deleted) continue;
+            ++attempted;
             const fs::path dst = out_dir / fs::u8path(c.rel_path);
             fs::create_directories(dst.parent_path(), ec);
 #ifdef PLYFS_HAVE_SLAB_BACKEND
             if (slab_ro) {
-                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, dst, err_out)) {
-                    return false;
+                std::string f_err;
+                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, dst, &f_err)) {
+                    ++out->files_failed;
+                    failed_paths.insert(c.rel_path);
+                    last_file_err = f_err;
+                    out->warnings.push_back(f_err);
+                    continue;
                 }
                 ++out->files_exported;
                 out->total_bytes += c.size;
@@ -1806,8 +1823,13 @@ bool salvage_cow_changes(const fs::path &base_dir,
             fs::path cowmap_p;
             if (has_cowmap_sidecar(src, &cowmap_p)) {
                 const fs::path base_f = base_dir.empty() ? fs::path{} : (base_dir / fs::u8path(c.rel_path));
-                if (!materialize_sparse_cow_to_file(base_f, src, cowmap_p, dst, err_out)) {
-                    return false;
+                std::string f_err;
+                if (!materialize_sparse_cow_to_file(base_f, src, cowmap_p, dst, &f_err)) {
+                    ++out->files_failed;
+                    failed_paths.insert(c.rel_path);
+                    last_file_err = f_err;
+                    out->warnings.push_back(f_err);
+                    continue;
                 }
             } else {
                 const auto st = fs::symlink_status(src, ec);
@@ -1819,15 +1841,24 @@ bool salvage_cow_changes(const fs::path &base_dir,
                     fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
                 }
                 if (ec) {
-                    if (err_out) *err_out = "failed exporting " + c.rel_path + ": " + ec.message();
-                    return false;
+                    const std::string f_err = "failed exporting " + c.rel_path + ": " + ec.message();
+                    ++out->files_failed;
+                    failed_paths.insert(c.rel_path);
+                    last_file_err = f_err;
+                    out->warnings.push_back(f_err);
+                    ec.clear();
+                    continue;
                 }
             }
             ++out->files_exported;
             out->total_bytes += c.size;
         }
+        if (attempted > 0 && out->files_exported == 0 && out->files_failed == attempted) {
+            if (err_out) *err_out = last_file_err.empty() ? "all salvage file exports failed" : last_file_err;
+            return false;
+        }
 
-        // Write human-readable manifest recording all exported files and deletions
+        // Write human-readable manifest recording all exported files, failed files, and deletions
         out->manifest_file = out_dir / "SALVAGE_MANIFEST.txt";
         std::ostringstream man;
         man << "# CowGit Offline Salvage Manifest\n"
@@ -1835,12 +1866,17 @@ bool salvage_cow_changes(const fs::path &base_dir,
             << "# Source    : " << to_generic_string(cow_or_slab_path) << "\n"
             << "# Backend   : " << out->backend_kind << "\n"
             << "# Exported  : " << out->files_exported << " file(s) (" << out->total_bytes << " bytes)\n"
+            << "# Failed    : " << out->files_failed << " file(s)\n"
             << "# Deletions : " << out->deletions_recorded << " path(s) (recorded below; not auto-deleted)\n\n";
         for (const auto &c : changes) {
-            const char tag = (c.kind == ChangeKind::Added) ? 'A'
-                             : (c.kind == ChangeKind::Deleted ? 'D' : 'M');
+            const bool is_failed = (failed_paths.find(c.rel_path) != failed_paths.end());
+            const char tag = is_failed ? '!'
+                             : (c.kind == ChangeKind::Added ? 'A'
+                                : (c.kind == ChangeKind::Deleted ? 'D' : 'M'));
             man << tag << "  " << c.rel_path;
-            if (c.kind != ChangeKind::Deleted) {
+            if (is_failed) {
+                man << "  [FAILED: missing external blob or unreadable data]";
+            } else if (c.kind != ChangeKind::Deleted) {
                 man << "  (" << c.size << " B)";
             }
             man << "\n";
@@ -1900,8 +1936,13 @@ bool salvage_cow_changes(const fs::path &base_dir,
                 std::error_code tec;
                 tmp_cleanup = fs::temp_directory_path(tec) /
                               ("cowgit_salvage_patch_" + generate_short_id(c.rel_path));
-                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, tmp_cleanup, err_out)) {
-                    return false;
+                std::string f_err;
+                if (!read_slab_entry_to_file(slab_ro.get(), c.rel_path, tmp_cleanup, &f_err)) {
+                    if (failed_paths.insert(c.rel_path).second) {
+                        ++out->files_failed;
+                        out->warnings.push_back(f_err);
+                    }
+                    continue;
                 }
                 new_p = tmp_cleanup;
             } else

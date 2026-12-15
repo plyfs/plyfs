@@ -925,6 +925,178 @@ void run_part4_concurrency_stress(const fs::path &tmp) {
                 g_checks, g_failures);
 }
 
+// ============================================================================
+// Part 5: L2 External Large-File Blob (> 8 MiB) Lifecycle, Checkpoint+Delete
+//         Rollback, Compact Orphan GC, and Missing-Blob Resilience
+// ============================================================================
+
+void run_part5_large_external_blob_lifecycle(const fs::path &root) {
+    const fs::path dir = root / "part5_l2_blobs";
+    const fs::path blobs_dir = dir / "upper.blobs";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    auto count_blob_files = [&]() -> size_t {
+        std::error_code bec;
+        if (!fs::is_directory(blobs_dir, bec)) return 0;
+        size_t n = 0;
+        for (const auto &it : fs::directory_iterator(blobs_dir, bec)) {
+            if (it.is_regular_file(bec)) ++n;
+        }
+        return n;
+    };
+
+    auto write_all = [](Backend *b, const std::wstring &rel, const uint8_t *src, size_t len, uint64_t off) -> int {
+        FileHandle fh = nullptr;
+        int rc = b->open(rel, &fh, true);
+        if (rc == ENOENT) rc = b->create(rel, 0, &fh);
+        if (rc != 0) return rc;
+        size_t done = 0;
+        while (done < len) {
+            size_t chunk = std::min<size_t>(len - done, 1024u * 1024u);
+            size_t w = 0;
+            rc = b->write(fh, src + done, chunk, off + done, &w);
+            if (rc != 0 || w == 0) { b->close(fh); return rc ? rc : EIO; }
+            done += w;
+        }
+        b->close(fh);
+        return 0;
+    };
+
+    auto read_all = [](Backend *b, const std::wstring &rel, std::vector<uint8_t> *out) -> int {
+        out->clear();
+        FileStat st{};
+        int rc = b->stat(rel, &st);
+        if (rc != 0) return rc;
+        FileHandle fh = nullptr;
+        rc = b->open(rel, &fh, false);
+        if (rc != 0) return rc;
+        out->resize(static_cast<size_t>(st.file_size));
+        size_t done = 0;
+        while (done < out->size()) {
+            size_t chunk = std::min<size_t>(out->size() - done, 1024u * 1024u);
+            size_t got = 0;
+            rc = b->read(fh, out->data() + done, chunk, done, &got);
+            if (rc != 0) { b->close(fh); return rc; }
+            if (got == 0) break;
+            done += got;
+        }
+        b->close(fh);
+        return (done == out->size()) ? 0 : EIO;
+    };
+
+    auto make_pattern = [](size_t len, uint32_t seed) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out(len);
+        uint32_t x = seed ? seed : 1u;
+        for (size_t i = 0; i < len; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            out[i] = static_cast<uint8_t>(x & 0xFFu);
+        }
+        return out;
+    };
+
+    const size_t kSizeA = 9u * 1024u * 1024u + 131072u; // 9.125 MiB (> 8 MiB threshold)
+    const size_t kSizeB = 8u * 1024u * 1024u + 524288u; // 8.5 MiB   (> 8 MiB threshold)
+    const size_t kSizeC = 8u * 1024u * 1024u + 262144u; // 8.25 MiB  (> 8 MiB threshold)
+    std::vector<uint8_t> data_a = make_pattern(kSizeA, 0xA11CE001u);
+    std::vector<uint8_t> data_b = make_pattern(kSizeB, 0xB0B00002u);
+    const std::vector<uint8_t> data_c = make_pattern(kSizeC, 0xC0C00003u);
+    const std::vector<uint8_t> small_data = make_pattern(16384u, 0x511A1104u);
+
+    {
+        auto slab = plyfs::make_slab_backend(path_to_wide(dir));
+        FUZZ_CHECK(slab != nullptr);
+
+        // 1. Write inline small file + incrementally grow big_a & big_b across 8 MiB promotion boundary
+        FUZZ_CHECK(write_all(slab.get(), L"\\small.bin", small_data.data(), small_data.size(), 0) == 0);
+
+        // Write big_a in two chunks: 5 MiB (stays inline in WAL) then +4.125 MiB (promotes to L2 blob!)
+        const size_t split_a = 5u * 1024u * 1024u;
+        FUZZ_CHECK(write_all(slab.get(), L"\\big_a.bin", data_a.data(), split_a, 0) == 0);
+        FUZZ_CHECK(count_blob_files() == 0);
+        FUZZ_CHECK(write_all(slab.get(), L"\\big_a.bin", data_a.data() + split_a, kSizeA - split_a, split_a) == 0);
+        FUZZ_CHECK(count_blob_files() == 1);
+
+        // Write big_b in one shot (> 8 MiB)
+        FUZZ_CHECK(write_all(slab.get(), L"\\big_b.bin", data_b.data(), data_b.size(), 0) == 0);
+        FUZZ_CHECK(count_blob_files() == 2);
+
+        plyfs::SlabStats st{};
+        FUZZ_CHECK(plyfs::slab_backend_stats(slab.get(), &st));
+        FUZZ_CHECK(st.external_blob_count == 2);
+        FUZZ_CHECK(st.external_blob_bytes == kSizeA + kSizeB);
+
+        // 2. Mid-file overwrite on L2 blob + truncate down on big_b
+        const std::vector<uint8_t> patch_a = make_pattern(65536u, 0x77778888u);
+        const size_t ov_off = 3u * 1024u * 1024u + 123u;
+        FUZZ_CHECK(write_all(slab.get(), L"\\big_a.bin", patch_a.data(), patch_a.size(), ov_off) == 0);
+        std::memcpy(data_a.data() + ov_off, patch_a.data(), patch_a.size());
+
+        const size_t trunc_b = 8u * 1024u * 1024u + 65536u;
+        FUZZ_CHECK(slab->truncate(L"\\big_b.bin", trunc_b) == 0);
+        data_b.resize(trunc_b);
+
+        std::vector<uint8_t> got_a, got_b, got_s;
+        FUZZ_CHECK(read_all(slab.get(), L"\\big_a.bin", &got_a) == 0 && got_a == data_a);
+        FUZZ_CHECK(read_all(slab.get(), L"\\big_b.bin", &got_b) == 0 && got_b == data_b);
+        FUZZ_CHECK(read_all(slab.get(), L"\\small.bin", &got_s) == 0 && got_s == small_data);
+
+        // 3. Checkpoint + unlink big_b + create big_c -> rollback MUST restore big_b AND GC big_c!
+        FUZZ_CHECK(plyfs::slab_backend_checkpoint(slab.get(), L"cp_l2_blobs"));
+        FUZZ_CHECK(slab->unlink(L"\\big_b.bin") == 0);
+        FUZZ_CHECK(write_all(slab.get(), L"\\big_c.bin", data_c.data(), data_c.size(), 0) == 0);
+        // Because checkpoint exists, big_b's backing blob must be retained until rollback/compact!
+        FUZZ_CHECK(count_blob_files() == 3);
+
+        FUZZ_CHECK(plyfs::slab_backend_rollback(slab.get(), L"cp_l2_blobs"));
+        FUZZ_CHECK(count_blob_files() == 2); // big_c orphan pruned, big_a + big_b kept!
+        got_b.clear();
+        FUZZ_CHECK(read_all(slab.get(), L"\\big_b.bin", &got_b) == 0 && got_b == data_b);
+        FileStat dummy_st{};
+        FUZZ_CHECK(slab->stat(L"\\big_c.bin", &dummy_st) == ENOENT);
+
+        // 4. Delete big_b after another checkpoint + compact MUST reclaim orphan blob file!
+        FUZZ_CHECK(plyfs::slab_backend_checkpoint(slab.get(), L"cp_before_compact"));
+        FUZZ_CHECK(slab->unlink(L"\\big_b.bin") == 0);
+        FUZZ_CHECK(count_blob_files() == 2); // deferred while checkpoint exists
+        FUZZ_CHECK(plyfs::slab_backend_compact(slab.get()));
+        FUZZ_CHECK(count_blob_files() == 1); // compact clears checkpoints & prunes orphan blob!
+
+        FUZZ_CHECK(plyfs::slab_backend_stats(slab.get(), &st));
+        FUZZ_CHECK(st.external_blob_count == 1 && st.external_blob_bytes == data_a.size());
+        FUZZ_CHECK(plyfs::slab_backend_write_footer(slab.get()));
+        FUZZ_CHECK(plyfs::slab_backend_sync(slab.get()));
+    }
+
+    // 5. Cold reopen via RS Footer: verify big_a + small_data intact
+    {
+        auto ro = plyfs::make_slab_backend_readonly(path_to_wide(dir));
+        FUZZ_CHECK(ro != nullptr);
+        plyfs::SlabStats st{};
+        FUZZ_CHECK(plyfs::slab_backend_stats(ro.get(), &st) && st.loaded_from_footer && st.external_blob_count == 1);
+        std::vector<uint8_t> got_a, got_s;
+        FUZZ_CHECK(read_all(ro.get(), L"\\big_a.bin", &got_a) == 0 && got_a == data_a);
+        FUZZ_CHECK(read_all(ro.get(), L"\\small.bin", &got_s) == 0 && got_s == small_data);
+    }
+
+    // 6. Missing external blob resilience: delete upper.blobs/ -> big_a returns EIO cleanly, small.bin still 100% readable!
+    fs::remove_all(blobs_dir, ec);
+    FUZZ_CHECK(count_blob_files() == 0);
+    {
+        auto ro = plyfs::make_slab_backend_readonly(path_to_wide(dir));
+        FUZZ_CHECK(ro != nullptr);
+        std::vector<uint8_t> got_a, got_s;
+        FUZZ_CHECK(read_all(ro.get(), L"\\big_a.bin", &got_a) == EIO);
+        FUZZ_CHECK(read_all(ro.get(), L"\\small.bin", &got_s) == 0 && got_s == small_data);
+    }
+
+    std::printf("[fuzz] Part 5 (L2 External >8MiB Blob Promotion/Rollback/Compact-GC/Missing-Blob) done (checks=%d, fails=%d)\n",
+                g_checks, g_failures);
+}
+
 } // namespace
 
 int main() {
@@ -940,6 +1112,7 @@ int main() {
     run_part2_stateful_differential_fuzz(tmp);
     run_part3_corruption_and_self_heal_fuzz(tmp);
     run_part4_concurrency_stress(tmp);
+    run_part5_large_external_blob_lifecycle(tmp);
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1 - t0).count();
 

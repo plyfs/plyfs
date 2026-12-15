@@ -1165,7 +1165,7 @@ public:
                 const bool was_blob = node->is_external_blob;
                 hot_cache_.erase(id);
                 by_id_.erase(it);
-                if (was_blob) remove_external_blob_file(id);
+                if (was_blob && checkpoints_.empty()) remove_external_blob_file(id);
             }
         }
         return 0;
@@ -1267,7 +1267,7 @@ public:
             const bool was_blob = node->is_external_blob;
             hot_cache_.erase(nid);
             by_id_.erase(nid);
-            if (was_blob) remove_external_blob_file(nid);
+            if (was_blob && checkpoints_.empty()) remove_external_blob_file(nid);
         } else {
             node->unlinked = true;
         }
@@ -1352,7 +1352,7 @@ public:
                     const bool was_blob = target->is_external_blob;
                     hot_cache_.erase(tid);
                     by_id_.erase(tid);
-                    if (was_blob) remove_external_blob_file(tid);
+                    if (was_blob && checkpoints_.empty()) remove_external_blob_file(tid);
                 } else {
                     target->unlinked = true;
                 }

@@ -728,9 +728,9 @@ int cmd_salvage(const std::vector<std::string> &args,
         std::printf(
             "{\"ok\": true, \"id\": %s, \"from_registry\": %s, \"source\": %s, "
             "\"backend\": %s, \"loaded_from_footer\": %s, \"preview_only\": %s, "
-            "\"change_count\": %llu, \"files_exported\": %llu, \"total_bytes\": %llu, "
+            "\"change_count\": %llu, \"files_exported\": %llu, \"files_failed\": %llu, \"total_bytes\": %llu, "
             "\"deletions_recorded\": %llu, \"out_dir\": %s, \"manifest_file\": %s, "
-            "\"patch_written\": %s, \"patch_file\": %s, \"changes\": %s}\n",
+            "\"patch_written\": %s, \"patch_file\": %s, \"warnings\": %s, \"changes\": %s}\n",
             json::quote(resolved_id).c_str(),
             resolved_from_registry ? "true" : "false",
             json::quote(to_generic_string(cow_source)).c_str(),
@@ -739,12 +739,14 @@ int cmd_salvage(const std::vector<std::string> &args,
             preview_only ? "true" : "false",
             static_cast<unsigned long long>(res.changes.size()),
             static_cast<unsigned long long>(res.files_exported),
+            static_cast<unsigned long long>(res.files_failed),
             static_cast<unsigned long long>(res.total_bytes),
             static_cast<unsigned long long>(res.deletions_recorded),
             json::quote(out_dir.empty() ? std::string{} : to_generic_string(out_dir)).c_str(),
             json::quote(res.manifest_file.empty() ? std::string{} : to_generic_string(res.manifest_file)).c_str(),
             res.patch_written ? "true" : "false",
             json::quote(patch_file.empty() ? std::string{} : to_generic_string(patch_file)).c_str(),
+            json::string_array(res.warnings).c_str(),
             files_json.str().c_str());
         return 0;
     }
@@ -793,6 +795,13 @@ int cmd_salvage(const std::vector<std::string> &args,
     }
     if (res.patch_written) {
         std::printf("  patch    : %s\n", to_generic_string(patch_file).c_str());
+    }
+    if (res.files_failed > 0 || !res.warnings.empty()) {
+        std::printf("  warnings : %llu file(s) failed to export\n",
+                    static_cast<unsigned long long>(res.files_failed));
+        for (const auto &w : res.warnings) {
+            std::printf("    ! %s\n", w.c_str());
+        }
     }
     return 0;
 }

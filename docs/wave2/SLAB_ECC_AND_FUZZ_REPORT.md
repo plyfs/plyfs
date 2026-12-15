@@ -3,7 +3,7 @@
 > 测试环境：Windows x64（WinFsp 实盘驱动 + MSYS2 MinGW64 GCC 16 / LLD 22）及 GitHub Actions 四平台 CI（`windows-latest`、`ubuntu-24.04`、`ubuntu-24.04-arm`、`macos-latest`）  
 > 核心实现：[`src/unionfs/slab_ecc.h`](../../src/unionfs/slab_ecc.h)、[`src/unionfs/slab_backend.h`](../../src/unionfs/slab_backend.h)、[`src/unionfs/slab_backend.cpp`](../../src/unionfs/slab_backend.cpp)、[`src/cowgit/cowgit_main.cpp`](../../src/cowgit/cowgit_main.cpp)  
 > 自动化测试：[`tests/test_slab_fuzz.cpp`](../../tests/test_slab_fuzz.cpp)、[`tests/test_slab_backend.cpp`](../../tests/test_slab_backend.cpp)、[`tools/verify_slab_ecc_and_cowgit_fuzz.py`](../../tools/verify_slab_ecc_and_cowgit_fuzz.py)  
-> 结论：C++ 内核 Fuzz **69,119 / 69,119 项检查全过（0 失败，2.34s）**；Linux x64 & ARM64 **ASan + UBSan + LSan / TSan** 全程 **0 越界、0 泄漏、0 UB、0 数据竞争**；Windows 实盘 E2E Fuzz **Suite A+B / C / D 全部通过（47.6s，0 差异、0 数据丢失、0 FSMonitor 漂移）**；四平台 GitHub Actions CI（Run [`49583737260`](https://github.com/plyfs/plyfs/actions/runs/49583737260)）**4 / 4 全部绿灯**。
+> 结论：C++ 内核 Fuzz **69,160 / 69,160 项检查全过（0 失败，2.68s）**；Linux x64 & ARM64 **ASan + UBSan + LSan / TSan** 全程 **0 越界、0 泄漏、0 UB、0 数据竞争**；Windows 实盘 E2E Fuzz **Suite A+B / C / D / E（含 L2 `> 8 MiB` 大文件 Blob 专项）全部通过（0 差异、0 数据丢失、0 FSMonitor 漂移）**；四平台 GitHub Actions CI **4 / 4 全部绿灯**。
 
 ---
 
@@ -40,7 +40,7 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 
 ## 3. 测试数据明细
 
-### 3.1 C++ 内核 Fuzz 套件（`test_slab_fuzz`，69,119 / 69,119 通过，2.34s）
+### 3.1 C++ 内核 Fuzz 套件（`test_slab_fuzz`，69,160 / 69,160 通过，2.68s）
 
 | 阶段 | 测试维度与负载 | 校验次数 | 失败数 | 状态 |
 | :--- | :--- | ---: | ---: | :---: |
@@ -48,7 +48,8 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 | **Part 2** | **2,500 步状态机差分 Oracle**：随机混合创建/随机偏移覆写/LZ4 压缩/稀疏写/截断/`chmod`/符号链接/目录重命名/Checkpoint/Rollback/在线 Compact/冷重启 reopen，全程对比内存 Oracle（峰值 437 节点） | 67,713 | 0 | PASS |
 | **Part 3** | **定向磁盘破坏与抗畸形 Fuzz**：擦除 Slot A / Slot B / 双槽全毁；Footer 160 B 连续 XOR 突发 + 砸毁 `RecordHeader` 与 `FooterTrailer`；8 KiB（2×4 KiB）扇区全零擦除（只读内存覆盖自愈 + 读写就地修复）；`read()` LZ4 失败实时自愈；16 KiB 超限坏洞 `SLB2` 重同步；100 组随机畸形二进制截断/位翻转（零崩溃） | 418 | 0 | PASS |
 | **Part 4** | **5 线程并发压力测试**：多线程并发读写、热路径查询与后台 `compact` / `write_footer` / `scrub` 交错执行 | 7 | 0 | PASS |
-| **合计** | `test_slab_fuzz.exe`（Windows x64 Release，单次运行 `2.34s`） | **69,119** | **0** | **PASS** |
+| **Part 5** | **L2 外部大文件 Blob（`> 8 MiB`）全生命周期**：跨 8 MiB 阈值增量晋升（`9.125 MiB` + `8.5 MiB`）、3 MiB 处中段覆写、`truncate` 截断、**Checkpoint + 删除大文件 + 新建 `8.25 MiB` 大文件 → Rollback 恢复原 Blob 并自动 GC 孤儿 Blob**、删除 + `compact` 孤儿回收、Footer 冷重启、以及移除 `upper.blobs/` 后大文件 cleanly 返回 `EIO` 且内联小文件 100% 可读 | 41 | 0 | PASS |
+| **合计** | `test_slab_fuzz.exe`（Windows x64 Release，单次运行 `2.68s`） | **69,160** | **0** | **PASS** |
 
 ### 3.2 Windows 实盘 E2E Fuzz 套件（`tools/verify_slab_ecc_and_cowgit_fuzz.py`，47.6s）
 
@@ -57,6 +58,7 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 | **Suite A+B** | **原生 Git vs CowGit+PLYSLAB3+FSMonitor+Shim 差分 Fuzz**：25 轮随机混合跟踪文件修改、未跟踪文件、忽略文件、删除、`clean -fd`/`-fdx`、`reset --hard`、`switch --detach`、`commit`，外加 Shim CLI 路径参数（`checkout -- <path>`）与 dry-run（`clean -nfd`）安全护栏 | 每一步严格对比：`git status`（FSMonitor 开启 vs `core.fsmonitor=false`）**0 漂移**；与原生 `git worktree` 整树文件 SHA-256 哈希 **25/25 轮 0 差异**；`clean -nfd` 零误删 | PASS |
 | **Suite C** | **三重磁盘损坏自愈与离线抢救**：写入 37 个文件（含改写、删除、36 个 12 KiB 混合压缩/不可压缩二进制块，生成 `> 260 KiB` 多条带 `upper.slab`），卸载后同时注入：① 抹除超级块 Slot A `[0..63]`；② 连续 8 KiB（2×4 KiB）坏扇区清零；③ 砸毁 Footer 内部 128 B 连续字节 | `cowgit slab verify` 准确返回非零退出码并检出 `corrupted_pages=2`；`cowgit slab repair` 100% 自愈（`healthy=true, repaired_pages=2, unrecoverable_pages=0`）；`cowgit salvage` 无驱动离线导出全部 37 个文件 + 删除记录 + patch，**逐字节 100% 一致** | PASS |
 | **Suite D** | **8 轮连续 `kill -9` 混沌强杀 + 自动恢复**：每轮在挂载点写入新文件，读取 `cowgit list --tsv` 守护进程 PID 后直接 `taskkill /F` 强杀 WinFsp 挂载进程，随后调用 `cowgit recover` 自动拉起恢复 | **8 / 8 轮强杀恢复全部通过**，历史与当轮全部文件 **0 丢失、0 损坏**，恢复后 FSMonitor 与全量扫描 **0 漂移** | PASS |
+| **Suite E** | **L2 外部大文件 Blob（`> 8 MiB`）实盘全生命周期**：写入 `9.5 MiB` + `8.5 MiB` 双大文件与小文件 → 卸载核验 `upper.blobs/`（2 文件 / `18 MiB`）与全量 `salvage` SHA-256 一致 → 重挂执行 4 MiB 处 64 KiB 覆写 + 删除第 2 个大文件 + `slab compact` 孤儿回收（缩减为 1 文件）→ 删空 `upper.blobs/` 测 `cowgit salvage` 降级抢救 | `5.5s` 全部通过：双大文件 `salvage` 逐字节一致；`compact` 精确回收孤儿 Blob；删空 `upper.blobs/` 后 `salvage` 准确告警 `files_failed=1`、清理半截输出、`SALVAGE_MANIFEST.txt` 标记 `[FAILED]`，且 **100% 无损抢救全部健康小文件与 `.patch`** | PASS |
 
 ### 3.3 四平台 GitHub Actions CI 验证（Run `49583737260`）
 
@@ -86,3 +88,5 @@ python tools/verify_slab_ecc_and_cowgit_fuzz.py
 3. **POSIX `-std=c99` 与 macOS Xcode 26 libc++ 头文件兼容**（[`include/plyfs_fuse3/fuse3/fuse.h`](../../include/plyfs_fuse3/fuse3/fuse.h)、[`examples/fuse3-dropin/passthrough_fuse3.c`](../../examples/fuse3-dropin/passthrough_fuse3.c)、[`tests/test_fuse3_dropin_abi.cpp`](../../tests/test_fuse3_dropin_abi.cpp)）：补全 `_POSIX_C_SOURCE`/`_DARWIN_C_SOURCE` 与 `st_atimespec` 适配，并调整 C++ 标准头顺序避免 `timespec` 宏污染 `<__thread/support/pthread.h>`。
 4. **Windows CI 链接稳定性与环境隔离**（[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)）：MSYS2 引入 `mingw-w64-x86_64-lld`（`-fuse-ld=lld`）消除 GNU `ld` 链接 `--export-all-symbols` 导入库偶发退出码 `67` 的问题；为 `test_cowgit_submount_isolation` 补充 Git 路径；修正 Windows 无驱动 Runner 与 macOS NFSv3 测试跳过条件。
 5. **`SlabBackend::read()` 与在线 `compact()` 并发锁竞争修复**（[`src/unionfs/slab_backend.cpp`](../../src/unionfs/slab_backend.cpp)）：`read()` 改为在 extent 磁盘读取循环全程持有 `shared_lock<shared_mutex>(mu_)`（仅触发 LZ4 实时自愈升级写锁时释放），并校验 `file_size`/`last_write_time`/`has_pending` 后再写回 `hot_cache_`，根除了与并发 `compact()` 切换 `fd_` 及重排 `slab_offset` 的竞态（并经 Linux x64/ARM64 TSan 实测零竞争通过）。
+6. **L2 外部 Blob 在 Checkpoint 存在时被过早物理删除**（[`src/unionfs/slab_backend.cpp`](../../src/unionfs/slab_backend.cpp)）：`close()`、`unlink()` 与 `rename()` 覆盖目标时仅在 `checkpoints_.empty()` 才立即删除 `upper.blobs/<id>.bin`，避免先打 Checkpoint 再删大文件后执行 `rollback` 导致节点复活但 Blob 文件缺失；孤儿 Blob 统一由 `rollback` / `compact` 的 `prune_orphan_blobs_locked()` 精确回收。
+7. **`cowgit salvage` 单 Blob 缺失导致整盘抢救中断**（[`src/cowgit/cowgit_diff.h`](../../src/cowgit/cowgit_diff.h)、[`src/cowgit/cowgit_diff.cpp`](../../src/cowgit/cowgit_diff.cpp)、[`src/cowgit/cowgit_main.cpp`](../../src/cowgit/cowgit_main.cpp)）：改为尽力而为（best-effort）降级导出——读取失败时自动清理半截残片文件、记录 `files_failed` 与 `warnings`、在 `SALVAGE_MANIFEST.txt` 标记 `! <path> [FAILED: ...]` 并继续抢救其余全部健康小文件与 `.patch`。

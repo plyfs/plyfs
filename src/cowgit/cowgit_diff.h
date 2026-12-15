@@ -161,6 +161,7 @@ struct SalvageResult {
     std::string backend_kind;          // "slab", "ntfs", or "empty"
     bool loaded_from_footer = false;   // true when SlabUpper fast-loaded from Tail Index Footer
     uint64_t files_exported = 0;
+    uint64_t files_failed = 0;
     uint64_t total_bytes = 0;
     uint64_t deletions_recorded = 0;
     bool patch_written = false;
@@ -168,6 +169,7 @@ struct SalvageResult {
     fs::path patch_file;
     fs::path manifest_file;
     std::vector<CowChange> changes;
+    std::vector<std::string> warnings;
 };
 
 /// Driver-free offline recovery from a CowGit upper layer (`cow/` dir or raw `upper.slab` file).

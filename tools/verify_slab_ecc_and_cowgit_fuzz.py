@@ -414,11 +414,126 @@ def test_suite_d_chaos_kill9_recovery(tmp: Path) -> None:
         run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
 
 
+def test_suite_e_l2_external_blobs(tmp: Path) -> None:
+    print("\n=== Fuzz Suite E: L2 External Large-File Blobs (>8MiB), Compact GC, Salvage & Missing-Blob Degradation ===")
+    base = setup_base_repo(tmp / "suite_e")
+    wt = tmp / "suite_e" / "wt_l2"
+    wt_cmd = [str(COWGIT), "worktree", "add", str(wt), "-b", "l2-br", "main", "--json"]
+    if sys.platform != "win32":
+        wt_cmd.extend(["--upper-backend", "slab"])
+    r = run(wt_cmd, cwd=base)
+    info = json.loads(r.stdout)
+    wt_id = info["id"]
+    wt_store = get_wt_store(base, wt_id)
+    cow_dir = wt_store / "cow"
+    slab_file = cow_dir / "upper.slab"
+    blobs_dir = cow_dir / "upper.blobs"
+
+    def make_fast_blob(total_bytes: int, seed_byte: int) -> bytes:
+        # Construct deterministic incompressible-ish multi-MiB buffer rapidly
+        block = hashlib.sha256(bytes([seed_byte])).digest()
+        chunks = []
+        rem = total_bytes
+        idx = 0
+        while rem > 0:
+            # 64 KiB varied block
+            take = min(65536, rem)
+            b = bytes((block[i & 31] ^ ((idx + (i >> 8)) & 0xFF)) for i in range(take))
+            chunks.append(b)
+            rem -= take
+            idx += 1
+        return b"".join(chunks)
+
+    try:
+        blob_a = make_fast_blob(9 * 1024 * 1024 + 512 * 1024, 0xA1)  # 9.5 MiB
+        blob_b = make_fast_blob(8 * 1024 * 1024 + 512 * 1024, 0xB2)  # 8.5 MiB
+        small_a = b"edited-small-alongside-l2-blobs\n" * 40
+        small_new = b"brand-new-small-file-for-salvage\n" * 20
+
+        (wt / "models").mkdir()
+        (wt / "models" / "weights_a.bin").write_bytes(blob_a)
+        (wt / "models" / "weights_b.bin").write_bytes(blob_b)
+        (wt / "src" / "a.txt").write_bytes(small_a)
+        (wt / "src" / "keep_small.txt").write_bytes(small_new)
+        (wt / "src" / "b.txt").unlink()
+
+        # 1. Unmount & verify stats + physical upper.blobs/ count
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        st = json.loads(run([str(COWGIT), "slab", "stats", wt_id, "--json"], cwd=base).stdout)
+        assert st["external_blob_count"] == 2, st
+        assert st["external_blob_bytes"] == len(blob_a) + len(blob_b), st
+        blob_files = sorted(blobs_dir.glob("*.bin"))
+        assert len(blob_files) == 2, blob_files
+
+        # 2. Full offline salvage (direct upper.slab path) exports BOTH >8MiB blobs + small files byte-exact
+        salv1_out = tmp / "suite_e" / "salv1_out"
+        salv1_patch = tmp / "suite_e" / "salv1.patch"
+        rs1 = run(
+            [str(COWGIT), "salvage", str(slab_file),
+             "--base", str(base), "--out", str(salv1_out), "--patch", str(salv1_patch), "--json"],
+            cwd=base,
+        )
+        sj1 = json.loads(rs1.stdout)
+        assert sj1["ok"] and sj1["files_exported"] == 4 and sj1["files_failed"] == 0 and sj1["deletions_recorded"] == 1, sj1
+        assert hashlib.sha256((salv1_out / "models" / "weights_a.bin").read_bytes()).hexdigest() == hashlib.sha256(blob_a).hexdigest()
+        assert hashlib.sha256((salv1_out / "models" / "weights_b.bin").read_bytes()).hexdigest() == hashlib.sha256(blob_b).hexdigest()
+        assert (salv1_out / "src" / "a.txt").read_bytes() == small_a
+        assert (salv1_out / "src" / "keep_small.txt").read_bytes() == small_new
+
+        # 3. Remount -> overwrite middle of weights_a.bin + delete weights_b.bin -> unmount -> compact GC!
+        run([str(COWGIT), "mount", wt_id], cwd=base)
+        patch_mid = b"\x5A\xA5\x3C\xC3" * (16 * 1024)  # 64 KiB
+        mid_off = 4 * 1024 * 1024
+        with open(wt / "models" / "weights_a.bin", "r+b") as f:
+            f.seek(mid_off)
+            f.write(patch_mid)
+        blob_a_mut = bytearray(blob_a)
+        blob_a_mut[mid_off : mid_off + len(patch_mid)] = patch_mid
+        (wt / "models" / "weights_b.bin").unlink()
+
+        run([str(COWGIT), "unmount", wt_id], cwd=base)
+        run([str(COWGIT), "slab", "compact", wt_id, "--json"], cwd=base)
+        st2 = json.loads(run([str(COWGIT), "slab", "stats", wt_id, "--json"], cwd=base).stdout)
+        assert st2["external_blob_count"] == 1 and st2["external_blob_bytes"] == len(blob_a_mut), st2
+        remaining_blobs = sorted(blobs_dir.glob("*.bin"))
+        assert len(remaining_blobs) == 1, remaining_blobs
+
+        # Verify mutated 9.5 MiB blob survived compact cleanly
+        salv2_out = tmp / "suite_e" / "salv2_out"
+        rs2 = run([str(COWGIT), "salvage", str(slab_file), "--out", str(salv2_out), "--json"], cwd=base)
+        sj2 = json.loads(rs2.stdout)
+        assert sj2["ok"] and sj2["files_exported"] == 3 and sj2["files_failed"] == 0, sj2
+        assert hashlib.sha256((salv2_out / "models" / "weights_a.bin").read_bytes()).hexdigest() == hashlib.sha256(bytes(blob_a_mut)).hexdigest()
+
+        # 4. Missing-Blob Graceful Degradation: remove upper.blobs/ and salvage -> MUST warn & recover ALL small files!
+        shutil.rmtree(blobs_dir)
+        salv3_out = tmp / "suite_e" / "salv3_out"
+        salv3_patch = tmp / "suite_e" / "salv3.patch"
+        rs3 = run(
+            [str(COWGIT), "salvage", str(slab_file),
+             "--base", str(base), "--out", str(salv3_out), "--patch", str(salv3_patch), "--json"],
+            cwd=base,
+        )
+        sj3 = json.loads(rs3.stdout)
+        assert sj3["ok"] and sj3["files_exported"] == 2 and sj3["files_failed"] == 1, sj3
+        assert len(sj3["warnings"]) >= 1 and "weights_a.bin" in sj3["warnings"][0], sj3
+        assert not (salv3_out / "models" / "weights_a.bin").exists(), "partial broken blob file was left behind!"
+        assert (salv3_out / "src" / "a.txt").read_bytes() == small_a
+        assert (salv3_out / "src" / "keep_small.txt").read_bytes() == small_new
+        manifest_txt = (salv3_out / "SALVAGE_MANIFEST.txt").read_text(encoding="utf-8")
+        assert "!  models/weights_a.bin  [FAILED:" in manifest_txt, manifest_txt
+        assert salv3_patch.is_file() and "edited-small-alongside-l2-blobs" in salv3_patch.read_text(encoding="utf-8")
+
+        print("  [OK] Suite E: L2 >8MiB blobs (18MiB promote, mid-overwrite, compact GC, salvage & missing-blob partial recovery) passed!")
+    finally:
+        run([str(COWGIT), "worktree", "remove", wt_id, "--force"], cwd=base, check=False)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="PLYSLAB3 + CowGit Real-Mount E2E Fuzz Suite")
     parser.add_argument(
         "--only",
-        choices=["suite_a", "suite_c", "suite_d"],
+        choices=["suite_a", "suite_c", "suite_d", "suite_e"],
         default=None,
         help="Run only a single fuzz suite",
     )
@@ -433,6 +548,8 @@ def main() -> None:
             test_suite_c_ecc_repair_and_salvage(tmp)
         if args.only in (None, "suite_d"):
             test_suite_d_chaos_kill9_recovery(tmp)
+        if args.only in (None, "suite_e"):
+            test_suite_e_l2_external_blobs(tmp)
         print(f"\nALL COWGIT E2E FUZZ SUITES PASSED in {time.time() - t0:.1f}s!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
