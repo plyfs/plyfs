@@ -211,7 +211,7 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 11 个沙箱与 worktree 工具），或一键写入 Agent 配置
+# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 14 个沙箱、worktree 与诊断工具），或一键写入 Agent 配置
 cowgit mcp
 cowgit mcp install --all        # 自动配置 Antigravity、Claude Code、Codex CLI、Cursor（或指定 --agy/--claude/--codex/--cursor）
 cowgit mcp uninstall --all --dry-run
@@ -261,7 +261,32 @@ cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
 cowgit env prune --drop <snapshot_key> [--dry-run]
 ```
 
-完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)、[Env 快照与依赖存储文档](wave2/PLYFS_ENV_AND_DEV.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
+### 自愈 `PLYSLAB3` 单文件写层（`cowgit slab`）与离线抢救（`cowgit salvage`，`v0.5.0-r1+`）
+
+在 Windows WinFsp（默认开启）与 Linux FUSE3（`--upper slab`）下，CowGit 将工作区修改存入单文件日志结构 **`PLYSLAB3`**（`cow/upper.slab`，超过 `8 MiB` 的大文件自动外置到 `cow/upper.blobs/`），内置 128 B 双槽超级块、交织 `RS(255,223)` 索引 Footer 纠错（约 14.3% Footer 冗余）与流式 RAID-6 `P+Q` 数据条带（默认 `K=64, P=2` 仅约 3.125% 开销，可通过 `PLYFS_SLAB_DATA_ECC=off|3|6` 调节）：
+
+```bash
+# 在 Linux FUSE3 上启用单文件 PLYSLAB3（Windows WinFsp 已默认启用）
+cowgit worktree add ../feat-x -b feat/x --upper slab
+
+# 查看上层体积、LZ4 压缩率、外置大文件 Blob 与 ECC 条带/自愈统计
+cowgit slab stats <id|path|upper.slab> [--json]
+
+# 全盘 ECC 完整性巡检（受损返回非零退出码）与就地自愈修复
+cowgit slab verify <id|path|upper.slab> [--json]
+cowgit slab repair <id|path|upper.slab> [--json]
+
+# 在线压缩整理：回收死空间、重写 RS Footer 并清理孤儿 >8MiB Blob
+cowgit slab compact <id|path|upper.slab> [--json]
+
+# 免驱动离线抢救（无需 WinFsp/FUSE3；单 Blob 缺失自动降级告警并抢救其余文件；支持 Windows >260 超长路径）
+cowgit salvage <id|path|upper.slab> --out ./salvaged --patch ./salvaged.patch [--json]
+
+# 一键恢复全局 .cowgit 仓库下所有未挂载或异常退出的工作区
+cowgit recover --all [--frontend winfsp|dokan|fuse3]
+```
+
+完整设计见 [CowGit 设计文档](cowgit/DESIGN.md)、[PLYSLAB3 自愈纠错与压测报告](wave2/SLAB_ECC_AND_FUZZ_REPORT.md)、[Env 快照与依赖存储文档](wave2/PLYFS_ENV_AND_DEV.md)，AI 编码助手一键插件接入见 [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md)（支持 Antigravity、Codex CLI、Claude Code、Grok Build、Cursor 等）。
 
 ---
 

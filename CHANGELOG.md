@@ -4,6 +4,29 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.0-r1] - 2026-12-16 (Self-Healing PLYSLAB3 ECC Upper Layer, Cross-Platform SlabUpper, O(1) Virtual Git & Offline Salvage)
+
+> Pre-release `r1` for `v0.5.0` (`r2` will integrate the Linux FUSE direct-build & ELF FUSE runner milestone before final `v0.5.0`).
+
+### Added
+- **Self-Healing `PLYSLAB3` Single-File `SlabUpper` with Reed-Solomon & RAID-6 `P+Q` ECC**:
+  - Added pure-MIT `GF(2^8)` systematic shortened `RS(255,223)` (up to 64-way interleaved, surviving up to 1,024 B continuous bursts) and 4 KiB page RAID-6 `P+Q` erasure codec in [`src/unionfs/slab_ecc.h`](src/unionfs/slab_ecc.h).
+  - Upgraded `SlabBackend` ([`src/unionfs/slab_backend.h`](src/unionfs/slab_backend.h), [`src/unionfs/slab_backend.cpp`](src/unionfs/slab_backend.cpp)) to **`PLYSLAB3`**: 128 B Dual-Slot Superblock (`Slot A [0..63]` + `Slot B [64..127]` with Anti-Wipe Safety Valve and backward read compatibility for `PLYSLAB2`), ~14.3% interleaved `RS(255,223)` Tail Index Footer (`kFooterVersionV2`, zero RS CPU cost on healthy reads), streaming RAID-6 `P+Q` data stripes (default `K=64, P=2`, ~3.125% overhead; configurable via `PLYFS_SLAB_DATA_ECC=off|3|6`), automatic live self-healing on LZ4 read failures, `SLB2` magic resync scanner for beyond-ECC damage, and L2 `> 8 MiB` external blob separation (`upper.blobs/<id>.bin`).
+  - Added `cowgit slab stats|compact|verify|repair <id|path>` CLI commands and enabled `SlabUpper` by default on Windows WinFsp (`--upper slab` supported cross-platform on Linux FUSE3 `plyfs-fuse-overlay` with durable POSIX `symlink` and `chmod` mode bits).
+- **O(1) Virtual Git Workflows, Offline Driver-Free Salvage & Global Auto-Recovery**:
+  - Added `cowgit salvage <id|path|upper.slab> [--out <dir>] [--patch <file>]` driver-free offline recovery with best-effort partial salvage on missing external blobs (`files_failed` + `warnings` + `SALVAGE_MANIFEST.txt` `[FAILED]` markers) and native Win32 `\\?\` `> 260`-char long-path export.
+  - Added HEAD-keyed index/seed cache, O(1) virtual `switch` / `checkout` / `reset --hard` / `clean`, `SlabUpper` worktree stash, `cowgit recover --all`, and zero-admin auto-recover service.
+- **Python SDK Standalone Wheel Builder & Examples**:
+  - Added standalone wheel build tooling and 3 runnable examples (encrypted `BlockSource`, `SqliteFS`, `PyExFatFS`) in `bindings/python/`.
+- **Comprehensive Fuzz, Sanitizer, Scale & Multi-Platform E2E Verification**:
+  - Added [`tests/test_slab_fuzz.cpp`](tests/test_slab_fuzz.cpp) (69,160 checks across ECC math, 2,500-op stateful differential oracle, disk corruption & malformed binary fuzzing, 5-thread concurrency, and L2 `> 8 MiB` blobs), permanently gated in Linux x86_64 & ARM64 CI under **ASan + UBSan + LSan** and **TSan** (0 errors, 0 leaks, 0 races).
+  - Added [`tests/bench_slab_scale_soak.cpp`](tests/bench_slab_scale_soak.cpp) (10,000 files / 107.4 MiB: `9.52 ms` Windows / `7.25 ms` Linux healthy RS Footer cold-open vs `578 ms` / `329 ms` WAL replay; 82% dead-space online concurrent compaction reclaiming 81.1% with 0 errors) and [`tools/verify_slab_ecc_and_cowgit_fuzz.py`](tools/verify_slab_ecc_and_cowgit_fuzz.py) (Suites A–H running live on Windows WinFsp + Dokany 2 and Linux FUSE3 CI). Full data archived in [`docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md`](docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md).
+
+### Fixed
+- **SlabUpper Concurrency & L2 Blob Checkpoint Safety**: Held `shared_lock<shared_mutex>` across `SlabBackend::read()` extent reads to eliminate concurrent `compact()` races, and deferred physical `upper.blobs/` deletion while checkpoints exist so rollback restores deleted `> 8 MiB` blobs cleanly.
+- **Linux FUSE3 Unmount Flush Race**: Updated `cowgit_engine_linux.cpp` and `plyfs_fuse_overlay_main.cpp` to wait for graceful exit after `fusermount3 -u` and shield teardown from `SIGTERM`/`SIGINT` so `SlabUpper` reliably flushes final `P+Q` stripes and RS Footer.
+- **Cross-Platform SDK, Packaging & CI Fixes**: Fixed `PlyfsFuseOperations` `mknod` Python ctypes ABI layout, POSIX `-std=c99` / macOS Xcode 26 `<fuse3/fuse.h>` header compatibility, Linux `PLYFS_FUSE_OVERLAY_BIN` discovery, Alpine APK `-rN` pre-release version mapping, and Windows MSYS2 `lld` linking.
+
 ## [0.4.0] - 2026-12-14 (CowGit High-Availability & FSMonitor v2, Indexed DwarFS Env Snapshots, Drop-in FUSE3/FUSE2 SDK & Writable Backends)
 
 ### Added

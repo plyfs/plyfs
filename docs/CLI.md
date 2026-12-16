@@ -212,7 +212,7 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools), or auto-register in AI agents
+# Start stdio JSON-RPC 2.0 MCP server (14 sandbox, worktree & doctor tools), or auto-register in AI agents
 cowgit mcp
 cowgit mcp install --all        # Antigravity, Claude Code, Codex CLI, Cursor (or --agy/--claude/--codex/--cursor)
 cowgit mcp uninstall --all --dry-run
@@ -262,7 +262,32 @@ cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
 cowgit env prune --drop <snapshot_key> [--dry-run]
 ```
 
-See [CowGit Design Specification](cowgit/DESIGN.md), [PlyFS Env & Dev Design](wave2/PLYFS_ENV_AND_DEV.md), and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).
+### Self-Healing `PLYSLAB3` Upper Layer (`cowgit slab`) & Offline Recovery (`cowgit salvage`, `v0.5.0-r1+`)
+
+On Windows WinFsp (default) and Linux FUSE3 (`--upper slab`), CowGit stores workspace edits in a single log-structured **`PLYSLAB3`** file (`cow/upper.slab`, with `> 8 MiB` large files separated into `cow/upper.blobs/`) protected by a 128 B Dual-Slot Superblock, interleaved `RS(255,223)` Index Footer ECC (~14.3% footer overhead), and streaming RAID-6 `P+Q` data stripes (default `K=64, P=2`, ~3.125% overhead; configurable via `PLYFS_SLAB_DATA_ECC=off|3|6`):
+
+```bash
+# Create a worktree explicitly using single-file PLYSLAB3 on Linux FUSE3 (default on Windows WinFsp)
+cowgit worktree add ../feat-x -b feat/x --upper slab
+
+# Inspect slab live bytes, LZ4 ratio, external blobs, and ECC stripe/repair counters
+cowgit slab stats <id|path|upper.slab> [--json]
+
+# Full-slab ECC integrity verification (non-zero exit code on corruption) and in-place self-healing
+cowgit slab verify <id|path|upper.slab> [--json]
+cowgit slab repair <id|path|upper.slab> [--json]
+
+# Online compaction: reclaim dead WAL space, rewrite RS Footer, and GC orphan >8MiB blobs
+cowgit slab compact <id|path|upper.slab> [--json]
+
+# Driver-free offline salvage (works even without WinFsp/FUSE3; best-effort on missing blobs; >260-char Win32 paths supported)
+cowgit salvage <id|path|upper.slab> --out ./salvaged --patch ./salvaged.patch [--json]
+
+# Recover all unmounted / crashed workspaces across global .cowgit stores
+cowgit recover --all [--frontend winfsp|dokan|fuse3]
+```
+
+See [CowGit Design Specification](cowgit/DESIGN.md), [PLYSLAB3 ECC & Fuzz Report](wave2/SLAB_ECC_AND_FUZZ_REPORT.md), [PlyFS Env & Dev Design](wave2/PLYFS_ENV_AND_DEV.md), and the cross-harness [`plyfs-cowgit` Agent Plugin](../plugins/plyfs-cowgit/README.md) (Antigravity, Codex CLI, Claude Code, Grok Build, Cursor, etc.).
 
 ---
 
