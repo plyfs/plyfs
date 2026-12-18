@@ -70,6 +70,41 @@ void CachedPosixFsOps::invalidate_meta_all() {
     meta_cache_.clear();
 }
 
+void CachedPosixFsOps::invalidate_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        clear_cache();
+        return;
+    }
+    const std::string norm = normalize_key(path);
+    if (norm.empty()) {
+        clear_cache();
+        return;
+    }
+    std::vector<std::shared_ptr<PooledHandle>> to_close;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        meta_cache_.erase(norm);
+        const size_t slash = norm.rfind('/');
+        const std::string parent = (slash == std::string::npos) ? std::string() : norm.substr(0, slash);
+        meta_cache_.erase(parent);
+        handle_cache_.erase_if([&](const std::string &k, std::shared_ptr<PooledHandle> &h) {
+            if (k == norm) {
+                to_close.push_back(std::move(h));
+                return true;
+            }
+            return false;
+        });
+        data_cache_.erase_if([&](const DataCacheKey &k, std::shared_ptr<const std::vector<uint8_t>> &v) {
+            if (k.path == norm) {
+                const size_t sz = v ? v->size() : 0;
+                data_bytes_ = (data_bytes_ >= sz) ? (data_bytes_ - sz) : 0;
+                return true;
+            }
+            return false;
+        });
+    }
+}
+
 PosixCacheStats CachedPosixFsOps::cache_stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     PosixCacheStats copy = stats_;

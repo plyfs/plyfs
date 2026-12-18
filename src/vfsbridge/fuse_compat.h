@@ -302,6 +302,7 @@ extern "C" {
 #endif
 
 VFSBRIDGE_API struct plyfs_fuse_context *plyfs_fuse_get_context(void);
+VFSBRIDGE_API void *plyfs_fuse_get_dispatch_cookie(void);
 
 #ifdef __cplusplus
 } // extern "C"

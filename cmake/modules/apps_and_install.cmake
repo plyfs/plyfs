@@ -221,6 +221,7 @@ install(TARGETS plyfs-sdk
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 set(PLYFS_PC_CORE_LIBS "-lplyfs")
+set(PLYFS_PC_EXTRA_CFLAGS " -I\${includedir}/plyfs_linux_compat")
 set(PLYFS_WIN_CORE_IMPLIB "libplyfs.dll.a")
 if(_UNIONFS_EXTERNAL_PLYFS)
     install(FILES $<TARGET_LINKER_FILE:plyfs::plyfs>
@@ -233,6 +234,9 @@ else()
 endif()
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
+)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_linux_compat/"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_linux_compat"
 )
 install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/vfsbridge/plyfs_vfs_c.h"

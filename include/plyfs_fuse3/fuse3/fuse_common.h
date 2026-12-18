@@ -10,6 +10,7 @@
 #ifndef PLYFS_DROPIN_FUSE3_FUSE_COMMON_H
 #define PLYFS_DROPIN_FUSE3_FUSE_COMMON_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -168,11 +169,127 @@ PLYFS_SDK_API int64_t plyfs_fuse_buf_copy(struct fuse_bufvec *dst,
                                           struct fuse_bufvec *src,
                                           int flags);
 
+#ifndef FUSE_MAKE_VERSION
+#define FUSE_MAKE_VERSION(maj, min) ((maj) * 10 + (min))
+#endif
+#ifndef FUSE_MAJOR_VERSION
+#define FUSE_MAJOR_VERSION 3
+#endif
+#ifndef FUSE_MINOR_VERSION
+#define FUSE_MINOR_VERSION 16
+#endif
+
 static inline int64_t fuse_buf_copy(struct fuse_bufvec *dst,
                                     struct fuse_bufvec *src,
                                     enum fuse_buf_copy_flags flags) {
     return plyfs_fuse_buf_copy(dst, src, (int)flags);
 }
+
+/* ------------------------------------------------------------------ */
+/*  FUSE3 Logging API (fuse_log.h / fuse_common.h)                    */
+/* ------------------------------------------------------------------ */
+
+enum fuse_log_level {
+    FUSE_LOG_EMERG = 0,
+    FUSE_LOG_ALERT = 1,
+    FUSE_LOG_CRIT = 2,
+    FUSE_LOG_ERR = 3,
+    FUSE_LOG_WARNING = 4,
+    FUSE_LOG_NOTICE = 5,
+    FUSE_LOG_INFO = 6,
+    FUSE_LOG_DEBUG = 7
+};
+
+typedef void (*fuse_log_func_t)(enum fuse_log_level level, const char *fmt, va_list ap);
+
+#ifndef fuse_log
+#define fuse_log          plyfs_ll_fuse_log
+#endif
+#ifndef fuse_set_log_func
+#define fuse_set_log_func plyfs_ll_fuse_set_log_func
+#endif
+
+PLYFS_SDK_API void plyfs_ll_fuse_log(enum fuse_log_level level, const char *fmt, ...);
+PLYFS_SDK_API void plyfs_ll_fuse_set_log_func(fuse_log_func_t func);
+
+/* ------------------------------------------------------------------ */
+/*  Shared Session, Command-Line, Loop Config & Signal Lifecycle APIs */
+/* ------------------------------------------------------------------ */
+
+struct fuse_session;
+
+struct fuse_cmdline_opts {
+    int singlethread;
+    int foreground;
+    int debug;
+    int nodefault_subtype;
+    char *mountpoint;
+    int show_version;
+    int show_help;
+    int clone_fd;
+    unsigned int max_idle_threads;
+    unsigned int max_threads;
+};
+
+struct fuse_loop_config {
+    int clone_fd;
+    unsigned int max_idle_threads;
+    unsigned int max_threads;
+};
+
+#ifndef fuse_parse_cmdline
+#define fuse_parse_cmdline          plyfs_ll_fuse_parse_cmdline
+#endif
+#ifndef fuse_cmdline_help
+#define fuse_cmdline_help           plyfs_ll_fuse_cmdline_help
+#endif
+#ifndef fuse_version
+#define fuse_version                plyfs_ll_fuse_version
+#endif
+#ifndef fuse_pkgversion
+#define fuse_pkgversion             plyfs_ll_fuse_pkgversion
+#endif
+#ifndef fuse_set_signal_handlers
+#define fuse_set_signal_handlers    plyfs_ll_fuse_set_signal_handlers
+#endif
+#ifndef fuse_remove_signal_handlers
+#define fuse_remove_signal_handlers plyfs_ll_fuse_remove_signal_handlers
+#endif
+#ifndef fuse_daemonize
+#define fuse_daemonize              plyfs_ll_fuse_daemonize
+#endif
+#ifndef fuse_loop_cfg_create
+#define fuse_loop_cfg_create           plyfs_ll_fuse_loop_cfg_create
+#endif
+#ifndef fuse_loop_cfg_destroy
+#define fuse_loop_cfg_destroy          plyfs_ll_fuse_loop_cfg_destroy
+#endif
+#ifndef fuse_loop_cfg_set_idle_threads
+#define fuse_loop_cfg_set_idle_threads plyfs_ll_fuse_loop_cfg_set_idle_threads
+#endif
+#ifndef fuse_loop_cfg_set_max_threads
+#define fuse_loop_cfg_set_max_threads  plyfs_ll_fuse_loop_cfg_set_max_threads
+#endif
+#ifndef fuse_loop_cfg_set_clone_fd
+#define fuse_loop_cfg_set_clone_fd     plyfs_ll_fuse_loop_cfg_set_clone_fd
+#endif
+
+PLYFS_SDK_API int plyfs_ll_fuse_parse_cmdline(struct fuse_args *args,
+                                              struct fuse_cmdline_opts *opts);
+PLYFS_SDK_API void plyfs_ll_fuse_cmdline_help(void);
+PLYFS_SDK_API int plyfs_ll_fuse_version(void);
+PLYFS_SDK_API const char *plyfs_ll_fuse_pkgversion(void);
+PLYFS_SDK_API int plyfs_ll_fuse_set_signal_handlers(struct fuse_session *se);
+PLYFS_SDK_API void plyfs_ll_fuse_remove_signal_handlers(struct fuse_session *se);
+PLYFS_SDK_API int plyfs_ll_fuse_daemonize(int foreground);
+PLYFS_SDK_API struct fuse_loop_config *plyfs_ll_fuse_loop_cfg_create(void);
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_destroy(struct fuse_loop_config *config);
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_idle_threads(struct fuse_loop_config *config,
+                                                           unsigned int value);
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_max_threads(struct fuse_loop_config *config,
+                                                          unsigned int value);
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_clone_fd(struct fuse_loop_config *config,
+                                                       unsigned int value);
 
 #ifdef __cplusplus
 }

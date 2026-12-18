@@ -188,6 +188,7 @@ if(PLYFS_SDK_INSTALL)
     )
     string(REGEX REPLACE "/$" "" PLYFS_PC_REL_PREFIX "${PLYFS_PC_REL_PREFIX}")
     set(PLYFS_PC_CORE_LIBS "-lplyfs -lpthread")
+    set(PLYFS_PC_EXTRA_CFLAGS "")
     configure_file(
         "${UNIONFS_ROOT}/cmake/plyfs-sdk-only/fuse3.pc.in"
         "${CMAKE_CURRENT_BINARY_DIR}/fuse3.pc"

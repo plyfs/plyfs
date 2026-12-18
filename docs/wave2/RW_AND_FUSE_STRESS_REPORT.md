@@ -138,10 +138,11 @@ ctest --test-dir build --output-on-failure -R "test_overlay_meta_cache|fastfs_la
 | `libfuse 3.16.2 / example/null.c` | **PASS** | — | 首轮暴露 `#define stat plyfs_fuse_stat` 函数调用宏冲突与 `getuid/getgid` 缺失，修复头文件后 0 改动编过 |
 | `libfuse 3.16.2 / example/printcap.c` | **PASS** | — | 首轮暴露缺失部分 `FUSE_CAP_*` 能力常量，补齐 `fuse_common.h` 后 0 改动编过 |
 | 外部仓库 `fntlnz/fuse-example`（FUSE2） | **PASS** | **PASS** | 第三方 GitHub FUSE2 源码 0 改动编译并实机读出文件内容 |
-| `libfuse 3.16.2 / notify_inval_entry.c` | FAIL（边界） | — | 已补齐 4 参 `fuse_lowlevel_notify_expire_entry`；仅余 Linux `SIGPIPE` 信号常量（属非文件系统信号语义边界） |
-| `libfuse 3.16.2 / invalidate_path.c` | FAIL（边界） | — | 使用高阶手动生命周期 API（`fuse_new`/`fuse_mount`/`fuse_invalidate_path`） |
-| `libfuse 3.16.2 / passthrough_ll.c` | FAIL（边界） | — | 强依赖 `<sys/xattr.h>` 与 Linux `O_PATH` / `/proc/self/fd` |
-| 外部仓库 `mpartel/bindfs`（92 KB 中型项目） | FAIL（边界） | — | 依赖 Autotools `./configure` 生成的 `config.h` 及 `pwd.h`/`grp.h` 用户组映射，符合架构红线预期 |
+| `libfuse 3.16.2 / example/notify_inval_entry.c` | **PASS** | **PASS** | 补齐 `SIGPIPE` 安全信号垫片后 0 改动编译，WinFsp 实机挂载目录项实时刷新（`Time_is_17h_37m_20s -> 22s`） |
+| `libfuse 3.16.2 / example/invalidate_path.c` | **PASS** | **PASS** | 补齐 High-level 手动生命周期（`fuse_new`/`fuse_mount`/`fuse_loop`/`fuse_invalidate_path`）后 0 改动编译，WinFsp 实机挂载实时刷新 |
+| `libfuse 3.16.2 / example/passthrough_ll.c` | **PASS** | **PASS** | 补齐统一 FD 表（`O_PATH`/`/proc/self/fd`/`AT_EMPTY_PATH`/`fdopendir`/`d_off`）、Low-level `write_buf` 与 `include/plyfs_linux_compat/` 后 **10/10 全线 0 改动编译**，WinFsp 实机读写/建目录/重命名落盘全通 |
+| 外部仓库 `vasi/squashfuse 0.5.2`（`squashfuse_ll` + `squashfuse`） | **PASS** | **PASS** | 官方原版 tarball 0 行源码改动（`./configure` 自动识别 `fuse3 >= 3.2` / `pread` / `makedev` / `zstd`），双双编出 Low-level 多线程与 High-level 可执行文件，WinFsp 实机挂载真实 2 MiB Zstd `.squashfs` 镜像（UTF-8 中文路径 + SHA-256 逐字节一致） |
+| 外部仓库 `mpartel/bindfs`（92 KB 中型项目） | 待验证 | — | 需补齐少量剩余 Autotools/POSIX 检查（下一阶段按需跟进） |
 
 **实战中顺手修复的 3 处纯 FUSE3 头文件缺口**：
 1. `include/plyfs_fuse3/plyfs_posix_win32.h`：补齐 `plyfs_fuse_stat(path, st)` 内联封装（修复 `#define stat plyfs_fuse_stat` 导致调用 `stat()` 报错）以及 `getuid`/`geteuid`/`getgid`/`getegid` 内联辅助。

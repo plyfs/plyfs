@@ -51,6 +51,7 @@ public:
 
     PosixCacheStats cache_stats() const;
     void clear_cache();
+    void invalidate_path(const char *path);
     size_t trim_idle_ms(uint64_t idle_ms);
     void configure_cache(const BackendCacheHints &hints) override;
     void trim_idle_caches(uint64_t idle_sec) override;
