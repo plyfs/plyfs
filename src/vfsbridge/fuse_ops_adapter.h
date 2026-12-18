@@ -26,6 +26,8 @@ struct FuseAdapterOptions {
     bool enforce_windows_names = false;     // Enforce Windows reserved/illegal filename checks
     bool case_insensitive_lookup = false;   // Fallback ASCII case-insensitive lookup on ENOENT
     void *user_data = nullptr;     // Initial private_data passed before init()
+    void *dispatch_cookie = nullptr; // Per-instance opaque cookie exposed via plyfs_fuse_get_dispatch_cookie()
+    void (*dispatch_cookie_destroy)(void *) = nullptr; // Optional destructor invoked when adapter is destroyed
     uint32_t uid = 0;
     uint32_t gid = 0;
     uint32_t umask = 0022;

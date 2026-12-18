@@ -7,4 +7,4 @@ Name: fuse
 Description: PlyFS pure-MIT drop-in Linux FUSE2 compatibility layer (FUSE_USE_VERSION < 30)
 Version: 2.9.9
 Libs: -L${libdir} -lplyfs-sdk @PLYFS_PC_CORE_LIBS@
-Cflags: -I${includedir}/plyfs_fuse3 -I${includedir} -DFUSE_USE_VERSION=26
+Cflags: -I${includedir}/plyfs_fuse3 -I${includedir}@PLYFS_PC_EXTRA_CFLAGS@ -DFUSE_USE_VERSION=26

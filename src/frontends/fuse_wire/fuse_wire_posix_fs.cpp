@@ -454,12 +454,13 @@ bool FuseWirePosixFs::connect(std::string *error_out) {
     reader_thread_ = std::thread(&FuseWirePosixFs::reader_loop, this);
 
     // Perform standard Linux FUSE_INIT 7.31 negotiation
+    constexpr uint32_t kFuseDontMask = (1u << 6);
     FuseInitIn init_in{};
     init_in.major = kFuseKernelVersion;
     init_in.minor = kFuseKernelMinorVersion;
     init_in.max_readahead = opts_.max_readahead;
     init_in.flags = kFuseAsyncRead | kFuseBigWrites | kFuseAtomicOTrunc |
-                    kFuseAutoInvalData | kFuseParallelDirops |
+                    kFuseDontMask | kFuseAutoInvalData | kFuseParallelDirops |
                     (opts_.prefer_readdirplus ? (kFuseDoReaddirplus | kFuseReaddirplusAuto) : 0u);
 
     std::vector<uint8_t> reply;
@@ -1339,8 +1340,36 @@ int FuseWirePosixFs::readdir_impl(uint64_t dir_nodeid,
                     de.ctime_ns = st.ctime_ns;
                     de.is_dir = st.is_dir;
                 } else {
-                    de.is_dir = (dp.dirent.type == 4u);
-                    de.mode = (dp.dirent.type << 12u) | (de.is_dir ? 0755u : 0644u);
+                    const std::string child_rel = dir_rel.empty() ? name : (dir_rel + "/" + name);
+                    plyfs::PosixStat st{};
+                    bool have_stat = false;
+                    {
+                        std::lock_guard<std::mutex> lk(dentry_mu_);
+                        auto it = path_to_node_.find(child_rel);
+                        if (it != path_to_node_.end()) {
+                            auto nit = nodes_.find(it->second);
+                            if (nit != nodes_.end() && nit->second.has_stat &&
+                                nit->second.attr_expire_ns > monotonic_now_ns()) {
+                                st = nit->second.cached_stat;
+                                have_stat = true;
+                            }
+                        }
+                    }
+                    if (!have_stat && lookup_child(dir_nodeid, child_rel, name, nullptr, &st) == 0) {
+                        have_stat = true;
+                    }
+                    if (have_stat) {
+                        de.ino = st.ino ? st.ino : dp.dirent.ino;
+                        de.mode = st.mode;
+                        de.size = st.size;
+                        de.atime_ns = st.atime_ns;
+                        de.mtime_ns = st.mtime_ns;
+                        de.ctime_ns = st.ctime_ns;
+                        de.is_dir = st.is_dir;
+                    } else {
+                        de.is_dir = (dp.dirent.type == 4u);
+                        de.mode = (dp.dirent.type << 12u) | (de.is_dir ? 0755u : 0644u);
+                    }
                 }
                 out->push_back(std::move(de));
             }
@@ -1362,8 +1391,36 @@ int FuseWirePosixFs::readdir_impl(uint64_t dir_nodeid,
                 plyfs::PosixDirEntry de{};
                 de.name = name;
                 de.ino = d.ino;
-                de.is_dir = (d.type == 4u);
-                de.mode = (d.type << 12u) | (de.is_dir ? 0755u : 0644u);
+                const std::string child_rel = dir_rel.empty() ? name : (dir_rel + "/" + name);
+                plyfs::PosixStat st{};
+                bool have_stat = false;
+                {
+                    std::lock_guard<std::mutex> lk(dentry_mu_);
+                    auto it = path_to_node_.find(child_rel);
+                    if (it != path_to_node_.end()) {
+                        auto nit = nodes_.find(it->second);
+                        if (nit != nodes_.end() && nit->second.has_stat &&
+                            nit->second.attr_expire_ns > monotonic_now_ns()) {
+                            st = nit->second.cached_stat;
+                            have_stat = true;
+                        }
+                    }
+                }
+                if (!have_stat && lookup_child(dir_nodeid, child_rel, name, nullptr, &st) == 0) {
+                    have_stat = true;
+                }
+                if (have_stat) {
+                    de.ino = st.ino ? st.ino : d.ino;
+                    de.mode = st.mode;
+                    de.size = st.size;
+                    de.atime_ns = st.atime_ns;
+                    de.mtime_ns = st.mtime_ns;
+                    de.ctime_ns = st.ctime_ns;
+                    de.is_dir = st.is_dir;
+                } else {
+                    de.is_dir = (d.type == 4u);
+                    de.mode = (d.type << 12u) | (de.is_dir ? 0755u : 0644u);
+                }
                 out->push_back(std::move(de));
             }
         }

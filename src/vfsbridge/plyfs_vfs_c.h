@@ -352,6 +352,46 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
     size_t ops_size,
     void *user_data);
 
+PLYFS_SDK_API int plyfs_fuse_main_real_ex(
+    int argc,
+    char *argv[],
+    const struct plyfs_fuse_operations *ops,
+    size_t ops_size,
+    void *user_data,
+    void *dispatch_cookie,
+    void (*cookie_destroy)(void *));
+
+/* ------------------------------------------------------------------ */
+/*  High-Level Manual FUSE Lifecycle ABI (fuse_new/mount/loop/inval)  */
+/* ------------------------------------------------------------------ */
+
+typedef struct plyfs_hl_fuse plyfs_hl_fuse_t;
+struct fuse_session;
+
+PLYFS_SDK_API plyfs_hl_fuse_t *plyfs_hl_fuse_new(
+    int argc,
+    char *argv[],
+    const struct plyfs_fuse_operations *ops,
+    size_t ops_size,
+    void *user_data,
+    void *dispatch_cookie,
+    void (*cookie_destroy)(void *));
+
+PLYFS_SDK_API int plyfs_hl_fuse_mount(plyfs_hl_fuse_t *f, const char *mountpoint);
+PLYFS_SDK_API int plyfs_hl_fuse_loop(plyfs_hl_fuse_t *f);
+PLYFS_SDK_API int plyfs_hl_fuse_loop_mt(plyfs_hl_fuse_t *f, int clone_fd, unsigned int max_threads);
+PLYFS_SDK_API void plyfs_hl_fuse_exit(plyfs_hl_fuse_t *f);
+PLYFS_SDK_API void plyfs_hl_fuse_unmount(plyfs_hl_fuse_t *f);
+PLYFS_SDK_API void plyfs_hl_fuse_destroy(plyfs_hl_fuse_t *f);
+PLYFS_SDK_API struct fuse_session *plyfs_hl_fuse_get_session(plyfs_hl_fuse_t *f);
+PLYFS_SDK_API int plyfs_hl_fuse_invalidate_path(plyfs_hl_fuse_t *f, const char *path);
+PLYFS_SDK_API void plyfs_hl_fuse_lib_help(void);
+
+PLYFS_SDK_API struct fuse_session *plyfs_ll_fuse_session_create_hl_proxy(
+    void (*on_exit)(void *),
+    void *ctx);
+PLYFS_SDK_API void plyfs_ll_fuse_session_destroy_hl_proxy(struct fuse_session *se);
+
 PLYFS_SDK_API plyfs_error_t plyfs_unmount(plyfs_mount_handle_t *handle);
 
 PLYFS_SDK_API const char *plyfs_mount_frontend_name(const plyfs_mount_handle_t *handle);

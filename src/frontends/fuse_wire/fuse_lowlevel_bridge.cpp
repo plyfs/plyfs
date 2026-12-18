@@ -292,6 +292,10 @@ struct fuse_session {
 
     std::thread dispatch_thread;
     plyfs_mount_handle_t *mount_handle = nullptr;
+
+    // Optional High-level proxy callback (for fuse_get_session + fuse_set_signal_handlers)
+    void (*hl_exit_cb)(void *) = nullptr;
+    void *hl_exit_ctx = nullptr;
 };
 
 struct plyfs_fuse_ll_req {
@@ -717,7 +721,7 @@ void dispatch_frame(struct fuse_session *se,
     }
     case kFuseWrite: {
         fuse_req_t req = make_req();
-        if (!se->ops.write || pay.size() < sizeof(FuseWriteIn)) {
+        if ((!se->ops.write && !se->ops.write_buf) || pay.size() < sizeof(FuseWriteIn)) {
             fuse_reply_err(req, ENOSYS);
             return;
         }
@@ -728,9 +732,16 @@ void dispatch_frame(struct fuse_session *se,
         struct plyfs_fuse_file_info fi{};
         fi.fh = wi.fh;
         fi.flags = wire_open_flags_to_host(wi.flags);
-        se->ops.write(req, ih.nodeid,
-                      reinterpret_cast<const char *>(pay.data() + sizeof(wi)),
-                      n, static_cast<plyfs_fuse_off_t>(wi.offset), &fi);
+        if (se->ops.write) {
+            se->ops.write(req, ih.nodeid,
+                          reinterpret_cast<const char *>(pay.data() + sizeof(wi)),
+                          n, static_cast<plyfs_fuse_off_t>(wi.offset), &fi);
+        } else {
+            struct fuse_bufvec bufv = FUSE_BUFVEC_INIT(n);
+            bufv.buf[0].mem = const_cast<uint8_t *>(pay.data() + sizeof(wi));
+            se->ops.write_buf(req, ih.nodeid, &bufv,
+                              static_cast<plyfs_fuse_off_t>(wi.offset), &fi);
+        }
         return;
     }
     case kFuseFlush: {
@@ -1156,6 +1167,22 @@ bool apply_opt_value(const struct fuse_opt *o, void *data, const char *val, cons
     }
     if (std::strcmp(fmt, "%lu") == 0) {
         *reinterpret_cast<unsigned long *>(dst) = std::strtoul(val ? val : "0", nullptr, 0);
+        return true;
+    }
+    if (std::strcmp(fmt, "%lld") == 0) {
+        *reinterpret_cast<long long *>(dst) = std::strtoll(val ? val : "0", nullptr, 0);
+        return true;
+    }
+    if (std::strcmp(fmt, "%llu") == 0) {
+        *reinterpret_cast<unsigned long long *>(dst) = std::strtoull(val ? val : "0", nullptr, 0);
+        return true;
+    }
+    if (std::strcmp(fmt, "%lf") == 0 || std::strcmp(fmt, "%g") == 0) {
+        *reinterpret_cast<double *>(dst) = std::strtod(val ? val : "0", nullptr);
+        return true;
+    }
+    if (std::strcmp(fmt, "%f") == 0) {
+        *reinterpret_cast<float *>(dst) = std::strtof(val ? val : "0", nullptr);
         return true;
     }
     return false;
@@ -1588,6 +1615,64 @@ PLYFS_SDK_API const char *fuse_pkgversion(void) {
     return plyfs_sdk_version();
 }
 
+PLYFS_SDK_API int plyfs_ll_fuse_version(void) {
+    return 316;
+}
+
+static std::atomic<uintptr_t> g_fuse_log_func{0u};
+
+PLYFS_SDK_API void plyfs_ll_fuse_set_log_func(fuse_log_func_t func) {
+    g_fuse_log_func.store(reinterpret_cast<uintptr_t>(func), std::memory_order_release);
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_log(enum fuse_log_level level, const char *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const uintptr_t raw = g_fuse_log_func.load(std::memory_order_acquire);
+    if (raw != 0u) {
+        auto fn = reinterpret_cast<fuse_log_func_t>(raw);
+        fn(level, fmt, ap);
+    } else if (level <= FUSE_LOG_WARNING) {
+        std::vfprintf(stderr, fmt, ap);
+    }
+    va_end(ap);
+}
+
+PLYFS_SDK_API int plyfs_ll_fuse_reply_lseek(fuse_req_t req, plyfs_fuse_off_t off) {
+    struct { uint64_t offset; } lo{};
+    lo.offset = static_cast<uint64_t>(off);
+    return send_wire_reply(req, 0, &lo, sizeof(lo));
+}
+
+PLYFS_SDK_API struct fuse_loop_config *plyfs_ll_fuse_loop_cfg_create(void) {
+    auto *cfg = static_cast<struct fuse_loop_config *>(std::calloc(1u, sizeof(struct fuse_loop_config)));
+    if (cfg) {
+        cfg->max_idle_threads = 10u;
+        cfg->max_threads = 10u;
+    }
+    return cfg;
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_destroy(struct fuse_loop_config *config) {
+    std::free(config);
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_idle_threads(struct fuse_loop_config *config,
+                                                           unsigned int value) {
+    if (config) config->max_idle_threads = value;
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_max_threads(struct fuse_loop_config *config,
+                                                          unsigned int value) {
+    if (config) config->max_threads = value;
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_loop_cfg_set_clone_fd(struct fuse_loop_config *config,
+                                                       unsigned int value) {
+    if (config) config->clone_fd = static_cast<int>(value);
+}
+
 PLYFS_SDK_API int fuse_parse_cmdline(struct fuse_args *args,
                                      struct fuse_cmdline_opts *opts) {
     if (!args || !opts) return -1;
@@ -1691,7 +1776,8 @@ PLYFS_SDK_API int fuse_session_mount(struct fuse_session *se, const char *mountp
     se->dispatch_thread = std::thread(session_dispatch_loop, se);
 
     const bool has_write_ops =
-        se->ops.write != nullptr || se->ops.create != nullptr ||
+        se->ops.write != nullptr || se->ops.write_buf != nullptr ||
+        se->ops.create != nullptr ||
         se->ops.mknod != nullptr || se->ops.mkdir != nullptr ||
         se->ops.unlink != nullptr || se->ops.rmdir != nullptr ||
         se->ops.rename != nullptr || se->ops.setattr != nullptr ||
@@ -1761,6 +1847,24 @@ PLYFS_SDK_API void fuse_session_exit(struct fuse_session *se) {
     if (!se) return;
     se->exited.store(true, std::memory_order_release);
     se->exit_cv.notify_all();
+    if (se->hl_exit_cb) {
+        se->hl_exit_cb(se->hl_exit_ctx);
+    }
+}
+
+PLYFS_SDK_API struct fuse_session *plyfs_ll_fuse_session_create_hl_proxy(void (*on_exit)(void *),
+                                                                         void *ctx) {
+    auto *se = new fuse_session();
+    se->hl_exit_cb = on_exit;
+    se->hl_exit_ctx = ctx;
+    return se;
+}
+
+PLYFS_SDK_API void plyfs_ll_fuse_session_destroy_hl_proxy(struct fuse_session *se) {
+    if (!se) return;
+    se->hl_exit_cb = nullptr;
+    se->hl_exit_ctx = nullptr;
+    delete se;
 }
 
 PLYFS_SDK_API int fuse_session_exited(struct fuse_session *se) {
@@ -1837,3 +1941,167 @@ PLYFS_SDK_API int fuse_daemonize(int foreground) {
 }
 
 } // extern "C"
+
+#ifdef _WIN32
+/* On Windows there is no system libfuse3.so to interpose on; export direct
+ * standard libfuse3 symbol names from plyfs-sdk.dll so Autotools AC_CHECK_LIB,
+ * Meson cc.has_function(), and CMake check_symbol_exists() probes pass with
+ * zero build-script changes. */
+#undef fuse_get_context
+#undef fuse_parse_cmdline
+#undef fuse_cmdline_help
+#undef fuse_version
+#undef fuse_pkgversion
+#undef fuse_lowlevel_help
+#undef fuse_lowlevel_version
+#undef fuse_session_new
+#undef fuse_session_mount
+#undef fuse_session_loop
+#undef fuse_session_loop_mt
+#undef fuse_session_exit
+#undef fuse_session_exited
+#undef fuse_session_unmount
+#undef fuse_session_destroy
+#undef fuse_set_signal_handlers
+#undef fuse_remove_signal_handlers
+#undef fuse_daemonize
+#undef fuse_loop_cfg_create
+#undef fuse_loop_cfg_destroy
+#undef fuse_loop_cfg_set_idle_threads
+#undef fuse_loop_cfg_set_max_threads
+#undef fuse_loop_cfg_set_clone_fd
+#undef fuse_reply_err
+#undef fuse_reply_none
+#undef fuse_reply_entry
+#undef fuse_reply_create
+#undef fuse_reply_attr
+#undef fuse_reply_readlink
+#undef fuse_reply_open
+#undef fuse_reply_write
+#undef fuse_reply_buf
+#undef fuse_reply_iov
+#undef fuse_reply_data
+#undef fuse_reply_statfs
+#undef fuse_reply_xattr
+#undef fuse_reply_lseek
+#undef fuse_add_direntry
+#undef fuse_add_direntry_plus
+#undef fuse_lowlevel_notify_inval_inode
+#undef fuse_lowlevel_notify_inval_entry
+#undef fuse_lowlevel_notify_delete
+#undef fuse_req_userdata
+#undef fuse_req_ctx
+#undef fuse_log
+#undef fuse_set_log_func
+
+extern "C" {
+
+PLYFS_SDK_API struct plyfs_fuse_context *fuse_get_context(void) {
+    return plyfs_fuse_get_context();
+}
+PLYFS_SDK_API int fuse_parse_cmdline(struct fuse_args *args, struct fuse_cmdline_opts *opts) {
+    return plyfs_ll_fuse_parse_cmdline(args, opts);
+}
+PLYFS_SDK_API void fuse_cmdline_help(void) { plyfs_ll_fuse_cmdline_help(); }
+PLYFS_SDK_API int fuse_version(void) { return plyfs_ll_fuse_version(); }
+PLYFS_SDK_API const char *fuse_pkgversion(void) { return plyfs_ll_fuse_pkgversion(); }
+PLYFS_SDK_API void fuse_lowlevel_help(void) { plyfs_ll_fuse_lowlevel_help(); }
+PLYFS_SDK_API void fuse_lowlevel_version(void) { plyfs_ll_fuse_lowlevel_version(); }
+PLYFS_SDK_API struct fuse_session *fuse_session_new(struct fuse_args *args,
+                                                    const struct fuse_lowlevel_ops *op,
+                                                    size_t op_size,
+                                                    void *userdata) {
+    return plyfs_ll_fuse_session_new(args, op, op_size, userdata);
+}
+PLYFS_SDK_API int fuse_session_mount(struct fuse_session *se, const char *mp) {
+    return plyfs_ll_fuse_session_mount(se, mp);
+}
+PLYFS_SDK_API int fuse_session_loop(struct fuse_session *se) {
+    return plyfs_ll_fuse_session_loop(se);
+}
+PLYFS_SDK_API int fuse_session_loop_mt(struct fuse_session *se, struct fuse_loop_config *cfg) {
+    return plyfs_ll_fuse_session_loop_mt(se, cfg);
+}
+PLYFS_SDK_API void fuse_session_exit(struct fuse_session *se) { plyfs_ll_fuse_session_exit(se); }
+PLYFS_SDK_API int fuse_session_exited(struct fuse_session *se) { return plyfs_ll_fuse_session_exited(se); }
+PLYFS_SDK_API void fuse_session_unmount(struct fuse_session *se) { plyfs_ll_fuse_session_unmount(se); }
+PLYFS_SDK_API void fuse_session_destroy(struct fuse_session *se) { plyfs_ll_fuse_session_destroy(se); }
+PLYFS_SDK_API int fuse_set_signal_handlers(struct fuse_session *se) { return plyfs_ll_fuse_set_signal_handlers(se); }
+PLYFS_SDK_API void fuse_remove_signal_handlers(struct fuse_session *se) { plyfs_ll_fuse_remove_signal_handlers(se); }
+PLYFS_SDK_API int fuse_daemonize(int fg) { return plyfs_ll_fuse_daemonize(fg); }
+PLYFS_SDK_API struct fuse_loop_config *fuse_loop_cfg_create(void) { return plyfs_ll_fuse_loop_cfg_create(); }
+PLYFS_SDK_API void fuse_loop_cfg_destroy(struct fuse_loop_config *c) { plyfs_ll_fuse_loop_cfg_destroy(c); }
+PLYFS_SDK_API void fuse_loop_cfg_set_idle_threads(struct fuse_loop_config *c, unsigned int v) {
+    plyfs_ll_fuse_loop_cfg_set_idle_threads(c, v);
+}
+PLYFS_SDK_API void fuse_loop_cfg_set_max_threads(struct fuse_loop_config *c, unsigned int v) {
+    plyfs_ll_fuse_loop_cfg_set_max_threads(c, v);
+}
+PLYFS_SDK_API void fuse_loop_cfg_set_clone_fd(struct fuse_loop_config *c, unsigned int v) {
+    plyfs_ll_fuse_loop_cfg_set_clone_fd(c, v);
+}
+PLYFS_SDK_API int fuse_reply_err(fuse_req_t r, int e) { return plyfs_ll_fuse_reply_err(r, e); }
+PLYFS_SDK_API void fuse_reply_none(fuse_req_t r) { plyfs_ll_fuse_reply_none(r); }
+PLYFS_SDK_API int fuse_reply_entry(fuse_req_t r, const struct fuse_entry_param *e) { return plyfs_ll_fuse_reply_entry(r, e); }
+PLYFS_SDK_API int fuse_reply_create(fuse_req_t r, const struct fuse_entry_param *e, const struct plyfs_fuse_file_info *fi) {
+    return plyfs_ll_fuse_reply_create(r, e, fi);
+}
+PLYFS_SDK_API int fuse_reply_attr(fuse_req_t r, const struct plyfs_fuse_stat *a, double t) {
+    return plyfs_ll_fuse_reply_attr(r, a, t);
+}
+PLYFS_SDK_API int fuse_reply_readlink(fuse_req_t r, const char *l) { return plyfs_ll_fuse_reply_readlink(r, l); }
+PLYFS_SDK_API int fuse_reply_open(fuse_req_t r, const struct plyfs_fuse_file_info *fi) { return plyfs_ll_fuse_reply_open(r, fi); }
+PLYFS_SDK_API int fuse_reply_write(fuse_req_t r, size_t c) { return plyfs_ll_fuse_reply_write(r, c); }
+PLYFS_SDK_API int fuse_reply_buf(fuse_req_t r, const char *b, size_t s) { return plyfs_ll_fuse_reply_buf(r, b, s); }
+PLYFS_SDK_API int fuse_reply_iov(fuse_req_t r, const struct iovec *iov, int c) { return plyfs_ll_fuse_reply_iov(r, iov, c); }
+PLYFS_SDK_API int fuse_reply_data(fuse_req_t r, struct fuse_bufvec *bv, enum fuse_buf_copy_flags fl) {
+    return plyfs_ll_fuse_reply_data(r, bv, fl);
+}
+PLYFS_SDK_API int fuse_reply_statfs(fuse_req_t r, const struct plyfs_fuse_statvfs *st) { return plyfs_ll_fuse_reply_statfs(r, st); }
+PLYFS_SDK_API int fuse_reply_xattr(fuse_req_t r, size_t c) { return plyfs_ll_fuse_reply_xattr(r, c); }
+PLYFS_SDK_API int fuse_reply_lseek(fuse_req_t r, plyfs_fuse_off_t o) { return plyfs_ll_fuse_reply_lseek(r, o); }
+PLYFS_SDK_API size_t fuse_add_direntry(fuse_req_t r, char *b, size_t bs, const char *n,
+                                       const struct plyfs_fuse_stat *st, plyfs_fuse_off_t o) {
+    return plyfs_ll_fuse_add_direntry(r, b, bs, n, st, o);
+}
+PLYFS_SDK_API size_t fuse_add_direntry_plus(fuse_req_t r, char *b, size_t bs, const char *n,
+                                            const struct fuse_entry_param *e, plyfs_fuse_off_t o) {
+    return plyfs_ll_fuse_add_direntry_plus(r, b, bs, n, e, o);
+}
+PLYFS_SDK_API int fuse_lowlevel_notify_inval_inode(struct fuse_session *se, fuse_ino_t ino,
+                                                   plyfs_fuse_off_t o, plyfs_fuse_off_t l) {
+    return plyfs_ll_fuse_lowlevel_notify_inval_inode(se, ino, o, l);
+}
+PLYFS_SDK_API int fuse_lowlevel_notify_inval_entry(struct fuse_session *se, fuse_ino_t p,
+                                                   const char *n, size_t nl) {
+    return plyfs_ll_fuse_lowlevel_notify_inval_entry(se, p, n, nl);
+}
+PLYFS_SDK_API int fuse_lowlevel_notify_delete(struct fuse_session *se, fuse_ino_t p,
+                                              fuse_ino_t c, const char *n, size_t nl) {
+    return plyfs_ll_fuse_lowlevel_notify_delete(se, p, c, n, nl);
+}
+PLYFS_SDK_API void *fuse_req_userdata(fuse_req_t r) { return plyfs_ll_fuse_req_userdata(r); }
+PLYFS_SDK_API const struct fuse_ctx *fuse_req_ctx(fuse_req_t r) { return plyfs_ll_fuse_req_ctx(r); }
+PLYFS_SDK_API int fuse_main_real(int argc, char *argv[], const struct plyfs_fuse_operations *ops,
+                                 size_t ops_size, void *user_data) {
+    return plyfs_fuse_main_real(argc, argv, ops, ops_size, user_data);
+}
+PLYFS_SDK_API plyfs_hl_fuse_t *fuse_new(struct fuse_args *args, const struct plyfs_fuse_operations *ops,
+                                        size_t ops_size, void *user_data) {
+    return plyfs_hl_fuse_new(args ? args->argc : 0, args ? args->argv : nullptr,
+                             ops, ops_size, user_data, nullptr, nullptr);
+}
+PLYFS_SDK_API int fuse_mount(plyfs_hl_fuse_t *f, const char *mp) { return plyfs_hl_fuse_mount(f, mp); }
+PLYFS_SDK_API int fuse_loop(plyfs_hl_fuse_t *f) { return plyfs_hl_fuse_loop(f); }
+PLYFS_SDK_API int fuse_loop_mt(plyfs_hl_fuse_t *f, struct fuse_loop_config *c) {
+    return plyfs_hl_fuse_loop_mt(f, c ? c->clone_fd : 0, c ? c->max_threads : 0u);
+}
+PLYFS_SDK_API void fuse_exit(plyfs_hl_fuse_t *f) { plyfs_hl_fuse_exit(f); }
+PLYFS_SDK_API void fuse_unmount(plyfs_hl_fuse_t *f) { plyfs_hl_fuse_unmount(f); }
+PLYFS_SDK_API void fuse_destroy(plyfs_hl_fuse_t *f) { plyfs_hl_fuse_destroy(f); }
+PLYFS_SDK_API struct fuse_session *fuse_get_session(plyfs_hl_fuse_t *f) { return plyfs_hl_fuse_get_session(f); }
+PLYFS_SDK_API int fuse_invalidate_path(plyfs_hl_fuse_t *f, const char *p) { return plyfs_hl_fuse_invalidate_path(f, p); }
+PLYFS_SDK_API void fuse_lib_help(struct fuse_args *a) { (void)a; plyfs_hl_fuse_lib_help(); }
+
+} // extern "C"
+#endif /* _WIN32 */

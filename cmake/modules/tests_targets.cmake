@@ -3977,6 +3977,7 @@ add_executable(test_fuse3_dropin_abi
 )
 target_include_directories(test_fuse3_dropin_abi PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_linux_compat
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 target_link_libraries(test_fuse3_dropin_abi PRIVATE

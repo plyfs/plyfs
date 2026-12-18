@@ -114,6 +114,10 @@ typedef int32_t  plyfs_fuse_pid_t;
 #      undef statvfs
 #    endif
 #    define statvfs plyfs_fuse_statvfs
+#    ifdef timespec
+#      undef timespec
+#    endif
+#    define timespec plyfs_fuse_timespec
 #    ifdef off_t
 #      undef off_t
 #    endif
@@ -159,7 +163,6 @@ typedef int32_t  plyfs_fuse_pid_t;
 
 typedef uint64_t fuse_ino_t;
 typedef struct plyfs_fuse_ll_req *fuse_req_t;
-struct fuse_session;
 
 /* Setattr to_set bitmask (matching libfuse3) */
 #define FUSE_SET_ATTR_MODE      (1 << 0)
@@ -193,25 +196,6 @@ struct fuse_forget_data {
     uint64_t nlookup;
 };
 
-struct fuse_cmdline_opts {
-    int singlethread;
-    int foreground;
-    int debug;
-    int nodefault_subtype;
-    char *mountpoint;
-    int show_version;
-    int show_help;
-    int clone_fd;
-    unsigned int max_idle_threads;
-    unsigned int max_threads;
-};
-
-struct fuse_loop_config {
-    int clone_fd;
-    unsigned int max_idle_threads;
-    unsigned int max_threads;
-};
-
 /* ------------------------------------------------------------------ */
 /*  Standard FUSE3 Low-Level Operations Table                         */
 /* ------------------------------------------------------------------ */
@@ -227,7 +211,7 @@ struct fuse_lowlevel_ops {
                     int to_set, struct plyfs_fuse_file_info *fi);
     void (*readlink)(fuse_req_t req, fuse_ino_t ino);
     void (*mknod)(fuse_req_t req, fuse_ino_t parent, const char *name,
-                  plyfs_fuse_mode_t mode, uint64_t rdev);
+                  plyfs_fuse_mode_t mode, dev_t rdev);
     void (*mkdir)(fuse_req_t req, fuse_ino_t parent, const char *name,
                   plyfs_fuse_mode_t mode);
     void (*unlink)(fuse_req_t req, fuse_ino_t parent, const char *name);
@@ -263,6 +247,18 @@ struct fuse_lowlevel_ops {
     void (*forget_multi)(fuse_req_t req, size_t count, struct fuse_forget_data *forgets);
     void (*readdirplus)(fuse_req_t req, fuse_ino_t ino, size_t size, plyfs_fuse_off_t off,
                         struct plyfs_fuse_file_info *fi);
+    void (*write_buf)(fuse_req_t req, fuse_ino_t ino, struct fuse_bufvec *bufv,
+                      plyfs_fuse_off_t off, struct plyfs_fuse_file_info *fi);
+    void (*fallocate)(fuse_req_t req, fuse_ino_t ino, int mode, plyfs_fuse_off_t offset,
+                      plyfs_fuse_off_t length, struct plyfs_fuse_file_info *fi);
+    void (*flock)(fuse_req_t req, fuse_ino_t ino, struct plyfs_fuse_file_info *fi, int op);
+    void (*copy_file_range)(fuse_req_t req, fuse_ino_t ino_in, plyfs_fuse_off_t off_in,
+                            struct plyfs_fuse_file_info *fi_in,
+                            fuse_ino_t ino_out, plyfs_fuse_off_t off_out,
+                            struct plyfs_fuse_file_info *fi_out,
+                            size_t len, int flags);
+    void (*lseek)(fuse_req_t req, fuse_ino_t ino, plyfs_fuse_off_t off, int whence,
+                  struct plyfs_fuse_file_info *fi);
 };
 
 /* ------------------------------------------------------------------ */
@@ -284,6 +280,7 @@ struct fuse_lowlevel_ops {
 #define fuse_reply_data             plyfs_ll_fuse_reply_data
 #define fuse_reply_statfs           plyfs_ll_fuse_reply_statfs
 #define fuse_reply_xattr            plyfs_ll_fuse_reply_xattr
+#define fuse_reply_lseek            plyfs_ll_fuse_reply_lseek
 #define fuse_lowlevel_notify_inval_inode  plyfs_ll_fuse_lowlevel_notify_inval_inode
 #define fuse_lowlevel_notify_inval_entry  plyfs_ll_fuse_lowlevel_notify_inval_entry
 #define fuse_lowlevel_notify_expire_entry plyfs_ll_fuse_lowlevel_notify_expire_entry
@@ -292,11 +289,8 @@ struct fuse_lowlevel_ops {
 #define fuse_add_direntry_plus      plyfs_ll_fuse_add_direntry_plus
 #define fuse_req_userdata           plyfs_ll_fuse_req_userdata
 #define fuse_req_ctx                plyfs_ll_fuse_req_ctx
-#define fuse_parse_cmdline          plyfs_ll_fuse_parse_cmdline
-#define fuse_cmdline_help           plyfs_ll_fuse_cmdline_help
 #define fuse_lowlevel_help          plyfs_ll_fuse_lowlevel_help
 #define fuse_lowlevel_version       plyfs_ll_fuse_lowlevel_version
-#define fuse_pkgversion             plyfs_ll_fuse_pkgversion
 #define fuse_session_new            plyfs_ll_fuse_session_new
 #define fuse_session_mount          plyfs_ll_fuse_session_mount
 #define fuse_session_loop           plyfs_ll_fuse_session_loop
@@ -305,9 +299,6 @@ struct fuse_lowlevel_ops {
 #define fuse_session_exited         plyfs_ll_fuse_session_exited
 #define fuse_session_unmount        plyfs_ll_fuse_session_unmount
 #define fuse_session_destroy        plyfs_ll_fuse_session_destroy
-#define fuse_set_signal_handlers    plyfs_ll_fuse_set_signal_handlers
-#define fuse_remove_signal_handlers plyfs_ll_fuse_remove_signal_handlers
-#define fuse_daemonize              plyfs_ll_fuse_daemonize
 
 PLYFS_SDK_API int plyfs_ll_fuse_reply_err(fuse_req_t req, int err);
 PLYFS_SDK_API void plyfs_ll_fuse_reply_none(fuse_req_t req);
@@ -325,6 +316,7 @@ PLYFS_SDK_API int plyfs_ll_fuse_reply_data(fuse_req_t req, struct fuse_bufvec *b
                                            enum fuse_buf_copy_flags flags);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_statfs(fuse_req_t req, const struct plyfs_fuse_statvfs *stbuf);
 PLYFS_SDK_API int plyfs_ll_fuse_reply_xattr(fuse_req_t req, size_t count);
+PLYFS_SDK_API int plyfs_ll_fuse_reply_lseek(fuse_req_t req, plyfs_fuse_off_t off);
 
 PLYFS_SDK_API int plyfs_ll_fuse_lowlevel_notify_inval_inode(struct fuse_session *se,
                                                             fuse_ino_t ino,
@@ -358,12 +350,8 @@ PLYFS_SDK_API size_t plyfs_ll_fuse_add_direntry_plus(fuse_req_t req, char *buf, 
 PLYFS_SDK_API void *plyfs_ll_fuse_req_userdata(fuse_req_t req);
 PLYFS_SDK_API const struct fuse_ctx *plyfs_ll_fuse_req_ctx(fuse_req_t req);
 
-PLYFS_SDK_API int plyfs_ll_fuse_parse_cmdline(struct fuse_args *args,
-                                              struct fuse_cmdline_opts *opts);
-PLYFS_SDK_API void plyfs_ll_fuse_cmdline_help(void);
 PLYFS_SDK_API void plyfs_ll_fuse_lowlevel_help(void);
 PLYFS_SDK_API void plyfs_ll_fuse_lowlevel_version(void);
-PLYFS_SDK_API const char *plyfs_ll_fuse_pkgversion(void);
 
 PLYFS_SDK_API struct fuse_session *plyfs_ll_fuse_session_new(struct fuse_args *args,
                                                              const struct fuse_lowlevel_ops *op,
@@ -376,10 +364,6 @@ PLYFS_SDK_API void plyfs_ll_fuse_session_exit(struct fuse_session *se);
 PLYFS_SDK_API int plyfs_ll_fuse_session_exited(struct fuse_session *se);
 PLYFS_SDK_API void plyfs_ll_fuse_session_unmount(struct fuse_session *se);
 PLYFS_SDK_API void plyfs_ll_fuse_session_destroy(struct fuse_session *se);
-
-PLYFS_SDK_API int plyfs_ll_fuse_set_signal_handlers(struct fuse_session *se);
-PLYFS_SDK_API void plyfs_ll_fuse_remove_signal_handlers(struct fuse_session *se);
-PLYFS_SDK_API int plyfs_ll_fuse_daemonize(int foreground);
 
 #ifdef __cplusplus
 }

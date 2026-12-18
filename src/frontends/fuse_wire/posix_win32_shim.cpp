@@ -22,8 +22,10 @@
 #include <cstring>
 #include <fcntl.h>
 #include <io.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "vfsbridge/plyfs_vfs_c.h"
@@ -54,6 +56,58 @@
 #endif
 
 namespace {
+
+constexpr int kLinuxODirectory = 0x010000;
+constexpr int kLinuxONofollow  = 0x020000;
+constexpr int kLinuxOCloexec   = 0x080000;
+constexpr int kLinuxOPath      = 0x200000;
+
+constexpr int kAtFdcwdConst           = -100;
+constexpr int kAtSymlinkNofollowConst = 0x100;
+constexpr int kAtRemovedirConst       = 0x200;
+constexpr int kAtSymlinkFollowConst   = 0x400;
+constexpr int kAtEmptyPathConst       = 0x1000;
+
+struct ManagedFdEntry {
+    HANDLE raw_handle = INVALID_HANDLE_VALUE;
+    std::wstring wpath;
+    int flags = 0;
+    bool is_o_path = false;
+    bool is_dir = false;
+    bool is_symlink = false;
+    bool cloexec = false;
+};
+
+std::mutex &fd_table_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<int, ManagedFdEntry> &fd_table() {
+    static std::unordered_map<int, ManagedFdEntry> tbl;
+    return tbl;
+}
+
+void fd_table_register(int fd, ManagedFdEntry entry) {
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> lk(fd_table_mutex());
+    fd_table()[fd] = std::move(entry);
+}
+
+void fd_table_unregister(int fd) {
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> lk(fd_table_mutex());
+    fd_table().erase(fd);
+}
+
+bool fd_table_lookup(int fd, ManagedFdEntry *out) {
+    if (fd < 0 || !out) return false;
+    std::lock_guard<std::mutex> lk(fd_table_mutex());
+    auto it = fd_table().find(fd);
+    if (it == fd_table().end()) return false;
+    *out = it->second;
+    return true;
+}
 
 int win32_err_to_errno(DWORD err) noexcept {
     switch (err) {
@@ -110,16 +164,112 @@ std::string wide_to_utf8(const wchar_t *w, int wlen = -1) {
     return out;
 }
 
+bool lookup_fd_wpath(int fd, std::wstring *out_w, ManagedFdEntry *meta_out = nullptr) {
+    if (!out_w || fd < 0) {
+        errno = EBADF;
+        return false;
+    }
+    ManagedFdEntry meta{};
+    if (fd_table_lookup(fd, &meta) && !meta.wpath.empty()) {
+        // Verify handle is still the exact same live OS handle in CRT
+        const intptr_t raw = ::_get_osfhandle(fd);
+        if (raw == -1 || reinterpret_cast<HANDLE>(raw) == INVALID_HANDLE_VALUE) {
+            fd_table_unregister(fd);
+            errno = EBADF;
+            return false;
+        }
+        if (meta.raw_handle == INVALID_HANDLE_VALUE ||
+            reinterpret_cast<HANDLE>(raw) == meta.raw_handle) {
+            *out_w = meta.wpath;
+            if (meta_out) *meta_out = std::move(meta);
+            return true;
+        }
+        fd_table_unregister(fd);
+    }
+    const intptr_t raw = ::_get_osfhandle(fd);
+    if (raw == -1 || reinterpret_cast<HANDLE>(raw) == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return false;
+    }
+    std::wstring base(1024u, L'\0');
+    DWORD len = ::GetFinalPathNameByHandleW(
+        reinterpret_cast<HANDLE>(raw), base.data(), static_cast<DWORD>(base.size()), FILE_NAME_NORMALIZED);
+    if (len == 0) {
+        set_win_errno(::GetLastError());
+        return false;
+    }
+    if (len >= base.size()) {
+        base.resize(len + 1u);
+        len = ::GetFinalPathNameByHandleW(
+            reinterpret_cast<HANDLE>(raw), base.data(), static_cast<DWORD>(base.size()), FILE_NAME_NORMALIZED);
+        if (len == 0) {
+            set_win_errno(::GetLastError());
+            return false;
+        }
+    }
+    base.resize(len);
+    if (base.size() >= 4u && base.compare(0, 4, L"\\\\?\\") == 0) {
+        base.erase(0, 4);
+    }
+    *out_w = std::move(base);
+    if (meta_out) {
+        meta_out->wpath = *out_w;
+    }
+    return true;
+}
+
+bool try_resolve_proc_fd_path_w(const char *path, std::wstring *out) {
+    if (!path || !out) return false;
+    const char *num_start = nullptr;
+    if (std::strncmp(path, "/proc/self/fd/", 14) == 0) {
+        num_start = path + 14;
+    } else if (std::strncmp(path, "/proc/", 6) == 0) {
+        const char *p = path + 6;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (p > path + 6 && std::strncmp(p, "/fd/", 4) == 0) {
+            num_start = p + 4;
+        }
+    }
+    if (!num_start || *num_start < '0' || *num_start > '9') return false;
+    char *endp = nullptr;
+    const long fd_val = std::strtol(num_start, &endp, 10);
+    if (!endp || (*endp != '\0' && *endp != '/')) return false;
+
+    std::wstring base_w;
+    if (!lookup_fd_wpath(static_cast<int>(fd_val), &base_w)) {
+        return true; // Matched /proc/self/fd/<n> but fd invalid; errno already EBADF, caller checks out->empty()
+    }
+    if (*endp == '\0') {
+        *out = std::move(base_w);
+        return true;
+    }
+    // Optional trailing subpath after /proc/self/fd/<n>/...
+    std::wstring tail_w;
+    if (!utf8_to_wide(endp, &tail_w)) {
+        errno = EINVAL;
+        return true;
+    }
+    for (wchar_t &c : tail_w) {
+        if (c == L'/') c = L'\\';
+    }
+    while (base_w.size() > 3 && base_w.back() == L'\\') base_w.pop_back();
+    *out = base_w + tail_w;
+    return true;
+}
+
 /**
  * Resolves a POSIX UTF-8 path to a Win32 wide path.
- * If `PLYFS_POSIX_ROOT` is set in the process environment, POSIX absolute paths
- * (`/foo/bar` or `/`) are cleanly rebased under `PLYFS_POSIX_ROOT` so unmodified
- * Linux passthrough filesystems mirror a chosen Windows folder safely.
+ * Supports Linux `/proc/self/fd/<n>` virtual path resolution and `PLYFS_POSIX_ROOT`
+ * rebasing for unmodified Linux passthrough filesystems.
  */
 bool resolve_posix_path_w(const char *path, std::wstring *out) {
     if (!path || !out) {
         errno = EINVAL;
         return false;
+    }
+    out->clear();
+    if (try_resolve_proc_fd_path_w(path, out)) {
+        return !out->empty();
     }
     std::wstring wpath;
     if (!utf8_to_wide(path, &wpath)) {
@@ -216,6 +366,7 @@ bool is_reparse_symlink_handle(HANDLE h, DWORD attrs) noexcept {
 
 struct plyfs_win_dirent {
     uint64_t d_ino;
+    int64_t  d_off;
     unsigned char d_type;
     char d_name[260];
 };
@@ -223,9 +374,13 @@ struct plyfs_win_dirent {
 struct plyfs_win_DIR {
     std::vector<plyfs_win_dirent> entries;
     size_t pos = 0;
+    int owned_fd = -1;
+    std::wstring dir_wpath;
 };
 
 extern "C" {
+
+PLYFS_SDK_API int plyfs_win_open(const char *path, int flags, ...);
 
 static int stat_path_impl(const char *path, struct plyfs_fuse_stat *st, bool follow_symlinks) {
     if (!path || !st) {
@@ -336,9 +491,11 @@ PLYFS_SDK_API int plyfs_win_statvfs(const char *path, struct plyfs_fuse_statvfs 
     return 0;
 }
 
-PLYFS_SDK_API plyfs_win_DIR *plyfs_win_opendir(const char *path) {
-    std::wstring wpath;
-    if (!resolve_posix_path_w(path, &wpath)) return nullptr;
+static plyfs_win_DIR *opendir_w_impl(std::wstring wpath, int owned_fd) {
+    if (wpath.empty()) {
+        errno = ENOENT;
+        return nullptr;
+    }
     while (wpath.size() > 3 && wpath.back() == L'\\') wpath.pop_back();
     const std::wstring pattern = (wpath.back() == L'\\') ? (wpath + L"*") : (wpath + L"\\*");
 
@@ -350,10 +507,13 @@ PLYFS_SDK_API plyfs_win_DIR *plyfs_win_opendir(const char *path) {
     }
 
     auto *dir = new plyfs_win_DIR();
+    dir->owned_fd = owned_fd;
+    dir->dir_wpath = std::move(wpath);
     uint64_t synthetic_ino = 100ULL;
     do {
         plyfs_win_dirent ent{};
         ent.d_ino = synthetic_ino++;
+        ent.d_off = static_cast<int64_t>(dir->entries.size() + 1u);
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
             (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
             ent.d_type = DT_LNK;
@@ -372,6 +532,45 @@ PLYFS_SDK_API plyfs_win_DIR *plyfs_win_opendir(const char *path) {
     return dir;
 }
 
+PLYFS_SDK_API plyfs_win_DIR *plyfs_win_opendir(const char *path) {
+    std::wstring wpath;
+    if (!resolve_posix_path_w(path, &wpath)) return nullptr;
+    return opendir_w_impl(std::move(wpath), -1);
+}
+
+PLYFS_SDK_API plyfs_win_DIR *plyfs_win_fdopendir(int fd) {
+    std::wstring wpath;
+    if (!lookup_fd_wpath(fd, &wpath)) return nullptr;
+    const DWORD attrs = ::GetFileAttributesW(wpath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        set_win_errno(::GetLastError());
+        return nullptr;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        errno = ENOTDIR;
+        return nullptr;
+    }
+    return opendir_w_impl(std::move(wpath), fd);
+}
+
+PLYFS_SDK_API int plyfs_win_dirfd(plyfs_win_DIR *dirp) {
+    if (!dirp) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (dirp->owned_fd >= 0) return dirp->owned_fd;
+    if (!dirp->dir_wpath.empty()) {
+        const std::string u8 = wide_to_utf8(dirp->dir_wpath.c_str());
+        const int fd = plyfs_win_open(u8.c_str(), kLinuxOPath | kLinuxODirectory);
+        if (fd >= 0) {
+            dirp->owned_fd = fd;
+            return fd;
+        }
+    }
+    errno = ENOTSUP;
+    return -1;
+}
+
 PLYFS_SDK_API struct plyfs_win_dirent *plyfs_win_readdir(plyfs_win_DIR *dirp) {
     if (!dirp) {
         errno = EBADF;
@@ -382,7 +581,16 @@ PLYFS_SDK_API struct plyfs_win_dirent *plyfs_win_readdir(plyfs_win_DIR *dirp) {
 }
 
 PLYFS_SDK_API int plyfs_win_closedir(plyfs_win_DIR *dirp) {
+    if (!dirp) {
+        errno = EBADF;
+        return -1;
+    }
+    const int owned = dirp->owned_fd;
     delete dirp;
+    if (owned >= 0) {
+        fd_table_unregister(owned);
+        ::_close(owned);
+    }
     return 0;
 }
 
@@ -403,9 +611,14 @@ PLYFS_SDK_API void plyfs_win_rewinddir(plyfs_win_DIR *dirp) {
 
 PLYFS_SDK_API int plyfs_win_open(const char *path, int flags, ...) {
     int mode = 0644;
+    const bool want_o_path = (flags & kLinuxOPath) != 0;
+    const bool want_nofollow = (flags & kLinuxONofollow) != 0;
+    const bool want_dir = (flags & kLinuxODirectory) != 0;
+    const bool want_cloexec = ((flags & kLinuxOCloexec) != 0) || ((flags & _O_NOINHERIT) != 0);
+
     // Detect creation intent whether caller passed Windows _O_CREAT (0x0100)
     // or Linux/PLYFS O_CREAT (0x0040, which MSVC CRT misinterprets as _O_TEMPORARY!).
-    const bool want_creat = ((flags & _O_CREAT) != 0) || ((flags & 0x0040) != 0);
+    const bool want_creat = !want_o_path && (((flags & _O_CREAT) != 0) || ((flags & 0x0040) != 0));
     if (want_creat) {
         va_list ap;
         va_start(ap, flags);
@@ -419,12 +632,140 @@ PLYFS_SDK_API int plyfs_win_open(const char *path, int flags, ...) {
     // Disambiguate Linux/PLYFS O_* (O_CREAT=0x0040, O_EXCL=0x0080, O_TRUNC=0x0200, O_APPEND=0x0400)
     // from MinGW CRT _O_* (_O_CREAT=0x0100, _O_TRUNC=0x0200, _O_EXCL=0x0400, _O_APPEND=0x0008).
     const bool linux_creat = ((flags & 0x0040) != 0) && ((flags & _O_CREAT) == 0);
-    const bool want_trunc  = (flags & _O_TRUNC) != 0;
-    const bool want_excl   = linux_creat ? ((flags & 0x0080) != 0) : ((flags & _O_EXCL) != 0);
-    const bool want_append = ((flags & _O_APPEND) != 0) || (linux_creat && ((flags & 0x0400) != 0));
+    const bool want_trunc  = !want_o_path && ((flags & _O_TRUNC) != 0);
+    const bool want_excl   = !want_o_path && (linux_creat ? ((flags & 0x0080) != 0) : ((flags & _O_EXCL) != 0));
+    const bool want_append = !want_o_path && (((flags & _O_APPEND) != 0) || (linux_creat && ((flags & 0x0400) != 0)));
+
+    DWORD existing_attrs = ::GetFileAttributesW(wpath.c_str());
+    const bool exists = (existing_attrs != INVALID_FILE_ATTRIBUTES);
+    const bool existing_is_dir = exists && ((existing_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+
+    // O_PATH: open handle for path/stat/dirfd reference without requiring data read/write access.
+    if (want_o_path) {
+        DWORD cf_flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if (want_nofollow) cf_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        HANDLE h = ::CreateFileW(
+            wpath.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            cf_flags,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return set_win_errno(::GetLastError());
+        }
+        BY_HANDLE_FILE_INFORMATION bhfi{};
+        const BOOL got_info = ::GetFileInformationByHandle(h, &bhfi);
+        const bool is_dir = got_info ? ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) : existing_is_dir;
+        const bool is_sym = (want_nofollow && got_info) ? is_reparse_symlink_handle(h, bhfi.dwFileAttributes) : false;
+        if (want_dir && !is_dir) {
+            ::CloseHandle(h);
+            errno = ENOTDIR;
+            return -1;
+        }
+        int crt_flags = _O_RDONLY | _O_BINARY | (want_cloexec ? _O_NOINHERIT : 0);
+        const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
+        if (fd == -1) {
+            ::CloseHandle(h);
+            errno = EMFILE;
+            return -1;
+        }
+        ManagedFdEntry meta{};
+        meta.raw_handle = h;
+        meta.wpath = wpath;
+        meta.flags = flags;
+        meta.is_o_path = true;
+        meta.is_dir = is_dir;
+        meta.is_symlink = is_sym;
+        meta.cloexec = want_cloexec;
+        fd_table_register(fd, std::move(meta));
+        return fd;
+    }
+
+    // Opening an existing directory with O_RDONLY or O_DIRECTORY
+    if ((want_dir || existing_is_dir) && !want_creat && !want_trunc) {
+        if (want_dir && exists && !existing_is_dir) {
+            errno = ENOTDIR;
+            return -1;
+        }
+        if (existing_is_dir && acc != _O_RDONLY) {
+            errno = EISDIR;
+            return -1;
+        }
+        DWORD cf_flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if (want_nofollow) cf_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        HANDLE h = ::CreateFileW(
+            wpath.c_str(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            cf_flags,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            h = ::CreateFileW(
+                wpath.c_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                cf_flags,
+                nullptr);
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            return set_win_errno(::GetLastError());
+        }
+        BY_HANDLE_FILE_INFORMATION bhfi{};
+        if (::GetFileInformationByHandle(h, &bhfi)) {
+            if (want_nofollow && is_reparse_symlink_handle(h, bhfi.dwFileAttributes)) {
+                ::CloseHandle(h);
+                errno = ELOOP;
+                return -1;
+            }
+            if (want_dir && (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                ::CloseHandle(h);
+                errno = ENOTDIR;
+                return -1;
+            }
+        }
+        int crt_flags = _O_RDONLY | _O_BINARY | (want_cloexec ? _O_NOINHERIT : 0);
+        const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
+        if (fd == -1) {
+            ::CloseHandle(h);
+            errno = EMFILE;
+            return -1;
+        }
+        ManagedFdEntry meta{};
+        meta.raw_handle = h;
+        meta.wpath = wpath;
+        meta.flags = flags;
+        meta.is_o_path = false;
+        meta.is_dir = true;
+        meta.cloexec = want_cloexec;
+        fd_table_register(fd, std::move(meta));
+        return fd;
+    }
+
+    // O_NOFOLLOW on non-O_PATH regular open rejects symlink target with ELOOP
+    if (want_nofollow && exists && (existing_attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        HANDLE hp = ::CreateFileW(
+            wpath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (hp != INVALID_HANDLE_VALUE) {
+            const bool is_sym = is_reparse_symlink_handle(hp, existing_attrs);
+            ::CloseHandle(hp);
+            if (is_sym) {
+                errno = ELOOP;
+                return -1;
+            }
+        }
+    }
 
     DWORD access = 0;
-    int crt_flags = _O_BINARY;
+    int crt_flags = _O_BINARY | (want_cloexec ? _O_NOINHERIT : 0);
     if (acc == _O_RDWR) {
         access = GENERIC_READ | GENERIC_WRITE;
         crt_flags |= _O_RDWR;
@@ -473,7 +814,20 @@ PLYFS_SDK_API int plyfs_win_open(const char *path, int flags, ...) {
         errno = EMFILE;
         return -1;
     }
+    ManagedFdEntry meta{};
+    meta.raw_handle = h;
+    meta.wpath = wpath;
+    meta.flags = flags;
+    meta.is_o_path = false;
+    meta.is_dir = false;
+    meta.cloexec = want_cloexec;
+    fd_table_register(fd, std::move(meta));
     return fd;
+}
+
+PLYFS_SDK_API int plyfs_win_close(int fd) {
+    fd_table_unregister(fd);
+    return ::_close(fd);
 }
 
 PLYFS_SDK_API int64_t plyfs_win_pread(int fd, void *buf, size_t count, int64_t offset) {
@@ -939,11 +1293,22 @@ namespace {
 constexpr int kAtFdcwd = -100;
 constexpr int kAtSymlinkNofollow = 0x100;
 constexpr int kAtRemovedir = 0x200;
+constexpr int kAtEmptyPath = 0x1000;
 
-bool resolve_at_path_utf8(int dirfd, const char *path, std::string *out_u8) {
+bool resolve_at_path_utf8(int dirfd, const char *path, int at_flags, std::string *out_u8) {
     if (!path || !out_u8) {
         errno = EINVAL;
         return false;
+    }
+    if (path[0] == '\0') {
+        if ((at_flags & kAtEmptyPath) == 0) {
+            errno = ENOENT;
+            return false;
+        }
+        std::wstring base_w;
+        if (!lookup_fd_wpath(dirfd, &base_w)) return false;
+        *out_u8 = wide_to_utf8(base_w.c_str(), static_cast<int>(base_w.size()));
+        return true;
     }
     const bool is_abs = (path[0] == '/' || path[0] == '\\') ||
                         (path[0] != '\0' && path[1] == ':');
@@ -951,34 +1316,19 @@ bool resolve_at_path_utf8(int dirfd, const char *path, std::string *out_u8) {
         *out_u8 = path;
         return true;
     }
-    const intptr_t raw = ::_get_osfhandle(dirfd);
-    if (raw == -1 || reinterpret_cast<HANDLE>(raw) == INVALID_HANDLE_VALUE) {
-        errno = EBADF;
-        return false;
-    }
-    std::wstring base(1024u, L'\0');
-    DWORD len = ::GetFinalPathNameByHandleW(
-        reinterpret_cast<HANDLE>(raw), base.data(), static_cast<DWORD>(base.size()), FILE_NAME_NORMALIZED);
-    if (len == 0) {
-        set_win_errno(::GetLastError());
-        return false;
-    }
-    if (len >= base.size()) {
-        base.resize(len + 1u);
-        len = ::GetFinalPathNameByHandleW(
-            reinterpret_cast<HANDLE>(raw), base.data(), static_cast<DWORD>(base.size()), FILE_NAME_NORMALIZED);
-        if (len == 0) {
-            set_win_errno(::GetLastError());
-            return false;
-        }
-    }
-    base.resize(len);
-    if (base.size() >= 4u && base.compare(0, 4, L"\\\\?\\") == 0) {
-        base.erase(0, 4);
-    }
+    std::wstring base;
+    if (!lookup_fd_wpath(dirfd, &base)) return false;
     std::string dir_u8 = wide_to_utf8(base.c_str(), static_cast<int>(base.size()));
-    while (!dir_u8.empty() && (dir_u8.back() == '/' || dir_u8.back() == '\\')) dir_u8.pop_back();
-    *out_u8 = dir_u8 + "/" + path;
+    while (dir_u8.size() > 3 && (dir_u8.back() == '/' || dir_u8.back() == '\\')) dir_u8.pop_back();
+    if (std::strcmp(path, ".") == 0) {
+        *out_u8 = std::move(dir_u8);
+        return true;
+    }
+    if (!dir_u8.empty() && (dir_u8.back() == '/' || dir_u8.back() == '\\')) {
+        *out_u8 = dir_u8 + path;
+    } else {
+        *out_u8 = dir_u8 + "/" + path;
+    }
     return true;
 }
 
@@ -997,72 +1347,245 @@ FILETIME timespec_to_filetime(const struct plyfs_fuse_timespec &ts) noexcept {
 
 PLYFS_SDK_API int plyfs_win_openat(int dirfd, const char *path, int flags, ...) {
     int mode = 0644;
-    if (((flags & _O_CREAT) != 0) || ((flags & 0x0040) != 0)) {
+    if (((flags & kLinuxOPath) == 0) && (((flags & _O_CREAT) != 0) || ((flags & 0x0040) != 0))) {
         va_list ap;
         va_start(ap, flags);
         mode = va_arg(ap, int);
         va_end(ap);
     }
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, 0, &full)) return -1;
     return plyfs_win_open(full.c_str(), flags, mode);
 }
 
 PLYFS_SDK_API int plyfs_win_mkdirat(int dirfd, const char *path, uint32_t mode) {
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, 0, &full)) return -1;
     return plyfs_win_mkdir(full.c_str(), mode);
 }
 
 PLYFS_SDK_API int plyfs_win_symlinkat(const char *target, int newdirfd, const char *linkpath) {
     std::string full;
-    if (!resolve_at_path_utf8(newdirfd, linkpath, &full)) return -1;
+    if (!resolve_at_path_utf8(newdirfd, linkpath, 0, &full)) return -1;
     return plyfs_win_symlink(target, full.c_str());
 }
 
 PLYFS_SDK_API int plyfs_win_mkfifoat(int dirfd, const char *path, uint32_t mode) {
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, 0, &full)) return -1;
     return plyfs_win_mkfifo(full.c_str(), mode);
 }
 
 PLYFS_SDK_API int plyfs_win_mknodat(int dirfd, const char *path, uint32_t mode, uint64_t dev) {
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, 0, &full)) return -1;
     return plyfs_win_mknod(full.c_str(), mode, dev);
 }
 
 PLYFS_SDK_API int plyfs_win_fstatat(int dirfd, const char *path, struct plyfs_fuse_stat *st, int flags) {
+    if (path && path[0] == '\0' && (flags & kAtEmptyPath)) {
+        return plyfs_win_fstat(dirfd, st);
+    }
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, flags, &full)) return -1;
     const bool follow_symlinks = (flags & kAtSymlinkNofollow) == 0;
     return stat_path_impl(full.c_str(), st, follow_symlinks);
 }
 
 PLYFS_SDK_API int plyfs_win_unlinkat(int dirfd, const char *path, int flags) {
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, 0, &full)) return -1;
     if (flags & kAtRemovedir) return plyfs_win_rmdir(full.c_str());
     return plyfs_win_unlink(full.c_str());
 }
 
 PLYFS_SDK_API int plyfs_win_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
     std::string f1, f2;
-    if (!resolve_at_path_utf8(olddirfd, oldpath, &f1)) return -1;
-    if (!resolve_at_path_utf8(newdirfd, newpath, &f2)) return -1;
+    if (!resolve_at_path_utf8(olddirfd, oldpath, 0, &f1)) return -1;
+    if (!resolve_at_path_utf8(newdirfd, newpath, 0, &f2)) return -1;
     return plyfs_win_rename(f1.c_str(), f2.c_str());
+}
+
+PLYFS_SDK_API int plyfs_win_renameat2(int olddirfd, const char *oldpath,
+                                      int newdirfd, const char *newpath,
+                                      unsigned int flags) {
+    if (flags == 0u) {
+        return plyfs_win_renameat(olddirfd, oldpath, newdirfd, newpath);
+    }
+    constexpr unsigned int kRenameNoreplace = (1u << 0);
+    if (flags == kRenameNoreplace) {
+        std::string f1, f2;
+        if (!resolve_at_path_utf8(olddirfd, oldpath, 0, &f1)) return -1;
+        if (!resolve_at_path_utf8(newdirfd, newpath, 0, &f2)) return -1;
+        std::wstring w1, w2;
+        if (!resolve_posix_path_w(f1.c_str(), &w1) || !resolve_posix_path_w(f2.c_str(), &w2)) return -1;
+        if (::GetFileAttributesW(w2.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            errno = EEXIST;
+            return -1;
+        }
+        if (!::MoveFileExW(w1.c_str(), w2.c_str(), 0)) {
+            return set_win_errno(::GetLastError());
+        }
+        return 0;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+PLYFS_SDK_API int plyfs_win_linkat(int olddirfd, const char *oldpath,
+                                   int newdirfd, const char *newpath, int flags) {
+    std::string f1, f2;
+    if (!resolve_at_path_utf8(olddirfd, oldpath, flags, &f1)) return -1;
+    if (!resolve_at_path_utf8(newdirfd, newpath, 0, &f2)) return -1;
+    return plyfs_win_link(f1.c_str(), f2.c_str());
+}
+
+PLYFS_SDK_API int64_t plyfs_win_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+    std::string full;
+    // Linux allows readlinkat(fd, "", buf, bufsiz) on an O_PATH symlink fd without AT_EMPTY_PATH
+    const int flags = (path && path[0] == '\0') ? kAtEmptyPath : 0;
+    if (!resolve_at_path_utf8(dirfd, path, flags, &full)) return -1;
+    return plyfs_win_readlink(full.c_str(), buf, bufsiz);
+}
+
+PLYFS_SDK_API int plyfs_win_fchmodat(int dirfd, const char *path, uint32_t mode, int flags) {
+    std::string full;
+    if (!resolve_at_path_utf8(dirfd, path, flags, &full)) return -1;
+    return plyfs_win_chmod(full.c_str(), mode);
+}
+
+PLYFS_SDK_API int plyfs_win_fchownat(int dirfd, const char *path, uint32_t uid, uint32_t gid, int flags) {
+    std::string full;
+    if (!resolve_at_path_utf8(dirfd, path, flags, &full)) return -1;
+    return plyfs_win_chown(full.c_str(), uid, gid);
+}
+
+PLYFS_SDK_API int plyfs_win_fstatvfs(int fd, struct plyfs_fuse_statvfs *st) {
+    std::wstring wpath;
+    if (!lookup_fd_wpath(fd, &wpath)) return -1;
+    const std::string u8 = wide_to_utf8(wpath.c_str(), static_cast<int>(wpath.size()));
+    return plyfs_win_statvfs(u8.c_str(), st);
+}
+
+PLYFS_SDK_API int plyfs_win_fchdir(int fd) {
+    std::wstring wpath;
+    if (!lookup_fd_wpath(fd, &wpath)) return -1;
+    if (!::SetCurrentDirectoryW(wpath.c_str())) {
+        return set_win_errno(::GetLastError());
+    }
+    return 0;
+}
+
+PLYFS_SDK_API int plyfs_win_dup(int oldfd) {
+    const int nfd = ::_dup(oldfd);
+    if (nfd < 0) return -1;
+    ManagedFdEntry meta{};
+    if (fd_table_lookup(oldfd, &meta)) {
+        meta.raw_handle = reinterpret_cast<HANDLE>(::_get_osfhandle(nfd));
+        meta.cloexec = false;
+        fd_table_register(nfd, std::move(meta));
+    }
+    return nfd;
+}
+
+PLYFS_SDK_API int plyfs_win_dup2(int oldfd, int newfd) {
+    if (oldfd == newfd) {
+        if (::_get_osfhandle(oldfd) == -1) { errno = EBADF; return -1; }
+        return newfd;
+    }
+    fd_table_unregister(newfd);
+    const int rc = ::_dup2(oldfd, newfd);
+    if (rc < 0) return -1;
+    ManagedFdEntry meta{};
+    if (fd_table_lookup(oldfd, &meta)) {
+        meta.raw_handle = reinterpret_cast<HANDLE>(::_get_osfhandle(newfd));
+        meta.cloexec = false;
+        fd_table_register(newfd, std::move(meta));
+    }
+    return newfd;
+}
+
+PLYFS_SDK_API int plyfs_win_fcntl(int fd, int cmd, ...) {
+    constexpr int kFDupfd        = 0;
+    constexpr int kFGetfd        = 1;
+    constexpr int kFSetfd        = 2;
+    constexpr int kFGetfl        = 3;
+    constexpr int kFSetfl        = 4;
+    constexpr int kFDupfdCloexec = 1030;
+    constexpr int kFdCloexec     = 1;
+
+    if (::_get_osfhandle(fd) == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    ManagedFdEntry meta{};
+    const bool has_meta = fd_table_lookup(fd, &meta);
+    if (cmd == kFGetfd) {
+        return (has_meta && meta.cloexec) ? kFdCloexec : 0;
+    }
+    if (cmd == kFSetfd) {
+        va_list ap;
+        va_start(ap, cmd);
+        const int arg = va_arg(ap, int);
+        va_end(ap);
+        meta.cloexec = (arg & kFdCloexec) != 0;
+        fd_table_register(fd, std::move(meta));
+        return 0;
+    }
+    if (cmd == kFGetfl) {
+        return has_meta ? meta.flags : 0;
+    }
+    if (cmd == kFSetfl) {
+        va_list ap;
+        va_start(ap, cmd);
+        const int arg = va_arg(ap, int);
+        va_end(ap);
+        meta.flags = (meta.flags & (_O_RDONLY | _O_WRONLY | _O_RDWR)) | (arg & ~(_O_RDONLY | _O_WRONLY | _O_RDWR));
+        fd_table_register(fd, std::move(meta));
+        return 0;
+    }
+    if (cmd == kFDupfd || cmd == kFDupfdCloexec) {
+        const int nfd = plyfs_win_dup(fd);
+        if (nfd >= 0 && cmd == kFDupfdCloexec) {
+            ManagedFdEntry nm{};
+            if (fd_table_lookup(nfd, &nm)) {
+                nm.cloexec = true;
+                fd_table_register(nfd, std::move(nm));
+            }
+        }
+        return nfd;
+    }
+    errno = EINVAL;
+    return -1;
+}
+
+PLYFS_SDK_API int plyfs_win_posix_fallocate(int fd, int64_t offset, int64_t len) {
+    if (offset < 0 || len < 0) return EINVAL;
+    const intptr_t raw = ::_get_osfhandle(fd);
+    if (raw == -1 || reinterpret_cast<HANDLE>(raw) == INVALID_HANDLE_VALUE) return EBADF;
+    HANDLE h = reinterpret_cast<HANDLE>(raw);
+    LARGE_INTEGER cur{};
+    if (!::GetFileSizeEx(h, &cur)) return win32_err_to_errno(::GetLastError());
+    const int64_t target = offset + len;
+    if (target <= cur.QuadPart) return 0;
+    FILE_END_OF_FILE_INFO eof{};
+    eof.EndOfFile.QuadPart = target;
+    if (!::SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof))) {
+        return win32_err_to_errno(::GetLastError());
+    }
+    return 0;
 }
 
 PLYFS_SDK_API int plyfs_win_utimensat(int dirfd, const char *path,
                                       const struct plyfs_fuse_timespec times[2],
                                       int flags) {
     std::string full;
-    if (!resolve_at_path_utf8(dirfd, path, &full)) return -1;
+    if (!resolve_at_path_utf8(dirfd, path, flags, &full)) return -1;
     std::wstring wpath;
     if (!resolve_posix_path_w(full.c_str(), &wpath)) return -1;
 
     DWORD cflags = FILE_FLAG_BACKUP_SEMANTICS;
-    if (flags & 0x100) cflags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    if (flags & kAtSymlinkNofollow) cflags |= FILE_FLAG_OPEN_REPARSE_POINT;
     HANDLE h = ::CreateFileW(
         wpath.c_str(),
         FILE_WRITE_ATTRIBUTES,
@@ -1101,6 +1624,258 @@ PLYFS_SDK_API int plyfs_win_utimensat(int dirfd, const char *path,
     const DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();
     ::CloseHandle(h);
     return ok ? 0 : set_win_errno(err);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Extended Linux Compat Primitives (xattr, mmap, iovec, ioctl)      */
+/* ------------------------------------------------------------------ */
+
+static bool verify_path_exists_for_xattr(const char *path) {
+    std::wstring wpath;
+    if (!resolve_posix_path_w(path, &wpath)) return false;
+    if (::GetFileAttributesW(wpath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        set_win_errno(::GetLastError());
+        return false;
+    }
+    return true;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_getxattr(const char *path, const char *name, void *value, size_t size) {
+    (void)name; (void)value; (void)size;
+    if (!verify_path_exists_for_xattr(path)) return -1;
+    errno = ENODATA;
+    return -1;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_fgetxattr(int fd, const char *name, void *value, size_t size) {
+    (void)name; (void)value; (void)size;
+    if (::_get_osfhandle(fd) == -1) { errno = EBADF; return -1; }
+    errno = ENODATA;
+    return -1;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_listxattr(const char *path, char *list, size_t size) {
+    (void)list; (void)size;
+    if (!verify_path_exists_for_xattr(path)) return -1;
+    return 0;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_flistxattr(int fd, char *list, size_t size) {
+    (void)list; (void)size;
+    if (::_get_osfhandle(fd) == -1) { errno = EBADF; return -1; }
+    return 0;
+}
+
+PLYFS_SDK_API int plyfs_win_setxattr(const char *path, const char *name, const void *value, size_t size, int flags) {
+    (void)name; (void)value; (void)size; (void)flags;
+    if (!verify_path_exists_for_xattr(path)) return -1;
+    errno = ENOTSUP;
+    return -1;
+}
+
+PLYFS_SDK_API int plyfs_win_fsetxattr(int fd, const char *name, const void *value, size_t size, int flags) {
+    (void)name; (void)value; (void)size; (void)flags;
+    if (::_get_osfhandle(fd) == -1) { errno = EBADF; return -1; }
+    errno = ENOTSUP;
+    return -1;
+}
+
+PLYFS_SDK_API int plyfs_win_removexattr(const char *path, const char *name) {
+    (void)name;
+    if (!verify_path_exists_for_xattr(path)) return -1;
+    errno = ENODATA;
+    return -1;
+}
+
+PLYFS_SDK_API int plyfs_win_fremovexattr(int fd, const char *name) {
+    (void)name;
+    if (::_get_osfhandle(fd) == -1) { errno = EBADF; return -1; }
+    errno = ENODATA;
+    return -1;
+}
+
+namespace {
+struct MmapRecord {
+    HANDLE mapping = nullptr;
+    bool is_view = false;
+    size_t length = 0;
+};
+std::mutex &mmap_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<void *, MmapRecord> &mmap_table() {
+    static std::unordered_map<void *, MmapRecord> tbl;
+    return tbl;
+}
+DWORD prot_to_win32(int prot) noexcept {
+    constexpr int kProtRead = 1, kProtWrite = 2, kProtExec = 4;
+    if ((prot & (kProtRead | kProtWrite | kProtExec)) == 0) return PAGE_NOACCESS;
+    if (prot & kProtExec) return (prot & kProtWrite) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+    return (prot & kProtWrite) ? PAGE_READWRITE : PAGE_READONLY;
+}
+} // namespace
+
+PLYFS_SDK_API void *plyfs_win_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
+    void *const kMapFailed = reinterpret_cast<void *>(-1);
+    constexpr int kMapShared    = 0x01;
+    constexpr int kMapPrivate   = 0x02;
+    constexpr int kMapAnonymous = 0x20;
+    if (length == 0) {
+        errno = EINVAL;
+        return kMapFailed;
+    }
+    if ((flags & kMapAnonymous) != 0 || fd < 0) {
+        void *p = ::VirtualAlloc(addr, length, MEM_COMMIT | MEM_RESERVE, prot_to_win32(prot));
+        if (!p) {
+            set_win_errno(::GetLastError());
+            return kMapFailed;
+        }
+        std::lock_guard<std::mutex> lk(mmap_mutex());
+        mmap_table()[p] = MmapRecord{nullptr, false, length};
+        return p;
+    }
+    const intptr_t raw = ::_get_osfhandle(fd);
+    if (raw == -1 || reinterpret_cast<HANDLE>(raw) == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return kMapFailed;
+    }
+    const bool want_write = (prot & 2) != 0;
+    const bool is_private = (flags & kMapPrivate) != 0;
+    const DWORD fl_protect = want_write ? (is_private ? PAGE_WRITECOPY : PAGE_READWRITE) : PAGE_READONLY;
+    HANDLE hmap = ::CreateFileMappingW(reinterpret_cast<HANDLE>(raw), nullptr, fl_protect, 0, 0, nullptr);
+    if (!hmap) {
+        set_win_errno(::GetLastError());
+        return kMapFailed;
+    }
+    DWORD access = want_write ? (is_private ? FILE_MAP_COPY : FILE_MAP_WRITE) : FILE_MAP_READ;
+    if ((flags & kMapShared) && want_write) access = FILE_MAP_WRITE;
+    const DWORD off_hi = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
+    const DWORD off_lo = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFULL);
+    void *view = ::MapViewOfFile(hmap, access, off_hi, off_lo, length);
+    if (!view) {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(hmap);
+        set_win_errno(err);
+        return kMapFailed;
+    }
+    std::lock_guard<std::mutex> lk(mmap_mutex());
+    mmap_table()[view] = MmapRecord{hmap, true, length};
+    return view;
+}
+
+PLYFS_SDK_API int plyfs_win_munmap(void *addr, size_t length) {
+    (void)length;
+    if (!addr) return 0;
+    MmapRecord rec{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(mmap_mutex());
+        auto it = mmap_table().find(addr);
+        if (it != mmap_table().end()) {
+            rec = it->second;
+            mmap_table().erase(it);
+            found = true;
+        }
+    }
+    if (!found) {
+        if (::UnmapViewOfFile(addr)) return 0;
+        if (::VirtualFree(addr, 0, MEM_RELEASE)) return 0;
+        return set_win_errno(::GetLastError());
+    }
+    if (rec.is_view) {
+        ::UnmapViewOfFile(addr);
+        if (rec.mapping) ::CloseHandle(rec.mapping);
+        return 0;
+    }
+    return ::VirtualFree(addr, 0, MEM_RELEASE) ? 0 : set_win_errno(::GetLastError());
+}
+
+PLYFS_SDK_API int plyfs_win_mprotect(void *addr, size_t len, int prot) {
+    DWORD oldp = 0;
+    if (!::VirtualProtect(addr, len, prot_to_win32(prot), &oldp)) {
+        return set_win_errno(::GetLastError());
+    }
+    return 0;
+}
+
+PLYFS_SDK_API int plyfs_win_msync(void *addr, size_t length, int flags) {
+    (void)flags;
+    if (!::FlushViewOfFile(addr, length)) {
+        return set_win_errno(::GetLastError());
+    }
+    return 0;
+}
+
+struct plyfs_win_iovec_abi {
+    void *iov_base;
+    size_t iov_len;
+};
+
+PLYFS_SDK_API int64_t plyfs_win_readv(int fd, const void *iov_ptr, int iovcnt) {
+    if (!iov_ptr || iovcnt < 0) { errno = EINVAL; return -1; }
+    const auto *iov = static_cast<const plyfs_win_iovec_abi *>(iov_ptr);
+    int64_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const int r = ::_read(fd, iov[i].iov_base, static_cast<unsigned int>(iov[i].iov_len));
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        if (static_cast<size_t>(r) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_writev(int fd, const void *iov_ptr, int iovcnt) {
+    if (!iov_ptr || iovcnt < 0) { errno = EINVAL; return -1; }
+    const auto *iov = static_cast<const plyfs_win_iovec_abi *>(iov_ptr);
+    int64_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const int w = ::_write(fd, iov[i].iov_base, static_cast<unsigned int>(iov[i].iov_len));
+        if (w < 0) return total > 0 ? total : -1;
+        total += w;
+        if (static_cast<size_t>(w) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_preadv(int fd, const void *iov_ptr, int iovcnt, int64_t offset) {
+    if (!iov_ptr || iovcnt < 0 || offset < 0) { errno = EINVAL; return -1; }
+    const auto *iov = static_cast<const plyfs_win_iovec_abi *>(iov_ptr);
+    int64_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const int64_t r = plyfs_win_pread(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+        if (static_cast<size_t>(r) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+PLYFS_SDK_API int64_t plyfs_win_pwritev(int fd, const void *iov_ptr, int iovcnt, int64_t offset) {
+    if (!iov_ptr || iovcnt < 0 || offset < 0) { errno = EINVAL; return -1; }
+    const auto *iov = static_cast<const plyfs_win_iovec_abi *>(iov_ptr);
+    int64_t total = 0;
+    for (int i = 0; i < iovcnt; ++i) {
+        if (iov[i].iov_len == 0) continue;
+        const int64_t w = plyfs_win_pwrite(fd, iov[i].iov_base, iov[i].iov_len, offset + total);
+        if (w < 0) return total > 0 ? total : -1;
+        total += w;
+        if (static_cast<size_t>(w) < iov[i].iov_len) break;
+    }
+    return total;
+}
+
+PLYFS_SDK_API int plyfs_win_ioctl(int fd, unsigned long request, ...) {
+    (void)request;
+    if (::_get_osfhandle(fd) == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    errno = ENOTTY;
+    return -1;
 }
 
 } // extern "C"
