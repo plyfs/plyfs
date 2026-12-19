@@ -11,7 +11,6 @@
 
 #include "unionfs/slab_backend.h"
 
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -27,6 +26,14 @@
 #define PCLOSE pclose
 #endif
 
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::cerr << "CHECK failed at line " << __LINE__ << ": " #cond << "\n";                \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
 namespace fs = std::filesystem;
 
 static std::string read_file_str(const fs::path &p) {
@@ -35,7 +42,13 @@ static std::string read_file_str(const fs::path &p) {
 }
 
 static int run_cmd_capture(const std::string &cmd, std::string *out) {
+#ifdef _WIN32
+    // cmd.exe strips the first and last quote when more than two quotes appear.
+    std::string wrapped = "\"" + cmd + "\"";
+    FILE *pipe = POPEN(wrapped.c_str(), "r");
+#else
     FILE *pipe = POPEN(cmd.c_str(), "r");
+#endif
     if (!pipe) return -1;
     out->clear();
     char buf[512];
@@ -55,11 +68,7 @@ static std::string q(const fs::path &p) {
 
 int main(int argc, char *argv[]) {
     std::string rescue_bin = (argc >= 2) ? argv[1] : "./plyfs-rescue";
-#ifdef _WIN32
     std::string cmd_prefix = "\"" + rescue_bin + "\"";
-#else
-    std::string cmd_prefix = "\"" + rescue_bin + "\"";
-#endif
 
     const fs::path tmp_root = fs::temp_directory_path() / "plyfs_test_rescue_cli";
     std::error_code ec;
@@ -121,10 +130,10 @@ int main(int argc, char *argv[]) {
             std::cerr << "local salvage failed (rc=" << rc << "): " << out << "\n";
             return 1;
         }
-        assert(read_file_str(local_out / "readme.txt") == "rescue local ok");
-        assert(read_file_str(local_out / "nested" / "data.bin") == "abcdef1234");
-        assert(!fs::exists(local_out / ".plyfs-cow.lock"));
-        assert(fs::is_regular_file(local_out / "SALVAGE_MANIFEST.txt"));
+        CHECK(read_file_str(local_out / "readme.txt") == "rescue local ok");
+        CHECK(read_file_str(local_out / "nested" / "data.bin") == "abcdef1234");
+        CHECK(!fs::exists(local_out / ".plyfs-cow.lock"));
+        CHECK(fs::is_regular_file(local_out / "SALVAGE_MANIFEST.txt"));
         std::cout << "[PASS] local overlay status / diff / salvage\n";
     }
 
@@ -134,23 +143,23 @@ int main(int argc, char *argv[]) {
         const fs::path slab_out = tmp_root / "slab_salvage";
         {
             auto sb = plyfs::make_slab_backend(slab_file.wstring());
-            assert(sb != nullptr);
-            assert(sb->mkdir(L"app") == 0);
+            CHECK(sb != nullptr);
+            CHECK(sb->mkdir(L"app") == 0);
 
             FileHandle fh = nullptr;
-            assert(sb->create(L"app\\config.toml", 0x20, &fh) == 0 && fh != nullptr);
+            CHECK(sb->create(L"app\\config.toml", 0x20, &fh) == 0 && fh != nullptr);
             const std::string payload = "mode = \"slab\"\nrescue = true\n";
             size_t written = 0;
-            assert(sb->write(fh, payload.data(), payload.size(), 0, &written) == 0);
-            assert(written == payload.size());
-            assert(sb->close(fh) == 0);
+            CHECK(sb->write(fh, payload.data(), payload.size(), 0, &written) == 0);
+            CHECK(written == payload.size());
+            CHECK(sb->close(fh) == 0);
 
             FileHandle wh = nullptr;
-            assert(sb->create(L"stale.log.wh", 0x20, &wh) == 0 && wh != nullptr);
-            assert(sb->close(wh) == 0);
+            CHECK(sb->create(L"stale.log.wh", 0x20, &wh) == 0 && wh != nullptr);
+            CHECK(sb->close(wh) == 0);
 
-            assert(plyfs::slab_backend_sync(sb.get()));
-            assert(plyfs::slab_backend_write_footer(sb.get()));
+            CHECK(plyfs::slab_backend_sync(sb.get()));
+            CHECK(plyfs::slab_backend_write_footer(sb.get()));
         }
 
         int rc = run_cmd_capture(cmd_prefix + " status " + q(slab_file) + " --json", &out);
@@ -174,11 +183,11 @@ int main(int argc, char *argv[]) {
             std::cerr << "slab salvage --repair failed (rc=" << rc << "): " << out << "\n";
             return 1;
         }
-        assert(read_file_str(slab_out / "app" / "config.toml") == "mode = \"slab\"\nrescue = true\n");
-        assert(fs::is_regular_file(slab_out / "SALVAGE_MANIFEST.txt"));
+        CHECK(read_file_str(slab_out / "app" / "config.toml") == "mode = \"slab\"\nrescue = true\n");
+        CHECK(fs::is_regular_file(slab_out / "SALVAGE_MANIFEST.txt"));
         std::string mf = read_file_str(slab_out / "SALVAGE_MANIFEST.txt");
-        assert(mf.find("PLYSLAB3 ECC Scrub Summary") != std::string::npos);
-        assert(mf.find("stale.log") != std::string::npos);
+        CHECK(mf.find("PLYSLAB3 ECC Scrub Summary") != std::string::npos);
+        CHECK(mf.find("stale.log") != std::string::npos);
 
         // Also test optional `cow` prefix compatibility.
         rc = run_cmd_capture(cmd_prefix + " cow status " + q(slab_file) + " --json", &out);
