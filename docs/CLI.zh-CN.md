@@ -109,10 +109,11 @@ plyfs-sshfs -p 2222 -i ~/.ssh/id_ed25519 prod-alias:/var/log C:\Temp\mnt-log
 plyfs sshfs alice@devbox:/srv/app X: -f projfs   # 免驱 ProjFS 自动盘符
 ```
 
-### `plyfs doctor [--fix] [-j]`
+### `plyfs doctor [--fix|--smoke] [-j]`
 检查 Windows 内置 ProjFS（`Client-ProjFS` / `prjflt`）就绪状态，并探测可选备选驱动（`WinFsp`、`Dokany 2`）。
 
 - 在**管理员终端**运行 `plyfs doctor --fix` 可直接调用 DISM 启用内置 ProjFS。
+- 运行 `plyfs doctor --smoke [-j]` 可执行轻量、零驱动、零服务的启动自检（失败返回非零退出码，与 `--fix` 互斥），用于 Windows 安装器升级后校验与 `prev-version/` 自动回滚。
 - 普通命令绝不会擅自弹出 UAC 框或静默下载安装包，缺少前置时只给出清晰报错与一行修复命令。
 
 ### `plyfs cleanup-shadow <目录> [-n|--dry-run] [-j]`
@@ -130,13 +131,35 @@ plyfs cleanup-shadow C:\Temp\mnt-zip      # 执行清理
 以 OpenSSH / `sshfs` 兼容语法挂载远程 SFTP（支持 `-p`、`-i`、`-F`、`-o`、`-f`、`--dry-run`）。**默认只读**；传入 `--rw` 或 `-o rw` 可在 Dokany 2 / WinFsp 前端下开启可写挂载（ProjFS 保持只读）。
 
 ### `plyfs list`（`ls`）/ `status` / `unmount`（`umount`）/ `cancel`
-管理由 PlyFS Windows 服务托管的后台挂载：
+管理由 PlyFS Windows 服务托管的后台挂载（`unmount` 与 `Uninstall` 严格分离，绝不删除用户写层）：
 
 ```powershell
 plyfs ls
 plyfs status <32位十六进制-mount-id>
 plyfs umount <32位十六进制-mount-id>
+plyfs umount <mount-id-or-dir> --dump-to D:\Backup\ram-dump   # 卸载前导出 RAM 盘内容
+plyfs umount <mount-id-or-dir> -f                               # 跳过确认提示
 ```
+
+- 对 RAM 盘挂载（`mem://`、`ram://`、`ramdisk://`、`tmpfs://` 或 `upper_mode=ram|mem|tmpfs`），交互模式下会提示是否先导出或继续卸载；非交互模式下未指定 `--dump-to <dir>` 或 `-f`/`--force` 时将安全取消。`--dump-to` 不能与 `--all` 同时使用。
+
+### `plyfs cow` 与独立免驱动工具 `plyfs-rescue`
+无需任何驱动或服务即可检查、抢救导出本地 CoW 目录（`--upper local`）与 `PLYSLAB3`（`.slab`，`--upper slab`）叠加层，并查看卸载历史（Windows：`%LOCALAPPDATA%\PlyFS\unmount-history.jsonl`；POSIX：`$XDG_STATE_HOME/plyfs/unmount-history.jsonl`）：
+
+```powershell
+plyfs cow status <cow_path> [--json]
+plyfs cow diff <cow_path> [--json]                         # 别名: list
+plyfs cow salvage <cow_path> -o <out_dir> [--repair] [--json]
+plyfs cow history [--limit N] [--json]
+
+# 独立便携版 MIT 救援工具（即使未安装 PlyFS 也可直接使用）：
+plyfs-rescue status <cow_path> [--json]
+plyfs-rescue diff <cow_path> [--json]
+plyfs-rescue salvage <cow_path> -o <out_dir> [--repair] [--json]
+plyfs-rescue history [--limit N] [--json]
+```
+
+在 Windows 原生 **PlyFS 设置（PlyFS Settings）** 界面中，**卸载历史与一键重挂** 区域按时间倒序展示记录（时间戳、`cow`/`cowgit`/`ramdisk` 类型、源路径与 overlay 路径），提供 **刷新历史**、**一键重挂**（执行 `remount_cmd`）和 **免驱动导出...**（调用 `plyfs cow salvage`，若缺少 `plyfs.exe` 则自动回退 `plyfs-rescue.exe`）。
 
 ### `plyfs run <源路径> -m <目录> --mode readonly --wait-ready [-j] -- <程序绝对路径> [参数]`
 挂载只读视图并在其中启动指定程序，等待程序退出后自动卸载。
