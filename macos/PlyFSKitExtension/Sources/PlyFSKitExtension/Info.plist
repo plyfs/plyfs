@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>PlyFS FSKit Extension</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.plyfs.PlyFSKitExtension</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>PlyFSKitExtension</string>
+    <key>CFBundlePackageType</key>
+    <string>XPC!</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.5.2</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>EXAppExtensionAttributes</key>
+    <dict>
+        <key>EXExtensionPointIdentifier</key>
+        <string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key>
+        <string>plyfs</string>
+        <key>FSSupportsBlockResources</key>
+        <true/>
+        <key>FSSupportsPathURLs</key>
+        <true/>
+        <key>FSSupportedPersonalities</key>
+        <array>
+            <dict>
+                <key>FSName</key>
+                <string>PlyFS Universal Container</string>
+            </dict>
+        </array>
+    </dict>
+</dict>
+</plist>

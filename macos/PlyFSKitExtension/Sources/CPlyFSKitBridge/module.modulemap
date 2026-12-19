@@ -1,0 +1,4 @@
+module CPlyFSKitBridge [system] {
+    header "plyfs_fskit_bridge_shim.h"
+    export *
+}
