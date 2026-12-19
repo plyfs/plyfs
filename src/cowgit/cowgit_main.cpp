@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <iostream>
 #include <sstream>
@@ -69,11 +70,11 @@ void print_usage() {
         "  sandbox diff <id> [--stat]\n"
         "  sandbox apply <id> [--dry-run]\n"
         "  sandbox promote <id> --branch <name>\n"
-        "  sandbox destroy <id> [--force]\n\n"
+        "  sandbox destroy <id> [--force] [--purge]\n\n"
         "COW Worktrees (respects standard git worktree semantics + COW ignored deps):\n"
         "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]%s\n"
         "  worktree list [base]\n"
-        "  worktree remove <id|path> [--force]\n"
+        "  worktree remove <id|path> [--force] [--purge]\n"
         "  worktree mount <id|path>%s\n"
         "  worktree unmount <id|path>\n"
         "  worktree switch <id|path> [ref] [-c <branch>] [--detach] [--force]\n"
@@ -91,7 +92,8 @@ void print_usage() {
         "  slab stats <id|path>              Inspect upper.slab live size, LZ4 ratio, and external blobs\n"
         "  slab compact <id|path>            Compact upper.slab dead space and rewrite Tail Index Footer\n"
         "  salvage <id|path|upper.slab> [--out <dir>] [--patch <file>] [--include-submounts]\n"
-        "                                    Driver-free offline recovery from upper.slab or cow/ dir\n\n"
+        "                                    Driver-free offline recovery from upper.slab or cow/ dir\n"
+        "  trash <list|restore|purge> [...]  Manage 7-day soft-deleted worktrees & sandboxes\n\n"
         "Managed Repositories & Workspace:\n"
         "  workspace init [dir]              Initialize a unified .cowgit/ managed dev root\n"
         "  clone <url> [dir] [--full]        Clone into a .cowgit managed repo\n"
@@ -257,10 +259,86 @@ bool create_sandbox_impl(const fs::path &base_path,
     return true;
 }
 
+fs::path cowgit_unmount_history_path() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return fs::path(std::wstring(buf, n)) / L"PlyFS" / L"unmount-history.jsonl";
+    }
+    return {};
+#else
+    const char *xdg = std::getenv("XDG_STATE_HOME");
+    if (xdg && *xdg) {
+        return fs::path(xdg) / "plyfs" / "unmount-history.jsonl";
+    }
+    const char *home = std::getenv("HOME");
+    if (home && *home) {
+        return fs::path(home) / ".local" / "state" / "plyfs" / "unmount-history.jsonl";
+    }
+    return {};
+#endif
+}
+
+std::string utc_timestamp_iso8601() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                  tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    return std::string(buf);
+}
+
+std::string utc_timestamp_compact() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "%04d%02d%02d_%02d%02d%02d",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                  tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    return std::string(buf);
+}
+
+void append_cowgit_unmount_history(const std::string &kind,
+                                   const StoreEntry &entry,
+                                   const std::string &cow_path,
+                                   const std::string &remount_cmd) {
+    const fs::path hp = cowgit_unmount_history_path();
+    if (hp.empty()) return;
+    std::error_code ec;
+    fs::create_directories(hp.parent_path(), ec);
+    std::ofstream ofs(hp, std::ios::binary | std::ios::app);
+    if (!ofs) return;
+    ofs << "{\"ts\":" << json::quote(utc_timestamp_iso8601())
+        << ",\"kind\":" << json::quote(kind)
+        << ",\"id\":" << json::quote(entry.id)
+        << ",\"source\":" << json::quote(entry.base_repo)
+        << ",\"mount_point\":" << json::quote(entry.mount_point_abs)
+        << ",\"cow_path\":" << json::quote(cow_path)
+        << ",\"upper_mode\":" << json::quote(entry.upper_backend.empty() ? "slab" : entry.upper_backend)
+        << ",\"remount_cmd\":" << json::quote(remount_cmd)
+        << "}\n";
+}
+
 bool destroy_entry_impl(const fs::path &cowgit_root,
                         const StoreEntry &entry,
                         bool force,
-                        std::string *err_out) {
+                        std::string *err_out,
+                        bool purge = false,
+                        std::string *trash_path_out = nullptr) {
     (void)force;
     if (!engine_unmount(entry, false, err_out)) {
         return false;
@@ -270,10 +348,53 @@ bool destroy_entry_impl(const fs::path &cowgit_root,
     }
     cleanup_external_mountpoint(entry);
     std::error_code ec;
-    remove_all_force(entry.store_dir_abs, ec);
-    if (ec) {
-        if (err_out) *err_out = "failed removing store dir: " + ec.message();
-        return false;
+    if (!purge && fs::exists(entry.store_dir_abs, ec)) {
+        const fs::path trash_root = cowgit_root / "trash";
+        fs::create_directories(trash_root, ec);
+        std::string trash_name = entry.id + "_" + utc_timestamp_compact();
+        fs::path trash_dest = trash_root / trash_name;
+        int suffix = 1;
+        while (fs::exists(trash_dest, ec)) {
+            trash_dest = trash_root / (trash_name + "_" + std::to_string(suffix++));
+        }
+        fs::rename(entry.store_dir_abs, trash_dest, ec);
+        if (ec) {
+            // Cross-device fallback: copy then remove
+            ec.clear();
+            fs::copy(entry.store_dir_abs, trash_dest,
+                     fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+            if (!ec) {
+                remove_all_force(entry.store_dir_abs, ec);
+            }
+        }
+        if (ec) {
+            if (err_out) *err_out = "failed moving store dir to soft-trash: " + ec.message();
+            return false;
+        }
+        {
+            std::ofstream meta(trash_dest / "trash-meta.json", std::ios::binary | std::ios::trunc);
+            if (meta) {
+                meta << "{\n"
+                     << "  \"id\": " << json::quote(entry.id) << ",\n"
+                     << "  \"kind\": " << json::quote(entry_kind_name(entry.kind)) << ",\n"
+                     << "  \"base_repo\": " << json::quote(entry.base_repo) << ",\n"
+                     << "  \"mount_point_abs\": " << json::quote(entry.mount_point_abs) << ",\n"
+                     << "  \"upper_backend\": " << json::quote(entry.upper_backend) << ",\n"
+                     << "  \"trashed_at\": " << json::quote(utc_timestamp_iso8601()) << "\n"
+                     << "}\n";
+            }
+        }
+        const std::string trash_str = trash_dest.string();
+        if (trash_path_out) *trash_path_out = trash_str;
+        append_cowgit_unmount_history(
+            "cowgit-trash", entry, trash_str,
+            "cowgit trash restore " + trash_dest.filename().string());
+    } else {
+        remove_all_force(entry.store_dir_abs, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed removing store dir: " + ec.message();
+            return false;
+        }
     }
     return remove_registry_entry(cowgit_root, entry.id, err_out);
 }
@@ -1268,15 +1389,30 @@ int cmd_sandbox(const std::vector<std::string> &args,
 
     if (sub == "destroy") {
         bool force = false;
+        bool purge = false;
         for (std::size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--force" || args[i] == "-f") force = true;
+            else if (args[i] == "--purge") purge = true;
         }
-        if (!destroy_entry_impl(cg_root, entry, force, &err)) {
+        std::string trash_path;
+        if (!destroy_entry_impl(cg_root, entry, force, &err, purge, &trash_path)) {
             print_error(as_json, err);
             return 1;
         }
         if (as_json) {
-            std::printf("{\"ok\": true, \"destroyed\": %s}\n", json::quote(entry.id).c_str());
+            if (!purge && !trash_path.empty()) {
+                std::printf("{\"ok\": true, \"destroyed\": %s, \"trashed\": true, \"trash_path\": %s}\n",
+                            json::quote(entry.id).c_str(), json::quote(trash_path).c_str());
+            } else {
+                std::printf("{\"ok\": true, \"destroyed\": %s, \"purged\": true}\n",
+                            json::quote(entry.id).c_str());
+            }
+        } else if (!purge && !trash_path.empty()) {
+            const std::string tname = fs::path(trash_path).filename().string();
+            std::printf("Removed sandbox %s (moved to 7-day soft-trash: %s)\n"
+                        "  Restore : cowgit trash restore %s\n"
+                        "  Salvage : cowgit salvage %s --out <dir>\n",
+                        entry.id.c_str(), trash_path.c_str(), tname.c_str(), trash_path.c_str());
         } else {
             std::printf("Destroyed sandbox %s\n", entry.id.c_str());
         }
@@ -1384,7 +1520,7 @@ int cmd_run(const std::vector<std::string> &args,
             print_error(as_json, "apply failed (sandbox kept at " + sb.id + "): " + err);
             return 1;
         }
-        if (!keep) destroy_entry_impl(cg_root, sb, true, nullptr);
+        if (!keep) destroy_entry_impl(cg_root, sb, true, nullptr, true);
         if (as_json) {
             std::printf("{\"ok\": true, \"exit_code\": %d, \"action\": \"apply\", \"applied_count\": %zu}\n",
                         child_rc, applied.size());
@@ -1393,7 +1529,7 @@ int cmd_run(const std::vector<std::string> &args,
                          applied.size(), sb.base_repo.c_str());
         }
     } else if (on_exit == "discard") {
-        destroy_entry_impl(cg_root, sb, true, nullptr);
+        destroy_entry_impl(cg_root, sb, true, nullptr, true);
         if (as_json) {
             std::printf("{\"ok\": true, \"exit_code\": %d, \"action\": \"discard\", \"changes\": %zu}\n",
                         child_rc, changes.size());
@@ -1926,12 +2062,29 @@ int cmd_worktree(const std::vector<std::string> &args,
     }
 
     if (sub == "remove") {
-        if (!destroy_entry_impl(cg_root, entry, true, &err)) {
+        bool purge = false;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--purge") purge = true;
+        }
+        std::string trash_path;
+        if (!destroy_entry_impl(cg_root, entry, true, &err, purge, &trash_path)) {
             print_error(as_json, err);
             return 1;
         }
         if (as_json) {
-            std::printf("{\"ok\": true, \"removed\": %s}\n", json::quote(entry.id).c_str());
+            if (!purge && !trash_path.empty()) {
+                std::printf("{\"ok\": true, \"removed\": %s, \"trashed\": true, \"trash_path\": %s}\n",
+                            json::quote(entry.id).c_str(), json::quote(trash_path).c_str());
+            } else {
+                std::printf("{\"ok\": true, \"removed\": %s, \"purged\": true}\n",
+                            json::quote(entry.id).c_str());
+            }
+        } else if (!purge && !trash_path.empty()) {
+            const std::string tname = fs::path(trash_path).filename().string();
+            std::printf("Removed worktree %s (moved to 7-day soft-trash: %s)\n"
+                        "  Restore : cowgit trash restore %s\n"
+                        "  Salvage : cowgit salvage %s --out <dir>\n",
+                        entry.id.c_str(), trash_path.c_str(), tname.c_str(), trash_path.c_str());
         } else {
             std::printf("Removed worktree %s\n", entry.id.c_str());
         }
@@ -3481,6 +3634,142 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
 
 } // namespace
 
+int cmd_trash(const std::vector<std::string> &args,
+              const std::string &explicit_store_dir,
+              bool as_json) {
+    if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+        std::printf(
+            "Usage: cowgit trash <list|restore|purge> [args...]\n\n"
+            "Manage 7-day soft-deleted worktrees and sandboxes:\n"
+            "  list                              List soft-trashed items in .cowgit/trash/\n"
+            "  restore <name> [--to <dir>]       Restore a trashed directory to disk for inspection/salvage\n"
+            "  purge [--all | --older-than <d>]  Permanently delete expired trash items (default: >7 days)\n");
+        return 0;
+    }
+    const std::string sub = args[0];
+    std::string err;
+    fs::path cg_root;
+    {
+        std::error_code ec;
+        const fs::path cwd = fs::current_path(ec);
+        cg_root = resolve_cowgit_root(cwd, explicit_store_dir);
+    }
+    const fs::path trash_root = cg_root / "trash";
+
+    if (sub == "list") {
+        std::vector<std::pair<std::string, std::string>> items;
+        std::error_code ec;
+        if (fs::is_directory(trash_root, ec)) {
+            for (const auto &it : fs::directory_iterator(trash_root, ec)) {
+                if (!it.is_directory(ec)) continue;
+                items.emplace_back(it.path().filename().string(), it.path().string());
+            }
+        }
+        std::sort(items.begin(), items.end());
+        if (as_json) {
+            std::printf("{\"ok\": true, \"trash_root\": %s, \"items\": [",
+                        json::quote(trash_root.string()).c_str());
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (i > 0) std::printf(",");
+                std::printf("{\"name\": %s, \"path\": %s}",
+                            json::quote(items[i].first).c_str(),
+                            json::quote(items[i].second).c_str());
+            }
+            std::printf("]}\n");
+            return 0;
+        }
+        if (items.empty()) {
+            std::printf("Soft-trash is empty (%s).\n", trash_root.string().c_str());
+            return 0;
+        }
+        std::printf("Soft-trashed items (%zu in %s):\n", items.size(), trash_root.string().c_str());
+        for (const auto &kv : items) {
+            std::printf("  %s\n    Restore: cowgit trash restore %s\n", kv.first.c_str(), kv.first.c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "restore") {
+        if (args.size() < 2) {
+            print_error(as_json, "missing trash item name: cowgit trash restore <name> [--to <dir>]");
+            return 2;
+        }
+        const std::string name = args[1];
+        std::string dest_arg;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--to" || args[i] == "-o") && i + 1 < args.size()) dest_arg = args[++i];
+        }
+        const fs::path src = trash_root / name;
+        std::error_code ec;
+        if (!fs::is_directory(src, ec)) {
+            print_error(as_json, "trash item not found: " + src.string());
+            return 1;
+        }
+        const fs::path dest = dest_arg.empty() ? (cg_root / "restored" / name) : fs::path(dest_arg);
+        fs::create_directories(dest.parent_path(), ec);
+        fs::rename(src, dest, ec);
+        if (ec) {
+            ec.clear();
+            fs::copy(src, dest, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+            if (!ec) remove_all_force(src, ec);
+        }
+        if (ec) {
+            print_error(as_json, "failed restoring trash item: " + ec.message());
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"restored\": %s, \"path\": %s}\n",
+                        json::quote(name).c_str(), json::quote(dest.string()).c_str());
+        } else {
+            std::printf("Restored %s to %s\n  Inspect/export with: cowgit salvage %s --out <dir>\n",
+                        name.c_str(), dest.string().c_str(), dest.string().c_str());
+        }
+        return 0;
+    }
+
+    if (sub == "purge") {
+        bool purge_all = false;
+        int older_than_days = 7;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--all") purge_all = true;
+            else if (args[i] == "--older-than" && i + 1 < args.size()) {
+                older_than_days = std::max(0, std::atoi(args[++i].c_str()));
+            }
+        }
+        size_t removed = 0;
+        std::error_code ec;
+        const auto now_ft = fs::file_time_type::clock::now();
+        if (fs::is_directory(trash_root, ec)) {
+            for (const auto &it : fs::directory_iterator(trash_root, ec)) {
+                if (!it.is_directory(ec)) continue;
+                bool should_rm = purge_all;
+                if (!should_rm) {
+                    const auto mtime = it.last_write_time(ec);
+                    if (!ec) {
+                        const auto age_hours =
+                            std::chrono::duration_cast<std::chrono::hours>(now_ft - mtime).count();
+                        if (age_hours >= older_than_days * 24) should_rm = true;
+                    }
+                }
+                if (should_rm) {
+                    std::error_code rec;
+                    remove_all_force(it.path(), rec);
+                    if (!rec) ++removed;
+                }
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"purged\": %zu}\n", removed);
+        } else {
+            std::printf("Purged %zu soft-trash item(s) from %s\n", removed, trash_root.string().c_str());
+        }
+        return 0;
+    }
+
+    print_error(as_json, "unknown trash subcommand: " + sub);
+    return 2;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && std::string(argv[1]) == "--cowgit-cli") {
         // Explicit CLI dispatch marker (used when shim/git.exe is a file copy on Windows).
@@ -3543,6 +3832,7 @@ int main(int argc, char **argv) {
     if (cmd == "env") return cmd_env(sub, explicit_store_dir, as_json);
     if (cmd == "slab") return cmd_slab(sub, explicit_store_dir, as_json);
     if (cmd == "salvage") return cmd_salvage(sub, explicit_store_dir, as_json);
+    if (cmd == "trash") return cmd_trash(sub, explicit_store_dir, as_json);
     if (cmd == "clone") return cmd_clone_or_import(false, sub, explicit_store_dir, as_json);
     if (cmd == "import") return cmd_clone_or_import(true, sub, explicit_store_dir, as_json);
     if (cmd == "restore") return cmd_restore(sub, explicit_store_dir, as_json);
@@ -3683,8 +3973,19 @@ int main(int argc, char **argv) {
                 print_error(as_json, err);
                 return 1;
             }
-            if (as_json) std::printf("{\"ok\": true, \"unmounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
-            else std::printf("Unmounted %s (sentinel written at %s)\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            const std::string remount_cmd = "cowgit mount " + entry.id;
+            append_cowgit_unmount_history("cowgit-unmount", entry, entry.cow_dir_abs, remount_cmd);
+            if (as_json) {
+                std::printf("{\"ok\": true, \"unmounted\": %s, \"remount_cmd\": %s}\n",
+                            json::quote(entry.mount_point_abs).c_str(),
+                            json::quote(remount_cmd).c_str());
+            } else {
+                std::printf("Unmounted %s (sentinel written at %s)\n"
+                            "  Write layer preserved at: %s\n"
+                            "  Remount anytime        : %s\n",
+                            entry.id.c_str(), entry.mount_point_abs.c_str(),
+                            entry.cow_dir_abs.c_str(), remount_cmd.c_str());
+            }
             return 0;
         }
         const MountStatus st = engine_status(entry);
