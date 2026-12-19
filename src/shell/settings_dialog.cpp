@@ -1,4 +1,5 @@
 #include "settings_dialog.h"
+#include "unmount_history_model.h"
 
 #include "../runtime/config/plyfs_config.h"
 #include "../runtime/manifest/plugin_manifest.h"
@@ -211,6 +212,12 @@ enum ControlId : int {
 
     IDC_CHK_UNSIGNED   = 1201,
 
+    IDC_LST_HISTORY    = 1251,
+    IDC_LBL_HIST_STAT  = 1252,
+    IDC_BTN_HIST_REF   = 1253,
+    IDC_BTN_HIST_RMNT  = 1254,
+    IDC_BTN_HIST_SLVG  = 1255,
+
     IDC_BTN_RESET      = 1301,
     IDC_BTN_OPEN_DIR   = 1302,
     IDC_BTN_SAVE_USER  = 1303,
@@ -229,6 +236,7 @@ struct SettingsDialogState final {
     plyfs::config::PlyfsConfig system_cfg;
     plyfs::config::PlyfsConfig working_cfg;
     std::vector<std::string> frontend_values;
+    std::vector<UnmountHistoryEntry> history_entries;
 
     int S(int px) const noexcept {
         return MulDiv(px, dpi, 96);
@@ -543,6 +551,118 @@ struct SettingsDialogState final {
         CreateDirectoryW(dir.c_str(), nullptr);
         ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
+
+    static std::filesystem::path resolve_unmount_history_path() {
+        wchar_t buf[MAX_PATH]{};
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            return std::filesystem::path(std::wstring(buf, n)) / L"PlyFS" / L"unmount-history.jsonl";
+        }
+        return {};
+    }
+
+    static std::string wide_to_utf8_local(const std::wstring &w) {
+        if (w.empty()) return {};
+        const int need = WideCharToMultiByte(
+            CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (need <= 0) return {};
+        std::string out(static_cast<size_t>(need), '\0');
+        WideCharToMultiByte(
+            CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), need, nullptr, nullptr);
+        return out;
+    }
+
+    void refresh_unmount_history(HWND hwnd) {
+        history_entries = load_unmount_history_file(resolve_unmount_history_path(), 100);
+        HWND lb = ctrl(hwnd, IDC_LST_HISTORY);
+        if (lb) {
+            SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+            for (const auto &entry : history_entries) {
+                const std::wstring row = utf8_to_wide(format_history_row_summary(entry));
+                SendMessageW(lb, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.c_str()));
+            }
+            if (!history_entries.empty()) {
+                SendMessageW(lb, LB_SETCURSEL, 0, 0);
+            }
+        }
+        HWND stat = ctrl(hwnd, IDC_LBL_HIST_STAT);
+        if (stat) {
+            std::wstring msg;
+            if (history_entries.empty()) {
+                msg = zh ? L"\u6682\u65e0\u5378\u8f7d\u5386\u53f2\u8bb0\u5f55"
+                         : L"No unmount history found.";
+            } else {
+                msg = zh ? (L"\u5171 " + std::to_wstring(history_entries.size()) + L" \u6761\u8bb0\u5f55\uff08\u6700\u65b0\u5728\u524d\uff09")
+                         : (std::to_wstring(history_entries.size()) + L" entries (newest first)");
+            }
+            SetWindowTextW(stat, msg.c_str());
+        }
+    }
+
+    const UnmountHistoryEntry *selected_history_entry(HWND hwnd) const {
+        HWND lb = ctrl(hwnd, IDC_LST_HISTORY);
+        if (!lb) return nullptr;
+        const LRESULT sel = SendMessageW(lb, LB_GETCURSEL, 0, 0);
+        if (sel == LB_ERR || sel < 0 || static_cast<size_t>(sel) >= history_entries.size()) {
+            return nullptr;
+        }
+        return &history_entries[static_cast<size_t>(sel)];
+    }
+
+    void on_history_remount(HWND hwnd) {
+        const auto *entry = selected_history_entry(hwnd);
+        if (!entry) {
+            MessageBoxW(hwnd,
+                        zh ? L"\u8bf7\u5148\u9009\u62e9\u4e00\u6761\u5378\u8f7d\u8bb0\u5f55\u3002"
+                           : L"Please select an unmount history entry first.",
+                        L"PlyFS", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const std::string cmd = build_remount_command(*entry);
+        if (cmd.empty()) {
+            MessageBoxW(hwnd,
+                        zh ? L"\u8be5\u8bb0\u5f55\u7f3a\u5c11\u53ef\u7528\u7684\u91cd\u6302\u547d\u4ee4\u3002"
+                           : L"This entry does not have a remount command.",
+                        L"PlyFS", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const std::wstring params =
+            L"/c \"chcp 65001 >nul && " + utf8_to_wide(cmd) + L" && echo. && pause\"";
+        ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(),
+                      product_dir.empty() ? nullptr : product_dir.c_str(), SW_SHOWNORMAL);
+    }
+
+    void on_history_salvage(HWND hwnd) {
+        const auto *entry = selected_history_entry(hwnd);
+        if (!entry) {
+            MessageBoxW(hwnd,
+                        zh ? L"\u8bf7\u5148\u9009\u62e9\u4e00\u6761\u5378\u8f7d\u8bb0\u5f55\u3002"
+                           : L"Please select an unmount history entry first.",
+                        L"PlyFS", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        if (entry->cow_path.empty()) {
+            MessageBoxW(hwnd,
+                        zh ? L"\u8be5\u8bb0\u5f55\u6ca1\u6709\u53ef\u5bfc\u51fa\u7684 overlay / cow \u8def\u5f84\u3002"
+                           : L"This entry has no overlay/cow path to salvage.",
+                        L"PlyFS", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::wstring out_dir;
+        if (!pick_cache_folder(hwnd, zh, &out_dir) || out_dir.empty()) {
+            return;
+        }
+        const std::wstring plyfs_exe = product_dir + L"\\plyfs.exe";
+        const std::wstring rescue_exe = product_dir + L"\\plyfs-rescue.exe";
+        const bool use_rescue = (!product_dir.empty() &&
+                                 GetFileAttributesW(plyfs_exe.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                                 GetFileAttributesW(rescue_exe.c_str()) != INVALID_FILE_ATTRIBUTES);
+        const std::string cmd = build_salvage_command(*entry, wide_to_utf8_local(out_dir), use_rescue);
+        const std::wstring params =
+            L"/c \"chcp 65001 >nul && " + utf8_to_wide(cmd) + L" && echo. && pause\"";
+        ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(),
+                      product_dir.empty() ? nullptr : product_dir.c_str(), SW_SHOWNORMAL);
+    }
 };
 
 HWND add_child(HWND parent, const wchar_t *cls, const wchar_t *text,
@@ -723,7 +843,31 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                      : L"Disabled by default (enforces offline Authenticode verification). Applies only via 'Apply to System'.",
                   0, 0, pad + S(14), y + S(52), S(528), S(22), 0, st->font);
 
-        y += g3_h + S(16);
+        y += g3_h + S(12);
+
+        // ---- Group 4: Unmount History & One-Click Recovery ----
+        const int g4_h = S(178);
+        add_child(hwnd, L"BUTTON",
+                  zh ? L"\u5378\u8f7d\u5386\u53f2\u4e0e\u4e00\u952e\u91cd\u6302"
+                     : L"Unmount History && Recovery",
+                  BS_GROUPBOX, 0, pad, y, gw, g4_h, 0, st->font_bold);
+        add_child(hwnd, L"LISTBOX", L"",
+                  LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT,
+                  WS_EX_CLIENTEDGE,
+                  pad + S(14), y + S(24), S(528), S(106), IDC_LST_HISTORY, st->font);
+        add_child(hwnd, L"STATIC", L"", SS_ENDELLIPSIS, 0,
+                  pad + S(14), y + S(140), S(204), S(20), IDC_LBL_HIST_STAT, st->font);
+        add_child(hwnd, L"BUTTON", zh ? L"\u5237\u65b0\u5386\u53f2" : L"Refresh",
+                  BS_PUSHBUTTON | WS_TABSTOP, 0,
+                  pad + S(224), y + S(136), S(86), S(28), IDC_BTN_HIST_REF, st->font);
+        add_child(hwnd, L"BUTTON", zh ? L"\u4e00\u952e\u91cd\u6302" : L"Remount",
+                  BS_PUSHBUTTON | WS_TABSTOP, 0,
+                  pad + S(318), y + S(136), S(104), S(28), IDC_BTN_HIST_RMNT, st->font);
+        add_child(hwnd, L"BUTTON", zh ? L"\u514d\u9a71\u52a8\u5bfc\u51fa..." : L"Salvage...",
+                  BS_PUSHBUTTON | WS_TABSTOP, 0,
+                  pad + S(430), y + S(136), S(112), S(28), IDC_BTN_HIST_SLVG, st->font);
+
+        y += g4_h + S(16);
 
         // ---- Bottom Action Bar ----
         add_child(hwnd, L"BUTTON", zh ? L"\u6062\u590d\u9ed8\u8ba4" : L"Reset",
@@ -748,6 +892,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         st->working_cfg.allow_unsigned_driver_dll = st->system_cfg.allow_unsigned_driver_dll;
         st->populate_controls_from_cfg(hwnd, st->working_cfg);
         st->refresh_driver_labels(hwnd);
+        st->refresh_unmount_history(hwnd);
         return 0;
     }
     case WM_COMMAND: {
@@ -789,6 +934,15 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->populate_controls_from_cfg(hwnd, def);
             return 0;
         }
+        case IDC_BTN_HIST_REF:
+            st->refresh_unmount_history(hwnd);
+            return 0;
+        case IDC_BTN_HIST_RMNT:
+            st->on_history_remount(hwnd);
+            return 0;
+        case IDC_BTN_HIST_SLVG:
+            st->on_history_salvage(hwnd);
+            return 0;
         case IDC_BTN_OPEN_DIR:
             st->on_open_config_dir(hwnd);
             return 0;
@@ -1016,7 +1170,7 @@ int run_settings_dialog(const std::wstring &product_dir, bool zh) {
     RegisterClassExW(&wc);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, st.S(584), st.S(520)};
+    RECT rc{0, 0, st.S(584), st.S(710)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     const int win_w = rc.right - rc.left;
     const int win_h = rc.bottom - rc.top;

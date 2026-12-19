@@ -1028,6 +1028,9 @@ target_include_directories(test_unmount_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 add_executable(test_doctor_smoke tests/test_doctor_smoke.cpp)
 target_include_directories(test_doctor_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+add_executable(test_unmount_history_model tests/test_unmount_history_model.cpp)
+target_include_directories(test_unmount_history_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 add_executable(test_plyfs_rescue_cli tests/test_plyfs_rescue_cli.cpp)
 target_include_directories(test_plyfs_rescue_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_plyfs_rescue_cli PRIVATE unionfs_shared vfsbridge)

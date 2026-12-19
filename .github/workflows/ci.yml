@@ -117,6 +117,11 @@ jobs:
             tests/test_doctor_smoke.cpp -o /tmp/test_doctor_smoke
           /tmp/test_doctor_smoke
 
+          # 4b4. Settings unmount history JSONL model unit tests
+          c++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Isrc \
+            tests/test_unmount_history_model.cpp -o /tmp/test_unmount_history_model
+          /tmp/test_unmount_history_model
+
           # 4c. Standalone portable MIT plyfs-rescue CLI + smoke tests
           cmake -G "$GEN" -S cmake/plyfs-rescue-only -B build-rescue -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$STG"
@@ -202,12 +207,12 @@ jobs:
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs plyfs-rescue \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
-            test_slab_backend test_slab_fuzz test_cow_cli_safety test_unmount_dump test_doctor_smoke test_plyfs_rescue_cli test_cowgit_submount_isolation \
+            test_slab_backend test_slab_fuzz test_cow_cli_safety test_unmount_dump test_doctor_smoke test_unmount_history_model test_plyfs_rescue_cli test_cowgit_submount_isolation \
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
           PATH="$PATH:/c/Program Files/Git/cmd" ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_unmount_dump|test_doctor_smoke|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
+            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_unmount_dump|test_doctor_smoke|test_unmount_history_model|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/hello_fuse2.exe" --version
