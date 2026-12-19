@@ -703,6 +703,44 @@ int main()
               fastfs_resolve_backend_ex(work_root + L"\\samples", rw_dokan, &plan, &perr) &&
               plan.backend_name == "ntfs");
 
+        // --cow 本地 Git 仓库目录不应被只读 gitfs 抢占；显式 -b ntfs / -b gitfs 仍按预期生效
+        const std::wstring fake_git_repo = work_root + L"\\samples\\fake_git_repo";
+        CreateDirectoryW(fake_git_repo.c_str(), nullptr);
+        CreateDirectoryW((fake_git_repo + L"\\.git").c_str(), nullptr);
+        CreateDirectoryW((fake_git_repo + L"\\.git\\objects").c_str(), nullptr);
+        write_binary_file(fake_git_repo + L"\\.git\\HEAD", "ref: refs/heads/main\n", 21);
+
+        FormatProbeOptions ro_git_opts;
+        ro_git_opts.plugins_dir = prod_plugins;
+        CHECK("默认只读探测含 .git 目录命中 gitfs",
+              fastfs_resolve_backend_ex(fake_git_repo, ro_git_opts, &plan, &perr) &&
+              plan.backend_name == "gitfs");
+
+        FormatProbeOptions cow_git_opts;
+        cow_git_opts.plugins_dir = prod_plugins;
+        cow_git_opts.prefer_host_directory = true;
+        CHECK("--cow (prefer_host_directory) 探测含 .git 目录命中 ntfs-directory 且无 #backend= 后缀",
+              fastfs_resolve_backend_ex(fake_git_repo, cow_git_opts, &plan, &perr) &&
+              plan.backend_name == "ntfs" &&
+              plan.format_id == "ntfs-directory" &&
+              plan.effective_source_path == fake_git_repo);
+
+        FormatProbeOptions cow_explicit_gitfs = cow_git_opts;
+        cow_explicit_gitfs.backend_override = "gitfs";
+        CHECK("--cow 配合显式 -b gitfs 仍可切回 gitfs",
+              fastfs_resolve_backend_ex(fake_git_repo, cow_explicit_gitfs, &plan, &perr) &&
+              plan.backend_name == "gitfs" &&
+              plan.effective_source_path == fake_git_repo);
+
+        FormatProbeOptions explicit_ntfs_opts;
+        explicit_ntfs_opts.plugins_dir = prod_plugins;
+        explicit_ntfs_opts.backend_override = "ntfs";
+        CHECK("显式 -b ntfs 探测本地目录返回干净路径（不含 #backend=ntfs）",
+              fastfs_resolve_backend_ex(work_root + L"\\samples", explicit_ntfs_opts, &plan, &perr) &&
+              plan.backend_name == "ntfs" &&
+              plan.format_id == "ntfs-directory" &&
+              plan.effective_source_path == work_root + L"\\samples");
+
         const std::wstring plyfs_exe = bin_dir + L"\\plyfs.exe";
         if (GetFileAttributesW(plyfs_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
             CmdResult r_projfs, r_dokan;

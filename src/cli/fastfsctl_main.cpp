@@ -433,6 +433,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
     }
 
     probe_options.want_writable = !readonly_mode && !has_cow;
+    probe_options.prefer_host_directory = has_cow;
     if (requested_type == FrontendType::ProjFs) {
         probe_options.is_projfs = true;
     } else if (requested_type == FrontendType::Dokan ||
@@ -617,7 +618,11 @@ int run_direct_mount_inprocess(const std::wstring &source,
             effective_spec += (effective_spec.find(L'?') == std::wstring::npos) ? L"?ro=1" : L"&ro=1";
         }
     }
-    if (!probe_options.backend_override.empty() &&
+    // 当已完成探测并由 cfg.lower_backend_name / upper_backend_name 传递后端名时，
+    // 不得再向 effective_spec 拼接 #backend= 后缀（否则本地目录后端如 NtfsBackend 会把
+    // "C:\dir#backend=ntfs" 当作字面目录路径而挂载为空目录）。
+    if ((!probed_ok || plan.backend_name.empty()) &&
+        !probe_options.backend_override.empty() &&
         effective_spec.find(L"#backend=") == std::wstring::npos) {
         effective_spec += L"#backend=";
         effective_spec.append(probe_options.backend_override.begin(),
