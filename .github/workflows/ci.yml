@@ -251,3 +251,39 @@ jobs:
             bindings/python/tests/test_phase3_m3_protocols.py `
             bindings/python/tests/test_phase3_l2_fuse_wire.py `
             bindings/python/tests/test_phase3_pipeline.py
+      - name: Verify Inno Setup (ISCC) compilation of plyfs-setup.iss
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'plyfs-iss-stage'
+          $outDir = Join-Path $env:RUNNER_TEMP 'plyfs-iss-out'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -Recurse -Force -LiteralPath $stage }
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -Recurse -Force -LiteralPath $outDir }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin'), $outDir | Out-Null
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
+          foreach ($f in @('plyfs.exe', 'plyfs-rescue.exe', 'cowgit.exe', 'git-cow.exe', 'plyfs-sdk.dll')) {
+            $src = Join-Path 'bld-cowgit' $f
+            if (Test-Path -LiteralPath $src) {
+              Copy-Item -LiteralPath $src -Destination (Join-Path $stage "bin\$f")
+            }
+          }
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($cand in @('C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe')) {
+              if (Test-Path -LiteralPath $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "ISCC.exe not found after lookup/install."
+          }
+          & $iscc /Q "/DMyAppVersion=0.5.0" "/DMyPeVersion=0.5.0.0" "/DMyStageDir=$stage" "/DMyOutDir=$outDir" 'packaging\windows\plyfs-setup.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = Join-Path $outDir 'plyfs-setup-0.5.0-x64.exe'
+          if (-not (Test-Path -LiteralPath $setupExe)) {
+            throw "Expected installer output missing: $setupExe"
+          }
+          Write-Host "ISCC compiled successfully: $setupExe ($((Get-Item -LiteralPath $setupExe).Length) bytes)"
