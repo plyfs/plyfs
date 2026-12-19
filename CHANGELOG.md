@@ -4,6 +4,15 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-19
+
+### Added
+- **macOS `FSKit` M1/M2/M3 Foundation (#25, #27)**: Added the pure-C11 inode-addressed bridge (`src/frontends/fskit/plyfs_fskit_bridge.{h,cpp}`) with pinned root (`id=2`), refcounted `InodeTable` + `reclaim()` jetsam eviction, cookie-paginated `readdir`, and full M3 writable COW overlay (`plyfs_fskit_open_cow`, whiteouts `.wh.<name>`/`.wh..wh..opq`, atomic copy-up, `create`/`mkdir`/`write`/`truncate`/`unlink`/`rmdir`/`rename`), plus the `macos/PlyFSKitExtension/` SwiftPM package verified on `macos-latest` CI.
+- **Expanded Live Mount Regression Matrix & Full-GPL WinFsp CI (#24, #26)**: Expanded `image-matrix.yml` from 7 to 11 formats (`btrfs`, `fat32`, `vhdx-ext4`, `qcow2-ext4` added alongside `squashfs-lz4`, `erofs`, `wim-xpress`, `wim-lzx`, `ext4`, `iso`, `zip`) and added `verify-windows-full-gpl` (`tools/verify_full_gpl_winfsp.py`) verifying live WinFsp `dwarfs_ro`, `ext4_rw` (`fuse2fs`), `ntfs_rw` (`ntfs-3g`), and `zip_rw` persistence.
+- **Actionable MIT vs Full-GPL Guidance Hints (#23)**: Added `src/cli/edition_guidance.h` with bilingual EN/ZH hints when optional GPL/LGPL plugins (`dwarfs-backend.dll`, `fuse2fs-backend.dll`, `ntfs-backend.dll`, `winfsp-frontend.dll`, `dokany-frontend.dll`) or `--cow`/`--rw` drivers are missing, pointing directly to `irm https://plyfs.github.io/install-full.ps1 | iex` and pure-MIT read-only alternatives.
+- **Optional Windows Authenticode Code-Signing Hook (#28)**: Added `tools/release/sign-windows-binaries.ps1` and `docs/wave2/WINDOWS_CODE_SIGNING.md` wired into `plyfs-release` (`windows-mit` and `windows-full-gpl`) with zero-blocking skip when signing secrets are absent.
+- **CI Release Version & Windows Manifest Guard (#22)**: Left-shifted version alignment and Windows `VERSIONINFO` / `package-licenses.json` / `plyfs-setup.iss` consistency checks into `plyfs-ci`.
+
 ## [0.5.2] - 2026-12-19
 
 ### Added

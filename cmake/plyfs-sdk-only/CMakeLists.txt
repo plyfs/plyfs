@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(plyfs_sdk
-    VERSION 0.5.2
+    VERSION 0.5.3
     LANGUAGES C CXX
 )
 
