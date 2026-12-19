@@ -262,7 +262,7 @@ cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
 cowgit env prune --drop <snapshot_key> [--dry-run]
 ```
 
-### Self-Healing `PLYSLAB3` Upper Layer (`cowgit slab`) & Offline Recovery (`cowgit salvage`, `v0.5.0-r1+`)
+### Self-Healing `PLYSLAB3` Upper Layer (`cowgit slab`) & Offline Recovery (`cowgit salvage`, `v0.5.0+`)
 
 On Windows WinFsp (default) and Linux FUSE3 (`--upper slab`), CowGit stores workspace edits in a single log-structured **`PLYSLAB3`** file (`cow/upper.slab`, with `> 8 MiB` large files separated into `cow/upper.blobs/`) protected by a 128 B Dual-Slot Superblock, interleaved `RS(255,223)` Index Footer ECC (~14.3% footer overhead), and streaming RAID-6 `P+Q` data stripes (default `K=64, P=2`, ~3.125% overhead; configurable via `PLYFS_SLAB_DATA_ECC=off|3|6`):
 

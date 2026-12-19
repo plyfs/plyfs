@@ -4,9 +4,7 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
-## [0.5.0-r1] - 2026-12-16 (Self-Healing PLYSLAB3 ECC Upper Layer, Cross-Platform SlabUpper, O(1) Virtual Git & Offline Salvage)
-
-> Pre-release `r1` for `v0.5.0` (`r2` will integrate the Linux FUSE direct-build & ELF FUSE runner milestone before final `v0.5.0`).
+## [0.5.0] - 2026-12-18 (Self-Healing PLYSLAB3 ECC Upper Layer, Cross-Platform SlabUpper, O(1) Virtual Git, Offline Salvage & Zero-Mod Drop-in FUSE3)
 
 ### Added
 - **Self-Healing `PLYSLAB3` Single-File `SlabUpper` with Reed-Solomon & RAID-6 `P+Q` ECC**:
@@ -16,6 +14,9 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 - **O(1) Virtual Git Workflows, Offline Driver-Free Salvage & Global Auto-Recovery**:
   - Added `cowgit salvage <id|path|upper.slab> [--out <dir>] [--patch <file>]` driver-free offline recovery with best-effort partial salvage on missing external blobs (`files_failed` + `warnings` + `SALVAGE_MANIFEST.txt` `[FAILED]` markers) and native Win32 `\\?\` `> 260`-char long-path export.
   - Added HEAD-keyed index/seed cache, O(1) virtual `switch` / `checkout` / `reset --hard` / `clean`, `SlabUpper` worktree stash, `cowgit recover --all`, and zero-admin auto-recover service.
+- **Zero-Modification Drop-in FUSE3 & Linux Compatibility Headers (Layer 1/2)**:
+  - Added manual high-level FUSE3 lifecycle APIs, reentrant dispatch cookie, POSIX signal shims, unified FD table with `/proc/self/fd`, `include/plyfs_linux_compat/` headers, and `tools/plyfs-fuse-env.ps1`, enabling zero-modification Windows builds of upstream `libfuse3` examples and `squashfuse`.
+  - Added multi-location `plugins.manifest` fallback discovery in `plyfs-sdk`, plus `FUSE_DONT_MASK` advertisement and `stat` backfill on `READDIR` / zero-nodeid `READDIRPLUS` in `fuse-wire`.
 - **Python SDK Standalone Wheel Builder & Examples**:
   - Added standalone wheel build tooling and 3 runnable examples (encrypted `BlockSource`, `SqliteFS`, `PyExFatFS`) in `bindings/python/`.
 - **Comprehensive Fuzz, Sanitizer, Scale & Multi-Platform E2E Verification**:
@@ -25,6 +26,9 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 ### Fixed
 - **SlabUpper Concurrency & L2 Blob Checkpoint Safety**: Held `shared_lock<shared_mutex>` across `SlabBackend::read()` extent reads to eliminate concurrent `compact()` races, and deferred physical `upper.blobs/` deletion while checkpoints exist so rollback restores deleted `> 8 MiB` blobs cleanly.
 - **Linux FUSE3 Unmount Flush Race**: Updated `cowgit_engine_linux.cpp` and `plyfs_fuse_overlay_main.cpp` to wait for graceful exit after `fusermount3 -u` and shield teardown from `SIGTERM`/`SIGINT` so `SlabUpper` reliably flushes final `P+Q` stripes and RS Footer.
+- **Local Directory `--cow` Routing & Explicit `-b ntfs` Direct Mount**:
+  - Added `FormatProbeOptions::prefer_host_directory` so `--cow` (and `--rw`) mounts of local directories containing `.git/` default to `ntfs-directory` instead of read-only `gitfs`, keeping `.git/` and untracked directories visible while still honoring explicit `-b gitfs`.
+  - Stopped appending `#backend=<override>` back onto `effective_spec` in `run_direct_mount_inprocess()` after `fastfs_resolve_backend_ex()` resolves `plan.backend_name`, fixing silent empty mounts with `-b ntfs`.
 - **Cross-Platform SDK, Packaging & CI Fixes**: Fixed `PlyfsFuseOperations` `mknod` Python ctypes ABI layout, POSIX `-std=c99` / macOS Xcode 26 `<fuse3/fuse.h>` header compatibility, Linux `PLYFS_FUSE_OVERLAY_BIN` discovery, Alpine APK `-rN` pre-release version mapping, and Windows MSYS2 `lld` linking.
 
 ## [0.4.0] - 2026-12-14 (CowGit High-Availability & FSMonitor v2, Indexed DwarFS Env Snapshots, Drop-in FUSE3/FUSE2 SDK & Writable Backends)

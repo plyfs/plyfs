@@ -261,7 +261,7 @@ cowgit env reset <sandbox_or_worktree_id> [--mount node_modules]
 cowgit env prune --drop <snapshot_key> [--dry-run]
 ```
 
-### 自愈 `PLYSLAB3` 单文件写层（`cowgit slab`）与离线抢救（`cowgit salvage`，`v0.5.0-r1+`）
+### 自愈 `PLYSLAB3` 单文件写层（`cowgit slab`）与离线抢救（`cowgit salvage`，`v0.5.0+`）
 
 在 Windows WinFsp（默认开启）与 Linux FUSE3（`--upper slab`）下，CowGit 将工作区修改存入单文件日志结构 **`PLYSLAB3`**（`cow/upper.slab`，超过 `8 MiB` 的大文件自动外置到 `cow/upper.blobs/`），内置 128 B 双槽超级块、交织 `RS(255,223)` 索引 Footer 纠错（约 14.3% Footer 冗余）与流式 RAID-6 `P+Q` 数据条带（默认 `K=64, P=2` 仅约 3.125% 开销，可通过 `PLYFS_SLAB_DATA_ECC=off|3|6` 调节）：
 
