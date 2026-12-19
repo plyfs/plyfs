@@ -410,7 +410,7 @@ def verify_ro_mount(
 
     # mke2fs automatically creates an empty root `lost+found` directory on ext2/ext4 images.
     expected_dirs = set(manifest.dirs)
-    if fmt in ("ext2", "ext4") and "lost+found" in seen_dirs:
+    if fmt in ("ext2", "ext4", "vhdx-ext4", "qcow2-ext4") and "lost+found" in seen_dirs:
         expected_dirs.add("lost+found")
 
     # Check exact directory & file parity (case-aware set comparison)
@@ -627,6 +627,10 @@ POSIX_FORMAT_EXT: dict[str, str] = {
     "iso": ".iso",
     "ext4": ".ext4",
     "ext2": ".ext2",
+    "btrfs": ".btrfs",
+    "fat32": ".fat32.img",
+    "vhdx-ext4": ".vhdx",
+    "qcow2-ext4": ".qcow2",
     "7z": ".7z",
     "zip": ".zip",
 }
@@ -727,6 +731,55 @@ def pack_one_posix(fmt: str, src: Path, out: Path, src_bytes: int) -> dict[str, 
         )
         if proc.returncode != 0:
             raise RuntimeError(f"7z failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon == "btrfs":
+        tool = shutil.which("mkfs.btrfs")
+        if not tool:
+            return None
+        out.write_bytes(b"")
+        os.truncate(out, 128 * 1024 * 1024)
+        cmd = [tool, "-q", "-f", "--rootdir", str(src), "--shrink", str(out)]
+        proc = run_capture(cmd, timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mkfs.btrfs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon == "fat32":
+        mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
+        mcopy = shutil.which("mcopy")
+        if not mkfs or not mcopy:
+            return None
+        out.write_bytes(b"")
+        os.truncate(out, 36 * 1024 * 1024)
+        proc = run_capture([mkfs, "-F", "32", "-n", "PLYFS", str(out)], timeout=180.0)
+        if proc.returncode != 0:
+            raise RuntimeError(f"mkfs.vfat failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+        mcopy_env = dict(os.environ)
+        mcopy_env["MTOOLS_SKIP_CHECK"] = "1"
+        top_items = [str(child) for child in sorted(src.iterdir())]
+        if top_items:
+            proc = run_capture([mcopy, "-i", str(out), "-s", *top_items, "::/"], env=mcopy_env, timeout=180.0)
+            if proc.returncode != 0:
+                raise RuntimeError(f"mcopy failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+    elif canon in ("vhdx-ext4", "qcow2-ext4"):
+        mke2fs = shutil.which("mke2fs") or shutil.which("mkfs.ext4")
+        qemu_img = shutil.which("qemu-img")
+        if not mke2fs or not qemu_img:
+            return None
+        raw_tmp = out.with_suffix(".tmp.ext4")
+        try:
+            proc = run_capture(
+                [mke2fs, "-t", "ext4", "-q", "-F", "-m", "0", "-N", "2048", "-d", str(src), str(raw_tmp), "10M"],
+                timeout=180.0,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"mke2fs failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+            if canon == "vhdx-ext4":
+                qcmd = [qemu_img, "convert", "-f", "raw", "-O", "vhdx", "-o", "subformat=dynamic", str(raw_tmp), str(out)]
+            else:
+                qcmd = [qemu_img, "convert", "-f", "raw", "-O", "qcow2", str(raw_tmp), str(out)]
+            proc = run_capture(qcmd, timeout=180.0)
+            if proc.returncode != 0:
+                raise RuntimeError(f"qemu-img failed (rc={proc.returncode}): {proc.stderr or proc.stdout}")
+        finally:
+            raw_tmp.unlink(missing_ok=True)
     else:
         raise RuntimeError(f"Unsupported format: {fmt}")
 

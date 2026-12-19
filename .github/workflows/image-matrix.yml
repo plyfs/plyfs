@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       formats:
-        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip)"
+        description: "Comma-separated formats (default: squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4)"
         required: false
-        default: "squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip"
+        default: "squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4"
       mode:
         description: "Verification mode: all (inspect+ro+cow) | ro | inspect"
         required: false
@@ -24,16 +24,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full
+            squashfs-tools erofs-utils e2fsprogs xorriso wimtools p7zip-full \
+            btrfs-progs qemu-utils dosfstools mtools ntfs-3g
       - name: Pack deterministic multi-format fixture images
         env:
-          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip' }}
+          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4' }}
         run: |
           python3 tools/verify_image_matrix.py \
             --pack-only \
             --out-dir "$RUNNER_TEMP/matrix-images" \
             -t "$MATRIX_FORMATS" \
             --strict
+          # Pre-format a clean 16 MiB NTFS image for Full-GPL ntfs-3g RW verification
+          truncate -s 16M "$RUNNER_TEMP/matrix-images/ntfs-rw.img"
+          mkntfs -F -f -q -L PLYFS_NTFS "$RUNNER_TEMP/matrix-images/ntfs-rw.img"
           ls -lh "$RUNNER_TEMP/matrix-images"
       - name: Upload pre-packed image artifact
         uses: actions/upload-artifact@v4
@@ -76,13 +80,13 @@ jobs:
           cmake -S plyfs/cmake/plyfs-fuse-only -B bld-fuse -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/stg"
           cmake --build bld-fuse --parallel --target plyfs-fuse-overlay
-      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso)
+      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso, btrfs, fat32, vhdx-ext4, qcow2-ext4)
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
         run: |
           LD_LIBRARY_PATH="$PWD/stg/lib" python3 plyfs/tools/verify_image_matrix.py \
             --images-dir "$PWD/matrix-images" \
-            -t erofs,wim-lzx,ext4,iso \
+            -t erofs,wim-lzx,ext4,iso,btrfs,fat32,vhdx-ext4,qcow2-ext4 \
             -f fuse3 \
             --fuse-overlay-exe "$PWD/bld-fuse/plyfs-fuse-overlay" \
             --mode "$MATRIX_MODE" \
@@ -139,7 +143,7 @@ jobs:
             -DUNIONFS_BUILD_SFTP=OFF \
             -DUNIONFS_BUILD_INJECT=OFF
           cmake --build bld-matrix --parallel --target \
-            winfsp-frontend squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend
+            winfsp-frontend squashfs-backend erofs-backend wim-backend ext2-backend iso-backend archive-backend fat-backend btrfs-backend
           cmake --build bld-matrix --parallel --target plyfs dwarfs-union
           for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll zlib1.dll libzstd.dll liblz4.dll liblzma-5.dll libbz2-1.dll; do
             [ -f "/mingw64/bin/$dll" ] && cp -f "/mingw64/bin/$dll" bld-matrix/
@@ -149,6 +153,7 @@ jobs:
       - name: Run zero-WSL multi-format RO + COW live mount matrix on WinFsp
         shell: pwsh
         env:
+          MATRIX_FORMATS: ${{ inputs.formats || 'squashfs-lz4,erofs,wim-xpress,wim-lzx,ext4,iso,zip,btrfs,fat32,vhdx-ext4,qcow2-ext4' }}
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
           PYTHONUTF8: "1"
           PLYFS_LANG: en
@@ -156,8 +161,101 @@ jobs:
           $env:PATH = "$PWD\bld-matrix;C:\Program Files (x86)\WinFsp\bin;$env:PATH"
           python plyfs\tools\verify_image_matrix.py `
             --images-dir "$PWD\matrix-images" `
+            -t "$env:MATRIX_FORMATS" `
             --plyfs-exe "$PWD\bld-matrix\plyfs.exe" `
             --union-exe "$PWD\bld-matrix\dwarfs-union.exe" `
             -f winfsp `
             --mode "$env:MATRIX_MODE" `
             --strict
+
+  verify-windows-full-gpl:
+    needs: pack-linux
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plyfs
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          path: plyfs-backends
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-plugins-gpl
+          path: plyfs-plugins-gpl
+      - name: Download pre-packed image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: plyfs-matrix-images
+          path: matrix-images
+      - name: Download and verify prebuilt dwarfs.dll
+        shell: pwsh
+        run: |
+          $cfg = Get-Content -LiteralPath 'plyfs-plugins-gpl/src/dwarfs/prebuilt-reader.json' -Raw | ConvertFrom-Json
+          $repo = if ($cfg.repo) { [string]$cfg.repo } else { 'plyfs/plyfs-plugins-gpl' }
+          $tag = [string]$cfg.release_tag
+          $asset = if ($cfg.asset_name) { [string]$cfg.asset_name } else { 'dwarfs.dll' }
+          $sha = ([string]$cfg.sha256).Trim().ToLowerInvariant()
+          New-Item -ItemType Directory -Force -Path 'reader-work/reader-build' | Out-Null
+          $outFile = 'reader-work/reader-build/dwarfs.dll'
+          $url = "https://github.com/$repo/releases/download/$tag/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $outFile -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha) {
+            throw "Prebuilt dwarfs.dll SHA-256 mismatch: got $actual expected $sha"
+          }
+          Write-Host "Verified prebuilt dwarfs.dll SHA-256: $actual"
+      - name: Install WinFsp (driver + SDK, no reboot required)
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP\winfsp.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" -OutFile $msi
+          $proc = Start-Process msiexec -ArgumentList "/i", $msi, "/qn", "INSTALLLEVEL=1000" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "WinFsp MSI install failed with exit code $($proc.ExitCode)"
+          }
+      - id: msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-lld mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python mingw-w64-x86_64-libwinpthread
+            mingw-w64-x86_64-zlib mingw-w64-x86_64-zstd mingw-w64-x86_64-lz4
+            mingw-w64-x86_64-xz mingw-w64-x86_64-bzip2 mingw-w64-x86_64-libssh2
+      - name: Build Full-GPL WinFsp runtime and plugins (DwarFS, NTFS-3G, fuse2fs, archive)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export PATH="/c/Program Files/Git/cmd:$PATH"
+          READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
+          (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
+          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPLYFS_BUILD_RUNTIME=ON \
+            -DUNIONFS_PACKAGE_MODE=full \
+            -DUNIONFS_ENABLE_ARCFMT=OFF \
+            "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake --build bld-full --parallel --target \
+            winfsp-frontend dwarfs-backend ntfs-backend fuse2fs-backend archive-backend fat-backend ext2-backend plyfs
+          for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll zlib1.dll libzstd.dll liblz4.dll liblzma-5.dll libbz2-1.dll; do
+            [ -f "/mingw64/bin/$dll" ] && cp -f "/mingw64/bin/$dll" bld-full/
+          done
+          cp -f "$READER_DLL" bld-full/dwarfs.dll
+          [ -f "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" ] && cp -f "/c/Program Files (x86)/WinFsp/bin/winfsp-x64.dll" bld-full/
+          cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+      - name: Run Full-GPL live WinFsp verification (DwarFS RO + Ext4/NTFS/ZIP RW persistence)
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PLYFS_LANG: en
+        run: |
+          $env:PATH = "$PWD\bld-full;C:\Program Files (x86)\WinFsp\bin;$env:PATH"
+          python plyfs\tools\verify_full_gpl_winfsp.py `
+            --plyfs-exe "$PWD\bld-full\plyfs.exe" `
+            --dwarfs-image "$PWD\plyfs-plugins-gpl\tests\fixtures\nested.dwarfs" `
+            --ext4-image "$PWD\matrix-images\fixture_ext4.ext4" `
+            --ntfs-image "$PWD\matrix-images\ntfs-rw.img" `
+            --zip-image "$PWD\matrix-images\fixture_zip.zip"
