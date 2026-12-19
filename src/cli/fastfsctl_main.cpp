@@ -36,6 +36,7 @@
 #endif
 
 #include "plyfs_cli_help.h"
+#include "edition_guidance.h"
 #include "doctor_smoke.h"
 #include "unmount_dump.h"
 #include <io.h>
@@ -684,6 +685,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
             if (!loader.load_fixed(backend_plugin, false, &load_res, &load_err)) {
                 std::fprintf(stderr, "%s: mount --direct 后端插件加载失败 (%ls): %s\n",
                              kCliName, backend_plugin, load_err.c_str());
+                std::string dll_utf8;
+                if (to_utf8(backend_plugin, &dll_utf8)) {
+                    const std::string hint = fastfs::cli::format_gpl_plugin_hint(
+                        dll_utf8, fastfs::cli::detect_zh_ui());
+                    if (!hint.empty()) std::fputs(hint.c_str(), stderr);
+                }
                 return static_cast<int>(ExitCode::ManagerRejected);
             }
         }
@@ -696,6 +703,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
         if (!loader.load_fixed(dll_name, allow_missing, &load_res, &load_err)) {
             std::fprintf(stderr, "%s: mount --direct 前端插件加载失败 (%ls): %s\n",
                          kCliName, dll_name, load_err.c_str());
+            std::string dll_utf8;
+            if (to_utf8(dll_name, &dll_utf8)) {
+                const std::string hint = fastfs::cli::format_gpl_plugin_hint(
+                    dll_utf8, fastfs::cli::detect_zh_ui());
+                if (!hint.empty()) std::fputs(hint.c_str(), stderr);
+            }
             return false;
         }
         return load_res != fastfs::runtime::PluginLoadResult::Missing;
@@ -741,9 +754,14 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
 #endif
         if (!frontend_ready) {
-            std::fprintf(stderr,
-                         "%s: %s 需要 WinFsp 或 Dokany 2 驱动（ProjFS 不支持）\n",
-                         kCliName, has_cow ? "--cow 写时复制" : "--rw 可写挂载");
+#if defined(UNIONFS_PACKAGE_MIT_ONLY)
+            const bool is_mit_only = true;
+#else
+            const bool is_mit_only = false;
+#endif
+            const std::string hint = fastfs::cli::format_writable_frontend_missing_hint(
+                has_cow, is_mit_only, fastfs::cli::detect_zh_ui());
+            std::fprintf(stderr, "%s: %s", kCliName, hint.c_str());
             return static_cast<int>(ExitCode::ManagerRejected);
         }
     } else if (is_drive_mp) {

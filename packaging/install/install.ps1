@@ -260,7 +260,7 @@ try {
     Write-Host "  plyfs mount <image-or-directory> <mount-dir> --direct"
     if (-not $WithGplPlugins) {
         Write-Host ""
-        Write-Host "Tip: For full desktop setup (UAC global install, Explorer menu, Dokany 2 driver & DwarFS/NTFS/Ext4 GPL plugins):"
+        Write-Host "Tip: Need --cow/--rw mounts, WinFsp 2.2 / Dokany 2 drivers, or DwarFS/NTFS/writable-Ext4 plugins? Upgrade to Full-GPL Desktop:"
         Write-Host "  irm https://plyfs.github.io/install-full.ps1 | iex"
     }
 } finally {

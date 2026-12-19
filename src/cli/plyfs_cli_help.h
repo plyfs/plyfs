@@ -344,6 +344,7 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "可选 GPL/LGPL 插件包（独立发布，按需安装）:\n"
                 "  - 挂载前端: WinFsp (GPLv3+FLOSS), Dokany 2 (LGPLv3)\n"
                 "  - 额外后端: DwarFS (.dwarfs), NTFS (ntfs-3g), Ext4 (fuse2fs)\n\n"
+                "  - 一键切换 Full-GPL 桌面版: irm https://plyfs.github.io/install-full.ps1 | iex\n\n"
                 "运行 `plyfs backends` 查看当前安装目录实际已加载的插件列表。\n",
                 stream);
         } else {
@@ -356,6 +357,7 @@ inline bool print_command_or_topic_help(FILE *stream,
                 "Optional Copyleft Plugin Pack (physically isolated, opt-in):\n"
                 "  - Frontends: WinFsp (GPLv3+FLOSS), Dokany 2 (LGPLv3)\n"
                 "  - Extra backends: DwarFS (.dwarfs), NTFS (ntfs-3g), Ext4 (fuse2fs)\n\n"
+                "  - Upgrade to Full-GPL Desktop: irm https://plyfs.github.io/install-full.ps1 | iex\n\n"
                 "Run `plyfs backends` to list plugins available in this installation.\n",
                 stream);
         }
