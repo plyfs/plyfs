@@ -2280,6 +2280,15 @@ private:
             ok = (::ftruncate(hb, static_cast<off_t>(node->stat.file_size)) == 0);
 #endif
         }
+        // Crash-consistency ordering: force external blob data & size to durable storage
+        // before appending kOpBlobPromote to the .slab WAL.
+        if (ok) {
+#ifdef _WIN32
+            ok = (FlushFileBuffers(hb) != 0);
+#else
+            ok = (::fsync(hb) == 0);
+#endif
+        }
 #ifdef _WIN32
         CloseHandle(hb);
 #else

@@ -311,17 +311,159 @@ bool ensure_directory_recursive_cli_w(const std::wstring &dir) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+std::atomic<HANDLE> g_direct_shutdown_done_event{nullptr};
+
 BOOL WINAPI direct_mount_ctrl_handler(DWORD ctrl_type)
 {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
-        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT ||
+        ctrl_type == CTRL_SHUTDOWN_EVENT) {
         VfsFrontend *fe = g_direct_frontend.load(std::memory_order_acquire);
         if (fe != nullptr) {
             fe->stop();
         }
+        // On window close / logoff / shutdown, Windows terminates the process right after
+        // the handler returns; wait briefly so frontend->run() finishes flushing upper writes.
+        if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_LOGOFF_EVENT ||
+            ctrl_type == CTRL_SHUTDOWN_EVENT) {
+            HANDLE ev = g_direct_shutdown_done_event.load(std::memory_order_acquire);
+            if (ev != nullptr) {
+                WaitForSingleObject(ev, 4500);
+            }
+        }
         return TRUE;
     }
     return FALSE;
+}
+
+std::wstring normalize_compare_path_w(const std::wstring &raw) {
+    std::wstring p = raw;
+    for (wchar_t &ch : p) {
+        if (ch == L'/') ch = L'\\';
+        else if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    return p;
+}
+
+bool is_same_or_nested_path_w(const std::wstring &parent_raw, const std::wstring &child_raw) {
+    const std::wstring a = normalize_compare_path_w(parent_raw);
+    const std::wstring b = normalize_compare_path_w(child_raw);
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    if (b.size() > a.size() && b.compare(0, a.size(), a) == 0) {
+        return a.back() == L'\\' || b[a.size()] == L'\\';
+    }
+    return false;
+}
+
+bool ends_with_slab_ext_w(const std::wstring &p) {
+    if (p.size() < 5) return false;
+    const std::wstring tail = p.substr(p.size() - 5);
+    return _wcsicmp(tail.c_str(), L".slab") == 0;
+}
+
+class ScopedCowDirLock {
+public:
+    ScopedCowDirLock() = default;
+    ~ScopedCowDirLock() { release(); }
+    ScopedCowDirLock(const ScopedCowDirLock &) = delete;
+    ScopedCowDirLock &operator=(const ScopedCowDirLock &) = delete;
+
+    bool acquire(const std::wstring &cow_target, bool is_slab_file,
+                 const std::wstring &source, const std::wstring &mount_point,
+                 std::wstring *lock_path_out) {
+        release();
+        lock_path_ = is_slab_file ? (cow_target + L".lock")
+                                  : (cow_target + L"\\.plyfs-cow.lock");
+        if (lock_path_out) *lock_path_out = lock_path_;
+        handle_ = CreateFileW(
+            lock_path_.c_str(),
+            GENERIC_WRITE,
+            0, // Exclusive lock: prevents concurrent double-mount of the same --cow target
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+            nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            handle_ = nullptr;
+            return false;
+        }
+        std::string info = "pid=" + std::to_string(GetCurrentProcessId()) + "\n";
+        DWORD written = 0;
+        WriteFile(handle_, info.data(), static_cast<DWORD>(info.size()), &written, nullptr);
+        (void)source;
+        (void)mount_point;
+        return true;
+    }
+
+    void release() {
+        if (handle_ != nullptr) {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+        }
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+    std::wstring lock_path_;
+};
+
+std::string wide_to_utf8_cli(const std::wstring &ws);
+
+std::string json_escape_cli(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) out += ' ';
+                else out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+void append_unmount_history_entry_cli(const std::wstring &source,
+                                      const std::wstring &mount_point,
+                                      const std::wstring &cow_path,
+                                      const std::string &upper_mode,
+                                      const std::string &remount_cmd) {
+    wchar_t local_app[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    std::wstring dir = std::wstring(local_app, n) + L"\\PlyFS";
+    if (!ensure_directory_recursive_cli_w(dir)) return;
+    const std::wstring log_path = dir + L"\\unmount-history.jsonl";
+
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char ts[32]{};
+    std::snprintf(ts, sizeof(ts), "%04u-%02u-%02uT%02u:%02u:%02uZ",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+
+    const std::string line =
+        "{\"ts\":\"" + std::string(ts) +
+        "\",\"kind\":\"plyfs-cow\",\"source\":\"" + json_escape_cli(wide_to_utf8_cli(source)) +
+        "\",\"mount_point\":\"" + json_escape_cli(wide_to_utf8_cli(mount_point)) +
+        "\",\"cow_path\":\"" + json_escape_cli(wide_to_utf8_cli(cow_path)) +
+        "\",\"upper_mode\":\"" + json_escape_cli(upper_mode) +
+        "\",\"remount_cmd\":\"" + json_escape_cli(remount_cmd) + "\"}\n";
+
+    HANDLE h = CreateFileW(log_path.c_str(), FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+        CloseHandle(h);
+    }
 }
 
 bool probe_optional_driver_dll(const wchar_t *dll_name, bool check_winfsp_dirs);
@@ -398,7 +540,8 @@ int run_direct_mount_inprocess(const std::wstring &source,
                                bool readonly_mode,
                                FrontendType explicit_frontend = FrontendType::Auto,
                                const std::string &custom_frontend_name = {},
-                               const std::wstring &cow_dir = {})
+                               const std::wstring &cow_dir = {},
+                               const std::string &cow_upper_mode = {})
 {
     const bool is_sftp = sftp_backend::is_sftp_uri_w(source);
     const bool is_fusewire = is_fusewire_uri_w(source);
@@ -427,9 +570,58 @@ int run_direct_mount_inprocess(const std::wstring &source,
         return static_cast<int>(ExitCode::SourceRejected);
     }
 
-    if (has_cow && !ensure_directory_recursive_cli_w(cow_dir)) {
-        std::fprintf(stderr, "%s: 无法创建 --cow 目录: %ls\n", kCliName, cow_dir.c_str());
-        return static_cast<int>(ExitCode::SourceRejected);
+    const bool cow_is_slab_file = has_cow && ends_with_slab_ext_w(cow_dir);
+    std::string effective_cow_upper = cow_upper_mode;
+    if (effective_cow_upper.empty() || effective_cow_upper == "auto") {
+        effective_cow_upper = cow_is_slab_file ? "slab" : "local";
+    } else if (effective_cow_upper == "dir" || effective_cow_upper == "ntfs" ||
+               effective_cow_upper == "posix" || effective_cow_upper == "disk") {
+        effective_cow_upper = "local";
+    }
+    const bool cow_use_slab = has_cow && (effective_cow_upper == "slab");
+    if (has_cow) {
+        const bool is_local_source = !is_sftp && !is_fusewire &&
+            !unionfs_backends::is_remote_network_url(source);
+        if (is_same_or_nested_path_w(cow_dir, mount_point) ||
+            is_same_or_nested_path_w(mount_point, cow_dir)) {
+            std::fprintf(stderr,
+                         "%s: --cow 路径与挂载点不可相同或互相包含（防递归挂载）: cow=%ls mount=%ls\n",
+                         kCliName, cow_dir.c_str(), mount_point.c_str());
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
+        if (is_local_source &&
+            (is_same_or_nested_path_w(source, cow_dir) ||
+             is_same_or_nested_path_w(cow_dir, source) ||
+             is_same_or_nested_path_w(source, mount_point))) {
+            std::fprintf(stderr,
+                         "%s: --cow / 挂载点不可与源目录相同或嵌套（防递归写入死循环）\n",
+                         kCliName);
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
+        if (cow_is_slab_file) {
+            const size_t slash = cow_dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos && slash > 0) {
+                const std::wstring parent = cow_dir.substr(0, slash);
+                if (!(parent.size() == 2 && parent[1] == L':') &&
+                    !ensure_directory_recursive_cli_w(parent)) {
+                    std::fprintf(stderr, "%s: 无法创建 --cow 父目录: %ls\n", kCliName, parent.c_str());
+                    return static_cast<int>(ExitCode::SourceRejected);
+                }
+            }
+        } else if (!ensure_directory_recursive_cli_w(cow_dir)) {
+            std::fprintf(stderr, "%s: 无法创建 --cow 目录: %ls\n", kCliName, cow_dir.c_str());
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
+    }
+    ScopedCowDirLock cow_dir_lock;
+    if (has_cow) {
+        std::wstring lock_path;
+        if (!cow_dir_lock.acquire(cow_dir, cow_is_slab_file, source, mount_point, &lock_path)) {
+            std::fprintf(stderr,
+                         "%s: --cow 目标已被另一挂载实例占用（排他锁 %ls 冲突），禁止双挂踩脏\n",
+                         kCliName, lock_path.c_str());
+            return static_cast<int>(ExitCode::SourceRejected);
+        }
     }
 
     probe_options.want_writable = !readonly_mode && !has_cow;
@@ -657,8 +849,11 @@ int run_direct_mount_inprocess(const std::wstring &source,
         !plan.backend_name.empty() &&
         plan.backend_name != "ntfs";
     if (has_cow) {
-        // 写时复制叠层：lower 只读，upper 读写落入 --cow 目录
+        // 写时复制叠层：lower 只读，upper 读写落入 --cow 目录或 PLYSLAB3 单文件
         cfg.upper_path = cow_dir;
+        if (cow_use_slab) {
+            cfg.upper_backend_name = "slab";
+        }
         cfg.lower_path = effective_spec;
         if (probed_ok && !plan.backend_name.empty()) {
             cfg.lower_backend_name = plan.backend_name;
@@ -738,17 +933,43 @@ int run_direct_mount_inprocess(const std::wstring &source,
         }
         return static_cast<int>(ExitCode::ManagerRejected);
     }
+    HANDLE shutdown_done_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_direct_shutdown_done_event.store(shutdown_done_ev, std::memory_order_release);
     g_direct_frontend.store(frontend.get(), std::memory_order_release);
     SetConsoleCtrlHandler(direct_mount_ctrl_handler, TRUE);
     const int rc = frontend->run();
-    SetConsoleCtrlHandler(direct_mount_ctrl_handler, FALSE);
-    g_direct_frontend.store(nullptr, std::memory_order_release);
     if (rc != 0 && !frontend->last_error().empty()) {
         std::fprintf(stderr, "%s: mount --direct 运行失败: %s\n",
                      kCliName, frontend->last_error().c_str());
     }
     frontend->unmount();
     frontend.reset();
+    if (has_cow) {
+        std::string remount_cmd = std::string(kCliName) + " mount -d \"" +
+            wide_to_utf8_cli(display_source) + "\" \"" + wide_to_utf8_cli(mount_point) +
+            "\" --cow \"" + wide_to_utf8_cli(cow_dir) + "\"";
+        if (cow_use_slab && !cow_is_slab_file) {
+            remount_cmd += " --cow-upper slab";
+        }
+        append_unmount_history_entry_cli(display_source, mount_point, cow_dir,
+                                         effective_cow_upper, remount_cmd);
+        std::fprintf(stdout,
+                     "%s: unmounted cleanly. Your CoW changes (%s) are safely preserved at: %ls\n"
+                     "%s: to remount: %s\n",
+                     kCliName, effective_cow_upper.c_str(), cow_dir.c_str(),
+                     kCliName, remount_cmd.c_str());
+        std::fflush(stdout);
+    }
+    cow_dir_lock.release();
+    if (shutdown_done_ev != nullptr) {
+        SetEvent(shutdown_done_ev);
+    }
+    SetConsoleCtrlHandler(direct_mount_ctrl_handler, FALSE);
+    g_direct_frontend.store(nullptr, std::memory_order_release);
+    g_direct_shutdown_done_event.store(nullptr, std::memory_order_release);
+    if (shutdown_done_ev != nullptr) {
+        CloseHandle(shutdown_done_ev);
+    }
     return rc == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::ManagerRejected);
 }
 #endif
@@ -1770,6 +1991,7 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
     bool want_rw = false;
     std::wstring cow_dir;
+    std::string cow_upper_mode;
     std::wstring http_cache_mode;
     std::wstring cache_file;
     std::wstring cache_dir;
@@ -1952,6 +2174,16 @@ int run_mount(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
         } else if (std::wcscmp(argv[index], L"--cow") == 0 && index + 1 < argc) {
             cow_dir = argv[++index];
+        } else if ((std::wcscmp(argv[index], L"--cow-upper") == 0 ||
+                    std::wcscmp(argv[index], L"--upper") == 0) && index + 1 < argc) {
+            if (!ascii_wide_to_lower_string(argv[++index], &cow_upper_mode) ||
+                (cow_upper_mode != "auto" && cow_upper_mode != "local" &&
+                 cow_upper_mode != "dir" && cow_upper_mode != "ntfs" &&
+                 cow_upper_mode != "posix" && cow_upper_mode != "disk" &&
+                 cow_upper_mode != "slab")) {
+                std::fprintf(stderr, "%s: mount --cow-upper 仅支持 auto|local|slab\n", kCliName);
+                return static_cast<int>(ExitCode::Usage);
+            }
         } else if (std::wcscmp(argv[index], L"--http-cache") == 0 && index + 1 < argc) {
             std::string m_utf8;
             const std::wstring raw_m = argv[++index];
@@ -2058,7 +2290,7 @@ int run_mount(int argc, wchar_t **argv)
         (void)explicit_readonly_mode;
         return run_direct_mount_inprocess(
             source, mount_point, mount_probe_options, !want_rw,
-            explicit_frontend, custom_frontend_name, cow_dir);
+            explicit_frontend, custom_frontend_name, cow_dir, cow_upper_mode);
 #else
         std::fprintf(stderr, "%s: 请使用 plyfs mount --direct 执行直挂\n", kCliName);
         return static_cast<int>(ExitCode::Usage);

@@ -58,10 +58,10 @@ void print_usage() {
         "cowgit %s — Instant Copy-on-Write Git Workspaces & AI Agent Sandboxes (powered by PlyFS)\n\n"
         "Usage: cowgit [--store-dir <dir>] [--json] <command> [args...]\n\n"
         "Instant Sandbox Flow:\n"
-        "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
+        "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
         "                                    Run command/agent in an instant COW sandbox of current repo\n\n"
         "Sandbox Lifecycle:\n"
-        "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|ntfs]\n"
+        "  sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local]\n"
         "  sandbox list [base]\n"
         "  sandbox snapshot <id> [--label <text>]\n"
         "  sandbox reset <id> [--snapshot <snap_id>]\n"
@@ -979,7 +979,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::vector<std::string> cli_submounts;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|ntfs] [--submount <rel=src>]\n");
+                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]\n");
                 return 0;
             } else if (args[i] == "--name" && i + 1 < args.size()) {
                 name = args[++i];
@@ -1304,7 +1304,7 @@ int cmd_run(const std::vector<std::string> &args,
         }
         if (args[i] == "-h" || args[i] == "--help") {
             std::printf(
-                "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] "
+                "Usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] "
                 "[--on-exit ask|apply|discard|keep] [--] <cmd...>\n\n"
                 "Runs <cmd...> inside an isolated Copy-on-Write sandbox of the current Git repository.\n");
             return 0;
@@ -1326,7 +1326,7 @@ int cmd_run(const std::vector<std::string> &args,
         }
     }
     if (cmd_argv.empty()) {
-        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|ntfs] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
+        print_error(as_json, "usage: cowgit run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--] <cmd...>");
         return 2;
     }
 
@@ -1454,7 +1454,7 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--upper slab|ntfs] [--submount <rel=src>]%s\n", kMonitorOption);
+                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]%s\n", kMonitorOption);
                 return 0;
 #ifdef _WIN32
             } else if (args[i] == "--fsmonitor") {
