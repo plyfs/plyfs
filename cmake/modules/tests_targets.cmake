@@ -2792,6 +2792,7 @@ unionfs_add_version_resource(plyfs VFT_APP "plyfs.exe" "plyfs" "PlyFS unified CL
 unionfs_add_version_resource(plyfs-sshfs VFT_APP "plyfs-sshfs.exe" "plyfs-sshfs" "PlyFS driverless SSHFS CLI")
 unionfs_add_version_resource(cowgit VFT_APP "cowgit.exe" "cowgit" "CowGit instant COW Git workspace CLI")
 unionfs_add_version_resource(git-cow VFT_APP "git-cow.exe" "git-cow" "CowGit Git subcommand plugin")
+unionfs_add_version_resource(plyfs-rescue VFT_APP "plyfs-rescue.exe" "plyfs-rescue" "PlyFS standalone portable CoW & PLYSLAB3 rescue CLI")
 unionfs_add_version_resource(fastfs-service VFT_APP "plyfs-service.exe" "plyfs-service" "PlyFS service host")
 unionfs_add_version_resource(fastfs-mount VFT_APP "plyfs-worker.exe" "plyfs-worker" "PlyFS mount worker")
 unionfs_add_version_resource(fastfs-manager VFT_APP "plyfs-manager.exe" "plyfs-manager" "PlyFS user manager")
