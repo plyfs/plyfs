@@ -130,7 +130,7 @@ function Download-FileFast {
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = 30000
     $req.AllowAutoRedirect = $true
-    $req.UserAgent = 'PlyFS-Setup/0.4.0'
+    $req.UserAgent = 'PlyFS-Setup/0.5.2'
     $resp = $req.GetResponse()
     try {
         $inStream = $resp.GetResponseStream()
@@ -159,7 +159,7 @@ function Fetch-TextFast {
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = $TimeoutMs
     $req.AllowAutoRedirect = $true
-    $req.UserAgent = 'PlyFS-Setup/0.4.0'
+    $req.UserAgent = 'PlyFS-Setup/0.5.2'
     $resp = $req.GetResponse()
     try {
         $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)

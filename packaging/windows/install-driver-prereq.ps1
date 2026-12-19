@@ -156,7 +156,7 @@ function Download-FileFast {
     $req.Timeout = $TimeoutMs
     $req.ReadWriteTimeout = 30000
     $req.AllowAutoRedirect = $true
-    $req.UserAgent = 'PlyFS-Setup/0.4.0'
+    $req.UserAgent = 'PlyFS-Setup/0.5.2'
     $resp = $req.GetResponse()
     try {
         $inStream = $resp.GetResponseStream()

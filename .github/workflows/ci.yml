@@ -251,6 +251,39 @@ jobs:
             bindings/python/tests/test_phase3_m3_protocols.py `
             bindings/python/tests/test_phase3_l2_fuse_wire.py `
             bindings/python/tests/test_phase3_pipeline.py
+      - name: Verify release version & Windows manifest consistency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rootVer = (Select-String -Path 'CMakeLists.txt' -Pattern '^\s*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $rtVer = (Select-String -Path 'CMakeLists.runtime.txt' -Pattern '^\s*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($rootVer) -or $rootVer -ne $rtVer) {
+            throw "Version mismatch: CMakeLists.txt=$rootVer vs CMakeLists.runtime.txt=$rtVer"
+          }
+          $expectedPeVer = "$rootVer.0"
+          $lic = Get-Content -LiteralPath 'cmake/package-licenses.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          $ownBins = @($lic.own_bin_files)
+          $verifyCmake = Get-Content -LiteralPath 'cmake/verify-fastfs-install.cmake.in' -Raw -Encoding UTF8
+          $verifyPs1 = Get-Content -LiteralPath 'tests/verify_fastfs_install.ps1' -Raw -Encoding UTF8
+          foreach ($binName in $ownBins) {
+            if ($verifyCmake -notmatch [regex]::Escape($binName)) {
+              throw "cmake/verify-fastfs-install.cmake.in missing own_bin_files entry: $binName"
+            }
+            if ($verifyPs1 -notmatch [regex]::Escape($binName)) {
+              throw "tests/verify_fastfs_install.ps1 missing own_bin_files entry: $binName"
+            }
+          }
+          foreach ($built in @('plyfs.exe', 'plyfs-rescue.exe', 'cowgit.exe', 'git-cow.exe', 'plyfs-sdk.dll')) {
+            if ($ownBins -notcontains $built) {
+              throw "cmake/package-licenses.json own_bin_files missing built binary: $built"
+            }
+            $pePath = Join-Path 'bld-cowgit' $built
+            $peVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($pePath).FileVersion
+            if ([string]::IsNullOrWhiteSpace($peVer) -or $peVer.Trim() -ne $expectedPeVer) {
+              throw "PE FileVersion mismatch on ${built}: actual='$peVer', expected='$expectedPeVer'"
+            }
+          }
+          Write-Host "PASS: release version ($expectedPeVer) and Windows manifest consistency verified."
       - name: Verify Inno Setup (ISCC) compilation of plyfs-setup.iss
         shell: pwsh
         run: |
