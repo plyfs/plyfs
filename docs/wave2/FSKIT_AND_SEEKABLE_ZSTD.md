@@ -2,7 +2,7 @@
 
 > Status:
 > - **Seekable Zstd (`SeekableZstdBlockImagePort`)**: **Implemented & Integrated** in `plyfs-backends` (`src/backends/common/virtual_disk_container.{h,cpp}`, `partition_container.cpp`, `posix_image_factory.cpp`) and `plyfs` (`src/runtime/mount_plan/container_probe_stage2.cpp`).
-> - **Apple `FSKit` (`plyfs-fskit`)**: **M1 + M2 Bridge Landed** — pure-C11 inode-addressed bridge (`src/frontends/fskit/plyfs_fskit_bridge.{h,cpp}`) + SwiftPM extension package (`macos/PlyFSKitExtension/`) verified on `macos-latest` CI; signed `.appex` host bundle activation (`mount -F -t plyfs`) requires Apple Developer ID signing on macOS 15.4+.
+> - **Apple `FSKit` (`plyfs-fskit`)**: **M1 + M2 + M3 COW Overlay Bridge Landed** — pure-C11 inode-addressed bridge (`src/frontends/fskit/plyfs_fskit_bridge.{h,cpp}`) + SwiftPM extension package (`macos/PlyFSKitExtension/`) verified on `macos-latest` CI; signed `.appex` host bundle activation (`mount -F -t plyfs`) requires Apple Developer ID signing on macOS 15.4+.
 
 ---
 

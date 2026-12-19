@@ -4,6 +4,7 @@ import Foundation
 public enum PlyFSBridgeError: Error, Equatable {
     case invalidArgument
     case notFound
+    case accessDenied
     case ioError(code: Int32)
 
     init(cError: plyfs_error_t) {
@@ -12,6 +13,8 @@ public enum PlyFSBridgeError: Error, Equatable {
             self = .invalidArgument
         case UInt32(PLYFS_ERR_NOT_FOUND):
             self = .notFound
+        case UInt32(PLYFS_ERR_ACCESS_DENIED):
+            self = .accessDenied
         default:
             self = .ioError(code: Int32(bitPattern: cError))
         }
@@ -76,15 +79,21 @@ public final class PlyFSVolumeBridge {
         return String(cString: buf)
     }
 
-    public init(path: String, formatHint: String? = nil) throws {
+    public init(path: String, formatHint: String? = nil, upperDir: String? = nil) throws {
         var vol: OpaquePointer?
         let rc: plyfs_error_t = path.withCString { cPath in
-            if let hint = formatHint {
-                return hint.withCString { cHint in
-                    plyfs_fskit_open(cPath, cHint, &vol)
+            let openWithHint: (UnsafePointer<CChar>?) -> plyfs_error_t = { cHint in
+                if let upper = upperDir {
+                    return upper.withCString { cUpper in
+                        plyfs_fskit_open_cow(cPath, cHint, cUpper, &vol)
+                    }
                 }
+                return plyfs_fskit_open(cPath, cHint, &vol)
             }
-            return plyfs_fskit_open(cPath, nil, &vol)
+            if let hint = formatHint {
+                return hint.withCString { openWithHint($0) }
+            }
+            return openWithHint(nil)
         }
         guard rc == UInt32(PLYFS_OK), let opened = vol else {
             throw PlyFSBridgeError(cError: rc)
@@ -108,6 +117,11 @@ public final class PlyFSVolumeBridge {
             return ""
         }
         return String(cString: cStr)
+    }
+
+    public var isWritable: Bool {
+        guard let h = handle else { return false }
+        return plyfs_fskit_is_writable(h) != 0
     }
 
     public var activeInodeCount: Int {
@@ -194,6 +208,69 @@ public final class PlyFSVolumeBridge {
             buffer.removeSubrange(bytesRead..<length)
         }
         return buffer
+    }
+
+    public func create(parentID: UInt64, name: String, mode: UInt32 = 0o644) throws -> PlyFSItemAttributes {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        var attr = plyfs_fskit_item_attr_t()
+        let rc = name.withCString { cName in
+            plyfs_fskit_create(h, parentID, cName, mode, &attr)
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+        return PlyFSItemAttributes(cAttr: attr)
+    }
+
+    public func mkdir(parentID: UInt64, name: String, mode: UInt32 = 0o755) throws -> PlyFSItemAttributes {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        var attr = plyfs_fskit_item_attr_t()
+        let rc = name.withCString { cName in
+            plyfs_fskit_mkdir(h, parentID, cName, mode, &attr)
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+        return PlyFSItemAttributes(cAttr: attr)
+    }
+
+    @discardableResult
+    public func write(itemID: UInt64, offset: UInt64, data: Data) throws -> Int {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        var written: Int = 0
+        let rc: plyfs_error_t = data.withUnsafeBytes { rawBuf in
+            plyfs_fskit_write(h, itemID, offset, rawBuf.baseAddress, data.count, &written)
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+        return written
+    }
+
+    public func truncate(itemID: UInt64, newSize: UInt64) throws {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        let rc = plyfs_fskit_truncate(h, itemID, newSize)
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+    }
+
+    public func unlink(parentID: UInt64, name: String) throws {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        let rc = name.withCString { cName in
+            plyfs_fskit_unlink(h, parentID, cName)
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+    }
+
+    public func rmdir(parentID: UInt64, name: String) throws {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        let rc = name.withCString { cName in
+            plyfs_fskit_rmdir(h, parentID, cName)
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
+    }
+
+    public func rename(srcParentID: UInt64, srcName: String, dstParentID: UInt64, dstName: String) throws {
+        guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
+        let rc = srcName.withCString { cSrc in
+            dstName.withCString { cDst in
+                plyfs_fskit_rename(h, srcParentID, cSrc, dstParentID, cDst)
+            }
+        }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
     }
 
     public func reclaim(itemID: UInt64) throws {

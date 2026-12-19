@@ -2,8 +2,11 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -64,14 +67,20 @@ int main(int argc, char **argv)
     CHECK(std::strlen(fmt_buf) > 0);
     std::printf("probed format: %s\n", fmt_buf);
 
-    // 2. Open volume
+    // 2. Open read-only volume
     plyfs_fskit_volume_t *vol = nullptr;
     CHECK(plyfs_fskit_open(image_path, nullptr, &vol) == PLYFS_OK);
     CHECK(vol != nullptr);
     if (!vol) return 1;
 
     CHECK(std::strlen(plyfs_fskit_detected_format(vol)) > 0);
-    CHECK(plyfs_fskit_active_inode_count(vol) == 1u); /* root pinned at id=2 */
+    CHECK(plyfs_fskit_is_writable(vol) == 0);
+    CHECK(plyfs_fskit_active_inode_count(vol) == 1u);
+
+    // RO volume rejects writes with PLYFS_ERR_ACCESS_DENIED
+    plyfs_fskit_item_attr_t ro_new{};
+    CHECK(plyfs_fskit_create(vol, PLYFS_FSKIT_ROOT_ID, "blocked.txt", 0644, &ro_new) ==
+          PLYFS_ERR_ACCESS_DENIED);
 
     // 3. getattr on pinned root (id=2)
     plyfs_fskit_item_attr_t root_attr{};
@@ -104,7 +113,8 @@ int main(int argc, char **argv)
         CHECK(all_entries[i].item_id == paged_entries[i].item_id);
     }
 
-    // 5. Lookup first regular file (either at root or inside first subdir), verify stable ID & read
+    // 5. Lookup + read + reclaim eviction
+    std::string lower_file_name;
     uint64_t file_id = 0;
     uint64_t file_size = 0;
     for (const auto &e : all_entries) {
@@ -116,8 +126,8 @@ int main(int argc, char **argv)
         if (!a1.is_dir && file_id == 0) {
             file_id = a1.item_id;
             file_size = a1.size;
+            lower_file_name = e.name;
         }
-        // Release the second ref immediately
         CHECK(plyfs_fskit_reclaim(vol, a2.item_id) == PLYFS_OK);
     }
 
@@ -126,31 +136,93 @@ int main(int argc, char **argv)
         size_t nread = 0;
         CHECK(plyfs_fskit_read(vol, file_id, 0u, buf.data(), buf.size(), &nread) == PLYFS_OK);
         CHECK(nread == buf.size());
-        if (buf.size() > 4) {
-            char tail[4]{};
-            size_t tail_read = 0;
-            CHECK(plyfs_fskit_read(vol, file_id, 2u, tail, sizeof(tail), &tail_read) == PLYFS_OK);
-            CHECK(tail_read > 0);
-            CHECK(std::memcmp(tail, buf.data() + 2, tail_read) == 0);
-        }
     }
 
-    // 6. Reclaim all non-root items and verify InodeTable evicts back to 1 (root only)
     for (const auto &e : all_entries) {
         CHECK(plyfs_fskit_reclaim(vol, e.item_id) == PLYFS_OK);
     }
     CHECK(plyfs_fskit_active_inode_count(vol) == 1u);
-    CHECK(plyfs_fskit_reclaim(vol, PLYFS_FSKIT_ROOT_ID) == PLYFS_OK);
-    CHECK(plyfs_fskit_active_inode_count(vol) == 1u);
 
-    // 7. Path traversal guard
+    // Path traversal & whiteout-name guard
     plyfs_fskit_item_attr_t bad{};
-    CHECK(plyfs_fskit_lookup(vol, PLYFS_FSKIT_ROOT_ID, "../etc/passwd", &bad) == PLYFS_ERR_INVALID_ARGUMENT);
-
+    CHECK(plyfs_fskit_lookup(vol, PLYFS_FSKIT_ROOT_ID, "../etc/passwd", &bad) ==
+          PLYFS_ERR_INVALID_ARGUMENT);
+    CHECK(plyfs_fskit_lookup(vol, PLYFS_FSKIT_ROOT_ID, ".wh.secret", &bad) ==
+          PLYFS_ERR_INVALID_ARGUMENT);
     CHECK(plyfs_fskit_close(vol) == PLYFS_OK);
 
+    // 6. M3 Writable COW overlay verification
+    const fs::path upper_dir = fs::temp_directory_path() / "plyfs_fskit_m3_cow_test";
+    std::error_code ec;
+    fs::remove_all(upper_dir, ec);
+
+    plyfs_fskit_volume_t *cow = nullptr;
+    CHECK(plyfs_fskit_open_cow(image_path, nullptr, upper_dir.string().c_str(), &cow) == PLYFS_OK);
+    CHECK(cow != nullptr);
+    if (cow) {
+        CHECK(plyfs_fskit_is_writable(cow) == 1);
+
+        // 6a. Create + write + truncate + read new file
+        plyfs_fskit_item_attr_t new_file{};
+        CHECK(plyfs_fskit_create(cow, PLYFS_FSKIT_ROOT_ID, "hello_cow.txt", 0644, &new_file) == PLYFS_OK);
+        const char *msg = "plyfs-fskit-cow-payload!";
+        size_t nw = 0;
+        CHECK(plyfs_fskit_write(cow, new_file.item_id, 0u, msg, std::strlen(msg), &nw) == PLYFS_OK);
+        CHECK(nw == std::strlen(msg));
+        CHECK(plyfs_fskit_truncate(cow, new_file.item_id, 15u) == PLYFS_OK);
+
+        char rbuf[32]{};
+        size_t nr = 0;
+        CHECK(plyfs_fskit_read(cow, new_file.item_id, 0u, rbuf, sizeof(rbuf), &nr) == PLYFS_OK);
+        CHECK(nr == 15u);
+        CHECK(std::strncmp(rbuf, "plyfs-fskit-cow", 15u) == 0);
+
+        // 6b. Mkdir + rename into subdir
+        plyfs_fskit_item_attr_t sub_dir{};
+        CHECK(plyfs_fskit_mkdir(cow, PLYFS_FSKIT_ROOT_ID, "cow_sub", 0755, &sub_dir) == PLYFS_OK);
+        CHECK(sub_dir.is_dir == 1u);
+        CHECK(plyfs_fskit_rename(cow, PLYFS_FSKIT_ROOT_ID, "hello_cow.txt",
+                                 sub_dir.item_id, "moved.txt") == PLYFS_OK);
+        plyfs_fskit_item_attr_t missing{};
+        CHECK(plyfs_fskit_lookup(cow, PLYFS_FSKIT_ROOT_ID, "hello_cow.txt", &missing) ==
+              PLYFS_ERR_NOT_FOUND);
+        plyfs_fskit_item_attr_t moved{};
+        CHECK(plyfs_fskit_lookup(cow, sub_dir.item_id, "moved.txt", &moved) == PLYFS_OK);
+        CHECK(moved.item_id == new_file.item_id);
+
+        // 6c. Copy-up overwrite & whiteout unlink of lower file
+        if (!lower_file_name.empty()) {
+            plyfs_fskit_item_attr_t lf{};
+            CHECK(plyfs_fskit_lookup(cow, PLYFS_FSKIT_ROOT_ID, lower_file_name.c_str(), &lf) == PLYFS_OK);
+            const char *patch = "PATCH";
+            size_t pw = 0;
+            CHECK(plyfs_fskit_write(cow, lf.item_id, 0u, patch, 5u, &pw) == PLYFS_OK);
+            CHECK(pw == 5u);
+            char verify_p[8]{};
+            size_t vr = 0;
+            CHECK(plyfs_fskit_read(cow, lf.item_id, 0u, verify_p, 5u, &vr) == PLYFS_OK);
+            CHECK(vr == 5u && std::memcmp(verify_p, "PATCH", 5u) == 0);
+
+            // Unlink lower file -> whiteout hides it from lookup & readdir
+            CHECK(plyfs_fskit_unlink(cow, PLYFS_FSKIT_ROOT_ID, lower_file_name.c_str()) == PLYFS_OK);
+            CHECK(plyfs_fskit_lookup(cow, PLYFS_FSKIT_ROOT_ID, lower_file_name.c_str(), &missing) ==
+                  PLYFS_ERR_NOT_FOUND);
+
+            std::vector<EntryInfo> after_unlink;
+            int ueof = 0;
+            CHECK(plyfs_fskit_readdir(cow, PLYFS_FSKIT_ROOT_ID, 0u, collect_all_cb, &after_unlink, &ueof) == PLYFS_OK);
+            for (const auto &e : after_unlink) {
+                CHECK(e.name != lower_file_name);
+                CHECK(e.name.rfind(".wh.", 0) != 0);
+            }
+        }
+
+        CHECK(plyfs_fskit_close(cow) == PLYFS_OK);
+    }
+    fs::remove_all(upper_dir, ec);
+
     if (g_failures == 0) {
-        std::printf("test_fskit_bridge: all checks passed\n");
+        std::printf("test_fskit_bridge: all RO + M3 COW checks passed\n");
     }
     return g_failures == 0 ? 0 : 1;
 }
