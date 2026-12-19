@@ -195,6 +195,12 @@ english.StepBootstrapCarrier=Initializing PlyFS mount carrier...
 chinesesimplified.StepBootstrapCarrier=正在初始化 PlyFS 挂载载体...
 english.StepStartSvc=Starting PlyFS Windows Service...
 chinesesimplified.StepStartSvc=正在启动 PlyFS Windows 服务...
+english.StepSmokeCheck=Verifying PlyFS startup health (plyfs doctor --smoke)...
+chinesesimplified.StepSmokeCheck=正在执行 PlyFS 启动自检（plyfs doctor --smoke）...
+english.UpgradeRollbackSucceeded=Post-upgrade startup check (plyfs doctor --smoke) failed (exit code %1).%n%nPrevious binaries have been automatically restored from prev-version\. Please report this issue before retrying the upgrade.
+chinesesimplified.UpgradeRollbackSucceeded=升级后启动自检（plyfs doctor --smoke）失败（退出码 %1）。%n%n已自动从 prev-version\ 恢复升级前的版本。请在重试升级前反馈此问题。
+english.UpgradeRollbackFailed=Post-upgrade startup check (plyfs doctor --smoke) failed (exit code %1), and automatic rollback from prev-version\ did not complete cleanly.%n%nYour previous binaries remain backed up in:%n%2
+chinesesimplified.UpgradeRollbackFailed=升级后启动自检（plyfs doctor --smoke）失败（退出码 %1），且从 prev-version\ 自动回滚未完全成功。%n%n升级前的备份仍保留在：%n%2
 english.StepRegisterShell=Registering Explorer context menu (migrating legacy entries if present)...
 chinesesimplified.StepRegisterShell=正在注册资源管理器右键菜单（如有旧版注册将自动迁移）...
 english.StepInstallWinFsp=Installing/updating WinFsp 2.2 driver (primary zero-write engine)...
@@ -361,6 +367,8 @@ const
 
 var
   GUninstallRenamedLocked: Boolean;
+  GUpgradeBackupCreated: Boolean;
+  GUpgradeBackupDir: string;
   GUninstallKeepMetadata: Boolean;
   GInstallReplacedLockedShell: Boolean;
   GDriverRebootRequired: Boolean;
@@ -2202,18 +2210,76 @@ begin
   end;
 end;
 
+function BackupBinariesForUpgrade(const AppDir, BinDir: string): Boolean;
+var
+  BackupDir, SysDir: string;
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  Result := False;
+  if (not DirExists(BinDir)) or (not FileExists(BinDir + '\plyfs.exe')) then
+    Exit;
+  BackupDir := AppDir + '\prev-version';
+  // Wipe prev-version cleanly so reproducible pre-1980 timestamps never confuse robocopy.
+  if DirExists(BackupDir) then
+    DelTree(BackupDir, True, True, True);
+  if not ForceDirectories(BackupDir) then
+    Exit;
+  SysDir := ExpandConstant('{sys}');
+  Ok := Exec(SysDir + '\robocopy.exe',
+    '"' + BinDir + '" "' + BackupDir + '" /MIR /IS /IT /XF *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Robocopy returns 0..7 for success, >=8 for errors.
+  Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
+  if Result then begin
+    GUpgradeBackupCreated := True;
+    GUpgradeBackupDir := BackupDir;
+    Log('Upgrade backup saved to: ' + BackupDir);
+  end else begin
+    Log('Upgrade backup failed (robocopy exit=' + IntToStr(ResultCode) + ')');
+  end;
+end;
+
+function RestoreBinariesFromBackup(const BinDir, BackupDir: string): Boolean;
+var
+  SysDir: string;
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  Result := False;
+  if (BackupDir = '') or (not DirExists(BackupDir)) then
+    Exit;
+  SysDir := ExpandConstant('{sys}');
+  Ok := Exec(SysDir + '\robocopy.exe',
+    '"' + BackupDir + '" "' + BinDir + '" /MIR /IS /IT /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
+  if Result then
+    Log('Upgrade rollback restore succeeded (robocopy exit=' + IntToStr(ResultCode) + ')')
+  else
+    Log('Upgrade rollback restore failed (robocopy exit=' + IntToStr(ResultCode) + ')');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, BinDir, SvcExe, ActiveSvcExe, ShellExe, PsExe, SysDir: string;
-  CfRoot, CfSvcRoot: string;
-  VerifyCode, DummyCode: Integer;
-  VerifyOk, ServiceOk: Boolean;
+  CfRoot, CfSvcRoot, PlyfsExe: string;
+  VerifyCode, DummyCode, SmokeCode: Integer;
+  VerifyOk, ServiceOk, SmokeOk, RollbackOk: Boolean;
 begin
-  if CurStep <> ssPostInstall then
-    Exit;
-
   AppDir := ExpandConstant('{app}');
   BinDir := AppDir + '\bin';
+
+  if CurStep = ssInstall then begin
+    GUpgradeBackupCreated := False;
+    GUpgradeBackupDir := '';
+    if DirExists(BinDir) and FileExists(BinDir + '\plyfs.exe') then
+      BackupBinariesForUpgrade(AppDir, BinDir);
+    Exit;
+  end;
+
+  if CurStep <> ssPostInstall then
+    Exit;
   SvcExe := BinDir + '\plyfs-service.exe';
   ShellExe := BinDir + '\plyfs-shell-register.exe';
   PsExe := 'powershell.exe';
@@ -2370,6 +2436,45 @@ begin
       '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\scripts\install-driver-prereq.ps1" -Driver dokany -Silent' + BuildPsMirrorArgs(),
       SW_HIDE,
       True);
+  end;
+
+  // Post-upgrade startup sanity gate: run `plyfs doctor --smoke` (zero-driver)
+  // and automatically roll back to prev-version\ if it exits non-zero.
+  PlyfsExe := BinDir + '\plyfs.exe';
+  if GUpgradeBackupCreated and FileExists(PlyfsExe) then begin
+    WizardForm.StatusLabel.Caption := CustomMessage('StepSmokeCheck');
+    SmokeCode := -1;
+    SmokeOk := Exec(PlyfsExe, 'doctor --smoke', '', SW_HIDE, ewWaitUntilTerminated, SmokeCode) and (SmokeCode = 0);
+    if not SmokeOk then begin
+      Log('Post-upgrade smoke check failed (exit=' + IntToStr(SmokeCode) + '); rolling back from ' + GUpgradeBackupDir);
+      StopExistingPlyFsService();
+      StopRunningPlyFsUserProcesses();
+      RollbackOk := RestoreBinariesFromBackup(BinDir, GUpgradeBackupDir);
+      if RollbackOk and IsAdminInstallMode and WizardIsTaskSelected('installservice') then begin
+        VerifyCode := -1;
+        VerifyOk := Exec(SvcExe, '--verify-install-root', '', SW_HIDE, ewWaitUntilTerminated, VerifyCode) and (VerifyCode = 0);
+        if VerifyOk then begin
+          ActiveSvcExe := SvcExe;
+        end else if MirrorDirectoryForService(BinDir, CfSvcRoot) and ApplyProtectedAcl(CfRoot) then begin
+          ActiveSvcExe := CfSvcRoot + '\plyfs-service.exe';
+        end else begin
+          ActiveSvcExe := SvcExe;
+        end;
+        Exec(ActiveSvcExe, '--uninstall', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+        if Exec(ActiveSvcExe, '--install', '', SW_HIDE, ewWaitUntilTerminated, DummyCode) and (DummyCode = 0) then begin
+          Exec(ActiveSvcExe, '--bootstrap-carrier', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+          Exec(ActiveSvcExe, '--start', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+        end;
+      end;
+      if not WizardSilent then begin
+        if RollbackOk then
+          MsgBox(FmtMessage(CustomMessage('UpgradeRollbackSucceeded'), [IntToStr(SmokeCode)]), mbError, MB_OK)
+        else
+          MsgBox(FmtMessage(CustomMessage('UpgradeRollbackFailed'), [IntToStr(SmokeCode), GUpgradeBackupDir]), mbError, MB_OK);
+      end;
+      Exit;
+    end;
+    Log('Post-upgrade smoke check passed (exit=0).');
   end;
 
   if GDriverRebootRequired and (not WizardSilent) then begin

@@ -36,6 +36,7 @@
 #endif
 
 #include "plyfs_cli_help.h"
+#include "doctor_smoke.h"
 #include "unmount_dump.h"
 #include <io.h>
 #include <iostream>
@@ -3794,6 +3795,7 @@ int run_doctor(int argc, wchar_t **argv)
 {
     bool json = false;
     bool fix = false;
+    bool smoke = false;
     for (int index = 0; index < argc; ++index) {
         if (plyfs_cli::is_help_flag(argv[index])) {
             print_subcommand_help(stdout, L"doctor");
@@ -3807,6 +3809,10 @@ int run_doctor(int argc, wchar_t **argv)
             fix = true;
             continue;
         }
+        if (std::wcscmp(argv[index], L"--smoke") == 0) {
+            smoke = true;
+            continue;
+        }
         std::fprintf(stderr, "%s: %s\n", kCliName,
                      plyfs_cli::is_zh() ? "doctor 参数无效" : "invalid doctor arguments");
         print_subcommand_help(stderr, L"doctor");
@@ -3814,6 +3820,35 @@ int run_doctor(int argc, wchar_t **argv)
     }
 
     const bool zh = plyfs_cli::is_zh();
+    if (smoke && fix) {
+        std::fprintf(stderr, "%s: %s\n", kCliName,
+                     zh ? "doctor --smoke 与 --fix 不能同时使用"
+                        : "doctor --smoke cannot be combined with --fix");
+        return static_cast<int>(ExitCode::Usage);
+    }
+    if (smoke) {
+        wchar_t exe_buf[32768] = {};
+        const DWORD exe_len = GetModuleFileNameW(
+            nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
+        const std::filesystem::path exe_path =
+            (exe_len > 0 && exe_len < std::size(exe_buf))
+                ? std::filesystem::path(std::wstring(exe_buf, exe_len))
+                : std::filesystem::path();
+        const char *ver =
+#ifdef PLYFS_VERSION_STRING
+            PLYFS_VERSION_STRING;
+#else
+            "0.5.0";
+#endif
+        const auto smoke_rep = plyfs_cli::smoke::run_smoke_checks(exe_path, ver);
+        if (json) {
+            std::printf("%s\n", plyfs_cli::smoke::format_smoke_json(smoke_rep).c_str());
+        } else {
+            std::printf("%s", plyfs_cli::smoke::format_smoke_text(smoke_rep, zh).c_str());
+        }
+        return static_cast<int>(smoke_rep.ok ? ExitCode::Ok : ExitCode::ManagerRejected);
+    }
+
     auto rep = fastfs::security::probe_projfs_environment();
 
     if (fix) {

@@ -110,7 +110,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "环境诊断与清理:\n"
             "  cow <status|diff|salvage|history>  免驱动检查、导出恢复 CoW 写层与查看卸载历史\n"
-            "  doctor [--fix] [-j]       检查 WinFsp / Dokany 2 / ProjFS 就绪状态（--fix 以管理员启用 ProjFS）\n"
+            "  doctor [--fix|--smoke] [-j] 检查 WinFsp / Dokany 2 / ProjFS 就绪状态（--smoke 零驱动启动自检）\n"
             "  config [show|get|set|reset|path]  查看或修改 config.toml（默认前端、内存档位、缓存与系统安全策略）\n"
             "  settings                  打开原生 PlyFS 图形设置窗口\n"
             "  cleanup-shadow <dir> [-n] 清理异常退出残留的未水合 ProjFS 占位符与重解析标记\n"
@@ -147,7 +147,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "Diagnostics & Maintenance:\n"
             "  cow <status|diff|salvage|history>  Driver-free CoW overlay inspection, salvage & unmount history\n"
-            "  doctor [--fix] [-j]       Check WinFsp / Dokany 2 / ProjFS readiness (--fix enables ProjFS as Admin)\n"
+            "  doctor [--fix|--smoke] [-j] Check WinFsp / Dokany 2 / ProjFS readiness (--smoke zero-driver startup check)\n"
             "  config [show|get|set|reset|path]  Inspect or modify config.toml (default frontend, memory profile, cache)\n"
             "  settings                  Open the native PlyFS Settings window\n"
             "  cleanup-shadow <dir> [-n] Clean stale unhydrated ProjFS placeholders after abnormal exit\n"
@@ -623,27 +623,31 @@ inline bool print_command_or_topic_help(FILE *stream,
     if (cmd == L"doctor") {
         if (zh) {
             std::fputs(
-                "用法: plyfs doctor [--fix] [-j|--json]\n\n"
+                "用法: plyfs doctor [--fix|--smoke] [-j|--json]\n\n"
                 "说明:\n"
                 "  检查 Dokany 2（零盘写入首选）、Windows ProjFS（免驱动内置兜底）以及 WinFsp 的就绪状态。\n\n"
                 "选项:\n"
                 "  --fix                   以管理员权限执行 dism 启用 Windows 内置 Client-ProjFS 功能\n"
+                "  --smoke                 执行轻量零驱动启动自检（用于升级后回滚校验，失败返回非零退出码）\n"
                 "  -j, --json              以 JSON 格式输出\n"
                 "  -h, --help              显示此帮助\n\n"
                 "示例:\n"
                 "  plyfs doctor\n"
+                "  plyfs doctor --smoke\n"
                 "  plyfs doctor --fix\n",
                 stream);
         } else {
             std::fputs(
-                "usage: plyfs doctor [--fix] [-j|--json]\n\n"
+                "usage: plyfs doctor [--fix|--smoke] [-j|--json]\n\n"
                 "Diagnose Dokany 2 (zero-disk-write primary), Windows ProjFS (built-in driverless fallback), and WinFsp.\n\n"
                 "Options:\n"
                 "  --fix                   Enable built-in Windows Client-ProjFS feature via DISM (requires Admin)\n"
+                "  --smoke                 Run lightweight zero-driver startup self-check (exits non-zero on failure)\n"
                 "  -j, --json              Output JSON\n"
                 "  -h, --help              Show this help\n\n"
                 "Examples:\n"
                 "  plyfs doctor\n"
+                "  plyfs doctor --smoke\n"
                 "  plyfs doctor --fix\n",
                 stream);
         }
