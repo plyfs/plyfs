@@ -127,4 +127,14 @@ inline std::string format_writable_frontend_missing_hint(bool has_cow,
            "      " + kInstallFullCommand + "\n";
 }
 
+inline std::string format_gpl_plugin_hint_w(const wchar_t *dll_name, bool zh)
+{
+    if (dll_name == nullptr) return {};
+    std::string ascii;
+    for (const wchar_t *p = dll_name; *p != L'\0'; ++p) {
+        ascii.push_back((*p >= 0 && *p < 128) ? static_cast<char>(*p) : '?');
+    }
+    return format_gpl_plugin_hint(ascii, zh);
+}
+
 } // namespace fastfs::cli
