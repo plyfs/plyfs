@@ -124,7 +124,7 @@ plyfs_error_t plyfs_fskit_probe(const char *source_utf8,
                                 size_t format_buf_size)
 {
     if (source_utf8 == nullptr || source_utf8[0] == '\0') {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     plyfs_vfs_open_opts_t opts;
     plyfs_vfs_open_opts_init(&opts);
@@ -134,7 +134,7 @@ plyfs_error_t plyfs_fskit_probe(const char *source_utf8,
     plyfs_vfs_t *vfs = nullptr;
     const plyfs_error_t rc = plyfs_vfs_open(source_utf8, &opts, &vfs);
     if (rc != PLYFS_OK || vfs == nullptr) {
-        return rc != PLYFS_OK ? rc : PLYFS_ERR_IO;
+        return rc != PLYFS_OK ? rc : PLYFS_ERR_IO_ERROR;
     }
     const char *fmt = plyfs_vfs_detected_format(vfs);
     if (format_buf != nullptr && format_buf_size > 0) {
@@ -152,7 +152,7 @@ plyfs_error_t plyfs_fskit_open(const char *source_utf8,
                                plyfs_fskit_volume_t **out_vol)
 {
     if (source_utf8 == nullptr || source_utf8[0] == '\0' || out_vol == nullptr) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     *out_vol = nullptr;
 
@@ -165,7 +165,7 @@ plyfs_error_t plyfs_fskit_open(const char *source_utf8,
     plyfs_vfs_t *vfs = nullptr;
     const plyfs_error_t rc = plyfs_vfs_open(source_utf8, &opts, &vfs);
     if (rc != PLYFS_OK || vfs == nullptr) {
-        return rc != PLYFS_OK ? rc : PLYFS_ERR_IO;
+        return rc != PLYFS_OK ? rc : PLYFS_ERR_IO_ERROR;
     }
 
     auto *vol = new plyfs_fskit_volume_t();
@@ -198,7 +198,7 @@ plyfs_error_t plyfs_fskit_getattr(plyfs_fskit_volume_t *vol,
                                   plyfs_fskit_item_attr_t *out_attr)
 {
     if (vol == nullptr || vol->vfs == nullptr || out_attr == nullptr) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     std::string path;
     uint64_t parent_id = PLYFS_FSKIT_ROOT_ID;
@@ -222,7 +222,7 @@ plyfs_error_t plyfs_fskit_lookup(plyfs_fskit_volume_t *vol,
 {
     if (vol == nullptr || vol->vfs == nullptr || out_attr == nullptr ||
         !is_valid_child_component(name_utf8)) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     std::string parent_path;
     {
@@ -253,7 +253,7 @@ plyfs_error_t plyfs_fskit_readdir(plyfs_fskit_volume_t *vol,
                                   int *out_eof)
 {
     if (vol == nullptr || vol->vfs == nullptr || cb == nullptr) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     if (out_eof != nullptr) *out_eof = 0;
 
@@ -345,7 +345,7 @@ plyfs_error_t plyfs_fskit_read(plyfs_fskit_volume_t *vol,
                                size_t *bytes_read_out)
 {
     if (vol == nullptr || vol->vfs == nullptr || (size > 0 && buf == nullptr)) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     std::string path;
     {
@@ -364,7 +364,7 @@ plyfs_error_t plyfs_fskit_readlink(plyfs_fskit_volume_t *vol,
                                    size_t *len_out)
 {
     if (vol == nullptr || vol->vfs == nullptr || buf == nullptr || buf_size == 0) {
-        return PLYFS_ERR_INVALID_ARG;
+        return PLYFS_ERR_INVALID_ARGUMENT;
     }
     std::string path;
     {
@@ -378,7 +378,7 @@ plyfs_error_t plyfs_fskit_readlink(plyfs_fskit_volume_t *vol,
 
 plyfs_error_t plyfs_fskit_reclaim(plyfs_fskit_volume_t *vol, uint64_t item_id)
 {
-    if (vol == nullptr) return PLYFS_ERR_INVALID_ARG;
+    if (vol == nullptr) return PLYFS_ERR_INVALID_ARGUMENT;
     if (item_id == PLYFS_FSKIT_ROOT_ID) return PLYFS_OK;
 
     std::lock_guard<std::mutex> lock(vol->mu);

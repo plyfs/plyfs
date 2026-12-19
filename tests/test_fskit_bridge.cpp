@@ -145,7 +145,7 @@ int main(int argc, char **argv)
 
     // 7. Path traversal guard
     plyfs_fskit_item_attr_t bad{};
-    CHECK(plyfs_fskit_lookup(vol, PLYFS_FSKIT_ROOT_ID, "../etc/passwd", &bad) == PLYFS_ERR_INVALID_ARG);
+    CHECK(plyfs_fskit_lookup(vol, PLYFS_FSKIT_ROOT_ID, "../etc/passwd", &bad) == PLYFS_ERR_INVALID_ARGUMENT);
 
     CHECK(plyfs_fskit_close(vol) == PLYFS_OK);
 

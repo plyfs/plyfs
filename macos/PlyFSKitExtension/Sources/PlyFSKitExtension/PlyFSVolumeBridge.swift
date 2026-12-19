@@ -8,7 +8,7 @@ public enum PlyFSBridgeError: Error, Equatable {
 
     init(cError: plyfs_error_t) {
         switch cError {
-        case PLYFS_ERR_INVALID_ARG:
+        case PLYFS_ERR_INVALID_ARGUMENT:
             self = .invalidArgument
         case PLYFS_ERR_NOT_FOUND:
             self = .notFound
