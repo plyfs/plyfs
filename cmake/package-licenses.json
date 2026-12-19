@@ -11,6 +11,7 @@
     "plyfs-sshfs.exe",
     "cowgit.exe",
     "git-cow.exe",
+    "plyfs-rescue.exe",
     "plyfs-service.exe",
     "plyfs-manager.exe",
     "plyfs-worker.exe",

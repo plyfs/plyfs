@@ -7,6 +7,7 @@ set(_fastfs_install_expected_files
     plyfs-sshfs.exe
     cowgit.exe
     git-cow.exe
+    plyfs-rescue.exe
     plyfs-service.exe
     plyfs-manager.exe
     plyfs-worker.exe
