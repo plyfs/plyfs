@@ -8,12 +8,12 @@ public enum PlyFSBridgeError: Error, Equatable {
 
     init(cError: plyfs_error_t) {
         switch cError {
-        case PLYFS_ERR_INVALID_ARGUMENT:
+        case UInt32(PLYFS_ERR_INVALID_ARGUMENT):
             self = .invalidArgument
-        case PLYFS_ERR_NOT_FOUND:
+        case UInt32(PLYFS_ERR_NOT_FOUND):
             self = .notFound
         default:
-            self = .ioError(code: Int32(cError.rawValue))
+            self = .ioError(code: Int32(bitPattern: cError))
         }
     }
 }
@@ -61,7 +61,7 @@ public struct PlyFSDirEntry: Equatable {
 }
 
 public final class PlyFSVolumeBridge {
-    public static let rootID: UInt64 = UInt64(PLYFS_FSKIT_ROOT_ID)
+    public static let rootID: UInt64 = 2
 
     private var handle: OpaquePointer?
 
@@ -70,7 +70,7 @@ public final class PlyFSVolumeBridge {
         let rc = path.withCString { cPath in
             plyfs_fskit_probe(cPath, &buf, buf.count)
         }
-        guard rc == PLYFS_OK else {
+        guard rc == UInt32(PLYFS_OK) else {
             throw PlyFSBridgeError(cError: rc)
         }
         return String(cString: buf)
@@ -86,7 +86,7 @@ public final class PlyFSVolumeBridge {
             }
             return plyfs_fskit_open(cPath, nil, &vol)
         }
-        guard rc == PLYFS_OK, let opened = vol else {
+        guard rc == UInt32(PLYFS_OK), let opened = vol else {
             throw PlyFSBridgeError(cError: rc)
         }
         self.handle = opened
@@ -119,7 +119,7 @@ public final class PlyFSVolumeBridge {
         guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
         var attr = plyfs_fskit_item_attr_t()
         let rc = plyfs_fskit_getattr(h, itemID, &attr)
-        guard rc == PLYFS_OK else { throw PlyFSBridgeError(cError: rc) }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
         return PlyFSItemAttributes(cAttr: attr)
     }
 
@@ -129,7 +129,7 @@ public final class PlyFSVolumeBridge {
         let rc = name.withCString { cName in
             plyfs_fskit_lookup(h, parentID, cName, &attr)
         }
-        guard rc == PLYFS_OK else { throw PlyFSBridgeError(cError: rc) }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
         return PlyFSItemAttributes(cAttr: attr)
     }
 
@@ -177,7 +177,7 @@ public final class PlyFSVolumeBridge {
             unmanaged.toOpaque(),
             &eofFlag
         )
-        guard rc == PLYFS_OK else { throw PlyFSBridgeError(cError: rc) }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
         return (collector.entries, eofFlag != 0)
     }
 
@@ -189,7 +189,7 @@ public final class PlyFSVolumeBridge {
         let rc: plyfs_error_t = buffer.withUnsafeMutableBytes { rawBuf in
             plyfs_fskit_read(h, itemID, offset, rawBuf.baseAddress, length, &bytesRead)
         }
-        guard rc == PLYFS_OK else { throw PlyFSBridgeError(cError: rc) }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
         if bytesRead < length {
             buffer.removeSubrange(bytesRead..<length)
         }
@@ -199,6 +199,6 @@ public final class PlyFSVolumeBridge {
     public func reclaim(itemID: UInt64) throws {
         guard let h = handle else { throw PlyFSBridgeError.invalidArgument }
         let rc = plyfs_fskit_reclaim(h, itemID)
-        guard rc == PLYFS_OK else { throw PlyFSBridgeError(cError: rc) }
+        guard rc == UInt32(PLYFS_OK) else { throw PlyFSBridgeError(cError: rc) }
     }
 }
