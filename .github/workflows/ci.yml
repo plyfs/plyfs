@@ -93,6 +93,12 @@ jobs:
           ctest --test-dir build-sdk --output-on-failure
           cmake --install build-sdk
 
+          # 4a. macOS FSKit SwiftPM bridge build & test (CPlyFSKitBridge -> libplyfs-sdk)
+          if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
+            PLYFS_STAGE_DIR="$STG" PLYFS_DEMO_IMAGE="$PWD/assets/demo-qcow2-iso.qcow2" \
+              swift test --package-path macos/PlyFSKitExtension
+          fi
+
           # 4b. Out-of-tree drop-in FUSE2/FUSE3 consumer verification (find_package + pkg-config)
           cmake -G "$GEN" -S examples/fuse3-dropin -B build-dropin-oot -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$STG"

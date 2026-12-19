@@ -62,6 +62,7 @@ set(PLYFS_SDK_SOURCES
     "${UNIONFS_ROOT}/src/sdk/plyfs_sdk.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_wire_posix_fs.cpp"
     "${UNIONFS_ROOT}/src/frontends/fuse_wire/fuse_lowlevel_bridge.cpp"
+    "${UNIONFS_ROOT}/src/frontends/fskit/plyfs_fskit_bridge.cpp"
 )
 
 set(PLYFS_SDK_HAVE_FUSE3 FALSE)
@@ -217,6 +218,9 @@ if(PLYFS_SDK_INSTALL)
         "${UNIONFS_ROOT}/src/vfsbridge/plyfs_c.h"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/vfsbridge"
     )
+    install(FILES "${UNIONFS_ROOT}/src/frontends/fskit/plyfs_fskit_bridge.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs"
+    )
     install(DIRECTORY "${UNIONFS_ROOT}/include/plyfs_fuse3/"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/plyfs_fuse3"
     )
@@ -311,4 +315,16 @@ if(PLYFS_SDK_BUILD_TESTS)
     target_compile_options(test_fuse3_dropin_abi PRIVATE -Wall -Wextra -Wno-unused-parameter)
     set_target_properties(test_fuse3_dropin_abi PROPERTIES INSTALL_RPATH "${_SDK_TEST_RPATH}")
     add_test(NAME test_fuse3_dropin_abi COMMAND test_fuse3_dropin_abi)
+
+    if(TARGET plyfs_backends::plyfs_backends)
+        add_executable(test_fskit_bridge
+            "${UNIONFS_ROOT}/tests/test_fskit_bridge.cpp"
+        )
+        target_include_directories(test_fskit_bridge PRIVATE "${UNIONFS_ROOT}/src")
+        target_link_libraries(test_fskit_bridge PRIVATE plyfs-sdk plyfs::plyfs)
+        target_compile_options(test_fskit_bridge PRIVATE -Wall -Wextra -Werror)
+        set_target_properties(test_fskit_bridge PROPERTIES INSTALL_RPATH "${_SDK_TEST_RPATH}")
+        add_test(NAME test_fskit_bridge
+            COMMAND test_fskit_bridge "${UNIONFS_ROOT}/assets/demo-qcow2-iso.qcow2")
+    endif()
 endif()
