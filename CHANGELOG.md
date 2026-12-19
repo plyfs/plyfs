@@ -4,6 +4,8 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-19
+
 ### Added
 - **Standalone Portable MIT `plyfs-rescue` CLI (#12)**: Added a zero-driver, zero-service rescue binary (`status`, `diff`/`list`, `salvage -o <out_dir> [--repair]`, `history [--limit N]`) with JSON output for inspecting and salvaging local CoW directories and `PLYSLAB3` (`.slab`) overlays even when PlyFS is uninstalled.
 - **RAM-disk Unmount `--dump-to <dir>` & Confirmation (#13)**: Added `--dump-to <dir>` and `-f`/`--force` to `plyfs unmount` (strictly separate from `Uninstall`; rejects `--dump-to` with `--all`). Interactive unmounts of RAM-backed mounts prompt to dump or proceed; non-interactive runs cancel safely unless `--dump-to` or `-f` is supplied. Successful dumps record a recovery command in `unmount-history.jsonl`, and failed dumps abort unmount to protect volatile data.
