@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $InstallDir,
-    [string] $Version = '0.5.0',
+    [string] $Version = '0.5.2',
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs',
     [string] $MirrorPrefix = '',
@@ -52,7 +52,7 @@ function Get-DynamicMirrorPrefixes([string]$JsonUrl) {
         $req.Method = 'GET'
         $req.Timeout = 2500
         $req.ReadWriteTimeout = 2500
-        $req.UserAgent = 'PlyFS-Setup/0.5.0'
+        $req.UserAgent = 'PlyFS-Setup/0.5.2'
         $resp = $req.GetResponse()
         try {
             $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [Text.Encoding]::UTF8)
