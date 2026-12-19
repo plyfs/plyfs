@@ -211,6 +211,7 @@ add_library(unionfs_shared SHARED
     src/unionfs/overlay_filters.cpp
     src/unionfs/env_backend.cpp
     src/unionfs/slab_backend.cpp
+    src/unionfs/cow_cli.cpp
     src/unionfs/overlay_view_source.cpp
     "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend.cpp"
     "${PLYFS_BACKENDS_DIR}/src/backends/ntfs_backend_registry.cpp"

@@ -31,6 +31,7 @@
 #include "runtime/plugin/plugin_loader.h"
 #include "vfsbridge/posix_backend_adapter.h"
 #include "vfsbridge/vfsbridge.h"
+#include "unionfs/cow_cli.h"
 #include <mutex>
 #endif
 
@@ -4400,6 +4401,12 @@ int wmain(int argc, wchar_t **argv)
 #ifdef PLYFS_CLI_BRAND
     if (argc >= 2 && std::wcscmp(argv[1], L"sshfs") == 0) {
         return run_sshfs(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"cow") == 0) {
+        std::vector<std::wstring> cow_args;
+        cow_args.reserve(static_cast<size_t>(argc > 2 ? argc - 2 : 0));
+        for (int i = 2; i < argc; ++i) cow_args.emplace_back(argv[i]);
+        return plyfs::cow_cli::run_cow_subcommand(cow_args, kCliName);
     }
 #endif
     const bool manager_command = argc >= 2 &&

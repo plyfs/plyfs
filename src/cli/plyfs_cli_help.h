@@ -109,7 +109,8 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "  run <source> ... -- <exe> 在只读挂载视图中运行指定程序\n"
             "\n"
             "环境诊断与清理:\n"
-            "  doctor [--fix] [-j]       检查 WinFsp / Dokany 2 / ProjFS 就绪状态（--fix 以管理员启用 ProjFS）\n"
+            "  cow <status|diff|salvage|history>  Driver-free CoW overlay inspection, salvage & unmount history
+  doctor [--fix] [-j]       检查 WinFsp / Dokany 2 / ProjFS 就绪状态（--fix 以管理员启用 ProjFS）\n"
             "  config [show|get|set|reset|path]  查看或修改 config.toml（默认前端、内存档位、缓存与系统安全策略）\n"
             "  settings                  打开原生 PlyFS 图形设置窗口\n"
             "  cleanup-shadow <dir> [-n] 清理异常退出残留的未水合 ProjFS 占位符与重解析标记\n"

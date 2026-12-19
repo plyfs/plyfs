@@ -247,6 +247,12 @@ english.UninstallManagedReposNote=Your Git data inside `.cowgit/` is NEVER delet
 chinesesimplified.UninstallManagedReposNote=卸载绝不会删除 `.cowgit/` 中的任何 Git 数据，但卸载后上述目录将显示 `_COWGIT_NOT_MOUNTED.txt`，直到重新安装 PlyFS 或事先运行 `cowgit restore <目录>` 还原为标准 Git 仓库。
 english.UninstallConfirm2=Second confirmation: Active mounts or CowGit managed repositories are still present.%n%nAre you sure you want to unmount them and proceed with uninstalling PlyFS now?
 chinesesimplified.UninstallConfirm2=二次确认：当前仍存在活跃挂载或未还原的 CowGit 托管仓库。%n%n确定要立即卸载上述挂载并继续卸载 PlyFS 吗？
+english.UninstallCowLayersHeader=The following writable CoW overlay paths (plyfs --cow / .slab) were found in recent history:
+chinesesimplified.UninstallCowLayersHeader=同时检测到以下近期使用过的可写叠加层（plyfs --cow / .slab）：
+english.UninstallCowLayersNote=Uninstalling PlyFS NEVER deletes your write layers. You can export them anytime with `plyfs cow salvage <path> -o <dir>` or keep these paths for later.
+chinesesimplified.UninstallCowLayersNote=卸载软件绝不会删除您的任何写层数据；建议记住上述路径，或随时使用 `plyfs cow salvage <路径> -o <导出目录>` 免驱动导出。
+english.UninstallKeepMetadataPrompt=Keep PlyFS configuration, unmount history, and recovery metadata in %LOCALAPPDATA%\PlyFS?%n%nRecommended (Yes): Takes only a few KB and lets you quickly recover prior mounts after reinstalling or using portable rescue tools.
+chinesesimplified.UninstallKeepMetadataPrompt=是否保留 %LOCALAPPDATA%\PlyFS 中的配置、卸载日志与恢复元数据？%n%n推荐选择“是”：仅占用极少空间，方便后续重装或使用免安装救援工具一键找回历史挂载与写层。
 english.UpgradeActiveMountsHeader=This upgrade requires stopping the service or updating a kernel driver, which will disconnect the following active mounted directories:
 chinesesimplified.UpgradeActiveMountsHeader=本次升级需要重启服务或更新内核驱动，将导致以下正在使用的挂载目录暂时断开：
 english.UpgradeActiveMountsChoice=Choose how you want to proceed:%n  • YES (Recommended): Keep all active mounts running undisturbed and automatically apply this upgrade on next Windows reboot.%n  • NO: Gracefully unmount the listed directories now and upgrade immediately (requires second confirmation).%n  • CANCEL: Go back without making changes.
@@ -355,6 +361,7 @@ const
 
 var
   GUninstallRenamedLocked: Boolean;
+  GUninstallKeepMetadata: Boolean;
   GInstallReplacedLockedShell: Boolean;
   GDriverRebootRequired: Boolean;
   GUpgradeImmediateUnmount: Boolean;
@@ -2061,28 +2068,66 @@ begin
   end;
 end;
 
+procedure CollectRecentCowLayersFromHistory(const HistFile: string; SeenPaths, CowLayers: TStringList);
+var
+  Lines: TArrayOfString;
+  I, KeyPos, ValStart, ValEnd: Integer;
+  Line, RawPath, CleanPath, NormPath: string;
+begin
+  if not FileExists(HistFile) then
+    Exit;
+  if not LoadStringsFromFile(HistFile, Lines) then
+    Exit;
+  for I := GetArrayLength(Lines) - 1 downto 0 do begin
+    Line := Lines[I];
+    KeyPos := Pos('"cow_path":"', Line);
+    if KeyPos <= 0 then
+      Continue;
+    ValStart := KeyPos + Length('"cow_path":"');
+    RawPath := Copy(Line, ValStart, MaxInt);
+    ValEnd := Pos('"', RawPath);
+    if ValEnd <= 1 then
+      Continue;
+    CleanPath := Copy(RawPath, 1, ValEnd - 1);
+    StringChangeEx(CleanPath, '\\', '\', True);
+    if (CleanPath = '') or (not DirExists(CleanPath) and not FileExists(CleanPath)) then
+      Continue;
+    NormPath := Lowercase(RemoveBackslashUnlessRoot(CleanPath));
+    if SeenPaths.IndexOf(NormPath) < 0 then begin
+      SeenPaths.Add(NormPath);
+      CowLayers.Add('  - ' + CleanPath);
+    end;
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
-  RuntimeDir, CowgitExe, Listing, RepoListing, MsgText: string;
-  SeenPaths, DisplayItems, ManagedRepos: TStringList;
+  RuntimeDir, LocalRoot, CowgitExe, Listing, RepoListing, CowListing, MsgText: string;
+  SeenPaths, DisplayItems, ManagedRepos, CowLayers: TStringList;
   I, MaxShow: Integer;
 begin
   Result := True;
+  GUninstallKeepMetadata := True;
   if UninstallSilent then
     Exit;
 
-  RuntimeDir := ExpandConstant('{localappdata}\PlyFS\runtime');
+  LocalRoot := ExpandConstant('{localappdata}\PlyFS');
+  RuntimeDir := LocalRoot + '\runtime';
   CowgitExe := ExpandConstant('{app}\bin\cowgit.exe');
   SeenPaths := TStringList.Create;
   DisplayItems := TStringList.Create;
   ManagedRepos := TStringList.Create;
+  CowLayers := TStringList.Create;
   try
     CollectManagedMountsFromTsv(RuntimeDir + '\active-mounts.v1.tsv', False, SeenPaths, DisplayItems);
     CollectManagedMountsFromTsv(RuntimeDir + '\user-persistent-mounts.v1.tsv', True, SeenPaths, DisplayItems);
     CollectCowgitGlobalItems(CowgitExe, SeenPaths, DisplayItems, ManagedRepos);
+    CollectRecentCowLayersFromHistory(LocalRoot + '\unmount-history.jsonl', SeenPaths, CowLayers);
 
-    if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) then
+    if (DisplayItems.Count = 0) and (ManagedRepos.Count = 0) and (CowLayers.Count = 0) then begin
+      GUninstallKeepMetadata := (MsgBox(CustomMessage('UninstallKeepMetadataPrompt'), mbConfirmation, MB_YESNO) = IDYES);
       Exit;
+    end;
 
     MsgText := '';
     if DisplayItems.Count > 0 then begin
@@ -2112,18 +2157,35 @@ begin
         CustomMessage('UninstallManagedReposNote') + #13#10 + #13#10;
     end;
 
+    if CowLayers.Count > 0 then begin
+      CowListing := '';
+      MaxShow := CowLayers.Count;
+      if MaxShow > 8 then
+        MaxShow := 8;
+      for I := 0 to MaxShow - 1 do
+        CowListing := CowListing + CowLayers.Strings[I] + #13#10;
+      MsgText := MsgText +
+        CustomMessage('UninstallCowLayersHeader') + #13#10 +
+        CowListing + #13#10 +
+        CustomMessage('UninstallCowLayersNote') + #13#10 + #13#10;
+    end;
+
     MsgText := MsgText + CustomMessage('UninstallActiveMountsFooter');
 
     if MsgBox(MsgText, mbConfirmation, MB_YESNO) <> IDYES then begin
       Result := False;
       Exit;
     end;
-    if MsgBox(CustomMessage('UninstallConfirm2'), mbConfirmation, MB_YESNO) <> IDYES then
+    if MsgBox(CustomMessage('UninstallConfirm2'), mbConfirmation, MB_YESNO) <> IDYES then begin
       Result := False;
+      Exit;
+    end;
+    GUninstallKeepMetadata := (MsgBox(CustomMessage('UninstallKeepMetadataPrompt'), mbConfirmation, MB_YESNO) = IDYES);
   finally
     SeenPaths.Free;
     DisplayItems.Free;
     ManagedRepos.Free;
+    CowLayers.Free;
   end;
 end;
 
@@ -2374,6 +2436,10 @@ begin
         DelTree(RuntimeDir + '\sessions', True, True, True);
       RemoveDir(RuntimeDir + '\user-mounts');
       RemoveDir(RuntimeDir);
+    end;
+    if not GUninstallKeepMetadata then begin
+      DeleteFile(LocalRoot + '\unmount-history.jsonl');
+      DeleteFile(LocalRoot + '\config.toml');
     end;
     RemoveDir(LocalRoot);
 

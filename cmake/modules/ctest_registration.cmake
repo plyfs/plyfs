@@ -4,6 +4,8 @@ enable_testing()
 add_test(NAME test_env_parser COMMAND test_env_backend --parser-tests "${CMAKE_BINARY_DIR}/env-tests/parser")
 add_test(NAME test_env_readers COMMAND test_env_backend --reader-tests "${CMAKE_BINARY_DIR}/env-tests/readers")
 add_test(NAME test_slab_backend COMMAND test_slab_backend)
+add_test(NAME test_cow_cli_safety COMMAND test_cow_cli_safety)
+set_tests_properties(test_cow_cli_safety PROPERTIES TIMEOUT 60)
 add_test(NAME test_slab_fuzz COMMAND test_slab_fuzz)
 add_test(NAME test_cowgit_submount_isolation COMMAND test_cowgit_submount_isolation)
 

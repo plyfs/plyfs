@@ -65,6 +65,12 @@ jobs:
             UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
               ./build-fuse/test_slab_fuzz_asan
 
+            c++ -std=c++17 -O1 -Wall -Wextra -Wno-unused-parameter \
+              -DPLYFS_SLAB_STANDALONE=1 -DPLYFS_HAVE_LZ4=1 -Isrc \
+              src/unionfs/slab_backend.cpp src/unionfs/cow_cli.cpp tests/test_cow_cli_safety.cpp \
+              -llz4 -lpthread -o build-fuse/test_cow_cli_safety
+            ./build-fuse/test_cow_cli_safety
+
             c++ -std=c++17 -O1 -g -fno-omit-frame-pointer \
               -fsanitize=thread -fno-sanitize-recover=all \
               -Wall -Wextra -Wno-unused-parameter \

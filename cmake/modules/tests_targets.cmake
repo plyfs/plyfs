@@ -1016,6 +1016,12 @@ target_link_options(test_env_backend PRIVATE -municode)
 unionfs_copy_runtime_dlls(test_env_backend)
 
 # Single-file log-structured SlabUpper backend unit & crash-recovery tests.
+# Driver-free CoW overlay status/diff/salvage safety tests.
+add_executable(test_cow_cli_safety tests/test_cow_cli_safety.cpp)
+target_include_directories(test_cow_cli_safety PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_cow_cli_safety PRIVATE unionfs_shared vfsbridge)
+unionfs_copy_runtime_dlls(test_cow_cli_safety)
+
 add_executable(test_slab_backend tests/test_slab_backend.cpp)
 target_include_directories(test_slab_backend PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_slab_backend PRIVATE unionfs_shared vfsbridge)
