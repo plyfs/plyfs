@@ -107,6 +107,14 @@ jobs:
             PKG_CONFIG_PATH="$STG/lib/pkgconfig:$STG/lib64/pkgconfig" pkg-config --cflags --libs fuse
           fi
 
+          # 4c. Standalone portable MIT plyfs-rescue CLI + smoke tests
+          cmake -G "$GEN" -S cmake/plyfs-rescue-only -B build-rescue -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$STG"
+          cmake --build build-rescue --parallel
+          ctest --test-dir build-rescue --output-on-failure
+          cmake --install build-rescue
+          "$STG/bin/plyfs-rescue" --version
+
           # 5. cowgit CLI + MCP + macOS E2E
           cmake -G "$GEN" -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$STG"
@@ -182,14 +190,14 @@ jobs:
 
           cmake -G Ninja -S . -B bld-cowgit -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DUNIONFS_BUILD_SFTP=OFF -DPLYFS_BACKENDS_DIR="$PWD/_ci-backends" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-cowgit --target \
-            cowgit git-cow plyfs-sdk plyfs \
+            cowgit git-cow plyfs-sdk plyfs plyfs-rescue \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
-            test_slab_backend test_slab_fuzz test_cowgit_submount_isolation \
+            test_slab_backend test_slab_fuzz test_cow_cli_safety test_plyfs_rescue_cli test_cowgit_submount_isolation \
             test_plyfs_sdk_c11 test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
           PATH="$PATH:/c/Program Files/Git/cmd" ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
+            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_plyfs_sdk_c11|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/hello_fuse2.exe" --version
@@ -198,6 +206,7 @@ jobs:
           "$PWD/bld-cowgit/tarfs_fuse3.exe" --version
           "$PWD/bld-cowgit/hello_ll_fuse3.exe" --version
           "$PWD/bld-cowgit/memfs_ll_fuse3.exe" --version
+          "$PWD/bld-cowgit/plyfs-rescue.exe" --version
           "$PWD/bld-cowgit/cowgit.exe" --version
           "$PWD/bld-cowgit/git-cow.exe" --version
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$PWD/bld-cowgit/cowgit.exe" mcp | grep -q 'worktree_remove'
