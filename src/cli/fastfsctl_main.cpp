@@ -36,6 +36,9 @@
 #endif
 
 #include "plyfs_cli_help.h"
+#include "unmount_dump.h"
+#include <io.h>
+#include <iostream>
 #include "sshfs_args.h"
 
 #include <windows.h>
@@ -3028,6 +3031,8 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
     bool json = false;
     bool unmount_all = false;
     bool temporary_only = false;
+    bool force_unmount = false;
+    std::wstring dump_to_dir;
     std::wstring mount_id_text;
     std::wstring operation_id_text;
     bool have_operation_id = false;
@@ -3056,6 +3061,23 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
             continue;
         }
         if (is_unmount &&
+            (std::wcscmp(argv[index], L"-f") == 0 || std::wcscmp(argv[index], L"--force") == 0)) {
+            force_unmount = true;
+            continue;
+        }
+        if (is_unmount && std::wcscmp(argv[index], L"--dump-to") == 0) {
+            if (index + 1 >= argc || argv[index + 1][0] == L'\0') {
+                std::fprintf(stderr,
+                             plyfs_cli::is_zh()
+                                 ? "%s: unmount --dump-to 需要指定导出目录\n"
+                                 : "%s: unmount --dump-to requires a destination directory\n",
+                             kCliName);
+                return static_cast<int>(ExitCode::Usage);
+            }
+            dump_to_dir = argv[++index];
+            continue;
+        }
+        if (is_unmount &&
             std::wcscmp(argv[index], L"--operation-id") == 0) {
             if (have_operation_id || index + 1 >= argc) {
                 std::fprintf(stderr,
@@ -3081,7 +3103,7 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         return static_cast<int>(ExitCode::Usage);
     }
     if (unmount_all) {
-        if (!mount_id_text.empty() || have_operation_id) {
+        if (!mount_id_text.empty() || have_operation_id || !dump_to_dir.empty()) {
             std::fprintf(stderr, "%s: unmount --all 不能同时指定目标或 --operation-id\n", kCliName);
             return static_cast<int>(ExitCode::Usage);
         }
@@ -3237,9 +3259,65 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
         }
     }
     std::wstring pre_unmount_mp_w;
+    std::wstring pre_unmount_src_w;
+    std::string pre_unmount_src_u8;
+    std::string pre_unmount_mp_u8;
     if (is_unmount) {
         if (const auto *meta = find_active_meta_by_id(load_active_mounts_meta(), mount_id_utf8)) {
+            pre_unmount_src_u8 = meta->source;
+            pre_unmount_mp_u8 = meta->mount_point;
             (void)fastfs::worker::utf8_to_wide(meta->mount_point, &pre_unmount_mp_w);
+            (void)fastfs::worker::utf8_to_wide(meta->source, &pre_unmount_src_w);
+        }
+        const bool is_ram = plyfs::unmount_dump::is_ram_backed_hint(
+            pre_unmount_src_u8, {}, pre_unmount_mp_u8);
+        const bool interactive_tty = (_isatty(_fileno(stdin)) != 0);
+        std::string prompted_dump_dir;
+        const auto action = plyfs::unmount_dump::decide_ramdisk_unmount_action(
+            is_ram, force_unmount, !dump_to_dir.empty(),
+            interactive_tty && !json, std::cin, std::cerr,
+            &prompted_dump_dir, plyfs_cli::is_zh());
+        if (action == plyfs::unmount_dump::RamdiskUnmountAction::Cancel) {
+            if (json) {
+                std::printf("{\"ok\":false,\"command\":\"unmount\",\"mount_id\":\"%s\",\"error\":\"ramdisk_unmount_cancelled\"}\n",
+                            json_escape(mount_id_utf8).c_str());
+            }
+            return static_cast<int>(ExitCode::Usage);
+        }
+        if (action == plyfs::unmount_dump::RamdiskUnmountAction::DumpAndProceed) {
+            if (dump_to_dir.empty() && !prompted_dump_dir.empty()) {
+                (void)fastfs::worker::utf8_to_wide(prompted_dump_dir, &dump_to_dir);
+            }
+            const std::filesystem::path src_dir = !pre_unmount_mp_w.empty()
+                ? std::filesystem::path(pre_unmount_mp_w)
+                : std::filesystem::path(mount_id_text);
+            const auto dump_res = plyfs::unmount_dump::dump_mount_directory(
+                src_dir, std::filesystem::path(dump_to_dir));
+            if (!dump_res.ok) {
+                if (json) {
+                    std::printf("{\"ok\":false,\"command\":\"unmount\",\"mount_id\":\"%s\",\"error\":\"%s\"}\n",
+                                json_escape(mount_id_utf8).c_str(),
+                                json_escape(dump_res.error).c_str());
+                } else {
+                    std::fprintf(stderr, "%s: unmount --dump-to failed (mount kept intact): %s\n",
+                                 kCliName, dump_res.error.c_str());
+                }
+                return static_cast<int>(ExitCode::ManagerRejected);
+            }
+            if (!json) {
+                std::printf(
+                    plyfs_cli::is_zh()
+                        ? "已将挂载内容导出至 %ls（文件=%llu 目录=%llu 字节=%llu）\n"
+                        : "Dumped mount contents to %ls (files=%llu dirs=%llu bytes=%llu)\n",
+                    dump_to_dir.c_str(),
+                    static_cast<unsigned long long>(dump_res.files_copied),
+                    static_cast<unsigned long long>(dump_res.dirs_created),
+                    static_cast<unsigned long long>(dump_res.bytes_copied));
+            }
+            append_unmount_history_entry_cli(
+                pre_unmount_src_w, pre_unmount_mp_w, dump_to_dir,
+                is_ram ? "ram-dump" : "dump",
+                "plyfs mount \"" + wide_to_utf8_cli(dump_to_dir) + "\"");
         }
     }
     fastfs::manager::ProductManagerMountControlResult result;

@@ -1022,6 +1022,9 @@ target_include_directories(test_cow_cli_safety PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(test_cow_cli_safety PRIVATE unionfs_shared vfsbridge)
 unionfs_copy_runtime_dlls(test_cow_cli_safety)
 
+add_executable(test_unmount_dump tests/test_unmount_dump.cpp)
+target_include_directories(test_unmount_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 add_executable(test_plyfs_rescue_cli tests/test_plyfs_rescue_cli.cpp)
 target_include_directories(test_plyfs_rescue_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_plyfs_rescue_cli PRIVATE unionfs_shared vfsbridge)

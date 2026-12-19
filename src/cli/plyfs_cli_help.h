@@ -712,13 +712,17 @@ inline bool print_command_or_topic_help(FILE *stream,
 
     if (cmd == L"unmount" || cmd == L"umount") {
         std::fputs(zh
-            ? "用法: plyfs unmount <mount-id|短ID|挂载目录|源路径> [--operation-id <32-hex>] [-j|--json]\n"
-              "      plyfs unmount --all [--temporary-only] [-j|--json]   (别名: plyfs umount)\n\n"
+            ? "用法: plyfs unmount <mount-id|短ID|挂载目录|源路径> [--dump-to <dir>] [-f|--force] [--operation-id <32-hex>] [-j|--json]\n"
+              "      plyfs unmount --all [--temporary-only] [-f|--force] [-j|--json]   (别名: plyfs umount)\n\n"
               "卸载指定或全部托管挂载并等待其进入 STOPPED 状态；\n"
+              "--dump-to <dir>  卸载前将挂载内容完整导出到目标目录（适用于 RAM 盘/易失挂载）；\n"
+              "-f, --force      跳过 RAM 盘卸载确认提示；\n"
               "--temporary-only 仅卸载临时挂载，保留固定（持久）挂载配置。\n"
-            : "usage: plyfs unmount <mount-id|short-id|mount-point|source> [--operation-id <32-hex>] [-j|--json]\n"
-              "       plyfs unmount --all [--temporary-only] [-j|--json]   (alias: plyfs umount)\n\n"
+            : "usage: plyfs unmount <mount-id|short-id|mount-point|source> [--dump-to <dir>] [-f|--force] [--operation-id <32-hex>] [-j|--json]\n"
+              "       plyfs unmount --all [--temporary-only] [-f|--force] [-j|--json]   (alias: plyfs umount)\n\n"
               "Unmount one or all managed mounts and wait until STOPPED;\n"
+              "--dump-to <dir>  Export mount contents to <dir> before unmounting (recommended for RAM-backed mounts);\n"
+              "-f, --force      Skip RAM-backed unmount confirmation prompt;\n"
               "--temporary-only unmounts only temporary mounts while preserving persistent mount registrations.\n",
             stream);
         return true;
