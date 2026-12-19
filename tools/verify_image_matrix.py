@@ -413,14 +413,26 @@ def verify_ro_mount(
     if fmt in ("ext2", "ext4", "vhdx-ext4", "qcow2-ext4") and "lost+found" in seen_dirs:
         expected_dirs.add("lost+found")
 
-    # Check exact directory & file parity (case-aware set comparison)
-    missing_dirs = sorted(expected_dirs - seen_dirs)
-    extra_dirs = sorted(seen_dirs - expected_dirs)
-    missing_files = sorted(set(manifest.files) - set(seen_files))
-    extra_files = sorted(set(seen_files) - set(manifest.files))
+    # FAT32 8.3 names from mcopy are uppercase and case-insensitive by spec
+    if fmt == "fat32":
+        exp_dirs_cmp = {d.lower() for d in expected_dirs}
+        seen_dirs_cmp = {d.lower() for d in seen_dirs}
+        exp_files_cmp = {k.lower(): v for k, v in manifest.files.items()}
+        seen_files_cmp = {k.lower(): v for k, v in seen_files.items()}
+    else:
+        exp_dirs_cmp = expected_dirs
+        seen_dirs_cmp = seen_dirs
+        exp_files_cmp = manifest.files
+        seen_files_cmp = seen_files
+
+    # Check exact directory & file parity
+    missing_dirs = sorted(exp_dirs_cmp - seen_dirs_cmp)
+    extra_dirs = sorted(seen_dirs_cmp - exp_dirs_cmp)
+    missing_files = sorted(set(exp_files_cmp) - set(seen_files_cmp))
+    extra_files = sorted(set(seen_files_cmp) - set(exp_files_cmp))
     mismatched_files: list[str] = []
-    for rel, expected in manifest.files.items():
-        got = seen_files.get(rel)
+    for rel, expected in exp_files_cmp.items():
+        got = seen_files_cmp.get(rel)
         if got != expected:
             mismatched_files.append(f"{rel}: expected={expected} got={got}")
     if missing_dirs or extra_dirs or missing_files or extra_files or mismatched_files:
