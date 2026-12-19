@@ -420,6 +420,29 @@ set_target_properties(git-cow PROPERTIES
     OUTPUT_NAME "git-cow"
 )
 
+# Standalone portable MIT rescue tool (zero driver, zero service, zero unionfs_shared DLL).
+add_executable(plyfs-rescue
+    src/cli/plyfs_rescue_main.cpp
+    src/unionfs/cow_cli.cpp
+    src/unionfs/slab_backend.cpp
+)
+target_include_directories(plyfs-rescue PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(plyfs-rescue PRIVATE
+    PLYFS_VERSION_STRING="${PROJECT_VERSION}"
+    PLYFS_RESCUE_VERSION_STRING="${PROJECT_VERSION}"
+    PLYFS_SLAB_STANDALONE=1
+    PLYFS_HAVE_SLAB_BACKEND=1
+)
+target_link_options(plyfs-rescue PRIVATE -municode)
+if(PLYFS_LZ4_INCLUDE_DIR AND PLYFS_LZ4_LIBRARY)
+    target_include_directories(plyfs-rescue PRIVATE ${PLYFS_LZ4_INCLUDE_DIR})
+    target_compile_definitions(plyfs-rescue PRIVATE PLYFS_HAVE_LZ4=1)
+    target_link_libraries(plyfs-rescue PRIVATE ${PLYFS_LZ4_LIBRARY})
+endif()
+install(TARGETS plyfs-rescue
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
 # 固定插件 allowlist 的本地 artifact manifest。它不是签名材料，发布时仍
 # 必须结合 T53 的 signer/hash/version 交付链；本地 loader 至少不会接受
 # 同名替换或没有构建记录的 DLL。名称显式列出，不能被 plugins/ 中的任意
