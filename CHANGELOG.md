@@ -4,6 +4,19 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+### Added
+- **Standalone Portable MIT `plyfs-rescue` CLI (#12)**: Added a zero-driver, zero-service rescue binary (`status`, `diff`/`list`, `salvage -o <out_dir> [--repair]`, `history [--limit N]`) with JSON output for inspecting and salvaging local CoW directories and `PLYSLAB3` (`.slab`) overlays even when PlyFS is uninstalled.
+- **RAM-disk Unmount `--dump-to <dir>` & Confirmation (#13)**: Added `--dump-to <dir>` and `-f`/`--force` to `plyfs unmount` (strictly separate from `Uninstall`; rejects `--dump-to` with `--all`). Interactive unmounts of RAM-backed mounts prompt to dump or proceed; non-interactive runs cancel safely unless `--dump-to` or `-f` is supplied. Successful dumps record a recovery command in `unmount-history.jsonl`, and failed dumps abort unmount to protect volatile data.
+- **Upgrade Backup to `prev-version/` & Post-Upgrade `doctor --smoke` Auto-Rollback (#14)**:
+  - Added lightweight zero-driver `plyfs doctor --smoke` (with `-j`/`--json` and bilingual diagnostics; mutually exclusive with `--fix`) returning non-zero on startup sanity failures.
+  - Updated `packaging/windows/plyfs-setup.iss` to back up `{app}\bin` to `{app}\prev-version` during `ssInstall` on upgrade and automatically restore it if `plyfs doctor --smoke` exits non-zero in `ssPostInstall`, with clear bilingual user notifications.
+- **`PlyFS Settings` Unmount History & One-Click Recovery (#15)**: Added a cross-platform `unmount-history.jsonl` parser/model (`src/shell/unmount_history_model.h`) and a new **Unmount History & Recovery** section in the Win32 `PlyFS Settings` dialog showing timestamp, type (`cow`/`cowgit`/`ramdisk`), source, and overlay paths newest-first, with **Refresh**, **Remount** (`remount_cmd`), and **Salvage...** (`plyfs cow salvage` with `plyfs-rescue` fallback) actions.
+- **Driver-Free `plyfs cow` CLI, `cowgit` 7-Day Soft-Trash & Uninstaller Guard (#11)**: Added `plyfs cow <status|diff|salvage|history>`, 7-day soft-trash retention on `cowgit worktree remove` / `sandbox destroy` (with `--purge` and `cowgit trash <list|restore|purge>`), `unmount-history.jsonl` logging on `cowgit unmount`, and Windows uninstaller write-layer reporting/metadata-keep prompt (never deleting user write layers).
+- **Windows Inno Setup (`ISCC`) CI Verification (#16)**: Added an `ISCC.exe` compilation gate for `packaging/windows/plyfs-setup.iss` to the `windows` CI job alongside 4-platform unit tests for `test_cow_cli_safety`, `test_unmount_dump`, `test_doctor_smoke`, and `test_unmount_history_model`.
+
+### Changed & Fixed
+- **CoW Data Safety & Unified `--upper local|slab` Naming (#10)**: Ensured `PLYSLAB3` external blobs are flushed (`fsync`/`FlushFileBuffers`) before `kOpBlobPromote` WAL append, unified cross-platform `--upper local|slab` naming (keeping legacy aliases), added `--cow-upper <local|slab>` to `plyfs mount`, guarded against nested/overlapping source and `--cow` paths, added cross-process `.plyfs.lock` locking on `--cow` directories, waited for graceful flush on `CTRL_CLOSE`/`LOGOFF`/`SHUTDOWN`, and began recording unmount recovery entries to `%LOCALAPPDATA%\PlyFS\unmount-history.jsonl`.
+
 ## [0.5.0] - 2026-12-18 (Self-Healing PLYSLAB3 ECC Upper Layer, Cross-Platform SlabUpper, O(1) Virtual Git, Offline Salvage & Zero-Mod Drop-in FUSE3)
 
 ### Added

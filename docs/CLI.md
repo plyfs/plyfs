@@ -110,10 +110,11 @@ plyfs-sshfs -p 2222 -i ~/.ssh/id_ed25519 prod-alias:/var/log C:\Temp\mnt-log
 plyfs sshfs alice@devbox:/srv/app X: -f projfs   # Driverless ProjFS auto-drive
 ```
 
-### `plyfs doctor [--fix] [-j]`
+### `plyfs doctor [--fix|--smoke] [-j]`
 Checks Windows ProjFS (`Client-ProjFS` / `prjflt`) readiness and detects optional fallback drivers (`WinFsp`, `Dokany 2`).
 
 - Run `plyfs doctor --fix` in an **Administrator** terminal to enable built-in Windows ProjFS via DISM without leaving the CLI.
+- Run `plyfs doctor --smoke [-j]` for a lightweight, zero-driver, zero-service startup sanity check (exits non-zero on failure; mutually exclusive with `--fix`). Used by the Windows installer post-upgrade gate to trigger automatic rollback from `prev-version/`.
 - `plyfs` never triggers surprise UAC popups or downloads installers automatically from normal commands.
 
 ### `plyfs cleanup-shadow <dir> [-n|--dry-run] [-j]`
@@ -131,13 +132,35 @@ Runs 4-stage format detection and reports the chosen backend plugin without star
 Mounts a remote SFTP directory via OpenSSH-compatible flags (`-p`, `-i`, `-F`, `-o`, `-f`, `--dry-run`). Mounts are **read-only by default**; pass `--rw` or `-o rw` to enable writable SFTP mounts on Dokany 2 or WinFsp (ProjFS rejects `--rw`).
 
 ### `plyfs list` (`ls`) / `status` / `unmount` (`umount`) / `cancel`
-Manage active background mounts owned by the PlyFS Windows Service:
+Manage active background mounts owned by the PlyFS Windows Service (`unmount` is strictly separate from `Uninstall` and never deletes user write layers):
 
 ```powershell
 plyfs ls
 plyfs status <32-hex-mount-id>
 plyfs umount <32-hex-mount-id>
+plyfs umount <mount-id-or-dir> --dump-to D:\Backup\ram-dump   # Export RAM-backed mount before unmount
+plyfs umount <mount-id-or-dir> -f                               # Skip confirmation prompt
 ```
+
+- For RAM-backed mounts (`mem://`, `ram://`, `ramdisk://`, `tmpfs://`, or `upper_mode=ram|mem|tmpfs`), `unmount` prompts interactively before discarding data and cancels safely in non-interactive sessions unless `--dump-to <dir>` or `-f`/`--force` is specified. `--dump-to` cannot be combined with `--all`.
+
+### `plyfs cow` & Standalone `plyfs-rescue` (Driver-Free Recovery)
+Inspect, salvage, and review unmount history (`%LOCALAPPDATA%\PlyFS\unmount-history.jsonl` on Windows; `$XDG_STATE_HOME/plyfs/unmount-history.jsonl` on POSIX) for local CoW directories (`--upper local`) and `PLYSLAB3` (`.slab`, `--upper slab`) overlays without any driver or service:
+
+```powershell
+plyfs cow status <cow_path> [--json]
+plyfs cow diff <cow_path> [--json]                         # alias: list
+plyfs cow salvage <cow_path> -o <out_dir> [--repair] [--json]
+plyfs cow history [--limit N] [--json]
+
+# Standalone portable MIT binary (works even without PlyFS installed):
+plyfs-rescue status <cow_path> [--json]
+plyfs-rescue diff <cow_path> [--json]
+plyfs-rescue salvage <cow_path> -o <out_dir> [--repair] [--json]
+plyfs-rescue history [--limit N] [--json]
+```
+
+In **PlyFS Settings** (Windows native GUI), the **Unmount History & Recovery** section displays recent entries newest-first (timestamp, type `cow`/`cowgit`/`ramdisk`, source, and overlay paths) with **Refresh**, **Remount** (runs `remount_cmd`), and **Salvage...** (`plyfs cow salvage`, falling back to `plyfs-rescue.exe` if `plyfs.exe` is absent) actions.
 
 ### `plyfs run <source> -m <dir> --mode readonly --wait-ready [-j] -- <absolute-exe> [arg]`
 Mounts a read-only view, runs one target executable against it, waits for exit, and unmounts automatically.
