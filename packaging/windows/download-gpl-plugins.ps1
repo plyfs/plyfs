@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $InstallDir,
-    [string] $Version = '0.5.0-r1',
+    [string] $Version = '0.5.0',
     [string] $RepoOwner = 'plyfs',
     [string] $RepoName = 'plyfs',
     [string] $MirrorPrefix = '',
