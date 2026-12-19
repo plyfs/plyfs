@@ -39,6 +39,7 @@ struct FormatProbeOptions {
     std::string backend_override;         // 来自 CLI `--backend` 或源后缀 `#backend=`
     std::vector<std::pair<std::string, std::string>> options;
     bool want_writable = false;           // `--rw`
+    bool prefer_host_directory = false;   // `--cow` 本地目录叠层：优先宿主 ntfs-directory，不被 gitfs 抢占
     bool is_projfs = false;               // ProjFS 拒绝单层 rw
     bool allow_remote_http = false;       // `--allow-remote`；Service/Shell 始终拒绝
     bool service_or_shell_context = false;

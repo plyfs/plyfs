@@ -824,8 +824,10 @@ bool fastfs_resolve_backend_ex(const std::wstring &spec,
                 : FormatProbeConfidence::Explicit;
             const std::string chosen = !backend_override.empty()
                 ? backend_override
-                : (fastfs_is_git_repo_dir(parsed.base_path) ? std::string("gitfs")
-                                                            : std::string("ntfs"));
+                : ((options.prefer_host_directory || options.want_writable ||
+                    !fastfs_is_git_repo_dir(parsed.base_path))
+                       ? std::string("ntfs")
+                       : std::string("gitfs"));
             if (chosen != "gitfs" && chosen != "ntfs") {
                 set_error(error_out,
                           "format probe: directory source only supports ntfs or gitfs backend");
