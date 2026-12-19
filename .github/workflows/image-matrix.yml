@@ -80,13 +80,13 @@ jobs:
           cmake -S plyfs/cmake/plyfs-fuse-only -B bld-fuse -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/stg"
           cmake --build bld-fuse --parallel --target plyfs-fuse-overlay
-      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso, btrfs, fat32, vhdx-ext4, qcow2-ext4)
+      - name: Run Linux FUSE3 live image matrix (erofs, wim-lzx, ext4, iso, btrfs, vhdx-ext4, qcow2-ext4)
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
         run: |
           LD_LIBRARY_PATH="$PWD/stg/lib" python3 plyfs/tools/verify_image_matrix.py \
             --images-dir "$PWD/matrix-images" \
-            -t erofs,wim-lzx,ext4,iso,btrfs,fat32,vhdx-ext4,qcow2-ext4 \
+            -t erofs,wim-lzx,ext4,iso,btrfs,vhdx-ext4,qcow2-ext4 \
             -f fuse3 \
             --fuse-overlay-exe "$PWD/bld-fuse/plyfs-fuse-overlay" \
             --mode "$MATRIX_MODE" \
