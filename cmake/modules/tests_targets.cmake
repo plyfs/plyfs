@@ -1025,6 +1025,9 @@ unionfs_copy_runtime_dlls(test_cow_cli_safety)
 add_executable(test_unmount_dump tests/test_unmount_dump.cpp)
 target_include_directories(test_unmount_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+add_executable(test_edition_guidance tests/test_edition_guidance.cpp)
+target_include_directories(test_edition_guidance PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
 add_executable(test_doctor_smoke tests/test_doctor_smoke.cpp)
 target_include_directories(test_doctor_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 

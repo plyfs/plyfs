@@ -131,6 +131,9 @@ cmake --install build --prefix /usr/local
 ```
 
 Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://github.com/plyfs/plyfs/releases)):
+
+> **Which Windows edition should I pick?** Choose **MIT** for zero-driver `inspect`/`ls`/`cat` and built-in Windows ProjFS read-only directory mounts (SquashFS, EROFS, ISO, WIM, Ext2/3/4 RO, ZIP, VHDX, etc.). Choose **Full Desktop (GPLv3)** if you need `--cow` / `--rw` mounts, WinFsp / Dokany 2 drive-letter frontends, or `.dwarfs`, `ntfs-3g`, and writable `ext4` (`fuse2fs`) plugins.
+
 - **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.5.2-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.5.2.zip`
 - **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.5.2-x64.exe` with WinFsp 2.2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.5.2.zip` (with static MSVC `dwarfs.dll`)
 - **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.5.2-{x86_64,aarch64}-{glibc,static}.tar.gz`
