@@ -423,7 +423,9 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
     bool want_slab = false;
     if (upper_backend == "slab") {
         want_slab = true;
-    } else if (upper_backend == "posix") {
+    } else if (upper_backend == "posix" || upper_backend == "local" ||
+               upper_backend == "dir" || upper_backend == "ntfs" ||
+               upper_backend == "disk") {
         want_slab = false;
     } else if (upper_backend.empty() || upper_backend == "auto") {
         struct stat slab_st{};
@@ -434,7 +436,7 @@ bool OverlayStore::open(std::shared_ptr<LowerSource> lower,
     } else {
         if (err_out) {
             *err_out = "unsupported upper_backend '" + upper_backend +
-                       "' (expected auto|posix|slab)";
+                       "' (expected auto|local|slab)";
         }
         return false;
     }

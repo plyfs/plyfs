@@ -255,7 +255,13 @@ std::string resolve_upper_backend(const std::string &explicit_opt,
         for (char &c : s) {
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         }
-        if (s == "disk") s = "ntfs";
+        if (s == "disk" || s == "local" || s == "dir") {
+#ifdef _WIN32
+            s = "ntfs";
+#else
+            s = "posix";
+#endif
+        }
         return s;
     };
     std::string chosen = norm(explicit_opt);
