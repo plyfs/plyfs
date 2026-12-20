@@ -249,6 +249,31 @@ std::string build_tools_list_json() {
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"worktree_id\"],\"properties\":{"
         "\"worktree_id\":{\"type\":\"string\",\"description\":\"Worktree ID or mounted path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"}"
+        "}}},"
+        "{\"name\":\"plyfs_inspect\","
+        "\"description\":\"Zero-extract read-only inspection of disk images, archives, containers, or remote URIs (28+ formats: .qcow2, .vhdx, .vmdk, .squashfs, .erofs, .ext4, .btrfs, .fat32, .wim, .dwarfs, .iso, .zip, .tar.*, sftp://). Prefer over 7z/tar/qemu-nbd.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"image\"],\"properties\":{"
+        "\"image\":{\"type\":\"string\",\"description\":\"Path or URI to the image, archive, virtual disk, or remote source.\"},"
+        "\"json\":{\"type\":\"boolean\",\"description\":\"Return structured JSON metadata when supported (default true).\"}"
+        "}}},"
+        "{\"name\":\"plyfs_ls\","
+        "\"description\":\"List directory entries inside a disk image, archive, or container without extracting or mounting.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"image\"],\"properties\":{"
+        "\"image\":{\"type\":\"string\",\"description\":\"Path or URI to the image or archive.\"},"
+        "\"path\":{\"type\":\"string\",\"description\":\"Inner directory path to list (default '/').\"},"
+        "\"max_output_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes captured (default 32768, max 65536).\"}"
+        "}}},"
+        "{\"name\":\"plyfs_cat\","
+        "\"description\":\"Read a file directly from inside a disk image, archive, or container without extracting or mounting.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"image\",\"path\"],\"properties\":{"
+        "\"image\":{\"type\":\"string\",\"description\":\"Path or URI to the image or archive.\"},"
+        "\"path\":{\"type\":\"string\",\"description\":\"Inner file path to read (e.g. '/etc/os-release' or '/HELLO.TXT').\"},"
+        "\"max_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes returned (default 32768, max 65536).\"}"
+        "}}},"
+        "{\"name\":\"plyfs_doctor\","
+        "\"description\":\"Check PlyFS CLI, filesystem backend plugins, and mount driver readiness.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"json\":{\"type\":\"boolean\",\"description\":\"Return structured JSON report (default true).\"}"
         "}}}"
         "]}";
 }
@@ -410,6 +435,73 @@ std::string make_unmount_error_result(const std::string &err, const fs::path &mp
         "Do NOT run rm -rf on the mountpoint. Run cowgit_doctor or 'cowgit recover --cleanup-only' after confirming no process holds the mount.");
 }
 
+std::string resolve_plyfs_cli_binary() {
+    if (const char *env_bin = std::getenv("PLYFS_BIN"); env_bin && *env_bin) {
+        return std::string(env_bin);
+    }
+    const fs::path self = current_executable_path();
+    if (!self.empty()) {
+        std::error_code ec;
+#ifdef _WIN32
+        const fs::path sibling = self.parent_path() / "plyfs.exe";
+#else
+        const fs::path sibling = self.parent_path() / "plyfs";
+#endif
+        if (fs::exists(sibling, ec)) {
+            return sibling.string();
+        }
+    }
+#ifdef _WIN32
+    return "plyfs.exe";
+#else
+    return "plyfs";
+#endif
+}
+
+std::string make_plyfs_cli_error_result(const std::string &subcmd, const ProcessResult &proc) {
+    std::string combined = proc.stderr_str;
+    if (combined.empty()) combined = proc.stdout_str;
+    while (!combined.empty() && (combined.back() == '\n' || combined.back() == '\r' || combined.back() == ' ')) {
+        combined.pop_back();
+    }
+    if (combined.empty()) {
+        combined = "plyfs " + subcmd + " exited with code " + std::to_string(proc.exit_code);
+    }
+    const std::string low = to_lower_ascii(combined);
+    if (proc.exit_code == -1 || proc.exit_code == 127 ||
+        low.find("not recognized") != std::string::npos ||
+        low.find("not found next to") != std::string::npos ||
+        (low.find("no such file or directory") != std::string::npos && low.find("plyfs") != std::string::npos)) {
+        return make_structured_error_result(
+            "ERR_BINARY_NOT_FOUND", combined,
+            "ask_user", "install_plyfs_cli",
+            "PlyFS CLI ('plyfs') was not found. Ask the user before installing: "
+            "Windows 'irm https://plyfs.github.io/install-full.ps1 | iex', Linux/macOS 'curl -fsSL https://plyfs.github.io/install.sh | sh'.");
+    }
+    if (low.find("install-full.ps1") != std::string::npos ||
+        low.find("plugins-gpl") != std::string::npos ||
+        low.find("dwarfs-backend") != std::string::npos ||
+        low.find("fuse2fs") != std::string::npos ||
+        low.find("ntfs-backend") != std::string::npos ||
+        low.find("full-gpl") != std::string::npos) {
+        return make_structured_error_result(
+            "ERR_EDITION_GPL_REQUIRED", combined,
+            "ask_user", "suggest_full_gpl_install",
+            "This format requires an optional GPL/LGPL plugin. Do NOT install silently; "
+            "suggest 'irm https://plyfs.github.io/install-full.ps1 | iex' (Windows) and ask the user.");
+    }
+    if (low.find("not found") != std::string::npos ||
+        low.find("no such file") != std::string::npos ||
+        low.find("cannot open") != std::string::npos ||
+        low.find("does not exist") != std::string::npos) {
+        return make_structured_error_result(
+            "ERR_NOT_FOUND", combined,
+            "auto_retry", "verify_image_or_inner_path",
+            "Verify the image file path or call plyfs_ls to check inner paths.");
+    }
+    return make_classified_error_result(combined);
+}
+
 std::string truncate_output_bounded(const std::string &text,
                                     std::size_t limit,
                                     bool *truncated_out) {
@@ -513,6 +605,114 @@ bool create_mcp_sandbox(const std::string &base_repo,
 std::string handle_tool_call(const std::string &tool_name,
                              const std::string &args_json,
                              const std::string &explicit_store_dir) {
+    if (tool_name == "plyfs_doctor") {
+        bool want_json = true;
+        json::get_bool(args_json, "json", &want_json);
+        const std::string bin = resolve_plyfs_cli_binary();
+        std::vector<std::string> argv = {bin, "doctor"};
+        if (want_json) argv.push_back("--json");
+        const ProcessResult proc = run_process(argv);
+        if (proc.exit_code != 0) {
+            return make_plyfs_cli_error_result("doctor", proc);
+        }
+        bool trunc = false;
+        const std::string out_s = truncate_output_bounded(proc.stdout_str, 32768, &trunc);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"plyfs_bin\":" << json::quote(bin)
+           << ",\"output\":" << json::quote(out_s)
+           << ",\"truncated\":" << (trunc ? "true" : "false") << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "plyfs_inspect") {
+        std::string image;
+        bool want_json = true;
+        json::get_string(args_json, "image", &image);
+        json::get_bool(args_json, "json", &want_json);
+        if (image.empty()) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT", "missing required argument: image",
+                "auto_retry", "fix_arguments",
+                "Pass the path or URI of the image/archive to inspect.");
+        }
+        const std::string bin = resolve_plyfs_cli_binary();
+        std::vector<std::string> argv = {bin, "inspect", image};
+        if (want_json) argv.push_back("--json");
+        const ProcessResult proc = run_process(argv);
+        if (proc.exit_code != 0) {
+            return make_plyfs_cli_error_result("inspect", proc);
+        }
+        bool trunc = false;
+        const std::string out_s = truncate_output_bounded(proc.stdout_str, 32768, &trunc);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"image\":" << json::quote(image)
+           << ",\"output\":" << json::quote(out_s)
+           << ",\"truncated\":" << (trunc ? "true" : "false") << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "plyfs_ls") {
+        std::string image;
+        std::string inner_path = "/";
+        long long max_out_i = 32768;
+        json::get_string(args_json, "image", &image);
+        json::get_string(args_json, "path", &inner_path);
+        json::get_int64(args_json, "max_output_bytes", &max_out_i);
+        if (inner_path.empty()) inner_path = "/";
+        if (max_out_i < 256) max_out_i = 256;
+        if (max_out_i > 65536) max_out_i = 65536;
+        if (image.empty()) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT", "missing required argument: image",
+                "auto_retry", "fix_arguments",
+                "Pass the path or URI of the image/archive to list.");
+        }
+        const std::string bin = resolve_plyfs_cli_binary();
+        const ProcessResult proc = run_process({bin, "ls", image, inner_path});
+        if (proc.exit_code != 0) {
+            return make_plyfs_cli_error_result("ls", proc);
+        }
+        bool trunc = false;
+        const std::string out_s = truncate_output_bounded(proc.stdout_str, static_cast<std::size_t>(max_out_i), &trunc);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"image\":" << json::quote(image)
+           << ",\"path\":" << json::quote(inner_path)
+           << ",\"output\":" << json::quote(out_s)
+           << ",\"truncated\":" << (trunc ? "true" : "false") << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "plyfs_cat") {
+        std::string image;
+        std::string inner_path;
+        long long max_bytes_i = 32768;
+        json::get_string(args_json, "image", &image);
+        json::get_string(args_json, "path", &inner_path);
+        json::get_int64(args_json, "max_bytes", &max_bytes_i);
+        if (max_bytes_i < 256) max_bytes_i = 256;
+        if (max_bytes_i > 65536) max_bytes_i = 65536;
+        if (image.empty() || inner_path.empty()) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT", "plyfs_cat requires both 'image' and 'path'",
+                "auto_retry", "fix_arguments",
+                "Pass 'image' and inner file 'path' (use plyfs_ls first to discover paths).");
+        }
+        const std::string bin = resolve_plyfs_cli_binary();
+        const ProcessResult proc = run_process({bin, "cat", image, inner_path});
+        if (proc.exit_code != 0) {
+            return make_plyfs_cli_error_result("cat", proc);
+        }
+        bool trunc = false;
+        const std::string content = truncate_output_bounded(proc.stdout_str, static_cast<std::size_t>(max_bytes_i), &trunc);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"image\":" << json::quote(image)
+           << ",\"path\":" << json::quote(inner_path)
+           << ",\"bytes\":" << proc.stdout_str.size()
+           << ",\"truncated\":" << (trunc ? "true" : "false")
+           << ",\"content\":" << json::quote(content) << "}";
+        return make_tool_result(os.str(), false);
+    }
+
     if (tool_name == "cowgit_doctor") {
         std::string base_repo;
         json::get_string(args_json, "base_repo", &base_repo);
