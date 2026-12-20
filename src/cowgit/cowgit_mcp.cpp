@@ -306,22 +306,108 @@ std::string make_tool_result(const std::string &payload_json, bool is_error) {
            "}],\"isError\":" + (is_error ? "true" : "false") + "}";
 }
 
-std::string make_unmount_error_result(const std::string &err, const fs::path &mp) {
-    const auto holders = engine_list_lock_holders(mp);
+struct McpErrorClassification {
+    const char *error_code;
+    const char *recovery_policy;
+    const char *suggested_action;
+    const char *hint;
+};
+
+std::string to_lower_ascii(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string make_structured_error_result(const char *error_code,
+                                         const std::string &err,
+                                         const char *recovery_policy,
+                                         const char *suggested_action,
+                                         const std::string &hint,
+                                         const std::string &extra_json_fields = "") {
     std::ostringstream os;
-    os << "{\"ok\":false,\"error\":" << json::quote(err);
-    if (!holders.empty()) {
-        os << ",\"blocking_processes\":[";
-        for (std::size_t i = 0; i < holders.size(); ++i) {
-            if (i > 0) os << ",";
-            os << "{\"pid\":" << holders[i].pid
-               << ",\"app\":" << json::quote(holders[i].app_name) << "}";
-        }
-        os << "],\"hint\":"
-           << json::quote("Close or cd out of the mountpoint in the listed blocking process(es), then retry.");
+    os << "{\"ok\":false,\"error\":" << json::quote(err)
+       << ",\"error_code\":" << json::quote(error_code)
+       << ",\"recovery_policy\":" << json::quote(recovery_policy)
+       << ",\"suggested_action\":" << json::quote(suggested_action);
+    if (!hint.empty()) {
+        os << ",\"hint\":" << json::quote(hint);
+    }
+    if (!extra_json_fields.empty()) {
+        os << "," << extra_json_fields;
     }
     os << "}";
     return make_tool_result(os.str(), true);
+}
+
+McpErrorClassification classify_mcp_runtime_error(const std::string &err) {
+    const std::string low = to_lower_ascii(err);
+    if (low.find("not found") != std::string::npos ||
+        low.find("no such") != std::string::npos ||
+        low.find("not registered") != std::string::npos ||
+        low.find("unknown sandbox") != std::string::npos ||
+        low.find("unknown worktree") != std::string::npos) {
+        return {"ERR_NOT_FOUND", "auto_retry", "call_sandbox_list_or_worktree_list",
+                "Call sandbox_list or worktree_list with base_repo to recover active IDs."};
+    }
+    if (low.find("not a git repository") != std::string::npos ||
+        low.find("git repository") != std::string::npos ||
+        low.find("base_repo") != std::string::npos) {
+        return {"ERR_REPO_NOT_FOUND", "auto_retry", "pass_absolute_base_repo",
+                "Pass the absolute path to the Git repository as base_repo."};
+    }
+    if (low.find("quarantine") != std::string::npos ||
+        low.find("winfsp") != std::string::npos ||
+        low.find("dokan") != std::string::npos ||
+        low.find("fuse3") != std::string::npos ||
+        low.find("fusermount") != std::string::npos ||
+        low.find("driver") != std::string::npos ||
+        low.find("not installed") != std::string::npos ||
+        low.find("not ready") != std::string::npos ||
+        low.find("frontend") != std::string::npos) {
+        return {"ERR_DRIVER_UNAVAILABLE", "ask_user", "check_doctor_or_install_driver",
+                "Run cowgit_doctor to inspect available_frontends. Do NOT silently install OS drivers; "
+                "on Windows suggest 'irm https://plyfs.github.io/install-full.ps1 | iex' and ask the user, "
+                "or fall back to native Git for routine edits."};
+    }
+    if (low.find("already exists") != std::string::npos) {
+        return {"ERR_INVALID_ARGUMENT", "auto_retry", "fix_arguments",
+                "Choose a distinct branch/name or pass create_branch=false."};
+    }
+    return {"ERR_ENGINE_FAILURE", "abort_and_report", "run_cowgit_doctor_and_report",
+            "Stop retrying and do NOT run rm -rf on the mountpoint. Run cowgit_doctor and report the error to the user."};
+}
+
+std::string make_classified_error_result(const std::string &err) {
+    const auto c = classify_mcp_runtime_error(err);
+    return make_structured_error_result(c.error_code, err, c.recovery_policy, c.suggested_action, c.hint);
+}
+
+std::string make_unmount_error_result(const std::string &err, const fs::path &mp) {
+    const auto holders = engine_list_lock_holders(mp);
+    if (!holders.empty()) {
+        std::ostringstream extra;
+        extra << "\"blocking_processes\":[";
+        for (std::size_t i = 0; i < holders.size(); ++i) {
+            if (i > 0) extra << ",";
+            extra << "{\"pid\":" << holders[i].pid
+                  << ",\"app\":" << json::quote(holders[i].app_name) << "}";
+        }
+        extra << "]";
+        return make_structured_error_result(
+            "ERR_MOUNT_LOCKED", err,
+            "auto_retry_if_self_owned_else_ask_user",
+            "release_lock_and_retry",
+            "If the blocking PID is your own shell/subprocess, cd out or close it and retry; "
+            "NEVER kill user-owned processes—ask the user to close them.",
+            extra.str());
+    }
+    return make_structured_error_result(
+        "ERR_UNMOUNT_FAILED", err,
+        "abort_and_report",
+        "run_cowgit_doctor_and_report",
+        "Do NOT run rm -rf on the mountpoint. Run cowgit_doctor or 'cowgit recover --cleanup-only' after confirming no process holds the mount.");
 }
 
 std::string truncate_output_bounded(const std::string &text,
@@ -489,10 +575,10 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::size_t max_out = static_cast<std::size_t>(max_out_i);
 
         if (command.empty() && argv.empty()) {
-            return make_tool_result("{\"ok\":false,\"error\":\"sandbox_exec requires either 'command' or 'argv'\"}", true);
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "sandbox_exec requires either 'command' or 'argv'", "auto_retry", "fix_arguments", "Provide either 'command' (shell string) or 'argv' (string array).");
         }
         if (!command.empty() && !argv.empty()) {
-            return make_tool_result("{\"ok\":false,\"error\":\"pass either 'command' or 'argv', not both\"}", true);
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "pass either 'command' or 'argv', not both", "auto_retry", "fix_arguments", "Provide only one of 'command' or 'argv'.");
         }
 
         const bool ephemeral = sandbox_id.empty();
@@ -505,17 +591,17 @@ std::string handle_tool_call(const std::string &tool_name,
         if (ephemeral) {
             if (!create_mcp_sandbox(base_repo, name.empty() ? "exec" : name, frontend,
                                     include_dirty, explicit_store_dir, &cg_root, &entry, &err)) {
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
         } else {
             if (!resolve_mcp_entry(sandbox_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
             if (!engine_status(entry).mounted) {
                 MountOptions mopts;
                 mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
                 if (!engine_mount(entry, mopts, &err)) {
-                    return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                    return make_classified_error_result(err);
                 }
             }
         }
@@ -600,7 +686,7 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string err;
         if (!create_mcp_sandbox(base_repo, name, frontend, include_dirty,
                                 explicit_store_dir, &cg_root, &e, &err, upper_mode)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         const MountStatus st = engine_status(e);
         const std::string warn = engine_last_mount_warning();
@@ -671,10 +757,10 @@ std::string handle_tool_call(const std::string &tool_name,
         BaseRepoInfo base;
         std::string err;
         if (!detect_base_repo(base_p, explicit_store_dir, &base, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         if (!ensure_cowgit_root(base.cowgit_root, false, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 
         const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
@@ -691,7 +777,7 @@ std::string handle_tool_call(const std::string &tool_name,
         fs::path mount_point;
         if (!resolve_entry_mount_point(base.repo_root, wt_store / "view", rcfg, entry_id,
                                        explicit_path, &mount_point, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         const fs::path cow_dir = wt_store / "cow";
         const fs::path snaps_dir = wt_store / "snapshots";
@@ -725,7 +811,7 @@ std::string handle_tool_call(const std::string &tool_name,
                                       start_ref, mount_point, &wt_git_dir, &err,
                                       disable_symlinks)) {
             fs::remove_all(wt_store, ec);
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 
         StoreEntry e;
@@ -752,7 +838,7 @@ std::string handle_tool_call(const std::string &tool_name,
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
             fs::remove_all(wt_store, ec);
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 
         MountOptions mopts;
@@ -766,7 +852,7 @@ std::string handle_tool_call(const std::string &tool_name,
             remove_worktree_metadata(base.repo_root, wt_git_dir);
             cleanup_external_mountpoint(e);
             fs::remove_all(wt_store, ec);
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 
         upsert_registry_entry(base.cowgit_root, e);
@@ -822,16 +908,16 @@ std::string handle_tool_call(const std::string &tool_name,
         json::get_string(args_json, "worktree_id", &worktree_id);
         json::get_string(args_json, "base_repo", &base_repo);
         if (worktree_id.empty()) {
-            return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: worktree_id\"}", true);
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "missing required argument: worktree_id", "auto_retry", "fix_arguments", "Call worktree_list with base_repo to retrieve worktree_id.");
         }
         fs::path cg_root;
         StoreEntry entry;
         std::string err;
         if (!resolve_mcp_entry(worktree_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         if (entry.kind != EntryKind::Worktree) {
-            return make_tool_result("{\"ok\":false,\"error\":\"entry is not a worktree: " + entry.id + "\"}", true);
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "entry is not a worktree: " + entry.id, "auto_retry", "fix_arguments", "Use sandbox_destroy for sandboxes or worktree_list to find a worktree_id.");
         }
         if (!engine_unmount(entry, false, &err)) {
             return make_unmount_error_result(err, fs::path(entry.mount_point_abs));
@@ -849,14 +935,14 @@ std::string handle_tool_call(const std::string &tool_name,
     json::get_string(args_json, "sandbox_id", &sandbox_id);
     json::get_string(args_json, "base_repo", &base_repo);
     if (sandbox_id.empty()) {
-        return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: sandbox_id\"}", true);
+        return make_structured_error_result("ERR_INVALID_ARGUMENT", "missing required argument: sandbox_id", "auto_retry", "fix_arguments", "Call sandbox_list with base_repo to retrieve sandbox_id.");
     }
 
     fs::path cg_root;
     StoreEntry entry;
     std::string err;
     if (!resolve_mcp_entry(sandbox_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
-        return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+        return make_classified_error_result(err);
     }
 
     if (tool_name == "sandbox_snapshot") {
@@ -873,12 +959,11 @@ std::string handle_tool_call(const std::string &tool_name,
             mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
             std::string rem_err;
             if (!engine_mount(entry, mopts, &rem_err) && snap_ok) {
-                return make_tool_result("{\"ok\":false,\"error\":" +
-                                        json::quote("snapshot created but remount failed: " + rem_err) + "}", true);
+                return make_classified_error_result("snapshot created but remount failed: " + rem_err);
             }
         }
         if (!snap_ok) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         const std::string res = "{\"ok\":true,\"snapshot_id\":" + json::quote(snap.id) +
                                 ",\"label\":" + json::quote(snap.label) +
@@ -896,14 +981,14 @@ std::string handle_tool_call(const std::string &tool_name,
         }
 #endif
         if (!reset_cow_to_snapshot(entry.cow_dir_abs, entry.snapshots_dir_abs, entry.git_dir_abs, snap_id, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 #ifndef __APPLE__
         if (was_mounted) {
             MountOptions mopts;
             mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
             if (!engine_mount(entry, mopts, &err)) {
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
         }
 #else
@@ -920,7 +1005,7 @@ std::string handle_tool_call(const std::string &tool_name,
         bool had_changes = false;
         if (!inspect_env_submount_upper(entry.cow_dir_abs, entry.env_submounts, mount_prefix,
                                         &targets, &had_changes, &err)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         double usable_ms = 0.0;
         double stage_ms = 0.0;
@@ -939,14 +1024,14 @@ std::string handle_tool_call(const std::string &tool_name,
                     mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
                     engine_mount(entry, mopts, nullptr);
                 }
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
             stage_ms = res.stage_ms;
             if (was_mounted) {
                 MountOptions mopts;
                 mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
                 if (!engine_mount(entry, mopts, &err)) {
-                    return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                    return make_classified_error_result(err);
                 }
             }
             usable_ms = std::chrono::duration<double, std::milli>(
@@ -978,11 +1063,11 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string diff_text;
         if (include_patch && !stat_only) {
             if (!format_cow_diff(entry.base_repo, entry.cow_dir_abs, false, &changes, &diff_text, &err, entry.env_submounts)) {
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
         } else {
             if (!scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &changes, &err, entry.env_submounts)) {
-                return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+                return make_classified_error_result(err);
             }
         }
         std::size_t added = 0, modified = 0, deleted = 0;
@@ -1026,20 +1111,22 @@ std::string handle_tool_call(const std::string &tool_name,
         const fs::path state_marker = fs::path(entry.meta_dir_abs) / "state.json";
         if (!detect_apply_conflicts(entry.base_repo, entry.cow_dir_abs, entry.base_repo,
                                     state_marker, &conflicts, &err, entry.env_submounts)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         if (!conflicts.empty() && !force && !dry_run) {
-            std::ostringstream os;
-            os << "{\"ok\":false,\"error\":"
-               << json::quote("Base repository files were modified after sandbox creation; refusing blind overwrite. "
-                              "Inspect conflicts and pass force=true, or commit inside the sandbox and use sandbox_promote.")
-               << ",\"conflicts\":" << json::string_array(conflicts) << "}";
-            return make_tool_result(os.str(), true);
+            return make_structured_error_result(
+                "ERR_APPLY_CONFLICT",
+                "Base repository files were modified after sandbox creation; refusing blind overwrite. "
+                "Inspect conflicts and pass force=true, or commit inside the sandbox and use sandbox_promote.",
+                "ask_user",
+                "show_diff_and_ask_user",
+                "Do NOT automatically retry with force=true. Show conflicting paths/diff to the user and ask whether to force-apply or promote to a branch.",
+                "\"conflicts\":" + json::string_array(conflicts));
         }
 
         std::vector<CowChange> applied;
         if (!apply_cow_changes(entry.base_repo, entry.cow_dir_abs, entry.base_repo, dry_run, &applied, &err, entry.env_submounts)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
 
         bool destroyed = false;
@@ -1072,7 +1159,7 @@ std::string handle_tool_call(const std::string &tool_name,
         json::get_string(args_json, "branch", &branch);
         json::get_bool(args_json, "destroy_after", &destroy_after);
         if (branch.empty()) {
-            return make_tool_result("{\"ok\":false,\"error\":\"missing required argument: branch\"}", true);
+            return make_structured_error_result("ERR_INVALID_ARGUMENT", "missing required argument: branch", "auto_retry", "fix_arguments", "Pass a target branch name to sandbox_promote.");
         }
         std::vector<CowChange> cow_changes;
         scan_cow_changes(entry.base_repo, entry.cow_dir_abs, &cow_changes, nullptr, entry.env_submounts);
@@ -1083,7 +1170,7 @@ std::string handle_tool_call(const std::string &tool_name,
         }
         if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err,
                                        entry.env_submounts, entry.base_commit)) {
-            return make_tool_result("{\"ok\":false,\"error\":" + json::quote(err) + "}", true);
+            return make_classified_error_result(err);
         }
         bool destroyed = false;
         std::string destroy_warn;
@@ -1128,7 +1215,7 @@ std::string handle_tool_call(const std::string &tool_name,
         return make_tool_result("{\"ok\":true,\"destroyed\":" + json::quote(entry.id) + "}", false);
     }
 
-    return make_tool_result("{\"ok\":false,\"error\":\"unknown tool: " + tool_name + "\"}", true);
+    return make_structured_error_result("ERR_INVALID_ARGUMENT", "unknown tool: " + tool_name, "auto_retry", "fix_arguments", "Check tools/list for valid CowGit MCP tool names.");
 }
 
 struct JsonMember {

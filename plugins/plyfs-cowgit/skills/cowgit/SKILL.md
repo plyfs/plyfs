@@ -20,9 +20,9 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 
 ---
 
-## MCP Tool Reference (13 Tools)
+## MCP Tool Reference (14 Tools)
 
-### Sandbox Lifecycle & Diagnostics (10 Tools)
+### Sandbox Lifecycle & Diagnostics (11 Tools)
 
 | Tool | Required Args | Key Optional Args | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -31,6 +31,7 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 | `sandbox_list` | — | `base_repo` | List active and unmounted sandboxes (use after context compaction or resume). |
 | `sandbox_snapshot` | `sandbox_id` | `base_repo`, `label` | Take an instant checkpoint of the COW upper layer before a risky step. |
 | `sandbox_reset` | `sandbox_id` | `base_repo`, `snapshot_id` | Roll back to a labeled snapshot (or omit `snapshot_id` to reset to initial state). |
+| `sandbox_reset_env` | `sandbox_id` | `base_repo`, `mount` | Reset dirty `[env]` dependency submount(s) back to their sealed base image while keeping code edits intact. |
 | `sandbox_diff` | `sandbox_id` | `base_repo`, `stat_only`, `include_patch` | List COW file changes, optionally returning a bounded unified diff patch (`include_patch: true`). |
 | `sandbox_apply` | `sandbox_id` | `base_repo`, `dry_run`, `force`, `destroy_after` | Conflict-checked apply of COW edits back to `base_repo` (refuses blind overwrite if base changed unless `force: true`). |
 | `sandbox_promote` | `sandbox_id`, `branch` | `base_repo`, `destroy_after` | Fetch commits created inside the sandbox into `<branch>` in `base_repo`. |
