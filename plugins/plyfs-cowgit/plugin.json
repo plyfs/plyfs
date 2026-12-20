@@ -1,8 +1,8 @@
 {
   "name": "plyfs-cowgit",
   "displayName": "PlyFS CowGit",
-  "version": "0.4.0",
-  "description": "Instant Copy-on-Write Git sandboxes and worktrees for AI coding agents via PlyFS & CowGit MCP (Windows Dokany/WinFsp, Linux FUSE3, macOS APFS).",
+  "version": "0.5.3",
+  "description": "Instant Copy-on-Write Git sandboxes, worktrees, env cache inspection, and zero-extract image inspection for AI coding agents via PlyFS & CowGit MCP (Windows WinFsp/Dokany, Linux FUSE3, macOS APFS).",
   "logo": "assets/logo.svg",
   "author": {
     "name": "PlyFS Contributors",
@@ -24,6 +24,7 @@
   "suggestedPrompts": [
     "Create a CowGit sandbox to safely experiment with a multi-file refactor",
     "Spin up a CowGit worktree sharing node_modules for a parallel feature branch",
-    "List active CowGit sandboxes and diff or apply verified changes back to base"
+    "List active CowGit sandboxes and diff or apply verified changes back to base",
+    "Inspect a disk image or archive without extracting it using plyfs_inspect"
   ]
 }
