@@ -355,7 +355,7 @@ printf '[model_providers.test]\nname = "Test"\n\n[mcp_servers.other]\ncommand = 
 HOME="$FAKE_HOME" "$COWGIT" mcp install --all --command "$COWGIT" --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert d["ok"] and len(d["targets"]) == 4, d
+assert d["ok"] and len(d["targets"]) == 5, d
 '
 python3 - "$FAKE_HOME" << 'PY'
 import json, os, sys
@@ -369,12 +369,14 @@ cursor = json.load(open(os.path.join(home, ".cursor/mcp.json")))
 assert "cowgit" in cursor["mcpServers"]
 toml = open(os.path.join(home, ".codex/config.toml")).read()
 assert "[mcp_servers.other]" in toml and "[mcp_servers.cowgit]" in toml
+gemini = json.load(open(os.path.join(home, ".gemini/settings.json")))
+assert "cowgit" in gemini["mcpServers"]
 PY
 
 HOME="$FAKE_HOME" "$COWGIT" mcp uninstall --all --json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert d["ok"] and len(d["targets"]) == 4, d
+assert d["ok"] and len(d["targets"]) == 5, d
 '
 python3 - "$FAKE_HOME" << 'PY'
 import json, os, sys
@@ -385,6 +387,8 @@ claude = json.load(open(os.path.join(home, ".claude.json")))
 assert claude["numStartups"] == 7 and "keepme" in claude["mcpServers"] and "cowgit" not in claude["mcpServers"]
 toml = open(os.path.join(home, ".codex/config.toml")).read()
 assert "[mcp_servers.other]" in toml and "[mcp_servers.cowgit]" not in toml
+gemini = json.load(open(os.path.join(home, ".gemini/settings.json")))
+assert "cowgit" not in gemini["mcpServers"]
 PY
 
 # Verify .cowgit.toml non-dot mount_base for sandboxes + reject self-nested mount_base
