@@ -6,6 +6,7 @@
 #include "cowgit_diff.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
@@ -85,7 +86,8 @@ namespace {
 
 ProcessResult run_process_posix(const std::vector<std::string> &argv,
                                 const fs::path &cwd,
-                                const std::string *input) {
+                                const std::string *input,
+                                int timeout_ms) {
     ProcessResult res;
     if (argv.empty()) return res;
 
@@ -115,6 +117,7 @@ ProcessResult run_process_posix(const std::vector<std::string> &argv,
         return res;
     }
     if (pid == 0) {
+        (void)::setpgid(0, 0);
         if (in_pipe[0] >= 0) {
             ::dup2(in_pipe[0], STDIN_FILENO);
             ::close(in_pipe[0]);
@@ -161,12 +164,36 @@ ProcessResult run_process_posix(const std::vector<std::string> &argv,
     pfds[1] = {err_pipe[0], POLLIN, 0};
     pfds[2] = {stdin_fd, POLLOUT, 0};
     int open_cnt = 2 + (stdin_fd >= 0 ? 1 : 0);
+    const auto deadline = (timeout_ms > 0)
+        ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+        : std::chrono::steady_clock::time_point{};
     char buf[4096];
     while (open_cnt > 0) {
-        const int prc = ::poll(pfds, 3, -1);
+        int poll_ms = -1;
+        if (timeout_ms > 0) {
+            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (rem <= 0) {
+                res.timed_out = true;
+                ::kill(-pid, SIGKILL);
+                ::kill(pid, SIGKILL);
+                break;
+            }
+            poll_ms = static_cast<int>(std::min<long long>(rem, 1000));
+        }
+        const int prc = ::poll(pfds, 3, poll_ms);
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (prc == 0) {
+            if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
+                res.timed_out = true;
+                ::kill(-pid, SIGKILL);
+                ::kill(pid, SIGKILL);
+                break;
+            }
+            continue;
         }
         for (int i = 0; i < 2; ++i) {
             if (pfds[i].fd < 0) continue;
@@ -206,7 +233,36 @@ ProcessResult run_process_posix(const std::vector<std::string> &argv,
     if (pfds[2].fd >= 0) ::close(pfds[2].fd);
 
     int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (res.timed_out) {
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        res.exit_code = 124;
+        if (!res.stderr_str.empty() && res.stderr_str.back() != '\n') res.stderr_str += '\n';
+        res.stderr_str += "process timed out after " + std::to_string(timeout_ms) + " ms";
+        return res;
+    }
+    if (timeout_ms > 0) {
+        for (;;) {
+            const pid_t wr = ::waitpid(pid, &status, WNOHANG);
+            if (wr == pid) break;
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                res.timed_out = true;
+                ::kill(-pid, SIGKILL);
+                ::kill(pid, SIGKILL);
+                while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                res.exit_code = 124;
+                if (!res.stderr_str.empty() && res.stderr_str.back() != '\n') res.stderr_str += '\n';
+                res.stderr_str += "process timed out after " + std::to_string(timeout_ms) + " ms";
+                return res;
+            }
+            ::usleep(10000);
+        }
+    } else {
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
     if (WIFEXITED(status)) {
         res.exit_code = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
@@ -220,12 +276,12 @@ ProcessResult run_process_posix(const std::vector<std::string> &argv,
 
 } // namespace
 
-ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
-    return run_process_posix(argv, cwd, nullptr);
+ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd, int timeout_ms) {
+    return run_process_posix(argv, cwd, nullptr, timeout_ms);
 }
 
-ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input) {
-    return run_process_posix(argv, {}, &input);
+ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input, int timeout_ms) {
+    return run_process_posix(argv, {}, &input, timeout_ms);
 }
 
 int run_interactive_process(const std::vector<std::string> &argv, const fs::path &cwd) {
@@ -352,7 +408,8 @@ std::vector<wchar_t> build_env_with_shim_bypass_w() {
 } // namespace
 
 static ProcessResult run_process_win(const std::vector<std::string> &argv,
-                                     const fs::path &cwd, const std::string *input) {
+                                     const fs::path &cwd, const std::string *input,
+                                     int timeout_ms) {
     ProcessResult res;
     if (argv.empty()) return res;
 
@@ -437,6 +494,20 @@ static ProcessResult run_process_win(const std::vector<std::string> &argv,
         return res;
     }
 
+    HANDLE hJob = nullptr;
+    if (timeout_ms > 0) {
+        hJob = CreateJobObjectW(nullptr, nullptr);
+        if (hJob) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)) ||
+                !AssignProcessToJobObject(hJob, pi.hProcess)) {
+                CloseHandle(hJob);
+                hJob = nullptr;
+            }
+        }
+    }
+
     std::thread t_out(drain_pipe_to_string, out_read, &res.stdout_str);
     std::thread t_err(drain_pipe_to_string, err_read, &res.stderr_str);
     bool sent = true;
@@ -448,14 +519,31 @@ static ProcessResult run_process_win(const std::vector<std::string> &argv,
         CloseHandle(input_writer);
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    res.exit_code = static_cast<int>(code);
+    const DWORD wait_ms = (timeout_ms > 0) ? static_cast<DWORD>(timeout_ms) : INFINITE;
+    const DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wr == WAIT_TIMEOUT) {
+        res.timed_out = true;
+        if (hJob) {
+            TerminateJobObject(hJob, 124);
+        } else {
+            TerminateProcess(pi.hProcess, 124);
+        }
+        WaitForSingleObject(pi.hProcess, 3000);
+        res.exit_code = 124;
+    } else {
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        res.exit_code = static_cast<int>(code);
+    }
 
     t_out.join();
     t_err.join();
-    if (!sent) res.exit_code = -1;
+    if (res.timed_out) {
+        if (!res.stderr_str.empty() && res.stderr_str.back() != '\n') res.stderr_str += '\n';
+        res.stderr_str += "process timed out after " + std::to_string(timeout_ms) + " ms";
+    }
+    if (!sent && !res.timed_out) res.exit_code = -1;
+    if (hJob) CloseHandle(hJob);
     CloseHandle(out_read);
     CloseHandle(err_read);
     CloseHandle(pi.hThread);
@@ -463,12 +551,12 @@ static ProcessResult run_process_win(const std::vector<std::string> &argv,
     return res;
 }
 
-ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd) {
-    return run_process_win(argv, cwd, nullptr);
+ProcessResult run_process(const std::vector<std::string> &argv, const fs::path &cwd, int timeout_ms) {
+    return run_process_win(argv, cwd, nullptr, timeout_ms);
 }
 
-ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input) {
-    return run_process_win(argv, {}, &input);
+ProcessResult run_process_with_input(const std::vector<std::string> &argv, const std::string &input, int timeout_ms) {
+    return run_process_win(argv, {}, &input, timeout_ms);
 }
 
 int run_interactive_process(const std::vector<std::string> &argv, const fs::path &cwd) {

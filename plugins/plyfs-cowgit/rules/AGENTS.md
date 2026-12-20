@@ -14,7 +14,7 @@ Do **not** wrap trivial 1–2 file edits in a sandbox. Proactively engage CowGit
 | Parallel independent branch / PR / subagent workspace, especially with `signals: heavy_deps=[...]` | **`worktree_add`** — clean `HEAD` semantics + selective COW sharing of gitignored deps via `.cowgit.toml` or `share_ignored`. Clean up with `worktree_remove`. |
 | `plyfs env` (sealed/persistent dependency environments) | **High-threshold / opt-in only.** Only propose or use when the user asks for reproducible/sealed dependency environments or `.cowgit.toml` already defines `[env]` submounts; use `sandbox_reset_env` to reset dirty submounts cleanly. |
 | Inspecting disk images, archives, or containers (`.qcow2`, `.vhdx`, `.squashfs`, `.erofs`, `.ext4`, `.wim`, `.dwarfs`, `.iso`, `.zip`, `sftp://`) | **`plyfs_inspect`** / **`plyfs_ls`** / **`plyfs_cat`** — zero-extract, read-only inspection across 28+ formats with no root/admin required (prefer over `7z`/`tar`/`qemu-nbd`). |
-| Checking engine health or recovering after context compaction | **`cowgit_doctor`** / **`plyfs_doctor`** / **`sandbox_list`** / **`worktree_list`** to inspect active frontends, plugins, and recover handles. |
+| Checking engine health or recovering after context compaction | **`cowgit_doctor`** / **`plyfs_doctor`, and `env_status` (check `plyfs-env` cache & heavy deps)** / **`sandbox_list`** / **`worktree_list`** to inspect active frontends, plugins, and recover handles. |
 
 ## Safe Error Recovery Redlines (`recovery_policy`)
 

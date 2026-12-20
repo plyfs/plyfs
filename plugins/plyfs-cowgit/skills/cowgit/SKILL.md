@@ -20,7 +20,7 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 
 ---
 
-## MCP Tool Reference (18 Tools)
+## MCP Tool Reference (19 Tools)
 
 ### Sandbox Lifecycle & Diagnostics (11 Tools)
 
@@ -53,6 +53,7 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 | `plyfs_inspect` | `image` | `json` (default `true`) | Detect container/filesystem metadata across 28+ formats without extracting or mounting. |
 | `plyfs_ls` | `image` | `path` (default `'/'`), `max_output_bytes` | List files/directories inside an image or archive. |
 | `plyfs_cat` | `image`, `path` | `max_bytes` (default `32768`) | Read a file directly from inside an image or archive (bounded output). |
+| `env_status` | Read-only check of `plyfs-env.py`, global `~/.plyfs/store/env` cache count, and heavy deps in `base_repo`. |
 | `plyfs_doctor` | — | `json` (default `true`) | Check `plyfs` CLI, backend plugin, and mount driver readiness. |
 
 ---

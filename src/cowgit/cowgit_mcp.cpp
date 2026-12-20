@@ -217,7 +217,8 @@ std::string build_tools_list_json() {
         "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override when creating an ephemeral sandbox.\"},"
         "\"auto_destroy\":{\"type\":\"boolean\",\"description\":\"Destroy sandbox after execution (defaults to true for ephemeral sandboxes, false when sandbox_id is provided).\"},"
         "\"include_diff\":{\"type\":\"boolean\",\"description\":\"Include COW change summary after execution (default true).\"},"
-        "\"max_output_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes captured per stdout/stderr stream (default 16384, max 65536).\"}"
+        "\"max_output_bytes\":{\"type\":\"integer\",\"description\":\"Max bytes captured per stdout/stderr stream (default 16384, max 65536).\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Command execution timeout in milliseconds (default 60000, min 1000, max 600000). On timeout the process tree is terminated and ERR_TIMEOUT is returned.\"}"
         "}}},"
         "{\"name\":\"cowgit_doctor\","
         "\"description\":\"Inspect CowGit runtime health, active mount engine, available frontends (including external plugins), and leftover mounts.\","
@@ -274,6 +275,11 @@ std::string build_tools_list_json() {
         "\"description\":\"Check PlyFS CLI, filesystem backend plugins, and mount driver readiness.\","
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"json\":{\"type\":\"boolean\",\"description\":\"Return structured JSON report (default true).\"}"
+        "}}},"
+        "{\"name\":\"env_status\","
+        "\"description\":\"Read-only inspection of plyfs-env tool availability, global ~/.plyfs/store/env cache entries, and heavy dependency directories (node_modules, .venv, target, etc.) in base_repo.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the repository to scan for heavy dependency directories (defaults to current working directory).\"}"
         "}}}"
         "]}";
 }
@@ -376,6 +382,16 @@ McpErrorClassification classify_mcp_runtime_error(const std::string &err) {
         return {"ERR_NOT_FOUND", "auto_retry", "call_sandbox_list_or_worktree_list",
                 "Call sandbox_list or worktree_list with base_repo to recover active IDs."};
     }
+    if (low.find("plyfs-fuse-overlay") != std::string::npos ||
+        (low.find("exec ") != std::string::npos && low.find("no such file or directory") != std::string::npos)) {
+        return {
+            "ERR_BINARY_NOT_FOUND",
+            "ask_user",
+            "install_plyfs_runtime_binary",
+            "Required PlyFS mount helper binary (e.g. plyfs-fuse-overlay) was not found. "
+            "Ask the user to install PlyFS v0.5.3+ or verify PATH."
+        };
+    }
     if (low.find("not a git repository") != std::string::npos ||
         low.find("git repository") != std::string::npos ||
         low.find("base_repo") != std::string::npos) {
@@ -466,6 +482,12 @@ std::string make_plyfs_cli_error_result(const std::string &subcmd, const Process
     }
     if (combined.empty()) {
         combined = "plyfs " + subcmd + " exited with code " + std::to_string(proc.exit_code);
+    }
+    if (proc.timed_out) {
+        return make_structured_error_result(
+            "ERR_TIMEOUT", combined,
+            "auto_retry", "retry_or_narrow_scope",
+            "PlyFS CLI timed out while reading the image or remote URI. Retry once or verify the source path/network reachability.");
     }
     const std::string low = to_lower_ascii(combined);
     if (proc.exit_code == -1 || proc.exit_code == 127 ||
@@ -611,7 +633,7 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::string bin = resolve_plyfs_cli_binary();
         std::vector<std::string> argv = {bin, "doctor"};
         if (want_json) argv.push_back("--json");
-        const ProcessResult proc = run_process(argv);
+        const ProcessResult proc = run_process(argv, {}, 30000);
         if (proc.exit_code != 0) {
             return make_plyfs_cli_error_result("doctor", proc);
         }
@@ -638,7 +660,7 @@ std::string handle_tool_call(const std::string &tool_name,
         const std::string bin = resolve_plyfs_cli_binary();
         std::vector<std::string> argv = {bin, "inspect", image};
         if (want_json) argv.push_back("--json");
-        const ProcessResult proc = run_process(argv);
+        const ProcessResult proc = run_process(argv, {}, 30000);
         if (proc.exit_code != 0) {
             return make_plyfs_cli_error_result("inspect", proc);
         }
@@ -668,7 +690,7 @@ std::string handle_tool_call(const std::string &tool_name,
                 "Pass the path or URI of the image/archive to list.");
         }
         const std::string bin = resolve_plyfs_cli_binary();
-        const ProcessResult proc = run_process({bin, "ls", image, inner_path});
+        const ProcessResult proc = run_process({bin, "ls", image, inner_path}, {}, 30000);
         if (proc.exit_code != 0) {
             return make_plyfs_cli_error_result("ls", proc);
         }
@@ -698,7 +720,7 @@ std::string handle_tool_call(const std::string &tool_name,
                 "Pass 'image' and inner file 'path' (use plyfs_ls first to discover paths).");
         }
         const std::string bin = resolve_plyfs_cli_binary();
-        const ProcessResult proc = run_process({bin, "cat", image, inner_path});
+        const ProcessResult proc = run_process({bin, "cat", image, inner_path}, {}, 30000);
         if (proc.exit_code != 0) {
             return make_plyfs_cli_error_result("cat", proc);
         }
@@ -710,6 +732,73 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"bytes\":" << proc.stdout_str.size()
            << ",\"truncated\":" << (trunc ? "true" : "false")
            << ",\"content\":" << json::quote(content) << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_status") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        std::error_code ec;
+        const fs::path repo_probe = base_repo.empty() ? fs::current_path(ec) : normalize_abs_path(fs::path(base_repo));
+        const fs::path env_tool = resolve_env_tool_script();
+        const fs::path home_dir = get_user_home_dir();
+        const fs::path env_store = home_dir.empty() ? fs::path() : (home_dir / ".plyfs" / "store" / "env");
+        const bool store_exists = !env_store.empty() && fs::is_directory(env_store, ec);
+
+        std::size_t cached_entries = 0;
+        if (store_exists) {
+            for (const auto &it : fs::directory_iterator(env_store, ec)) {
+                if (ec) break;
+                const std::string fname = it.path().filename().string();
+                if (!fname.empty() && fname[0] != '.') ++cached_entries;
+            }
+        }
+
+        static const char *kHeavyDirs[] = {
+            "node_modules", ".venv", "venv", "target", "vendor", ".gradle", "build"
+        };
+        std::vector<std::string> heavy_deps;
+        if (!repo_probe.empty() && fs::is_directory(repo_probe, ec)) {
+            for (const char *d : kHeavyDirs) {
+                std::error_code dec;
+                if (fs::is_directory(repo_probe / d, dec)) {
+                    heavy_deps.emplace_back(d);
+                }
+            }
+        }
+
+        std::string rec_action = "ready";
+        std::string hint = "No heavy dependency directories detected in base_repo.";
+        if (!heavy_deps.empty()) {
+            if (!env_tool.empty() && cached_entries == 0) {
+                rec_action = "suggest_env_capture";
+                hint = "Heavy dependency directories detected with empty global env cache. "
+                       "Use CowGit worktree/sandbox COW sharing, or ask the user before running 'cowgit env capture " +
+                       heavy_deps[0] + "'.";
+            } else if (cached_entries > 0) {
+                rec_action = "use_cow_sharing";
+                hint = "Global plyfs-env cache has entries; prefer CowGit sandbox/worktree COW sharing for instant isolated builds.";
+            } else {
+                rec_action = "install_or_locate_env_tool";
+                hint = "Heavy dependency directories detected, but plyfs-env.py was not found (set PLYFS_ENV_TOOL or install PlyFS v0.5.3+).";
+            }
+        }
+
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"env_tool_found\":" << (!env_tool.empty() ? "true" : "false")
+           << ",\"env_tool_path\":" << json::quote(to_generic_string(env_tool))
+           << ",\"env_store_dir\":" << json::quote(to_generic_string(env_store))
+           << ",\"env_store_exists\":" << (store_exists ? "true" : "false")
+           << ",\"cached_entries_count\":" << cached_entries
+           << ",\"base_repo\":" << json::quote(to_generic_string(repo_probe))
+           << ",\"heavy_deps\":[";
+        for (std::size_t i = 0; i < heavy_deps.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json::quote(heavy_deps[i]);
+        }
+        os << "],\"recommended_action\":" << json::quote(rec_action)
+           << ",\"hint\":" << json::quote(hint) << "}";
         return make_tool_result(os.str(), false);
     }
 
@@ -761,6 +850,7 @@ std::string handle_tool_call(const std::string &tool_name,
         bool include_dirty = true;
         bool include_diff = true;
         long long max_out_i = 16384;
+        long long timeout_ms_i = 60000;
         json::get_string(args_json, "command", &command);
         json::get_string_array(args_json, "argv", &argv);
         json::get_string(args_json, "sandbox_id", &sandbox_id);
@@ -770,8 +860,11 @@ std::string handle_tool_call(const std::string &tool_name,
         json::get_bool(args_json, "include_dirty", &include_dirty);
         json::get_bool(args_json, "include_diff", &include_diff);
         json::get_int64(args_json, "max_output_bytes", &max_out_i);
+        json::get_int64(args_json, "timeout_ms", &timeout_ms_i);
         if (max_out_i < 256) max_out_i = 256;
         if (max_out_i > 65536) max_out_i = 65536;
+        if (timeout_ms_i < 1000) timeout_ms_i = 1000;
+        if (timeout_ms_i > 600000) timeout_ms_i = 600000;
         const std::size_t max_out = static_cast<std::size_t>(max_out_i);
 
         if (command.empty() && argv.empty()) {
@@ -815,7 +908,7 @@ std::string handle_tool_call(const std::string &tool_name,
 #endif
         }
 
-        const ProcessResult proc = run_process(exec_argv, fs::path(entry.mount_point_abs));
+        const ProcessResult proc = run_process(exec_argv, fs::path(entry.mount_point_abs), static_cast<int>(timeout_ms_i));
         bool out_trunc = false, err_trunc = false;
         const std::string out_s = truncate_output_bounded(proc.stdout_str, max_out, &out_trunc);
         const std::string err_s = truncate_output_bounded(proc.stderr_str, max_out, &err_trunc);
@@ -838,6 +931,31 @@ std::string handle_tool_call(const std::string &tool_name,
             } else {
                 destroy_warn = "auto_destroy unmount failed: " + uerr;
             }
+        }
+
+        if (proc.timed_out) {
+            std::ostringstream os;
+            os << "{\"error\":true"
+               << ",\"error_code\":\"ERR_TIMEOUT\""
+               << ",\"message\":" << json::quote("sandbox_exec timed out after " + std::to_string(timeout_ms_i) + " ms")
+               << ",\"recovery_policy\":\"auto_retry\""
+               << ",\"suggested_action\":\"retry_with_higher_timeout_or_narrow_command\""
+               << ",\"hint\":\"The process tree was terminated cleanly. Pass a higher timeout_ms (up to 600000) or narrow the command.\""
+               << ",\"exit_code\":124"
+               << ",\"timed_out\":true"
+               << ",\"stdout\":" << json::quote(out_s)
+               << ",\"stderr\":" << json::quote(err_s)
+               << ",\"ephemeral\":" << (ephemeral ? "true" : "false")
+               << ",\"destroyed\":" << (destroyed ? "true" : "false");
+            if (!destroyed) {
+                os << ",\"sandbox_id\":" << json::quote(entry.id)
+                   << ",\"mountpoint\":" << json::quote(entry.mount_point_abs);
+            }
+            if (!destroy_warn.empty()) {
+                os << ",\"destroy_warning\":" << json::quote(destroy_warn);
+            }
+            os << "}";
+            return make_tool_result(os.str(), true);
         }
 
         std::ostringstream os;

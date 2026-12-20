@@ -20,17 +20,22 @@ namespace fs = std::filesystem;
 
 struct ProcessResult {
     int exit_code = -1;
+    bool timed_out = false;
     std::string stdout_str;
     std::string stderr_str;
 };
 
 /// Run a subprocess without shell interpolation and capture stdout/stderr.
+/// When `timeout_ms > 0`, terminates the process group/tree after `timeout_ms`
+/// milliseconds and sets `timed_out = true`, `exit_code = 124`.
 ProcessResult run_process(const std::vector<std::string> &argv,
-                          const fs::path &cwd = {});
+                          const fs::path &cwd = {},
+                          int timeout_ms = 0);
 
 /// Run a subprocess, feed `input` to its stdin, and capture stdout/stderr.
 ProcessResult run_process_with_input(const std::vector<std::string> &argv,
-                                     const std::string &input);
+                                     const std::string &input,
+                                     int timeout_ms = 0);
 
 /// Run an interactive subprocess inheriting stdin/stdout/stderr and return exit code.
 int run_interactive_process(const std::vector<std::string> &argv,
