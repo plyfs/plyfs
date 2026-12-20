@@ -20,7 +20,7 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 
 ---
 
-## MCP Tool Reference (14 Tools)
+## MCP Tool Reference (18 Tools)
 
 ### Sandbox Lifecycle & Diagnostics (11 Tools)
 
@@ -45,6 +45,15 @@ CowGit (`cowgit` / `git cow`) pairs PlyFS OS-level Copy-on-Write overlays (Windo
 | `worktree_add` | — | `base_repo`, `branch`, `create_branch` (default `true` if `branch` set), `start_ref` (`HEAD`), `path`, `share_ignored` (`string[]`), `frontend` | Create a clean-`HEAD` COW worktree sharing specified gitignored deps. |
 | `worktree_list` | — | `base_repo` | List registered COW worktrees and mount status. |
 | `worktree_remove` | `worktree_id` | `base_repo` | Unmount, prune Git worktree metadata, and remove the worktree directory/store. |
+
+### Zero-Extract Image & Archive Inspection (4 Tools)
+
+| Tool | Required Args | Key Optional Args | Purpose |
+| :--- | :--- | :--- | :--- |
+| `plyfs_inspect` | `image` | `json` (default `true`) | Detect container/filesystem metadata across 28+ formats without extracting or mounting. |
+| `plyfs_ls` | `image` | `path` (default `'/'`), `max_output_bytes` | List files/directories inside an image or archive. |
+| `plyfs_cat` | `image`, `path` | `max_bytes` (default `32768`) | Read a file directly from inside an image or archive (bounded output). |
+| `plyfs_doctor` | — | `json` (default `true`) | Check `plyfs` CLI, backend plugin, and mount driver readiness. |
 
 ---
 

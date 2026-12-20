@@ -2,7 +2,7 @@
  * @file cowgit_mcp.h
  *
  * Pure-MIT zero-dependency stdio JSON-RPC 2.0 MCP server for CowGit (`cowgit mcp`).
- * Exposes 14 atomic sandbox & worktree tools to AI coding agents (Antigravity, Claude Code, Cursor, Codex, etc.).
+ * Exposes 18 atomic sandbox, worktree & zero-extract plyfs inspection tools to AI coding agents (Antigravity, Claude Code, Cursor, Codex, etc.).
  */
 
 #pragma once

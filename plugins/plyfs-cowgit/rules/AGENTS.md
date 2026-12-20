@@ -13,7 +13,8 @@ Do **not** wrap trivial 1–2 file edits in a sandbox. Proactively engage CowGit
 | Speculative multi-file refactor, A/B experiment, unfamiliar build, or `signals: dirty_worktree` | **`sandbox_create`** — inherits uncommitted edits and gitignored deps (`include_dirty: true`) without polluting the user's dirty working tree. Checkpoint with `sandbox_snapshot` / `sandbox_reset`; inspect with `sandbox_diff(include_patch=true)`; settle with `sandbox_apply(destroy_after=true)`, `sandbox_promote(destroy_after=true)`, or `sandbox_destroy`. |
 | Parallel independent branch / PR / subagent workspace, especially with `signals: heavy_deps=[...]` | **`worktree_add`** — clean `HEAD` semantics + selective COW sharing of gitignored deps via `.cowgit.toml` or `share_ignored`. Clean up with `worktree_remove`. |
 | `plyfs env` (sealed/persistent dependency environments) | **High-threshold / opt-in only.** Only propose or use when the user asks for reproducible/sealed dependency environments or `.cowgit.toml` already defines `[env]` submounts; use `sandbox_reset_env` to reset dirty submounts cleanly. |
-| Checking engine health or recovering after context compaction | **`cowgit_doctor`** / **`sandbox_list`** / **`worktree_list`** to inspect active frontends and recover handles. |
+| Inspecting disk images, archives, or containers (`.qcow2`, `.vhdx`, `.squashfs`, `.erofs`, `.ext4`, `.wim`, `.dwarfs`, `.iso`, `.zip`, `sftp://`) | **`plyfs_inspect`** / **`plyfs_ls`** / **`plyfs_cat`** — zero-extract, read-only inspection across 28+ formats with no root/admin required (prefer over `7z`/`tar`/`qemu-nbd`). |
+| Checking engine health or recovering after context compaction | **`cowgit_doctor`** / **`plyfs_doctor`** / **`sandbox_list`** / **`worktree_list`** to inspect active frontends, plugins, and recover handles. |
 
 ## Safe Error Recovery Redlines (`recovery_policy`)
 
@@ -29,4 +30,4 @@ Every CowGit MCP error includes `error_code`, `recovery_policy`, `suggested_acti
 1. **Always pass `base_repo`**: Pass the absolute workspace repository path as `base_repo` on every CowGit MCP tool call so cross-CWD launches work reliably.
 2. **Keep normal `git` native**: Run ordinary `git status`, `git diff`, `git commit`, and `git log` directly inside the sandbox or worktree directory.
 3. **Never leave mounts dangling**: Prefer `sandbox_exec` (auto-destroys ephemeral sandboxes) or `destroy_after: true` on `sandbox_apply` / `sandbox_promote`.
-4. **Load the `cowgit` skill** for full 14-tool parameter recipes, parallel subagent/Best-of-N patterns, `.cowgit.toml` setup, CLI fallbacks, and platform caveats.
+4. **Load the `cowgit` skill** for full 18-tool parameter recipes, parallel subagent/Best-of-N patterns, `.cowgit.toml` setup, CLI fallbacks, and platform caveats.
