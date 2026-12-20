@@ -36,6 +36,18 @@ Verify: `cowgit --version` (should print `cowgit 0.5.3` or newer).
 
 ## Installation
 
+### Quickest Zero-Friction Setup (All Clients)
+
+Check detected clients and runtime readiness, then register the 19-tool MCP server in one command:
+
+```bash
+cowgit setup                  # inspect detected clients, engine, plyfs CLI, and env tool
+cowgit setup --all            # register in Antigravity, Claude Code, Codex CLI, Cursor, and Gemini CLI
+# or target a single client:
+cowgit setup --gemini         # --claude | --cursor | --codex | --agy | --gemini
+```
+
+
 ### Antigravity (`agy`)
 
 ```bash
