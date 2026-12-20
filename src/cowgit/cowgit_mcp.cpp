@@ -275,6 +275,11 @@ std::string build_tools_list_json() {
         "\"description\":\"Check PlyFS CLI, filesystem backend plugins, and mount driver readiness.\","
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"json\":{\"type\":\"boolean\",\"description\":\"Return structured JSON report (default true).\"}"
+        "}}},"
+        "{\"name\":\"env_status\","
+        "\"description\":\"Read-only inspection of plyfs-env tool availability, global ~/.plyfs/store/env cache entries, and heavy dependency directories (node_modules, .venv, target, etc.) in base_repo.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the repository to scan for heavy dependency directories (defaults to current working directory).\"}"
         "}}}"
         "]}";
 }
@@ -727,6 +732,73 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"bytes\":" << proc.stdout_str.size()
            << ",\"truncated\":" << (trunc ? "true" : "false")
            << ",\"content\":" << json::quote(content) << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_status") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        std::error_code ec;
+        const fs::path repo_probe = base_repo.empty() ? fs::current_path(ec) : normalize_abs_path(fs::path(base_repo));
+        const fs::path env_tool = resolve_env_tool_script();
+        const fs::path home_dir = get_user_home_dir();
+        const fs::path env_store = home_dir.empty() ? fs::path() : (home_dir / ".plyfs" / "store" / "env");
+        const bool store_exists = !env_store.empty() && fs::is_directory(env_store, ec);
+
+        std::size_t cached_entries = 0;
+        if (store_exists) {
+            for (const auto &it : fs::directory_iterator(env_store, ec)) {
+                if (ec) break;
+                const std::string fname = it.path().filename().string();
+                if (!fname.empty() && fname[0] != '.') ++cached_entries;
+            }
+        }
+
+        static const char *kHeavyDirs[] = {
+            "node_modules", ".venv", "venv", "target", "vendor", ".gradle", "build"
+        };
+        std::vector<std::string> heavy_deps;
+        if (!repo_probe.empty() && fs::is_directory(repo_probe, ec)) {
+            for (const char *d : kHeavyDirs) {
+                std::error_code dec;
+                if (fs::is_directory(repo_probe / d, dec)) {
+                    heavy_deps.emplace_back(d);
+                }
+            }
+        }
+
+        std::string rec_action = "ready";
+        std::string hint = "No heavy dependency directories detected in base_repo.";
+        if (!heavy_deps.empty()) {
+            if (!env_tool.empty() && cached_entries == 0) {
+                rec_action = "suggest_env_capture";
+                hint = "Heavy dependency directories detected with empty global env cache. "
+                       "Use CowGit worktree/sandbox COW sharing, or ask the user before running 'cowgit env capture " +
+                       heavy_deps[0] + "'.";
+            } else if (cached_entries > 0) {
+                rec_action = "use_cow_sharing";
+                hint = "Global plyfs-env cache has entries; prefer CowGit sandbox/worktree COW sharing for instant isolated builds.";
+            } else {
+                rec_action = "install_or_locate_env_tool";
+                hint = "Heavy dependency directories detected, but plyfs-env.py was not found (set PLYFS_ENV_TOOL or install PlyFS v0.5.3+).";
+            }
+        }
+
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"env_tool_found\":" << (!env_tool.empty() ? "true" : "false")
+           << ",\"env_tool_path\":" << json::quote(to_generic_string(env_tool))
+           << ",\"env_store_dir\":" << json::quote(to_generic_string(env_store))
+           << ",\"env_store_exists\":" << (store_exists ? "true" : "false")
+           << ",\"cached_entries_count\":" << cached_entries
+           << ",\"base_repo\":" << json::quote(to_generic_string(repo_probe))
+           << ",\"heavy_deps\":[";
+        for (std::size_t i = 0; i < heavy_deps.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json::quote(heavy_deps[i]);
+        }
+        os << "],\"recommended_action\":" << json::quote(rec_action)
+           << ",\"hint\":" << json::quote(hint) << "}";
         return make_tool_result(os.str(), false);
     }
 

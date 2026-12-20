@@ -938,13 +938,18 @@ fs::path resolve_env_tool_script(const fs::path &exe_dir,
     }
     if (dir.empty()) return {};
 
+    std::error_code cwd_ec;
+    const fs::path cwd_path = fs::current_path(cwd_ec);
     const fs::path candidates[] = {
         dir / ".." / "share" / "plyfs" / "tools" / "plyfs-env.py",
         dir / "tools" / "plyfs-env.py",
         dir / ".." / "tools" / "plyfs-env.py",
         dir / ".." / ".." / "tools" / "plyfs-env.py",
+        dir / ".." / ".." / ".." / "tools" / "plyfs-env.py",
+        cwd_ec ? fs::path() : (cwd_path / "tools" / "plyfs-env.py"),
     };
     for (const auto &cand : candidates) {
+        if (cand.empty()) continue;
         ec.clear();
         const fs::path norm = normalize_abs_path(cand);
         if (fs::is_regular_file(norm, ec)) {
