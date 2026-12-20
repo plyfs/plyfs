@@ -118,11 +118,32 @@ function main() {
   const version = detectCowgitVersion();
   const lines = [];
 
+  const heavyDeps = ["node_modules", ".venv", "venv", "target", "build", ".next", "vendor", "Pods"]
+    .filter((d) => fs.existsSync(path.join(repoRoot, d)));
+  let isDirty = false;
+  try {
+    const st = spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 800,
+      windowsHide: true
+    });
+    if (!st.error && st.status === 0 && (st.stdout || "").trim().length > 0) {
+      isDirty = true;
+    }
+  } catch {
+    isDirty = false;
+  }
+  const signals = [];
+  if (isDirty) signals.push("dirty_worktree");
+  if (heavyDeps.length > 0) signals.push(`heavy_deps=[${heavyDeps.join(",")}]`);
+
   if (!version) {
     lines.push(
       `[plyfs-cowgit] Plugin active, but 'cowgit' CLI was not found on PATH (repo: ${repoRoot}). ` +
-      `Install PlyFS v0.3.2+ (Windows: 'scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs'; ` +
-      `Linux/macOS: 'curl -fsSL https://plyfs.github.io/install.sh | sh') to enable COW sandboxes and worktrees.`
+      `Do NOT install OS drivers silently; ask user first. Recommended install (PlyFS v0.5.3+): ` +
+      `Windows Full Desktop w/ WinFsp: 'irm https://plyfs.github.io/install-full.ps1 | iex'; ` +
+      `Linux/macOS: 'curl -fsSL https://plyfs.github.io/install.sh | sh'.`
     );
   } else {
     const doc = probeCowgitDoctor(repoRoot);
@@ -145,7 +166,14 @@ function main() {
     const statusTag = (doc && doc.engine_ready === false) ? "DEGRADED" : "ready";
     let summary = `[plyfs-cowgit] ${version} ${statusTag} (${engine}) | base_repo: ${repoRoot}`;
     if (hasConfig) summary += " | .cowgit.toml detected";
+    if (signals.length > 0) summary += ` | signals: ${signals.join(", ")}`;
     lines.push(summary);
+    if (statusTag === "DEGRADED") {
+      lines.push(
+        `[plyfs-cowgit] Engine DEGRADED: fall back to native Git for routine edits. ` +
+        `Do NOT silently install OS drivers; ask the user before running 'irm https://plyfs.github.io/install-full.ps1 | iex' (Windows) or installing fuse3 (Linux).`
+      );
+    }
     if (doc && doc.dokan_quarantined) {
       lines.push(`[plyfs-cowgit] WARNING: Dokany quarantine tripped (${doc.dokan_quarantine_reason || "unclean reboot"}). Prefer WinFsp/external frontend or run 'cowgit recover --cleanup-only'.`);
     }
