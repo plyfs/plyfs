@@ -235,9 +235,10 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# Start stdio JSON-RPC 2.0 MCP server (14 sandbox, worktree & doctor tools), or auto-register in AI agents
+# Start stdio JSON-RPC 2.0 MCP server (19 sandbox, worktree, env & plyfs tools), check status, or auto-register in AI agents
 cowgit mcp
-cowgit mcp install --all        # Antigravity, Claude Code, Codex CLI, Cursor (or --agy/--claude/--codex/--cursor)
+cowgit setup                    # Inspect 5 AI clients + engine/plyfs/env readiness (alias for `cowgit mcp status`)
+cowgit setup --all              # Antigravity, Claude Code, Codex CLI, Cursor, Gemini CLI (or --agy/--claude/--codex/--cursor/--gemini)
 cowgit mcp uninstall --all --dry-run
 
 # Optional: override mount frontend on clone/import, or manage opt-in git PATH shim

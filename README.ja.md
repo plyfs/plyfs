@@ -12,8 +12,8 @@
 > - Linux (`glibc >= 2.28` / 汎用 `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (または `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.5.3-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.5.3_amd64.deb` / `sudo dnf install ./plyfs-0.5.3-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.5.3-x86_64.apk`
+> - Windows (インストーラ): [**Releases**](https://github.com/plyfs/plyfs/releases) から `plyfs-setup-0.5.4-x64.exe` を取得（`WinFsp` / `Dokany 2` のオンデマンド SHA-256 検証インストールにも対応）
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.5.4_amd64.deb` / `sudo dnf install ./plyfs-0.5.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.5.4-x86_64.apk`
 > - **対応 OS**: Windows 10 1809+ / 11 (`x64`, Windows 7/8/8.1 非対応、`WinFsp 2.2 > Dokany 2 > ProjFS` + ネイティブ設定 UI `plyfs settings`)、Linux `glibc >= 2.28` & ゼロ依存 `static` (`x86_64`/`arm64`, 旧 glibc 環境では `install.sh` が自動で `static` にフォールバック; 非 root FUSE3 マウントおよび `cowgit` 検証済み)、macOS `13.0+` Universal (`arm64`+`x86_64`, APFS `clonefile` `cowgit` + `inspect`/`ls`/`cat`/`doctor` CLI + C/C++ SDK; Apple `FSKit` マウントは Wave-2 予定)
 
 ![plyfs 動作デモ (Animated WebP)](assets/demo-wave1.webp)

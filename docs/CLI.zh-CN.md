@@ -234,9 +234,10 @@ cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
 
-# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 14 个沙箱、worktree 与诊断工具），或一键写入 Agent 配置
+# 启动 stdio JSON-RPC 2.0 MCP 服务（暴露 19 个沙箱、worktree、环境与 plyfs 工具），检查状态或一键写入 Agent 配置
 cowgit mcp
-cowgit mcp install --all        # 自动配置 Antigravity、Claude Code、Codex CLI、Cursor（或指定 --agy/--claude/--codex/--cursor）
+cowgit setup                    # 检查 5 个 AI 客户端与引擎/plyfs/env 就绪状态（等价于 `cowgit mcp status`）
+cowgit setup --all              # 自动配置 Antigravity、Claude Code、Codex CLI、Cursor、Gemini CLI（或指定 --agy/--claude/--codex/--cursor/--gemini）
 cowgit mcp uninstall --all --dry-run
 
 # 可选：clone/import 时显式指定前端，或管理可选 git PATH Shim

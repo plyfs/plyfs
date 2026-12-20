@@ -4,6 +4,14 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-20
+
+### Added
+- **Zero-Friction `cowgit setup`, `cowgit mcp status` & Gemini CLI (`--gemini`) Target (#34)**: Added top-level `cowgit setup` alias (defaults to `cowgit mcp status`, forwards flags to `mcp install`), 5-client MCP readiness inspection (`agy`, `claude`, `codex`, `cursor`, `gemini` via `~/.gemini/settings.json`), `--home <dir>` test isolation override, `tests/test_cowgit_setup.py`, and the live Windows WinFsp + MCP stress suite (`tests/stress_winfsp_live.mjs`).
+- **19-Tool CowGit & PlyFS MCP Server (#31, #32, #33)**: Expanded `cowgit mcp` from 14 to 19 tools with 4 read-only zero-extract `plyfs_*` inspection tools (`plyfs_inspect`, `plyfs_ls`, `plyfs_cat`, `plyfs_doctor`) and `env_status` for heavy-dependency readiness, plus a structured error recovery contract (`error_code`, `recovery_policy`, `suggested_action`, `hint`).
+- **Subprocess Timeout Guard (`ERR_TIMEOUT`) & MCP Stress Suite (#33)**: Added configurable `timeout_ms` process-tree termination (POSIX `setpgid`/`SIGKILL` and Windows Job Object) on `sandbox_exec` and `plyfs_*` calls returning structured `ERR_TIMEOUT` (`exit_code: 124`, zero leaked sandboxes), alongside `tests/stress_cowgit_mcp.py`.
+- **Cross-Harness AI Agent Plugin Alignment (#31, #32, #33)**: Updated `plugins/plyfs-cowgit` (`session-start.mjs`, `SKILL.md`, and README) with threshold-gated proactivity (`dirty_worktree`, `heavy_deps`), 19-tool MCP coverage, and 1-command `cowgit setup`.
+
 ## [0.5.3] - 2026-12-19
 
 ### Added

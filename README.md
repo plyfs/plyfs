@@ -12,8 +12,8 @@
 > - Linux (`glibc >= 2.28` / distro-agnostic `static`) & macOS `13.0+` Universal: `curl -fsSL https://plyfs.github.io/install.sh | sh`
 > - macOS / Linuxbrew (Homebrew): `brew install plyfs/tap/plyfs` (or `brew install plyfs/tap/cowgit`)
 > - Windows (Scoop): `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`
-> - Windows (Installer): download `plyfs-setup-0.5.3-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
-> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.5.3_amd64.deb` / `sudo dnf install ./plyfs-0.5.3-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.5.3-x86_64.apk`
+> - Windows (Installer): download `plyfs-setup-0.5.4-x64.exe` from [**Releases**](https://github.com/plyfs/plyfs/releases)
+> - Ubuntu / Debian / RHEL / Alpine: `sudo apt install ./plyfs_0.5.4_amd64.deb` / `sudo dnf install ./plyfs-0.5.4-1.x86_64.rpm` / `sudo apk add --allow-untrusted ./plyfs-0.5.4-x86_64.apk`
 
 ![plyfs Live Demo (Animated WebP)](assets/demo-wave1.webp)
 
@@ -27,16 +27,16 @@ One lightweight VFS engine (`plyfs`), with dedicated scenario guides, real examp
 | **Android ROM & `super.img` Unpack-Free Mount** (Sparse / `super` / EROFS / Ext4 / F2FS, no root) | **Ready (`v0.4.0`)** | `plyfs inspect super.img` | [**Android ROM Guide**](https://plyfs.github.io/android/) |
 | **Archives & Chained Disk Images** (`HTTP Range -> ZipFs / Seekable Zstd / QCOW2 / VHDX / DMG -> GPT -> APFS / Ext4 / ISO / WIM`) | **Ready (`v0.4.0`)** | `plyfs mount disk.qcow2#part=1 ./mnt` | [**Archive & Disk Guide**](https://plyfs.github.io/archive-mount/) |
 | **Modern SFTP / SSHFS for Windows** (`plyfs sshfs` / `plyfs-sshfs`, WinFsp / Dokany + driverless ProjFS auto-drive `X:`, optional `--rw`, OpenSSH 9+ ready) | **Ready (`v0.4.0`)** | `plyfs sshfs user@host:/app X:` | [**SSHFS Guide**](https://plyfs.github.io/sshfs/) |
-| **CowGit, Self-Healing `PLYSLAB3` & AI Agent Sandboxes** (`cowgit` / `git-cow`, single-file `PLYSLAB3` with RS(255,223)+RAID-6 ECC, O(1) virtual `switch`/`reset`/`clean`, offline `salvage`, WinFsp FSMonitor v2, Linux FUSE3 `--upper slab`, `.plyenv` DwarFS snapshots, 14-tool MCP) | **Ready (`v0.5.0`)** | `cowgit worktree add ../feat -b feat && cowgit slab verify ../feat` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**PLYSLAB3 Report**](docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md) |
+| **CowGit, Self-Healing `PLYSLAB3` & AI Agent Sandboxes** (`cowgit` / `git-cow`, single-file `PLYSLAB3` with RS(255,223)+RAID-6 ECC, O(1) virtual `switch`/`reset`/`clean`, offline `salvage`, WinFsp FSMonitor v2, Linux FUSE3 `--upper slab`, `.plyenv` DwarFS snapshots, 19-tool MCP + `cowgit setup`) | **Ready (`v0.5.0`)** | `cowgit worktree add ../feat -b feat && cowgit slab verify ../feat` | [**CowGit Guide**](https://plyfs.github.io/agents/) · [**Design**](docs/cowgit/DESIGN.md) · [**PLYSLAB3 Report**](docs/wave2/SLAB_ECC_AND_FUZZ_REPORT.md) |
 | **Cross-Platform VFS / FUSE SDK & Python Bindings** (C11 `plyfs_vfs_c.h`, drop-in `<fuse3/fuse.h>`/`<fuse.h>` + L2 `/dev/fuse` wire bridge, zero-compiler `bindings/python`) | **Ready (`v0.4.0`)** | `with plyfs.open("demo.qcow2") as fs:` | [**FUSE SDK Guide**](https://plyfs.github.io/windows-fuse/) · [**Python SDK**](bindings/python/README.md) |
 
-> **v0.5.3 OS Support Matrix & Platform Readiness**:
+> **v0.5.4 OS Support Matrix & Platform Readiness**:
 > - **Windows 10 1809+ / Windows 11 (`x64`)**: Full desktop release (wizard installer with smart driver detection, Native Win32 Settings UI `plyfs settings` / `plyfs config`, Explorer context menu with **Mount Next to File**, unified **`WinFsp 2.2 > Dokany 2 > ProjFS`** priority with trusted driver DLL verification, MIT & Full-GPL builds with bundled static MSVC `dwarfs.dll`). *Windows 7 / 8 / 8.1 are not supported.*
 > - **Linux (`x86_64` / `arm64`)**:
 >   - **`glibc >= 2.28`** (built on AlmaLinux 8; covers RHEL/Alma/Rocky 8–10, Ubuntu 20.04–24.04+, Debian 11–13, Fedora, Arch; `.tar.gz`/`.deb`/`.rpm`).
 >   - **Distro-agnostic `static`** (`*-static.tar.gz`, statically linked with `musl`, 0 `.so` runtime dependencies, verified on bare `busybox` & WSL2 Alpine; `install.sh` auto-selects it on older `glibc < 2.28` or systems without `libfuse3.so.3`; `.tar.gz`/`.apk`).
 >   - Includes FUSE3 mounting (`plyfs mount` / `unmount` with auto-partition & COW overlay), full `cowgit` FUSE3 sandboxes & worktrees (unprivileged non-root verified), plus zero-FUSE `plyfs inspect` / `ls` / `cat` / `doctor`. *(Unprivileged FUSE3 mounting requires kernel `/dev/fuse` + `fusermount3`; `inspect`/`ls`/`cat` need no FUSE.)*
-> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 14-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
+> - **macOS `13.0+` (`Universal`: Apple Silicon `arm64` + Intel `x86_64`)**: Full native APFS `clonefile(2)` `cowgit` sandboxes & worktrees + 19-tool MCP (CI-verified on Apple Silicon), zero-FUSE CLI (`plyfs inspect` / `ls` / `cat` / `doctor`), and C/C++ SDK (`libplyfs.dylib` + pure-MIT backends). *(Kext-less Apple `FSKit` system mount planned for Wave-2.)*
 
 `plyfs` provides a cross-platform multi-FS VFS abstraction layer (`plyfs::plyfs`) backed by **26,000+ LOC of from-scratch pure-MIT C++17 container & filesystem parsers** (zero `libguestfs` or external archive-CLI wrapping), unified Windows FUSE (`WinFsp` / `Dokany 2` / driverless `ProjFS`) & Linux `FUSE3` CLI (`plyfs` / `plyfs.exe`), stable C11 ABI (`plyfs_c.h`), dynamic backend plugin loading, path sanitization (`is_safe_vfs_entry_name` / `sanitize_relative_vfs_path`), symlink containment (`RejectEscape`), and chunked LRU caching (`CachedPosixFsOps`).
 
@@ -63,8 +63,8 @@ flowchart LR
 
 | Edition | License | Distribution Channel | Highlights |
 |---|---|---|---|
-| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.5.3`), Scoop, `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz` | Pure-MIT SDK + CLI (`plyfs` / `plyfs-inspect` / `plyfs-sshfs` / `cowgit` / `git-cow`) + `FuseOpsAdapter` + Windows ProjFS (auto-drive `X:`) / Linux FUSE3 + 26+ MIT engines (`plyfs-backends`) |
-| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.5.3` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, static MSVC `dwarfs.dll`, `ntfs-3g`, `fuse2fs` |
+| **`plyfs` Open Source (MIT)** | MIT / Permissive | GitHub Releases (`.exe` / `-mit-0.5.4`), Scoop, `.deb`/`.rpm`/`.apk`, macOS Universal `.tar.gz` | Pure-MIT SDK + CLI (`plyfs` / `plyfs-inspect` / `plyfs-sshfs` / `cowgit` / `git-cow`) + `FuseOpsAdapter` + Windows ProjFS (auto-drive `X:`) / Linux FUSE3 + 26+ MIT engines (`plyfs-backends`) |
+| **`plyfs` Open Source (Full GPLv3)** | GPLv3 / GPLv2+ / LGPLv3 | GitHub Releases (`-full-gpl-0.5.4` & plugin pack) | Assembled in Release CI from `plyfs-plugins-gpl` (no GPL `.gitmodules` in `plyfs`!): WinFsp, Dokany 2, static MSVC `dwarfs.dll`, `ntfs-3g`, `fuse2fs` |
 | **Desktop GUI & Solid-Archive Engine** *(In Development)* | Roadmap | Website / Releases *(upcoming)* | Visual mount manager and fast random-read engine for large solid archives (7z / RAR5 / Zstd seekable) |
 
 ## 28+ Format & Plugin Ecosystem Overview
@@ -134,10 +134,10 @@ Runtime packages (MIT & Full-GPL builds available in [**Releases**](https://gith
 
 > **Which Windows edition should I pick?** Choose **MIT** for zero-driver `inspect`/`ls`/`cat` and built-in Windows ProjFS read-only directory mounts (SquashFS, EROFS, ISO, WIM, Ext2/3/4 RO, ZIP, VHDX, etc.). Choose **Full Desktop (GPLv3)** if you need `--cow` / `--rw` mounts, WinFsp / Dokany 2 drive-letter frontends, or `.dwarfs`, `ntfs-3g`, and writable `ext4` (`fuse2fs`) plugins.
 
-- **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.5.3-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.5.3.zip`
-- **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.5.3-x64.exe` with WinFsp 2.2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.5.3.zip` (with static MSVC `dwarfs.dll`)
-- **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.5.3-{x86_64,aarch64}-{glibc,static}.tar.gz`
-- **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `brew install plyfs/tap/plyfs` (or `plyfs/tap/cowgit`), `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.5.3-universal.tar.gz`
+- **Windows 10 1809+ / 11 (MIT)**: `plyfs-setup-0.5.4-x64.exe` wizard installer, `irm https://plyfs.github.io/install.ps1 | iex`, `scoop bucket add plyfs https://github.com/plyfs/scoop-bucket && scoop install plyfs`, or portable `plyfs-windows-x64-mit-0.5.4.zip`
+- **Windows 10 1809+ / 11 (Full Desktop / GPLv3)**: `irm https://plyfs.github.io/install-full.ps1 | iex` (launches `plyfs-setup-0.5.4-x64.exe` with WinFsp 2.2 + GPL plugins pre-selected), or portable `plyfs-windows-x64-full-gpl-0.5.4.zip` (with static MSVC `dwarfs.dll`)
+- **Linux (`glibc >= 2.28` / `static`, MIT)**: `curl -fsSL https://plyfs.github.io/install.sh | sh` (auto-detects `glibc` or falls back to `static`), `.deb` / `.rpm` / `.apk`, or portable `plyfs-linux-mit-0.5.4-{x86_64,aarch64}-{glibc,static}.tar.gz`
+- **macOS `13.0+` Universal (`arm64` + `x86_64`, MIT)**: `brew install plyfs/tap/plyfs` (or `plyfs/tap/cowgit`), `curl -fsSL https://plyfs.github.io/install.sh | sh`, or `plyfs-macos-mit-0.5.4-universal.tar.gz`
 
 ## 2-Line Compound Image Playground (14 KB Demo)
 
