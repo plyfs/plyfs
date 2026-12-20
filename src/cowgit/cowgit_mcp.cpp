@@ -1760,7 +1760,7 @@ std::string patch_codex_toml_config(const std::string &existing,
     return os.str();
 }
 
-enum class McpClientKind { Agy, Claude, Codex, Cursor };
+enum class McpClientKind { Agy, Claude, Codex, Cursor, Gemini };
 
 struct McpClientTarget {
     McpClientKind kind;
@@ -1784,7 +1784,10 @@ std::vector<McpClientTarget> build_mcp_targets(const fs::path &home) {
     McpClientTarget cursor{McpClientKind::Cursor, "cursor", "Cursor",
                            home / ".cursor" / "mcp.json",
                            fs::exists(home / ".cursor", ec)};
-    return {agy, claude, codex, cursor};
+    McpClientTarget gemini{McpClientKind::Gemini, "gemini", "Gemini CLI",
+                           home / ".gemini" / "settings.json",
+                           fs::exists(home / ".gemini" / "settings.json", ec) || fs::exists(home / ".gemini", ec)};
+    return {agy, claude, codex, cursor, gemini};
 }
 
 } // namespace
@@ -1800,32 +1803,38 @@ int cmd_mcp(const std::vector<std::string> &args,
     if (sub == "-h" || sub == "--help" || sub == "help") {
         std::printf(
             "Usage:\n"
-            "  cowgit mcp                                     Start stdio JSON-RPC 2.0 MCP server (11 tools)\n"
+            "  cowgit mcp                                     Start stdio JSON-RPC 2.0 MCP server (19 tools)\n"
+            "  cowgit mcp status [options]                    Inspect client MCP registration & runtime readiness\n"
             "  cowgit mcp install [targets...] [options]      Register cowgit MCP in agent configs\n"
-            "  cowgit mcp uninstall [targets...] [options]    Remove cowgit MCP from agent configs\n\n"
+            "  cowgit mcp uninstall [targets...] [options]    Remove cowgit MCP from agent configs\n"
+            "  cowgit setup [targets...] [options]            Zero-friction onboarding alias (status / install)\n\n"
             "Targets (defaults to auto-detecting installed clients):\n"
             "  --agy       Antigravity (~/.gemini/config/mcp_config.json)\n"
             "  --claude    Claude Code (~/.claude.json)\n"
             "  --codex     Codex CLI (~/.codex/config.toml)\n"
             "  --cursor    Cursor (~/.cursor/mcp.json)\n"
+            "  --gemini    Gemini CLI (~/.gemini/settings.json)\n"
             "  --all       All supported clients\n\n"
             "Options:\n"
             "  --command <path>   Override MCP binary command (default: cowgit)\n"
+            "  --home <dir>       Override user home directory for config lookup\n"
             "  -n, --dry-run      Preview changes without modifying config files\n"
             "  --json             Machine-readable JSON output\n");
         return 0;
     }
 
-    if (sub != "install" && sub != "uninstall") {
+    if (sub != "install" && sub != "uninstall" && sub != "status") {
         if (as_json) std::printf("{\"ok\":false,\"error\":%s}\n", json::quote("unknown mcp subcommand: " + sub).c_str());
         else std::fprintf(stderr, "cowgit: unknown mcp subcommand: %s\n", sub.c_str());
         return 2;
     }
 
+    const bool status_only = (sub == "status");
     const bool remove_only = (sub == "uninstall");
-    bool want_agy = false, want_claude = false, want_codex = false, want_cursor = false, want_all = false;
+    bool want_agy = false, want_claude = false, want_codex = false, want_cursor = false, want_gemini = false, want_all = false;
     bool dry_run = false;
     std::string command_val = "cowgit";
+    std::string home_override;
 
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string &a = args[i];
@@ -1833,9 +1842,11 @@ int cmd_mcp(const std::vector<std::string> &args,
         else if (a == "--claude") want_claude = true;
         else if (a == "--codex") want_codex = true;
         else if (a == "--cursor") want_cursor = true;
+        else if (a == "--gemini") want_gemini = true;
         else if (a == "--all") want_all = true;
         else if (a == "--dry-run" || a == "-n") dry_run = true;
         else if (a == "--command" && i + 1 < args.size()) command_val = args[++i];
+        else if (a == "--home" && i + 1 < args.size()) home_override = args[++i];
         else if (a == "-h" || a == "--help") {
             return cmd_mcp({"help"}, explicit_store_dir, as_json);
         } else {
@@ -1845,7 +1856,7 @@ int cmd_mcp(const std::vector<std::string> &args,
         }
     }
 
-    const fs::path home = get_user_home_dir();
+    const fs::path home = home_override.empty() ? get_user_home_dir() : fs::path(home_override);
     if (home.empty()) {
         if (as_json) std::printf("{\"ok\":false,\"error\":\"cannot determine user home directory (USERPROFILE/HOME unset)\"}\n");
         else std::fprintf(stderr, "cowgit: cannot determine user home directory (USERPROFILE/HOME unset)\n");
@@ -1853,14 +1864,83 @@ int cmd_mcp(const std::vector<std::string> &args,
     }
 
     const auto all_targets = build_mcp_targets(home);
-    const bool explicit_any = want_agy || want_claude || want_codex || want_cursor || want_all;
+    if (status_only) {
+        const EngineDoctorInfo eng = engine_doctor();
+        const fs::path env_tool = resolve_env_tool_script();
+        const std::string plyfs_bin = resolve_plyfs_cli_binary();
+        std::error_code pec;
+        const bool plyfs_found = !plyfs_bin.empty() &&
+            (fs::is_regular_file(fs::path(plyfs_bin), pec) ||
+             run_process({plyfs_bin, "--version"}, {}, 5000).exit_code == 0);
+
+        struct ClientStatus {
+            std::string id;
+            std::string name;
+            std::string config_path;
+            bool detected = false;
+            bool configured = false;
+        };
+        std::vector<ClientStatus> statuses;
+        for (const auto &t : all_targets) {
+            std::string content;
+            bool configured = false;
+            if (read_text_file(t.config_path, &content)) {
+                if (t.kind == McpClientKind::Codex) {
+                    configured = content.find("[mcp_servers.cowgit]") != std::string::npos;
+                } else {
+                    configured = content.find("\"cowgit\"") != std::string::npos &&
+                                 content.find("\"mcp\"") != std::string::npos;
+                }
+            }
+            statuses.push_back({t.id, t.display_name, to_generic_string(t.config_path), t.detected, configured});
+        }
+
+        if (as_json) {
+            std::printf("{\"ok\":true,\"action\":\"status\",\"tools_count\":19,"
+                        "\"engine_ready\":%s,\"engine_default\":%s,"
+                        "\"plyfs_cli_found\":%s,\"plyfs_bin\":%s,"
+                        "\"env_tool_found\":%s,\"env_tool_path\":%s,\"clients\":[",
+                        eng.ready ? "true" : "false",
+                        json::quote(eng.default_frontend).c_str(),
+                        plyfs_found ? "true" : "false",
+                        json::quote(plyfs_bin).c_str(),
+                        !env_tool.empty() ? "true" : "false",
+                        json::quote(to_generic_string(env_tool)).c_str());
+            for (std::size_t i = 0; i < statuses.size(); ++i) {
+                if (i > 0) std::printf(",");
+                std::printf("{\"id\":%s,\"name\":%s,\"config\":%s,\"detected\":%s,\"configured\":%s}",
+                            json::quote(statuses[i].id).c_str(),
+                            json::quote(statuses[i].name).c_str(),
+                            json::quote(statuses[i].config_path).c_str(),
+                            statuses[i].detected ? "true" : "false",
+                            statuses[i].configured ? "true" : "false");
+            }
+            std::printf("]}\n");
+        } else {
+            std::printf("CowGit & PlyFS MCP Setup Status (19 tools)\n");
+            std::printf("  engine    : %s (default=%s)\n", eng.ready ? "OK" : "NOT READY", eng.default_frontend.c_str());
+            std::printf("  plyfs cli : %s (%s)\n", plyfs_found ? "OK" : "MISSING", plyfs_bin.c_str());
+            std::printf("  env tool  : %s%s\n", env_tool.empty() ? "MISSING" : "OK",
+                        env_tool.empty() ? "" : (" (" + to_generic_string(env_tool) + ")").c_str());
+            std::printf("Clients:\n");
+            for (const auto &st : statuses) {
+                const char *tag = st.configured ? "configured" : (st.detected ? "detected" : "not_found");
+                std::printf("  [%-10s] %-11s -> %s\n", tag, st.name.c_str(), st.config_path.c_str());
+            }
+            std::printf("Tip: run `cowgit setup --all` (or `cowgit setup --claude|--cursor|--codex|--gemini|--agy`) to register.\n");
+        }
+        return 0;
+    }
+
+    const bool explicit_any = want_agy || want_claude || want_codex || want_cursor || want_gemini || want_all;
     std::vector<McpClientTarget> selected;
     for (const auto &t : all_targets) {
         bool pick = want_all ||
                     (t.kind == McpClientKind::Agy && want_agy) ||
                     (t.kind == McpClientKind::Claude && want_claude) ||
                     (t.kind == McpClientKind::Codex && want_codex) ||
-                    (t.kind == McpClientKind::Cursor && want_cursor);
+                    (t.kind == McpClientKind::Cursor && want_cursor) ||
+                    (t.kind == McpClientKind::Gemini && want_gemini);
         if (!explicit_any) pick = t.detected;
         if (pick) selected.push_back(t);
     }
@@ -1868,7 +1948,7 @@ int cmd_mcp(const std::vector<std::string> &args,
     if (selected.empty()) {
         const std::string msg = "no supported AI agent config directories detected under " +
                                 to_generic_string(home) +
-                                " (pass --agy, --claude, --codex, --cursor, or --all)";
+                                " (pass --agy, --claude, --codex, --cursor, --gemini, or --all)";
         if (as_json) {
             std::printf("{\"ok\":true,\"dry_run\":%s,\"targets\":[] ,\"note\":%s}\n",
                         dry_run ? "true" : "false", json::quote(msg).c_str());

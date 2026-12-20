@@ -111,8 +111,10 @@ void print_usage() {
         "  prune [dir] [--dry-run]           Clean orphaned store entries\n"
         "  doctor                            Check Git, mount engine, shim, and workspace readiness\n\n"
         "AI Agent & Git Integration:\n"
-        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (11 sandbox & worktree tools)\n"
-        "  mcp install [--agy|--claude|--codex|--cursor]  Register CowGit MCP in agent configs\n"
+        "  mcp                               Start stdio JSON-RPC 2.0 MCP server (19 PlyFS & CowGit tools)\n"
+        "  mcp status|install|uninstall [--agy|--claude|--codex|--cursor|--gemini|--all]\n"
+        "                                    Check or register CowGit MCP in AI agent configs\n"
+        "  setup [targets...] [options]      Zero-friction onboarding alias (mcp status / mcp install)\n"
         "  shim <enable|disable|status>      Manage opt-in reversible PATH Git shim\n\n"
         "Options:\n"
         "  --store-dir <dir>                 Override .cowgit/ store root\n"
@@ -3824,6 +3826,16 @@ int main(int argc, char **argv) {
 
     if (cmd == "_mount-worker") return engine_run_worker(sub);
     if (cmd == "mcp") return cmd_mcp(sub, explicit_store_dir, as_json);
+    if (cmd == "setup") {
+        if (sub.empty()) return cmd_mcp({"status"}, explicit_store_dir, as_json);
+        if (sub[0] == "status" || sub[0] == "install" || sub[0] == "uninstall" ||
+            sub[0] == "help" || sub[0] == "-h" || sub[0] == "--help") {
+            return cmd_mcp(sub, explicit_store_dir, as_json);
+        }
+        std::vector<std::string> fwd = {"install"};
+        fwd.insert(fwd.end(), sub.begin(), sub.end());
+        return cmd_mcp(fwd, explicit_store_dir, as_json);
+    }
     if (cmd == "shim") return cmd_shim(sub, as_json);
     if (cmd == "workspace") return cmd_workspace(sub, explicit_store_dir, as_json);
     if (cmd == "sandbox") return cmd_sandbox(sub, explicit_store_dir, as_json);
