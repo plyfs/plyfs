@@ -23,7 +23,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <aclapi.h>
 #include <io.h>
+#include <shlobj.h>
 #include <windows.h>
 #endif
 
@@ -148,6 +150,7 @@ inline int run_update_cli(const char *cli_name,
     bool status_only = false;
     bool check_only = false;
     bool check_bg = false;
+    bool apply_elevated = false;
     bool stage_only = false;
     bool yes_flag = false;
     bool json = false;
@@ -158,6 +161,7 @@ inline int run_update_cli(const char *cli_name,
         if (std::wcscmp(argv[i], L"--status") == 0) status_only = true;
         else if (std::wcscmp(argv[i], L"--check") == 0) check_only = true;
         else if (std::wcscmp(argv[i], L"--check-bg") == 0) check_bg = true;
+        else if (std::wcscmp(argv[i], L"--apply-elevated") == 0) apply_elevated = true;
         else if (std::wcscmp(argv[i], L"--stage") == 0) stage_only = true;
         else if (std::wcscmp(argv[i], L"--yes") == 0 || std::wcscmp(argv[i], L"-y") == 0) yes_flag = true;
         else if (std::wcscmp(argv[i], L"--json") == 0) json = true;
@@ -191,7 +195,8 @@ inline int run_update_cli(const char *cli_name,
         }
     }
 
-    const auto cfg_res = plyfs::config::load_effective_config(false);
+    // In elevated SYSTEM mode, load system config only (never trust user-level config.toml).
+    const auto cfg_res = plyfs::config::load_effective_config(apply_elevated);
     const auto &cfg = cfg_res.config;
     const auto meta = load_effective_install_meta();
     const std::string state_path = plyfs::update::resolve_update_state_path();
@@ -271,11 +276,16 @@ inline int run_update_cli(const char *cli_name,
     }
 
     const int64_t now_unix = static_cast<int64_t>(std::time(nullptr));
-    if (check_bg) {
+    if (check_bg || apply_elevated) {
         if (cfg.update_mode == "off") return 0;
-        const int64_t interval_sec = static_cast<int64_t>(cfg.update_check_interval_hours) * 3600LL;
-        if (state.last_checked_unix > 0 && (now_unix - state.last_checked_unix) < interval_sec) {
+        if (apply_elevated && cfg.update_mode != "auto" && !yes_flag) {
             return 0;
+        }
+        if (check_bg) {
+            const int64_t interval_sec = static_cast<int64_t>(cfg.update_check_interval_hours) * 3600LL;
+            if (state.last_checked_unix > 0 && (now_unix - state.last_checked_unix) < interval_sec) {
+                return 0;
+            }
         }
     }
 
@@ -371,10 +381,70 @@ inline int run_update_cli(const char *cli_name,
         return 0;
     }
 
-    // Download verified asset into staging directory and check SHA-256 + size
+    // Driver upgrade policy gate: never silently push a kernel driver reboot in background auto mode.
+    if (apply_elevated && eval.manifest.requires_driver_upgrade && !cfg.update_auto_driver) {
+        stage_only = true;
+    }
+
+    // Download verified asset into staging directory and check SHA-256 + size.
+    // Anti-LPE: in --apply-elevated mode, MUST stage inside SYSTEM/Admin-only ProgramData directory
+    // with Reparse Point rejection and protected DACL (never %TEMP% or user-writable %LOCALAPPDATA%).
     std::string stage_dir;
 #ifdef _WIN32
-    if (const char *la = std::getenv("LOCALAPPDATA"); la && *la) {
+    if (apply_elevated) {
+        std::wstring pd_root;
+        PWSTR known = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &known)) && known) {
+            pd_root.assign(known);
+            CoTaskMemFree(known);
+        }
+        if (pd_root.empty()) {
+            std::fprintf(stderr, "%s: update --apply-elevated: cannot resolve ProgramData\n", cli_name);
+            return 1;
+        }
+        std::wstring plyfs_pd = pd_root + L"\\PlyFS";
+        std::wstring prot_stage = plyfs_pd + L"\\updater-staging";
+        CreateDirectoryW(plyfs_pd.c_str(), nullptr);
+        CreateDirectoryW(prot_stage.c_str(), nullptr);
+        const DWORD attr1 = GetFileAttributesW(plyfs_pd.c_str());
+        const DWORD attr2 = GetFileAttributesW(prot_stage.c_str());
+        if (attr1 == INVALID_FILE_ATTRIBUTES || (attr1 & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            attr2 == INVALID_FILE_ATTRIBUTES || (attr2 & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            std::fprintf(stderr, "%s: update --apply-elevated: refused reparse point in staging path\n", cli_name);
+            return 1;
+        }
+        BYTE sys_sid[SECURITY_MAX_SID_SIZE]{};
+        BYTE adm_sid[SECURITY_MAX_SID_SIZE]{};
+        DWORD sys_sz = sizeof(sys_sid), adm_sz = sizeof(adm_sid);
+        if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, sys_sid, &sys_sz) ||
+            !CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adm_sid, &adm_sz)) {
+            return 1;
+        }
+        EXPLICIT_ACCESSW ea[2]{};
+        ea[0].grfAccessPermissions = GENERIC_ALL;
+        ea[0].grfAccessMode = SET_ACCESS;
+        ea[0].grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+        ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[0].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea[0].Trustee.ptstrName = reinterpret_cast<LPWSTR>(sys_sid);
+        ea[1] = ea[0];
+        ea[1].Trustee.ptstrName = reinterpret_cast<LPWSTR>(adm_sid);
+        PACL dacl = nullptr;
+        if (SetEntriesInAclW(2, ea, nullptr, &dacl) != ERROR_SUCCESS || !dacl) {
+            return 1;
+        }
+        const DWORD acl_rc = SetNamedSecurityInfoW(
+            prot_stage.data(), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, dacl, nullptr);
+        LocalFree(dacl);
+        if (acl_rc != ERROR_SUCCESS) {
+            std::fprintf(stderr, "%s: update --apply-elevated: failed to harden staging ACL (%lu)\n", cli_name, acl_rc);
+            return 1;
+        }
+        stage_dir = update_wide_to_utf8(prot_stage.c_str());
+        yes_flag = true;
+    } else if (const char *la = std::getenv("LOCALAPPDATA"); la && *la) {
         stage_dir = std::string(la) + "\\PlyFS\\staged-upgrade";
     }
 #endif

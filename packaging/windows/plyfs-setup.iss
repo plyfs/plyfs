@@ -109,6 +109,10 @@ english.TaskInstallService=Install and start PlyFS Windows Service (enables Expl
 chinesesimplified.TaskInstallService=安装并启动 PlyFS Windows 服务（启用资源管理器右键菜单与后台挂载）
 english.TaskRegisterShell=Add Explorer context menu (PlyFS cascading menu & folder unmount; requires PlyFS Windows Service)
 chinesesimplified.TaskRegisterShell=添加资源管理器右键菜单（PlyFS 级联菜单与目录卸载，依赖 PlyFS Windows 服务）
+english.TaskAutoUpdate=Optional: Enable zero-UAC automatic background updates (Ed25519 verified; skips active mounts & auto-rolls back on error)
+chinesesimplified.TaskAutoUpdate=可选：启用免 UAC 后台自动更新（Ed25519 签名校验；活跃挂载自动避让，异常自动回滚）
+english.TaskUpdateCheck=Enable daily background update notifications (non-intrusive Toast & CLI hint)
+chinesesimplified.TaskUpdateCheck=启用每日后台更新提醒（轻量系统通知与命令行非阻塞提示）
 english.TaskGplPlugins=Optional: Online download & install GPL/LGPL plugins (WinFsp / Dokany 2 frontends, DwarFS, ntfs-3g, fuse2fs)
 chinesesimplified.TaskGplPlugins=可选：在线下载并安装 GPL/LGPL 扩展插件（WinFsp / Dokany 2 前端、DwarFS、ntfs-3g、fuse2fs）
 english.TaskGplPluginsInstalled=Optional GPL/LGPL plugins (already installed for v%1)
@@ -293,6 +297,8 @@ Name: "installdokany"; Description: "{cm:TaskInstallDokanyBundled}"; Flags: unch
 Name: "installdokany"; Description: "{cm:TaskInstallDokany}"; Flags: unchecked
 #endif
 Name: "enableprojfs"; Description: "{cm:TaskEnableProjFs}"; Flags: unchecked
+Name: "updatecheck"; Description: "{cm:TaskUpdateCheck}"
+Name: "autoupdate"; Description: "{cm:TaskAutoUpdate}"; Check: IsAdminInstallMode; Flags: unchecked
 
 [Files]
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Excludes: "prereq\Dokan_x64.msi,prereq\winfsp-2.2.26323.msi"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace uninsrestartdelete
@@ -2260,6 +2266,53 @@ begin
     Log('Upgrade rollback restore failed (robocopy exit=' + IntToStr(ResultCode) + ')');
 end;
 
+procedure WriteInstallMetaAndUpdateTasks(const AppDir, BinDir, PlyfsExe: string);
+var
+  Edition, InstallMode, ElevatedStr, JsonText: string;
+  DummyCode: Integer;
+begin
+  if not FileExists(PlyfsExe) then
+    Exit;
+  if FileExists(BinDir + '\plugins\dwarfs-backend.dll') then
+    Edition := 'full-gpl'
+  else
+    Edition := 'mit';
+  if IsAdminInstallMode then
+    InstallMode := 'machine'
+  else
+    InstallMode := 'user';
+  if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then
+    ElevatedStr := 'true'
+  else
+    ElevatedStr := 'false';
+
+  JsonText :=
+    '{' + #13#10 +
+    '  "schema_version": 1,' + #13#10 +
+    '  "edition": "' + Edition + '",' + #13#10 +
+    '  "channel": "stable",' + #13#10 +
+    '  "install_mode": "' + InstallMode + '",' + #13#10 +
+    '  "elevated_updater_registered": ' + ElevatedStr + #13#10 +
+    '}' + #13#10;
+  SaveStringToFile(AppDir + '\install-meta.json', JsonText, False);
+
+  if IsAdminInstallMode and WizardIsTaskSelected('autoupdate') then begin
+    Exec('schtasks.exe',
+         '/Create /F /TN "PlyFS-AutoUpdate" /RU SYSTEM /RL HIGHEST /SC DAILY /ST 03:30 /TR "\"' + PlyfsExe + '\" update --apply-elevated"',
+         '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  end else if IsAdminInstallMode then begin
+    Exec('schtasks.exe', '/Delete /F /TN "PlyFS-AutoUpdate"', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  end;
+
+  if WizardIsTaskSelected('updatecheck') then begin
+    Exec('schtasks.exe',
+         '/Create /F /TN "PlyFS-UpdateCheck" /SC DAILY /ST 10:00 /TR "\"' + PlyfsExe + '\" update --check-bg"',
+         '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  end else begin
+    Exec('schtasks.exe', '/Delete /F /TN "PlyFS-UpdateCheck"', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, BinDir, SvcExe, ActiveSvcExe, ShellExe, PsExe, SysDir: string;
@@ -2477,6 +2530,8 @@ begin
     Log('Post-upgrade smoke check passed (exit=0).');
   end;
 
+  WriteInstallMetaAndUpdateTasks(ExpandConstant('{app}'), BinDir, PlyfsExe);
+
   if GDriverRebootRequired and (not WizardSilent) then begin
     MsgBox(CustomMessage('DriverRebootHint'), mbInformation, MB_OK);
   end;
@@ -2506,6 +2561,8 @@ begin
       Exec(BinDir + '\cowgit.exe', 'shim disable', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
     end;
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'PlyFSManager');
+    Exec('schtasks.exe', '/Delete /F /TN "PlyFS-UpdateCheck"', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
+    Exec('schtasks.exe', '/Delete /F /TN "PlyFS-AutoUpdate"', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
     ShellExe := BinDir + '\plyfs-shell-register.exe';
     if FileExists(ShellExe) then
       Exec(ShellExe, 'unregister --product-dir "' + BinDir + '"', '', SW_HIDE, ewWaitUntilTerminated, DummyCode);
