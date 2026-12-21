@@ -186,6 +186,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     img_bytes = out_img.stat().st_size
     ratio = (img_bytes / src_bytes) if src_bytes > 0 else 0.0
+    lockfile_sha256 = hashlib.sha256(lockfile.read_bytes()).hexdigest() if lockfile else ""
+    mount_target = (args.mount or src.name).replace("\\", "/").strip("/")
     meta = {
         "key": key,
         "name": args.name or src.name,
@@ -193,6 +195,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
         "image_path": out_img.resolve().as_posix(),
         "source_dir": src.as_posix(),
         "lockfile": lockfile.as_posix() if lockfile else "",
+        "lockfile_sha256": lockfile_sha256,
+        "mount_target": mount_target,
         "files": n_files,
         "dirs": n_dirs,
         "source_bytes": src_bytes,
@@ -201,6 +205,20 @@ def cmd_capture(args: argparse.Namespace) -> int:
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    if lockfile_sha256:
+        idx_dir = store / "lockindex"
+        idx_dir.mkdir(parents=True, exist_ok=True)
+        idx_meta = {
+            "lockfile_sha256": lockfile_sha256,
+            "lockfile_name": lockfile.name,
+            "mount_target": mount_target,
+            "source_path": out_img.resolve().as_posix(),
+            "name": meta["name"],
+            "created_at": meta["created_at"],
+        }
+        (idx_dir / f"{lockfile_sha256}.json").write_text(
+            json.dumps(idx_meta, indent=2) + "\n", encoding="utf-8"
+        )
 
     print(
         f"Captured env '{meta['name']}' -> {out_img}\n"

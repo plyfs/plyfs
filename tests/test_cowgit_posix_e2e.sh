@@ -1074,4 +1074,117 @@ assert "target/raw.bin" in paths, paths
   grep -qx 'UNSET' "$ENV_OUT_OFF"
 fi
 
+echo "--- 23) Phase 3: Lockfile-Hash Env Index (env register/resolve & worktree add --env auto) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  P3_STORE="$WORK/env_store_p3"
+  P3_REPO="$WORK/lockfile_env_repo"
+  P3_DEPS_V1="$WORK/deps_node_v1"
+  mkdir -p "$P3_STORE" "$P3_REPO" "$P3_DEPS_V1/left-pad"
+  printf 'module.exports = "v1-from-env";\n' > "$P3_DEPS_V1/left-pad/index.js"
+
+  git -C "$P3_REPO" init -q
+  git -C "$P3_REPO" config user.email "e2e@plyfs.local"
+  git -C "$P3_REPO" config user.name "PlyFS E2E"
+  printf '{"name":"p3-demo"}\n' > "$P3_REPO/package.json"
+  printf '{"lockfileVersion":3,"version":"1.0.0"}\n' > "$P3_REPO/package-lock.json"
+  git -C "$P3_REPO" add package.json package-lock.json
+  git -C "$P3_REPO" commit -q -m "v1 lockfile"
+
+  git -C "$P3_REPO" checkout -q -b branch-v2
+  printf '{"lockfileVersion":3,"version":"2.0.0-different"}\n' > "$P3_REPO/package-lock.json"
+  git -C "$P3_REPO" commit -q -am "v2 lockfile"
+  git -C "$P3_REPO" checkout -q -
+
+  # 23a) Register v1 deps keyed by exact SHA-256 of v1 package-lock.json
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" --json env register "$P3_DEPS_V1" \
+    --lockfile "$P3_REPO/package-lock.json" --mount node_modules --name node-v1 | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and len(d["lockfile_sha256"]) == 64, d
+'
+
+  # 23b) `env resolve` hits on HEAD (v1) and misses on branch-v2 (different lockfile hash)
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json env resolve | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+ms = [m for m in d["matches"] if m["lockfile"] == "package-lock.json"]
+assert len(ms) == 1 and ms[0]["matched"] is True and ms[0]["mount_target"] == "node_modules", ms
+'
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json env resolve --ref branch-v2 | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+ms = [m for m in d["matches"] if m["lockfile"] == "package-lock.json"]
+assert len(ms) == 1 and ms[0]["matched"] is False, ms
+'
+
+  # 23c) `worktree add --env auto` mounts v1 node_modules on matching lockfile, NEVER on mismatched branch-v2
+  WT_ENV_HIT="$WORK/wt_p3_env_hit"
+  WT_ENV_MISS="$WORK/wt_p3_env_miss"
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json worktree add "$WT_ENV_HIT" -b feat/p3-hit --env auto | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and len(d.get("env_submounts", [])) == 1, d
+'
+  grep -q 'v1-from-env' "$WT_ENV_HIT/node_modules/left-pad/index.js"
+
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json worktree add "$WT_ENV_MISS" -b feat/p3-miss branch-v2 --env auto | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d.get("env_submounts", []) == [], d
+'
+  [ ! -e "$WT_ENV_MISS/node_modules/left-pad/index.js" ]
+
+  "$COWGIT" -C "$P3_REPO" worktree remove "$WT_ENV_HIT" --force --purge >/dev/null
+  "$COWGIT" -C "$P3_REPO" worktree remove "$WT_ENV_MISS" --force --purge >/dev/null
+fi
+
+echo "--- 24) Phase 3: General Non-Git Directory Sandbox (cowgit env sandbox & cowgit env run) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  PLAIN_DIR="$WORK/plain_non_git_workspace"
+  mkdir -p "$PLAIN_DIR/sub"
+  printf 'mode=prod\n' > "$PLAIN_DIR/config.ini"
+  printf 'hello-plain\n' > "$PLAIN_DIR/sub/data.txt"
+
+  # 24a) Create non-Git sandbox via `cowgit env sandbox create`
+  PSB_OUT="$("$COWGIT" --json env sandbox create "$PLAIN_DIR" --name plain-sb)"
+  PSB_ID="$(printf '%s' "$PSB_OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["git_dir"] == "", d
+print(d["id"])
+')"
+  PSB_VIEW="$(printf '%s' "$PSB_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+
+  grep -qx 'mode=prod' "$PSB_VIEW/config.ini"
+  [ ! -e "$PSB_VIEW/.git" ]
+
+  # 24b) Mutate inside sandbox -> original plain dir untouched
+  printf 'mode=staging\n' > "$PSB_VIEW/config.ini"
+  printf 'created-in-sandbox\n' > "$PSB_VIEW/extra.txt"
+  grep -qx 'mode=prod' "$PLAIN_DIR/config.ini"
+  [ ! -e "$PLAIN_DIR/extra.txt" ]
+
+  # 24c) `env sandbox diff` reports both changes; `promote` cleanly rejects non-Git sandbox
+  "$COWGIT" -C "$PLAIN_DIR" --json env sandbox diff "$PSB_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "config.ini" in paths and "extra.txt" in paths, paths
+'
+  PROMOTE_ERR="$("$COWGIT" -C "$PLAIN_DIR" env sandbox promote "$PSB_ID" --branch nope 2>&1 || true)"
+  echo "$PROMOTE_ERR" | grep -q 'Git-backed sandbox'
+
+  # 24d) `env sandbox apply` writes changes back to plain dir, then `destroy` cleans up
+  "$COWGIT" -C "$PLAIN_DIR" env sandbox apply "$PSB_ID" >/dev/null
+  grep -qx 'mode=staging' "$PLAIN_DIR/config.ini"
+  grep -qx 'created-in-sandbox' "$PLAIN_DIR/extra.txt"
+  "$COWGIT" -C "$PLAIN_DIR" env sandbox destroy "$PSB_ID" --force --purge >/dev/null
+
+  # 24e) `cowgit env run` works on non-Git directory with automatic discard
+  "$COWGIT" -C "$PLAIN_DIR" env run --on-exit discard -- sh -c 'printf "tmp\n" > ephemeral.txt && grep -qx "mode=staging" config.ini' >/dev/null
+  [ ! -e "$PLAIN_DIR/ephemeral.txt" ]
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

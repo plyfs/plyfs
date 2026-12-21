@@ -330,7 +330,13 @@ bool engine_mount(const StoreEntry &entry,
     std::vector<std::string> argv = {overlay_bin};
 
     if (entry.kind == EntryKind::Sandbox) {
-        if (entry.include_dirty && !opts.base_is_managed_repo) {
+        if (entry.git_dir_abs.empty()) {
+            // Non-Git general directory sandbox (Phase 3): plain 1:1 CoW directory lower.
+            argv.insert(argv.end(), {
+                "--lower", entry.base_repo,
+                "--lower-type", "dir",
+            });
+        } else if (entry.include_dirty && !opts.base_is_managed_repo) {
             // Native repo 1:1 filtered directory lower (inherits dirty edits + node_modules/target)
             // with top-level `.git` excluded and virtual read-only `/.git` redirected to sandbox/.git!
             argv.insert(argv.end(), {

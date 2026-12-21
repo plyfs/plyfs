@@ -1,6 +1,6 @@
 # RFC: Orthogonal Architecture for `plyfs env`, Sandbox, and `cowgit`
 
-- **Status**: Draft (Design Consensus)
+- **Status**: Implemented (Phases 1–3)
 - **Date**: 2026-12-21
 - **Scope**: `plyfs` Runtime, `plyfs env` (Images & Sandboxes), `cowgit` (Git-Compatible CoW Workspace), and Configuration Layering
 

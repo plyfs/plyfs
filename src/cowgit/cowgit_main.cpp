@@ -194,25 +194,49 @@ bool create_sandbox_impl(const fs::path &base_path,
                          const std::vector<std::string> &cli_submounts = {},
                          const std::string &upper_backend = "",
                          const std::vector<std::string> &cli_scratch = {},
-                         bool no_profile = false) {
+                         bool no_profile = false,
+                         bool env_auto = false) {
     BaseRepoInfo base;
-    if (!detect_base_repo(base_path, explicit_store_dir, &base, err_out)) {
-        return false;
-    }
-    if (!ensure_cowgit_root(base.cowgit_root, false, err_out)) {
-        return false;
-    }
-    ensure_cowgit_excluded(base);
+    std::string detect_err;
+    bool is_git_repo = detect_base_repo(base_path, explicit_store_dir, &base, &detect_err);
+    fs::path root_dir;
+    fs::path cowgit_root;
+    std::error_code ec;
 
-    const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
+    if (is_git_repo) {
+        root_dir = base.repo_root;
+        cowgit_root = base.cowgit_root;
+    } else {
+        // Phase 3: General non-Git directory sandbox support
+        const fs::path abs_base = normalize_abs_path(base_path);
+        if (!fs::is_directory(abs_base, ec)) {
+            if (err_out) *err_out = detect_err.empty() ? ("base directory does not exist: " + abs_base.string()) : detect_err;
+            return false;
+        }
+        if (!include_dirty) {
+            if (err_out) *err_out = "--no-dirty requires a Git repository (non-Git directory sandboxes always mount the directory as lower)";
+            return false;
+        }
+        root_dir = abs_base;
+        cowgit_root = resolve_cowgit_root(abs_base, explicit_store_dir);
+    }
+
+    if (!ensure_cowgit_root(cowgit_root, false, err_out)) {
+        return false;
+    }
+    if (is_git_repo) {
+        ensure_cowgit_excluded(base);
+    }
+
+    const std::string repo_slug = sanitize_slug(root_dir.filename().string(), "dir");
     const std::string sb_slug = sanitize_slug(name_opt.empty() ? "sb" : name_opt, "sb");
-    const std::string short_id = generate_short_id(base.repo_root.string() + sb_slug);
+    const std::string short_id = generate_short_id(root_dir.string() + sb_slug);
     const std::string entry_id = repo_slug + "__" + sb_slug + "-" + short_id;
 
-    const fs::path sb_dir = base.cowgit_root / "sandboxes" / entry_id;
-    const RepoCowgitConfig rcfg = load_repo_config(base.repo_root);
+    const fs::path sb_dir = cowgit_root / "sandboxes" / entry_id;
+    const RepoCowgitConfig rcfg = load_repo_config(root_dir);
     fs::path view_dir;
-    if (!resolve_entry_mount_point(base.repo_root, sb_dir / "view", rcfg, entry_id, "", &view_dir, err_out)) {
+    if (!resolve_entry_mount_point(root_dir, sb_dir / "view", rcfg, entry_id, "", &view_dir, err_out)) {
         return false;
     }
     const fs::path git_dir = sb_dir / ".git";
@@ -220,7 +244,6 @@ bool create_sandbox_impl(const fs::path &base_path,
     const fs::path snaps_dir = sb_dir / "snapshots";
     const fs::path meta_dir = sb_dir / "meta";
 
-    std::error_code ec;
     fs::create_directories(cow_dir, ec);
     fs::create_directories(snaps_dir, ec);
     fs::create_directories(meta_dir, ec);
@@ -237,52 +260,66 @@ bool create_sandbox_impl(const fs::path &base_path,
     const bool disable_symlinks = false;
 #endif
 
-    if (!init_sandbox_git_dir(base, git_dir, base.cowgit_root / "cache", include_dirty,
-                              err_out, disable_symlinks)) {
-        fs::remove_all(sb_dir, ec);
-        return false;
+    if (is_git_repo) {
+        if (!init_sandbox_git_dir(base, git_dir, cowgit_root / "cache", include_dirty,
+                                  err_out, disable_symlinks)) {
+            fs::remove_all(sb_dir, ec);
+            return false;
+        }
     }
 
     StoreEntry e;
     e.kind = EntryKind::Sandbox;
     e.id = entry_id;
     e.name = name_opt.empty() ? sb_slug : name_opt;
-    e.base_repo = to_generic_string(base.repo_root);
+    e.base_repo = to_generic_string(root_dir);
     e.store_dir_abs = to_generic_string(sb_dir);
-    e.store_dir_rel = to_generic_string(fs::relative(sb_dir, base.cowgit_root, ec));
+    e.store_dir_rel = to_generic_string(fs::relative(sb_dir, cowgit_root, ec));
     e.mount_point_abs = to_generic_string(view_dir);
-    e.mount_point_rel = to_generic_string(fs::relative(view_dir, base.cowgit_root, ec));
-    e.git_dir_abs = to_generic_string(git_dir);
+    e.mount_point_rel = to_generic_string(fs::relative(view_dir, cowgit_root, ec));
+    e.git_dir_abs = is_git_repo ? to_generic_string(git_dir) : "";
     e.cow_dir_abs = to_generic_string(cow_dir);
     e.snapshots_dir_abs = to_generic_string(snaps_dir);
     e.meta_dir_abs = to_generic_string(meta_dir);
-    e.branch = base.head_branch;
-    e.base_commit = base.head_commit;
+    e.branch = is_git_repo ? base.head_branch : "";
+    e.base_commit = is_git_repo ? base.head_commit : "";
     e.frontend = resolved_frontend;
     e.upper_backend = resolve_upper_backend(upper_backend, rcfg.upper_mode, resolved_frontend);
     e.include_dirty = include_dirty;
 
     // For clean sandboxes or managed-repo bases, also inherit configured ignored deps
-    if (!include_dirty || base.kind == BaseRepoKind::ManagedCowgit) {
-        e.share_ignored = normalize_share_ignored(rcfg.share_ignored, base.repo_root);
+    if (is_git_repo && (!include_dirty || base.kind == BaseRepoKind::ManagedCowgit)) {
+        e.share_ignored = normalize_share_ignored(rcfg.share_ignored, root_dir);
     }
-    // Composite env submounts (CLI --submount overrides/extends .cowgit.toml [env.*])
+    // Composite env submounts (CLI --submount > --env auto lockfile match > config [env.*])
     {
         std::vector<std::string> raw_sm = cli_submounts;
+        if (env_auto) {
+            const auto matches = resolve_auto_env_matches(
+                root_dir, is_git_repo ? base.common_git_dir.string() : "", "",
+                no_profile || rcfg.no_profile);
+            for (const auto &m : matches) {
+                if (m.matched && !m.mount_target.empty() && !m.source_path.empty()) {
+                    raw_sm.push_back(m.mount_target + "=" + m.source_path);
+                }
+            }
+        }
         raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
-        e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
+        e.env_submounts = normalize_env_submounts(raw_sm, root_dir);
     }
     {
         const ProfileDetectionResult prof =
-            detect_ecosystem_profiles(base.repo_root, no_profile || rcfg.no_profile);
+            detect_ecosystem_profiles(root_dir, no_profile || rcfg.no_profile);
         e.active_profiles = prof.matched_profiles;
         std::vector<std::string> raw_scratch = cli_scratch;
         raw_scratch.insert(raw_scratch.end(), rcfg.scratch_paths.begin(), rcfg.scratch_paths.end());
         raw_scratch.insert(raw_scratch.end(), prof.scratch_paths.begin(), prof.scratch_paths.end());
         e.scratch_submounts = materialize_scratch_submounts(raw_scratch, sb_dir);
     }
-    append_submounts_to_git_exclude(git_dir, e.env_submounts);
-    append_submounts_to_git_exclude(git_dir, e.scratch_submounts);
+    if (is_git_repo) {
+        append_submounts_to_git_exclude(git_dir, e.env_submounts);
+        append_submounts_to_git_exclude(git_dir, e.scratch_submounts);
+    }
 
     if (!write_entry_state(e, err_out)) {
         fs::remove_all(sb_dir, ec);
@@ -292,7 +329,7 @@ bool create_sandbox_impl(const fs::path &base_path,
     MountOptions mopts;
     mopts.frontend = frontend;
     mopts.upper_backend = e.upper_backend;
-    mopts.base_is_managed_repo = (base.kind == BaseRepoKind::ManagedCowgit);
+    mopts.base_is_managed_repo = (is_git_repo && base.kind == BaseRepoKind::ManagedCowgit);
     if (mopts.base_is_managed_repo) {
         mopts.base_repo_cow_dir = base.managed_entry.cow_dir_abs;
     }
@@ -303,7 +340,7 @@ bool create_sandbox_impl(const fs::path &base_path,
         return false;
     }
 
-    if (!upsert_registry_entry(base.cowgit_root, e, err_out)) {
+    if (!upsert_registry_entry(cowgit_root, e, err_out)) {
         engine_unmount(e, false);
         cleanup_external_mountpoint(e);
         fs::remove_all(sb_dir, ec);
@@ -1021,12 +1058,29 @@ int cmd_salvage(const std::vector<std::string> &args,
     return 0;
 }
 
+int cmd_sandbox(const std::vector<std::string> &args,
+                const std::string &explicit_store_dir,
+                bool as_json);
+int cmd_run(const std::vector<std::string> &args,
+            const std::string &explicit_store_dir,
+            bool as_json);
+
 int cmd_env(const std::vector<std::string> &args,
             const std::string &explicit_store_dir,
             bool as_json) {
     if (args.empty() || args[0] == "-h" || args[0] == "--help") {
         std::printf(
             "Usage: cowgit env <subcommand> [args...]\n\n"
+            "Ecosystem Profiles & Lockfile-Hash Auto-Matching:\n"
+            "  inspect [dir] [--no-profile] [--json]\n"
+            "                                    Inspect detected profiles, scratch paths, lockfile bindings & env vars\n"
+            "  register <src> --lockfile <f> [--mount <rel>] [--name <n>] [--json]\n"
+            "                                    Register an env image or dir keyed by exact lockfile SHA-256\n"
+            "  resolve [dir] [--ref <git-ref>] [--no-profile] [--json]\n"
+            "                                    Resolve lockfile-matched env submounts (--env auto preview)\n\n"
+            "General CoW Sandboxes (works on ANY Git or non-Git directory):\n"
+            "  sandbox <create|list|snapshot|reset|reset-env|diff|apply|destroy> [...]\n"
+            "  run [options] [--] <cmd...>       Run command in an instant CoW sandbox of current directory\n\n"
             "Indexed DwarFS Snapshot Store:\n"
             "  seal <dir> [--bind <repo>] [--mount <rel>] [--name <n>] [--json]\n"
             "                                    Seal directory into indexed .plyenv DwarFS snapshot\n"
@@ -1154,6 +1208,129 @@ int cmd_env(const std::vector<std::string> &args,
         }
         return reset_env_entry_impl(entry, mount_prefix, as_json);
     }
+    if (sub == "sandbox") {
+        std::vector<std::string> sub_args(args.begin() + 1, args.end());
+        return cmd_sandbox(sub_args, explicit_store_dir, as_json);
+    }
+    if (sub == "run") {
+        std::vector<std::string> sub_args(args.begin() + 1, args.end());
+        return cmd_run(sub_args, explicit_store_dir, as_json);
+    }
+    if (sub == "register") {
+        std::string source_path;
+        std::string lockfile_path;
+        std::string mount_target;
+        std::string name;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit env register <source_path> --lockfile <file> [--mount <rel>] [--name <n>] [--json]\n");
+                return 0;
+            } else if (args[i] == "--lockfile" && i + 1 < args.size()) {
+                lockfile_path = args[++i];
+            } else if ((args[i] == "--mount" || args[i] == "-m") && i + 1 < args.size()) {
+                mount_target = args[++i];
+            } else if (args[i] == "--name" && i + 1 < args.size()) {
+                name = args[++i];
+            } else if (!args[i].empty() && args[i][0] != '-' && source_path.empty()) {
+                source_path = args[i];
+            } else {
+                print_error(as_json, "unknown option for env register: " + args[i]);
+                return 2;
+            }
+        }
+        if (source_path.empty() || lockfile_path.empty()) {
+            print_error(as_json, "usage: cowgit env register <source_path> --lockfile <file> [--mount <rel>] [--name <n>]");
+            return 2;
+        }
+        std::string sha256;
+        fs::path idx_file;
+        std::string err;
+        if (!register_lockfile_env(source_path, lockfile_path, mount_target, name,
+                                   &sha256, &idx_file, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
+        if (as_json) {
+            std::printf("{\"ok\": true, \"lockfile_sha256\": %s, \"index_file\": %s, \"source_path\": %s}\n",
+                        json::quote(sha256).c_str(),
+                        json::quote(to_generic_string(idx_file)).c_str(),
+                        json::quote(to_generic_string(normalize_abs_path(source_path))).c_str());
+        } else {
+            std::printf("Registered lockfile env\n  sha256 : %s\n  source : %s\n  index  : %s\n",
+                        sha256.c_str(),
+                        to_generic_string(normalize_abs_path(source_path)).c_str(),
+                        to_generic_string(idx_file).c_str());
+        }
+        return 0;
+    }
+    if (sub == "resolve") {
+        std::string target_dir = ".";
+        std::string git_ref;
+        bool no_profile = false;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit env resolve [dir] [--ref <git-ref>] [--no-profile] [--json]\n");
+                return 0;
+            } else if (args[i] == "--ref" && i + 1 < args.size()) {
+                git_ref = args[++i];
+            } else if (args[i] == "--no-profile") {
+                no_profile = true;
+            } else if (!args[i].empty() && args[i][0] != '-') {
+                target_dir = args[i];
+            } else {
+                print_error(as_json, "unknown option for env resolve: " + args[i]);
+                return 2;
+            }
+        }
+        fs::path root = normalize_abs_path(fs::path(target_dir));
+        std::string common_git;
+        BaseRepoInfo base;
+        if (detect_base_repo(root, explicit_store_dir, &base, nullptr)) {
+            root = base.repo_root;
+            common_git = base.common_git_dir.string();
+        }
+        const RepoCowgitConfig rcfg = load_repo_config(root);
+        const auto matches = resolve_auto_env_matches(root, common_git, git_ref,
+                                                      no_profile || rcfg.no_profile);
+        if (as_json) {
+            std::ostringstream os;
+            os << "{\"ok\": true, \"root\": " << json::quote(to_generic_string(root))
+               << ", \"ref\": " << json::quote(git_ref)
+               << ", \"matches\": [";
+            for (std::size_t i = 0; i < matches.size(); ++i) {
+                if (i > 0) os << ", ";
+                const auto &m = matches[i];
+                os << "{\"profile\": " << json::quote(m.profile_name)
+                   << ", \"lockfile\": " << json::quote(m.lockfile)
+                   << ", \"lockfile_sha256\": " << json::quote(m.lockfile_sha256)
+                   << ", \"mount_target\": " << json::quote(m.mount_target)
+                   << ", \"matched\": " << (m.matched ? "true" : "false")
+                   << ", \"source_path\": " << json::quote(m.source_path)
+                   << ", \"name\": " << json::quote(m.env_name) << "}";
+            }
+            os << "]}\n";
+            std::fputs(os.str().c_str(), stdout);
+        } else {
+            std::printf("PlyFS Env Resolve (%s%s)\n",
+                        to_generic_string(root).c_str(),
+                        git_ref.empty() ? "" : (" @ " + git_ref).c_str());
+            if (matches.empty()) {
+                std::printf("  (no lockfiles detected)\n");
+            }
+            for (const auto &m : matches) {
+                if (m.matched) {
+                    std::printf("  [HIT ] %-18s %s -> %s=%s\n",
+                                m.lockfile.c_str(), m.lockfile_sha256.substr(0, 12).c_str(),
+                                m.mount_target.c_str(), m.source_path.c_str());
+                } else {
+                    std::printf("  [MISS] %-18s %s (target: %s)\n",
+                                m.lockfile.c_str(), m.lockfile_sha256.substr(0, 12).c_str(),
+                                m.mount_target.empty() ? "-" : m.mount_target.c_str());
+                }
+            }
+        }
+        return 0;
+    }
 
     const bool known_py_sub =
         (sub == "seal" || sub == "snapshots" || sub == "prune" ||
@@ -1278,11 +1455,12 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::string upper_backend;
         bool include_dirty = true;
         bool no_profile = false;
+        bool env_auto = false;
         std::vector<std::string> cli_submounts;
         std::vector<std::string> cli_scratch;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]\n");
+                std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local] [--submount <rel=src>] [--scratch <p>] [--env auto|none] [--no-profile]\n");
                 return 0;
             } else if (args[i] == "--name" && i + 1 < args.size()) {
                 name = args[++i];
@@ -1296,6 +1474,13 @@ int cmd_sandbox(const std::vector<std::string> &args,
                 cli_scratch.push_back(args[++i]);
             } else if (args[i] == "--no-profile") {
                 no_profile = true;
+            } else if (args[i] == "--env" && i + 1 < args.size()) {
+                const std::string mode = args[++i];
+                if (mode == "auto") env_auto = true;
+                else if (mode == "none" || mode == "off") env_auto = false;
+                else { print_error(as_json, "unknown --env mode: " + mode + " (expected auto|none)"); return 2; }
+            } else if (args[i] == "--env=auto") {
+                env_auto = true;
             } else if (args[i] == "--no-dirty") {
                 include_dirty = false;
             } else if (!args[i].empty() && args[i][0] != '-') {
@@ -1308,7 +1493,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
         StoreEntry e;
         if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty,
                                  frontend, &e, &err, cli_submounts, upper_backend,
-                                 cli_scratch, no_profile)) {
+                                 cli_scratch, no_profile, env_auto)) {
             print_error(as_json, err);
             return 1;
         }
@@ -1557,6 +1742,10 @@ int cmd_sandbox(const std::vector<std::string> &args,
             print_error(as_json, "usage: cowgit sandbox promote <id> --branch <name>");
             return 2;
         }
+        if (entry.git_dir_abs.empty()) {
+            print_error(as_json, "sandbox promote requires a Git-backed sandbox (use 'sandbox apply' for non-Git directory sandboxes)");
+            return 1;
+        }
         if (!promote_sandbox_to_branch(entry.base_repo, entry.git_dir_abs, branch, &err,
                                        entry.env_submounts, entry.base_commit)) {
             print_error(as_json, err);
@@ -1618,6 +1807,7 @@ int cmd_run(const std::vector<std::string> &args,
     bool keep = false;
     bool include_dirty = true;
     bool no_profile = false;
+    bool env_auto = false;
     std::vector<std::string> cli_scratch;
     std::string on_exit = "ask"; // ask | apply | discard | keep
     std::vector<std::string> cmd_argv;
@@ -1645,6 +1835,13 @@ int cmd_run(const std::vector<std::string> &args,
             include_dirty = false;
         } else if (args[i] == "--no-profile") {
             no_profile = true;
+        } else if (args[i] == "--env" && i + 1 < args.size()) {
+            const std::string mode = args[++i];
+            if (mode == "auto") env_auto = true;
+            else if (mode == "none" || mode == "off") env_auto = false;
+            else { print_error(as_json, "unknown --env mode: " + mode + " (expected auto|none)"); return 2; }
+        } else if (args[i] == "--env=auto") {
+            env_auto = true;
         } else if (args[i] == "--scratch" && i + 1 < args.size()) {
             cli_scratch.push_back(args[++i]);
         } else if (args[i] == "--on-exit" && i + 1 < args.size()) {
@@ -1663,7 +1860,7 @@ int cmd_run(const std::vector<std::string> &args,
     std::string err;
     if (!create_sandbox_impl(".", explicit_store_dir, name.empty() ? "run" : name,
                              include_dirty, "auto", &sb, &err, {}, upper_backend,
-                             cli_scratch, no_profile)) {
+                             cli_scratch, no_profile, env_auto)) {
         print_error(as_json, err);
         return 1;
     }
@@ -1800,6 +1997,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::vector<std::string> cli_submounts;
         std::vector<std::string> cli_scratch;
         bool no_profile = false;
+        bool env_auto = false;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
@@ -1830,6 +2028,13 @@ int cmd_worktree(const std::vector<std::string> &args,
                 cli_scratch.push_back(args[++i]);
             } else if (args[i] == "--no-profile") {
                 no_profile = true;
+            } else if (args[i] == "--env" && i + 1 < args.size()) {
+                const std::string mode = args[++i];
+                if (mode == "auto") env_auto = true;
+                else if (mode == "none" || mode == "off") env_auto = false;
+                else { print_error(as_json, "unknown --env mode: " + mode + " (expected auto|none)"); return 2; }
+            } else if (args[i] == "--env=auto") {
+                env_auto = true;
             } else if (!args[i].empty() && args[i][0] != '-') {
                 if (explicit_path.empty()) explicit_path = args[i];
                 else start_ref = args[i];
@@ -1992,6 +2197,16 @@ int cmd_worktree(const std::vector<std::string> &args,
         e.share_ignored = share_ignored;
         {
             std::vector<std::string> raw_sm = cli_submounts;
+            if (env_auto) {
+                const auto matches = resolve_auto_env_matches(
+                    base.repo_root, base.common_git_dir.string(), start_ref,
+                    no_profile || rcfg.no_profile);
+                for (const auto &m : matches) {
+                    if (m.matched && !m.mount_target.empty() && !m.source_path.empty()) {
+                        raw_sm.push_back(m.mount_target + "=" + m.source_path);
+                    }
+                }
+            }
             raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
             e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
         }
@@ -2031,13 +2246,14 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         const std::string warn = engine_last_mount_warning();
         if (as_json) {
-            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"upper_backend\": %s, \"share_ignored\": %s",
+            std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"upper_backend\": %s, \"share_ignored\": %s, \"env_submounts\": %s",
                         json::quote(e.id).c_str(),
                         json::quote(e.mount_point_abs).c_str(),
                         json::quote(e.branch).c_str(),
                         json::quote(e.frontend).c_str(),
                         json::quote(e.upper_backend.empty() ? default_local_upper_label() : e.upper_backend).c_str(),
-                        json::string_array(e.share_ignored).c_str());
+                        json::string_array(e.share_ignored).c_str(),
+                        json::string_array(e.env_submounts).c_str());
             if (!warn.empty()) {
                 std::printf(", \"warning\": %s", json::quote(warn).c_str());
             }
