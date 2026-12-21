@@ -3539,7 +3539,16 @@ int cmd_recover(const std::vector<std::string> &args,
             }
 
             std::string err;
-            if (engine_mount(e, mopts, &err)) {
+            std::error_code pre_ec;
+            const bool missing_git_meta =
+                !(e.kind == EntryKind::Sandbox && e.include_dirty) &&
+                !e.git_dir_abs.empty() && !fs::exists(e.git_dir_abs, pre_ec);
+            if (missing_git_meta) {
+                err = "git metadata missing at " + e.git_dir_abs +
+                      " (base repo may have been moved or deleted; clean up with 'cowgit worktree remove " +
+                      e.id + " --force')";
+            }
+            if (!missing_git_meta && engine_mount(e, mopts, &err)) {
                 if (will_use_dokan) ++dokan_mounts_done;
                 if (fell_back_from_dokan) {
                     e.frontend = doc.default_frontend;

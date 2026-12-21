@@ -683,4 +683,88 @@ assert by_path["'"$WT_SPACE"'"]["mounted"] is True, by_path["'"$WT_SPACE"'"]
   git -C "$BASE" branch -D feat/chaos-space >/dev/null
 fi
 
+
+echo "--- 15) Chaos Wave 2: SlabUpper (--upper-backend slab) SIGKILL crash recovery (untracked + edit + whiteout) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_SLAB="$WORK/wt_slab_sigkill"
+  "$COWGIT" -C "$BASE" worktree add "$WT_SLAB" --upper-backend slab -b feat/chaos-slab-kill >/dev/null
+  mkdir -p "$WT_SLAB/nested/deep"
+  printf 'slab-untracked-payload\n' > "$WT_SLAB/nested/deep/keep.txt"
+  printf 'slab-edit-before-kill\n' >> "$WT_SLAB/README.md"
+  rm -f "$WT_SLAB/src/app.py"
+
+  SLAB_ID="$("$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for w in d["worktrees"]:
+    if w["path"] == "'"$WT_SLAB"'":
+        print(w["id"])
+        break
+')"
+  SLAB_META="$(find "$(dirname "$BASE")/.cowgit/worktrees" -maxdepth 2 -name meta -type d | grep "$SLAB_ID" | head -n 1)"
+  SLAB_PID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["pid"])' "$SLAB_META/mounted.json")"
+  kill -9 "$SLAB_PID"
+  sleep 0.3
+
+  # Remount must self-heal ENOTCONN and replay SlabUpper WAL cleanly
+  "$COWGIT" -C "$BASE" worktree mount "$WT_SLAB" >/dev/null
+  grep -qx 'slab-untracked-payload' "$WT_SLAB/nested/deep/keep.txt"
+  grep -q 'slab-edit-before-kill' "$WT_SLAB/README.md"
+  test ! -e "$WT_SLAB/src/app.py"
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_SLAB" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-slab-kill >/dev/null
+fi
+
+echo "--- 16) Chaos Wave 2: MCP worktree_add reboot-conflict guard + EBUSY remove non-destructive abort + recover ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_MCP_C="$WORK/wt_mcp_chaos"
+  "$COWGIT" -C "$BASE" worktree add "$WT_MCP_C" -b feat/chaos-mcp >/dev/null
+  printf 'mcp-precious\n' > "$WT_MCP_C/precious.txt"
+
+  # 16a) EBUSY worktree remove MUST abort cleanly without deleting metadata or untracked files
+  (cd "$WT_MCP_C" && sleep 15) &
+  RM_HOLDER=$!
+  sleep 0.3
+  RM_ERR="$("$COWGIT" -C "$BASE" worktree remove --force "$WT_MCP_C" 2>&1 || true)"
+  echo "$RM_ERR" | grep -q 'busy'
+  echo "$RM_ERR" | grep -q "PID $RM_HOLDER"
+  kill "$RM_HOLDER" >/dev/null 2>&1 || true
+  wait "$RM_HOLDER" >/dev/null 2>&1 || true
+  grep -qx 'mcp-precious' "$WT_MCP_C/precious.txt"
+
+  # 16b) Drop FUSE mount (reboot simulation), verify MCP worktree_add blocks & worktree_list flags pending_remount
+  fusermount3 -u "$WT_MCP_C" >/dev/null 2>&1 || umount "$WT_MCP_C" >/dev/null 2>&1 || true
+  sleep 0.3
+  python3 - "$COWGIT" "$BASE" "$WT_MCP_C" << 'PYMCP'
+import json, subprocess, sys
+cowgit_bin, base_repo, wt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"chaos","version":"1"}}},
+    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_list","arguments":{"base_repo":base_repo}}},
+    {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_add","arguments":{"base_repo":base_repo,"path":wt_path,"branch":"feat/should-not-leak","create_branch":True}}},
+]
+inp = "\n".join(json.dumps(r) for r in reqs) + "\n"
+p = subprocess.run([cowgit_bin, "mcp"], input=inp, text=True, capture_output=True, check=True)
+resps = {json.loads(line)["id"]: json.loads(line) for line in p.stdout.splitlines() if line.strip()}
+wl = json.loads(resps[2]["result"]["content"][0]["text"])
+by_path = {w["path"]: w for w in wl["worktrees"]}
+assert by_path[wt_path]["pending_remount"] is True, by_path[wt_path]
+assert by_path[wt_path]["desired_state"] == "mounted", by_path[wt_path]
+assert resps[3]["result"].get("isError") is True, resps[3]
+err_txt = resps[3]["result"]["content"][0]["text"]
+assert "ERR_UNMOUNTED_ENTRY_CONFLICT" in err_txt, err_txt
+PYMCP
+  # Branch must NOT have been leaked by rejected MCP worktree_add
+  if git -C "$BASE" show-ref --verify --quiet refs/heads/feat/should-not-leak; then
+    echo "ERROR: rejected MCP worktree_add leaked branch" >&2
+    exit 1
+  fi
+
+  # 16c) `cowgit recover` restores WT_MCP_C with untracked data intact
+  "$COWGIT" -C "$BASE" recover >/dev/null
+  grep -qx 'mcp-precious' "$WT_MCP_C/precious.txt"
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_MCP_C" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-mcp >/dev/null
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="
