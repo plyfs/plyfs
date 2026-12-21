@@ -486,4 +486,23 @@ d = json.load(sys.stdin)
 assert d["ok"] and not d["enabled"], d
 '
 
+echo "--- 9) Regression: -C <dir>, long path (>115 chars), branch attach, --force flag order, same-path reuse ---"
+git -C "$BASE" branch feat/e2e-attach-existing
+LONG_WT="$WORK/very_long_nested_directory_name_to_exceed_108_byte_unix_socket_limit/sub_alpha/sub_beta/wt_reg"
+"$COWGIT" -C "$BASE" worktree add "$LONG_WT" feat/e2e-attach-existing >/dev/null
+test "$(git -C "$LONG_WT" branch --show-current)" = "feat/e2e-attach-existing"
+printf 'reg-edit\n' >> "$LONG_WT/README.md"
+"$COWGIT" -C "$BASE" worktree remove --force "$LONG_WT" >/dev/null
+test ! -d "$LONG_WT"
+
+# Immediate same-path reuse (detached) must show clean base file
+"$COWGIT" -C "$BASE" worktree add "$LONG_WT" -d HEAD >/dev/null
+test -z "$(git -C "$LONG_WT" branch --show-current)"
+if grep -q 'reg-edit' "$LONG_WT/README.md"; then
+  echo "ERROR: same-path reuse leaked prior edit" >&2
+  exit 1
+fi
+"$COWGIT" -C "$BASE" worktree remove --force "$LONG_WT" >/dev/null
+git -C "$BASE" branch -D feat/e2e-attach-existing >/dev/null
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="
