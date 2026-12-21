@@ -505,4 +505,44 @@ fi
 "$COWGIT" -C "$BASE" worktree remove --force "$LONG_WT" >/dev/null
 git -C "$BASE" branch -D feat/e2e-attach-existing >/dev/null
 
+echo "--- 10) Regression: reboot-dropped worktree conflict guard, desired_state & worktree mount --all ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_REBOOT="$WORK/wt_reboot_sim"
+  WT_INTENT="$WORK/wt_intent_unmount"
+  "$COWGIT" -C "$BASE" worktree add "$WT_REBOOT" -b feat/reboot-sim >/dev/null
+  "$COWGIT" -C "$BASE" worktree add "$WT_INTENT" -b feat/intent-unmount >/dev/null
+  printf 'untracked-precious-data\n' > "$WT_REBOOT/precious_untracked.txt"
+
+  # Intentionally unmount WT_INTENT (desired_state -> unmounted)
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_INTENT" >/dev/null
+
+  # Simulate sudden host reboot on WT_REBOOT (drop FUSE mount directly without updating desired_state)
+  fusermount3 -u "$WT_REBOOT" >/dev/null 2>&1 || umount "$WT_REBOOT" >/dev/null 2>&1 || true
+  sleep 0.3
+
+  # 10a) worktree add onto same path MUST be refused with restore hint
+  CONFLICT_ERR="$("$COWGIT" -C "$BASE" worktree add "$WT_REBOOT" HEAD 2>&1 || true)"
+  echo "$CONFLICT_ERR" | grep -q 'existing unmounted worktree'
+  echo "$CONFLICT_ERR" | grep -q 'cowgit worktree mount'
+
+  # 10b) worktree list & doctor must show reboot-recovery hint
+  "$COWGIT" -C "$BASE" worktree list | grep -q 'cowgit worktree mount --all'
+  "$COWGIT" -C "$BASE" doctor | grep -q 'cowgit worktree mount --all'
+
+  # 10c) worktree mount --all restores WT_REBOOT (with untracked file!) and skips intentionally unmounted WT_INTENT
+  "$COWGIT" -C "$BASE" worktree mount --all >/dev/null
+  grep -qx 'untracked-precious-data' "$WT_REBOOT/precious_untracked.txt"
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+by_path = {w["path"]: w for w in d["worktrees"]}
+assert by_path["'"$WT_REBOOT"'"]["mounted"] is True, by_path
+assert by_path["'"$WT_INTENT"'"]["mounted"] is False, by_path
+assert by_path["'"$WT_INTENT"'"]["desired_state"] == "unmounted", by_path
+'
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_REBOOT" >/dev/null
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_INTENT" >/dev/null
+  git -C "$BASE" branch -D feat/reboot-sim feat/intent-unmount >/dev/null
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="
