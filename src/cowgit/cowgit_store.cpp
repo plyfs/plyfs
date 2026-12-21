@@ -216,6 +216,7 @@ std::string serialize_entry_json(const StoreEntry &e) {
        << "  \"include_dirty\": " << (e.include_dirty ? "true" : "false") << ",\n"
        << "  \"share_ignored\": " << json::string_array(e.share_ignored) << ",\n"
        << "  \"env_submounts\": " << json::string_array(e.env_submounts) << ",\n"
+       << "  \"desired_state\": " << json::quote(e.desired_state.empty() ? "mounted" : e.desired_state) << ",\n"
        << "  \"created_at\": " << json::quote(e.created_at.empty() ? iso_utc_now() : e.created_at) << "\n"
        << "}";
     return os.str();
@@ -247,6 +248,9 @@ bool deserialize_entry_json(const std::string &obj, StoreEntry *out) {
     json::get_bool(obj, "include_dirty", &e.include_dirty);
     json::get_string_array(obj, "share_ignored", &e.share_ignored);
     json::get_string_array(obj, "env_submounts", &e.env_submounts);
+    if (!json::get_string(obj, "desired_state", &e.desired_state) || e.desired_state.empty()) {
+        e.desired_state = "mounted";
+    }
     json::get_string(obj, "created_at", &e.created_at);
     *out = std::move(e);
     return true;

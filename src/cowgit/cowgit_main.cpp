@@ -75,7 +75,7 @@ void print_usage() {
         "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]%s\n"
         "  worktree list [base]\n"
         "  worktree remove <id|path> [--force] [--purge]\n"
-        "  worktree mount <id|path>%s\n"
+        "  worktree mount <id|path|--all>%s\n"
         "  worktree unmount <id|path>\n"
         "  worktree switch <id|path> [ref] [-c <branch>] [--detach] [--force]\n"
         "  worktree reset <id|path> [--hard] [ref]\n"
@@ -1748,9 +1748,19 @@ int cmd_worktree(const std::vector<std::string> &args,
 #else
                 const bool same_mp = (reg_mp == want_mp);
 #endif
-                if (same_mp && engine_status(reg_e).mounted) {
-                    print_error(as_json, "mountpoint is already in use by active entry '" + reg_e.id +
-                                         "' (" + reg_e.mount_point_abs + "); remove or unmount it first");
+                if (same_mp) {
+                    if (engine_status(reg_e).mounted) {
+                        print_error(as_json, "mountpoint is already in use by active entry '" + reg_e.id +
+                                             "' (" + reg_e.mount_point_abs + "); remove or unmount it first");
+                        return 1;
+                    }
+                    print_error(as_json,
+                                "existing unmounted " + std::string(entry_kind_name(reg_e.kind)) +
+                                " '" + reg_e.id + "' is already bound to '" + reg_e.mount_point_abs + "'.\n"
+                                "hint: run 'cowgit worktree mount " + reg_e.mount_point_abs +
+                                "' to restore it (with all untracked files),\n"
+                                "      or 'cowgit worktree remove " + reg_e.mount_point_abs +
+                                " --force' to discard it first.");
                     return 1;
                 }
             }
@@ -1888,21 +1898,31 @@ int cmd_worktree(const std::vector<std::string> &args,
                 const MountStatus st = engine_status(e);
                 if (!first) std::printf(", ");
                 first = false;
-                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s}",
+                const std::string ds = e.desired_state.empty() ? "mounted" : e.desired_state;
+                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s, \"desired_state\": %s}",
                             json::quote(e.id).c_str(),
                             json::quote(e.mount_point_abs).c_str(),
                             json::quote(e.branch).c_str(),
-                            st.mounted ? "true" : "false");
+                            st.mounted ? "true" : "false",
+                            json::quote(ds).c_str());
             }
             std::printf("]}\n");
         } else {
+            std::size_t pending_remount = 0;
             for (const auto &e : all) {
                 if (e.kind != EntryKind::Worktree) continue;
                 const MountStatus st = engine_status(e);
+                const bool wants_mount = (e.desired_state != "unmounted");
+                if (!st.mounted && wants_mount) ++pending_remount;
                 std::printf("%-36s  %-9s  %-16s  %s\n",
                             e.id.c_str(), st.mounted ? "mounted" : "unmounted",
                             e.branch.empty() ? "(detached)" : e.branch.c_str(),
                             e.mount_point_abs.c_str());
+            }
+            if (pending_remount > 0) {
+                std::printf("hint: %zu unmounted worktree(s) expected to be mounted (e.g. after reboot); "
+                            "run 'cowgit worktree mount --all' to restore.\n",
+                            pending_remount);
             }
         }
         return 0;
@@ -2214,6 +2234,78 @@ int cmd_worktree(const std::vector<std::string> &args,
         return 0;
     }
 
+    if (sub == "mount" && args.size() >= 2 && args[1] == "--all") {
+        std::vector<fs::path> roots;
+        bool found_local = false;
+        const fs::path local_root = resolve_cowgit_root(fs::current_path(), explicit_store_dir, &found_local);
+        if (found_local) {
+            roots.push_back(local_root);
+        } else {
+            roots = load_global_cowgit_roots();
+        }
+        std::size_t already_mounted = 0, mounted_now = 0, skipped_unmounted = 0, failed = 0;
+        std::ostringstream items_json;
+        bool first_item = true;
+        for (const auto &r : roots) {
+            std::vector<StoreEntry> entries;
+            load_registry(r, &entries);
+            for (auto &e : entries) {
+                if (e.kind != EntryKind::Worktree) continue;
+                const MountStatus st = engine_status(e);
+                if (st.mounted) {
+                    ++already_mounted;
+                    continue;
+                }
+                if (e.desired_state == "unmounted") {
+                    ++skipped_unmounted;
+                    continue;
+                }
+                MountOptions mopts;
+                mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
+                mopts.upper_backend = e.upper_backend;
+#ifdef _WIN32
+                mopts.fsmonitor = e.fsmonitor;
+#endif
+                std::string merr;
+                if (engine_mount(e, mopts, &merr)) {
+                    ++mounted_now;
+                    e.desired_state = "mounted";
+                    write_entry_state(e);
+                    upsert_registry_entry(r, e);
+                    if (as_json) {
+                        if (!first_item) items_json << ",";
+                        first_item = false;
+                        items_json << "{\"id\":" << json::quote(e.id)
+                                   << ",\"status\":\"mounted\",\"path\":" << json::quote(e.mount_point_abs) << "}";
+                    } else {
+                        std::printf("Mounted worktree %s at %s\n", e.id.c_str(), e.mount_point_abs.c_str());
+                    }
+                } else {
+                    ++failed;
+                    if (as_json) {
+                        if (!first_item) items_json << ",";
+                        first_item = false;
+                        items_json << "{\"id\":" << json::quote(e.id)
+                                   << ",\"status\":\"failed\",\"error\":" << json::quote(merr) << "}";
+                    } else {
+                        std::fprintf(stderr, "Failed to mount worktree %s (%s): %s\n",
+                                     e.id.c_str(), e.mount_point_abs.c_str(), merr.c_str());
+                    }
+                }
+            }
+        }
+        if (as_json) {
+            std::printf("{\"ok\": %s, \"mounted\": %zu, \"already_mounted\": %zu, "
+                        "\"skipped_unmounted\": %zu, \"failed\": %zu, \"items\": [%s]}\n",
+                        failed == 0 ? "true" : "false", mounted_now, already_mounted,
+                        skipped_unmounted, failed, items_json.str().c_str());
+        } else {
+            std::printf("Worktree mount --all: %zu mounted, %zu already mounted, %zu intentionally unmounted, %zu failed.\n",
+                        mounted_now, already_mounted, skipped_unmounted, failed);
+        }
+        return failed == 0 ? 0 : 1;
+    }
+
     if (args.size() < 2) {
         print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
         return 2;
@@ -2244,13 +2336,21 @@ int cmd_worktree(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+        bool state_changed = false;
+        if (entry.desired_state != "mounted") {
+            entry.desired_state = "mounted";
+            state_changed = true;
+        }
 #ifdef _WIN32
         if (cli_fsm && !entry.fsmonitor) {
             entry.fsmonitor = true;
+            state_changed = true;
+        }
+#endif
+        if (state_changed) {
             write_entry_state(entry);
             upsert_registry_entry(cg_root, entry);
         }
-#endif
         const auto warn = engine_last_mount_warning();
         if (as_json) {
             std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
@@ -2267,6 +2367,9 @@ int cmd_worktree(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+        entry.desired_state = "unmounted";
+        write_entry_state(entry);
+        upsert_registry_entry(cg_root, entry);
         if (as_json) std::printf("{\"ok\": true, \"unmounted\": %s}\n", json::quote(entry.mount_point_abs).c_str());
         else std::printf("Unmounted worktree %s\n", entry.id.c_str());
         return 0;
@@ -3330,6 +3433,20 @@ int cmd_recover(const std::vector<std::string> &args,
                 continue;
             }
 
+            if (!cleanup_only && e.desired_state == "unmounted") {
+                if (as_json) {
+                    if (!first) items_json << ",";
+                    first = false;
+                    items_json << "{\"id\":" << json::quote(e.id)
+                               << ",\"status\":\"skipped_unmounted\""
+                               << ",\"path\":" << json::quote(e.mount_point_abs) << "}";
+                } else {
+                    std::printf("  [skipped]   %s (intentionally unmounted at %s)\n",
+                                e.id.c_str(), e.mount_point_abs.c_str());
+                }
+                continue;
+            }
+
             if (cleanup_only) {
                 std::string cerr;
                 if (!dry_run) {
@@ -3671,7 +3788,7 @@ int cmd_service(const std::vector<std::string> &args,
     if (sub == "install") {
         std::ostringstream ini;
         ini << "[Unit]\nDescription=CowGit Auto-Recover Virtual Workspaces\nAfter=default.target\n\n"
-            << "[Service]\nType=oneshot\nExecStart=\"" << to_generic_string(self_exe) << "\" service run\n\n"
+            << "[Service]\nType=oneshot\nKillMode=process\nExecStart=\"" << to_generic_string(self_exe) << "\" service run\n\n"
             << "[Install]\nWantedBy=default.target\n";
         std::string werr;
         if (!write_text_file_atomic(unit, ini.str(), &werr)) {
@@ -3724,6 +3841,27 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
         if (binary_in_path(b)) env_builders.emplace_back(b);
     }
     const bool has_mkdwarfs = std::find(env_builders.begin(), env_builders.end(), "mkdwarfs") != env_builders.end();
+    std::size_t pending_remount = 0;
+    {
+        std::vector<fs::path> doc_roots = load_global_cowgit_roots();
+        if (in_repo) {
+            bool found_cur = false;
+            const fs::path cur_r = resolve_cowgit_root(repo_info.repo_root, explicit_store_dir, &found_cur);
+            if (found_cur) doc_roots.push_back(cur_r);
+        }
+        std::vector<std::string> seen_ids;
+        for (const auto &r : doc_roots) {
+            std::vector<StoreEntry> entries;
+            load_registry(r, &entries);
+            for (const auto &e : entries) {
+                if (std::find(seen_ids.begin(), seen_ids.end(), e.id) != seen_ids.end()) continue;
+                seen_ids.push_back(e.id);
+                if (e.desired_state != "unmounted" && !engine_status(e).mounted) {
+                    ++pending_remount;
+                }
+            }
+        }
+    }
     const bool ready = git_ok && eng.ready;
     if (as_json) {
         std::printf("{\"ok\": %s, \"version\": %s, \"platform\": %s, "
@@ -3732,7 +3870,7 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     "\"available_frontends\": %s, \"engine_detail\": %s, "
                     "\"env_tool_ok\": %s, \"env_tool\": %s, \"env_builders\": %s, "
                     "\"dokan_quarantined\": %s, \"dokan_quarantine_reason\": %s, "
-                    "\"in_git_repo\": %s, \"repo_root\": %s}\n",
+                    "\"pending_remount\": %zu, \"in_git_repo\": %s, \"repo_root\": %s}\n",
                     ready ? "true" : "false",
                     json::quote(COWGIT_VERSION_STRING).c_str(),
                     json::quote(eng.platform).c_str(),
@@ -3747,6 +3885,7 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     json::string_array(env_builders).c_str(),
                     quarantine.tripped ? "true" : "false",
                     json::quote(quarantine.reason).c_str(),
+                    pending_remount,
                     in_repo ? "true" : "false",
                     json::quote(in_repo ? to_generic_string(repo_info.repo_root) : "").c_str());
     } else {
@@ -3780,6 +3919,10 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
         } else {
             std::printf("  workspace : not inside a git repo (cwd=%s)\n",
                         to_generic_string(cwd).c_str());
+        }
+        if (pending_remount > 0) {
+            std::printf("  recovery  : %zu unmounted workspace(s) pending remount — run `cowgit worktree mount --all` or `cowgit recover --all`\n",
+                        pending_remount);
         }
     }
     return ready ? 0 : 1;
@@ -4127,6 +4270,11 @@ int main(int argc, char **argv) {
                 print_error(as_json, err);
                 return 1;
             }
+            if (entry.desired_state != "mounted") {
+                entry.desired_state = "mounted";
+                write_entry_state(entry);
+                upsert_registry_entry(cg_root, entry);
+            }
             const std::string warn = engine_last_mount_warning();
             if (as_json) {
                 std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
@@ -4143,6 +4291,9 @@ int main(int argc, char **argv) {
                 print_error(as_json, err);
                 return 1;
             }
+            entry.desired_state = "unmounted";
+            write_entry_state(entry);
+            upsert_registry_entry(cg_root, entry);
             const std::string remount_cmd = "cowgit mount " + entry.id;
             append_cowgit_unmount_history("cowgit-unmount", entry, entry.cow_dir_abs, remount_cmd);
             if (as_json) {

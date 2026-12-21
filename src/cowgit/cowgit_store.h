@@ -48,6 +48,7 @@ struct StoreEntry {
     bool include_dirty = true;
     std::vector<std::string> share_ignored;
     std::vector<std::string> env_submounts; // "<rel_prefix>=<abs_source_path>"
+    std::string desired_state = "mounted"; // "mounted" | "unmounted"
     std::string created_at;
 };
 
