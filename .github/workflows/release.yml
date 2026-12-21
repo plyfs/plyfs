@@ -213,7 +213,7 @@ jobs:
       - shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
@@ -237,7 +237,7 @@ jobs:
             choco install innosetup -y --no-progress
             $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           }
-          & $iscc "/DMyAppVersion=$ver" "/DMyPeVersion=$peVer" "/DMyStageDir=$((Resolve-Path 'stage-mit').Path)" "/DMyOutDir=$((Resolve-Path 'dist').Path)" plyfs/packaging/windows/plyfs-setup.iss
+          & $iscc "/DMyAppVersion=$ver" "/DMyPeVersion=$peVer" "/DMyEdition=mit" "/DMyStageDir=$((Resolve-Path 'stage-mit').Path)" "/DMyOutDir=$((Resolve-Path 'dist').Path)" plyfs/packaging/windows/plyfs-setup.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exePath = "dist\plyfs-setup-$ver-x64.exe"
           pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/sign-windows-binaries.ps1 -Paths $exePath
@@ -383,7 +383,7 @@ jobs:
           READER_DLL="$(cygpath -m "$(pwd)/reader-work/reader-build/dwarfs.dll")"
           test -f "$READER_DLL"
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
-          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+          cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
           cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
@@ -455,6 +455,31 @@ jobs:
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
             echo "draft=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Generate and Ed25519-sign update manifests (when signing key is configured)
+        env:
+          PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX: ${{ secrets.PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX:-}" ]]; then
+            echo "Notice: PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX is not set; skipping signed update manifest generation."
+            exit 0
+          fi
+          VER="${GITHUB_REF_NAME#v}"
+          CHAN="stable"
+          if [[ "${{ steps.mode.outputs.prerelease }}" == "true" ]]; then CHAN="beta"; fi
+          MIT_EXE="release-assets/plyfs-setup-${VER}-x64.exe"
+          if [[ -f "$MIT_EXE" ]]; then
+            python3 tools/release/generate_update_manifest.py \
+              --version "$VER" \
+              --channel "$CHAN" \
+              --edition mit \
+              --installer "$MIT_EXE" \
+              --download-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
+              --release-notes-url "https://github.com/plyfs/plyfs/releases/tag/v${VER}" \
+              --key-id release-2026 \
+              --private-key-env PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX \
+              --out "release-assets/${CHAN}-mit.json"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ steps.mode.outputs.prerelease }}
@@ -469,4 +494,6 @@ jobs:
             release-assets/*.zip*
             release-assets/*.7z*
             release-assets/*.exe*
+            release-assets/*.json
+            release-assets/*.json.sig
             assets/demo-qcow2-iso.qcow2

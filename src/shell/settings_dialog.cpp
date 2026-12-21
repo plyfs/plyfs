@@ -212,6 +212,10 @@ enum ControlId : int {
 
     IDC_CHK_UNSIGNED   = 1201,
 
+    IDC_CMB_UPD_MODE   = 1221,
+    IDC_CMB_UPD_CHAN   = 1222,
+    IDC_BTN_CHECK_UPD  = 1223,
+
     IDC_LST_HISTORY    = 1251,
     IDC_LBL_HIST_STAT  = 1252,
     IDC_BTN_HIST_REF   = 1253,
@@ -343,6 +347,12 @@ struct SettingsDialogState final {
                            : L"");
         SendMessageW(ctrl(hwnd, IDC_CHK_UNSIGNED), BM_SETCHECK,
                      cfg.allow_unsigned_driver_dll ? BST_CHECKED : BST_UNCHECKED, 0);
+        int upd_mode_idx = 0; // notify
+        if (cfg.update_mode == "auto") upd_mode_idx = 1;
+        else if (cfg.update_mode == "off") upd_mode_idx = 2;
+        SendMessageW(ctrl(hwnd, IDC_CMB_UPD_MODE), CB_SETCURSEL, upd_mode_idx, 0);
+        int upd_chan_idx = (cfg.update_channel == "beta") ? 1 : 0;
+        SendMessageW(ctrl(hwnd, IDC_CMB_UPD_CHAN), CB_SETCURSEL, upd_chan_idx, 0);
         suppress_profile_sync = false;
     }
 
@@ -387,6 +397,16 @@ struct SettingsDialogState final {
         const bool chk_unsigned =
             SendMessageW(ctrl(hwnd, IDC_CHK_UNSIGNED), BM_GETCHECK, 0, 0) == BST_CHECKED;
         cfg.allow_unsigned_driver_dll = for_system ? chk_unsigned : false;
+        const int upd_mode_idx = static_cast<int>(
+            SendMessageW(ctrl(hwnd, IDC_CMB_UPD_MODE), CB_GETCURSEL, 0, 0));
+        switch (upd_mode_idx) {
+        case 1: cfg.update_mode = "auto"; break;
+        case 2: cfg.update_mode = "off"; break;
+        default: cfg.update_mode = "notify"; break;
+        }
+        const int upd_chan_idx = static_cast<int>(
+            SendMessageW(ctrl(hwnd, IDC_CMB_UPD_CHAN), CB_GETCURSEL, 0, 0));
+        cfg.update_channel = (upd_chan_idx == 1) ? "beta" : "stable";
         if (out) *out = cfg;
         return true;
     }
@@ -428,6 +448,11 @@ struct SettingsDialogState final {
             msg += zh
                 ? L"\n\n\u6ce8\u610f\uff1a\u201c\u5141\u8bb8\u672a\u7b7e\u540d\u9a71\u52a8 DLL\u201d\u4ec5\u5bf9\u7cfb\u7edf\u7ea7\u914d\u7f6e\u751f\u6548\uff0c\u8bf7\u70b9\u51fb\u201c\u5e94\u7528\u5230\u7cfb\u7edf\u914d\u7f6e\u201d\u3002"
                 : L"\n\nNote: 'Allow unsigned driver DLL' only takes effect in system config; click 'Apply to System Config'.";
+        }
+        if (cfg.update_mode == "auto" && system_cfg.update_mode != "auto") {
+            msg += zh
+                ? L"\n\n\u63d0\u793a\uff1a\u65e0 UAC \u540e\u53f0\u81ea\u52a8\u66f4\u65b0\u9700\u8981\u5199\u5165\u7cfb\u7edf\u7ea7\u914d\u7f6e\uff0c\u8bf7\u70b9\u51fb\u201c\u5e94\u7528\u5230\u7cfb\u7edf\u914d\u7f6e\u201d\u4ee5\u751f\u6548\u3002"
+                : L"\n\nNote: Silent background auto-update without UAC reads system config; click 'Apply to System' to enable.";
         }
         MessageBoxW(hwnd, msg.c_str(), L"PlyFS", MB_OK | MB_ICONINFORMATION);
     }
@@ -539,6 +564,13 @@ struct SettingsDialogState final {
         const std::wstring exe = product_dir + L"\\plyfs.exe";
         const std::wstring params =
             L"/c \"chcp 65001 >nul && \"" + exe + L"\" doctor && echo. && pause\"";
+        ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(), product_dir.c_str(), SW_SHOWNORMAL);
+    }
+
+    void on_check_update(HWND hwnd) {
+        const std::wstring exe = product_dir + L"\\plyfs.exe";
+        const std::wstring params =
+            L"/c \"chcp 65001 >nul && \"" + exe + L"\" update --check && echo. && pause\"";
         ShellExecuteW(hwnd, L"open", L"cmd.exe", params.c_str(), product_dir.c_str(), SW_SHOWNORMAL);
     }
 
@@ -845,6 +877,39 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         y += g3_h + S(12);
 
+        // ---- Group 3b: Updates ----
+        const int g3b_h = S(64);
+        add_child(hwnd, L"BUTTON",
+                  zh ? L"\u8f6f\u4ef6\u66f4\u65b0\uff08Ed25519 \u7b7e\u540d\u6821\u9a8c\uff09"
+                     : L"Software Updates (Ed25519 Verified)",
+                  BS_GROUPBOX, 0, pad, y, gw, g3b_h, 0, st->font_bold);
+        iy = y + S(26);
+        add_child(hwnd, L"STATIC", zh ? L"\u6a21\u5f0f\uff1a" : L"Mode:",
+                  0, 0, pad + S(14), iy + S(3), S(44), S(20), 0, st->font);
+        HWND cmb_um = add_child(hwnd, L"COMBOBOX", L"",
+                                CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
+                                pad + S(60), iy, S(184), S(120), IDC_CMB_UPD_MODE, st->font);
+        SendMessageW(cmb_um, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
+            zh ? L"\u4ec5\u63d0\u9192\uff08\u9ed8\u8ba4\uff09" : L"Notify only (Default)"));
+        SendMessageW(cmb_um, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
+            zh ? L"\u81ea\u52a8\u9759\u9ed8\u66f4\u65b0\uff08\u65e0 UAC\uff09" : L"Auto silent update"));
+        SendMessageW(cmb_um, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(
+            zh ? L"\u5173\u95ed" : L"Off"));
+
+        add_child(hwnd, L"STATIC", zh ? L"\u9891\u9053\uff1a" : L"Channel:",
+                  0, 0, pad + S(254), iy + S(3), S(54), S(20), 0, st->font);
+        HWND cmb_uc = add_child(hwnd, L"COMBOBOX", L"",
+                                CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 0,
+                                pad + S(310), iy, S(102), S(100), IDC_CMB_UPD_CHAN, st->font);
+        SendMessageW(cmb_uc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"stable"));
+        SendMessageW(cmb_uc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"beta"));
+
+        add_child(hwnd, L"BUTTON", zh ? L"\u7acb\u5373\u68c0\u67e5\u66f4\u65b0" : L"Check Now",
+                  BS_PUSHBUTTON | WS_TABSTOP, 0,
+                  pad + S(422), iy - S(1), S(120), S(26), IDC_BTN_CHECK_UPD, st->font);
+
+        y += g3b_h + S(12);
+
         // ---- Group 4: Unmount History & One-Click Recovery ----
         const int g4_h = S(178);
         add_child(hwnd, L"BUTTON",
@@ -910,6 +975,9 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_BTN_DOCTOR:
             st->on_run_doctor(hwnd);
+            return 0;
+        case IDC_BTN_CHECK_UPD:
+            st->on_check_update(hwnd);
             return 0;
         case IDC_BTN_CLEAR_Q:
             clear_user_dokan_quarantine();
@@ -1170,7 +1238,7 @@ int run_settings_dialog(const std::wstring &product_dir, bool zh) {
     RegisterClassExW(&wc);
 
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, st.S(584), st.S(710)};
+    RECT rc{0, 0, st.S(584), st.S(786)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     const int win_w = rc.right - rc.left;
     const int win_h = rc.bottom - rc.top;

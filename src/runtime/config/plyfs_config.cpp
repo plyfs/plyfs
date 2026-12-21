@@ -151,6 +151,11 @@ std::string normalize_key(const std::string &section, const std::string &key) {
     } else if (sec == "cache") {
         if (k == "disk_cache_dir" || k == "dir") return "disk_cache_dir";
         if (k == "disk_cache_budget_mb" || k == "budget_mb") return "disk_cache_budget_mb";
+    } else if (sec == "update") {
+        if (k == "mode" || k == "update_mode") return "update_mode";
+        if (k == "channel" || k == "update_channel") return "update_channel";
+        if (k == "check_interval_hours" || k == "update_check_interval_hours") return "update_check_interval_hours";
+        if (k == "auto_driver" || k == "update_auto_driver") return "update_auto_driver";
     }
     return sec + "." + k;
 }
@@ -588,6 +593,44 @@ void parse_config_toml_into(const std::string &toml_text,
                 push_warning(warnings, "line " + std::to_string(e.line_no) +
                                            ": invalid disk_cache_budget_mb");
             }
+        } else if (e.key == "update_mode") {
+            std::string val;
+            parse_toml_string(e.raw_val, &val);
+            val = to_lower_ascii(trim(val));
+            if (val == "notify" || val == "auto" || val == "off") {
+                cfg->update_mode = val;
+            } else {
+                push_warning(warnings, "line " + std::to_string(e.line_no) +
+                                           ": invalid update_mode '" + val + "'");
+            }
+        } else if (e.key == "update_channel") {
+            std::string val;
+            parse_toml_string(e.raw_val, &val);
+            val = to_lower_ascii(trim(val));
+            if (val == "stable" || val == "beta") {
+                cfg->update_channel = val;
+            } else {
+                push_warning(warnings, "line " + std::to_string(e.line_no) +
+                                           ": invalid update_channel '" + val + "'");
+            }
+        } else if (e.key == "update_check_interval_hours") {
+            uint64_t n = 0;
+            if (parse_u64_strict(e.raw_val, &n) && n >= 1ULL && n <= 720ULL) {
+                cfg->update_check_interval_hours = static_cast<uint32_t>(n);
+            } else {
+                push_warning(warnings, "line " + std::to_string(e.line_no) +
+                                           ": update_check_interval_hours out of range [1, 720]");
+            }
+        } else if (e.key == "update_auto_driver") {
+            const std::string val = to_lower_ascii(trim(e.raw_val));
+            if (val == "true" || val == "1" || val == "yes") {
+                cfg->update_auto_driver = true;
+            } else if (val == "false" || val == "0" || val == "no") {
+                cfg->update_auto_driver = false;
+            } else {
+                push_warning(warnings, "line " + std::to_string(e.line_no) +
+                                           ": invalid update_auto_driver '" + val + "'");
+            }
         } else {
             push_warning(warnings, "line " + std::to_string(e.line_no) +
                                        ": unknown key '" + e.key + "'");
@@ -621,6 +664,11 @@ std::string serialize_config_toml(const PlyfsConfig &cfg) {
     if (cfg.has_disk_cache_budget_mb) {
         oss << "disk_cache_budget_mb = " << cfg.disk_cache_budget_mb << "\n";
     }
+    oss << "\n[update]\n"
+        << "mode = \"" << cfg.update_mode << "\"\n"
+        << "channel = \"" << cfg.update_channel << "\"\n"
+        << "check_interval_hours = " << cfg.update_check_interval_hours << "\n"
+        << "auto_driver = " << (cfg.update_auto_driver ? "true" : "false") << "\n";
     if (cfg.allow_unsigned_driver_dll) {
         oss << "\n[security]\n"
             << "allow_unsigned_driver_dll = true\n";
@@ -689,6 +737,22 @@ bool get_config_key_string(const PlyfsConfig &cfg,
     }
     if (k == "allow_unsigned_driver_dll") {
         *out = cfg.allow_unsigned_driver_dll ? "true" : "false";
+        return true;
+    }
+    if (k == "update_mode") {
+        *out = cfg.update_mode;
+        return true;
+    }
+    if (k == "update_channel") {
+        *out = cfg.update_channel;
+        return true;
+    }
+    if (k == "update_check_interval_hours") {
+        *out = std::to_string(cfg.update_check_interval_hours);
+        return true;
+    }
+    if (k == "update_auto_driver") {
+        *out = cfg.update_auto_driver ? "true" : "false";
         return true;
     }
     return false;
@@ -833,6 +897,43 @@ bool set_config_key_value(const std::string &key,
             return true;
         }
         if (error) *error = "invalid boolean for allow_unsigned_driver_dll (expected: true | false)";
+        return false;
+    }
+    if (k == "update_mode") {
+        if (vlow != "notify" && vlow != "auto" && vlow != "off") {
+            if (error) *error = "invalid update_mode (expected: notify | auto | off)";
+            return false;
+        }
+        cfg->update_mode = vlow;
+        return true;
+    }
+    if (k == "update_channel") {
+        if (vlow != "stable" && vlow != "beta") {
+            if (error) *error = "invalid update_channel (expected: stable | beta)";
+            return false;
+        }
+        cfg->update_channel = vlow;
+        return true;
+    }
+    if (k == "update_check_interval_hours") {
+        uint64_t n = 0;
+        if (!parse_u64_strict(v, &n) || n < 1ULL || n > 720ULL) {
+            if (error) *error = "update_check_interval_hours out of range [1, 720]";
+            return false;
+        }
+        cfg->update_check_interval_hours = static_cast<uint32_t>(n);
+        return true;
+    }
+    if (k == "update_auto_driver") {
+        if (vlow == "true" || vlow == "1" || vlow == "yes") {
+            cfg->update_auto_driver = true;
+            return true;
+        }
+        if (vlow == "false" || vlow == "0" || vlow == "no") {
+            cfg->update_auto_driver = false;
+            return true;
+        }
+        if (error) *error = "invalid boolean for update_auto_driver (expected: true | false)";
         return false;
     }
     if (error) *error = "unknown config key '" + key + "'";
@@ -1127,6 +1228,18 @@ ConfigLoadResult load_effective_config(bool service_owned) {
         const std::string low = to_lower_ascii(trim(env_val));
         if (is_valid_frontend(low)) {
             res.config.default_frontend = low;
+        }
+    }
+    if (get_env_utf8("PLYFS_UPDATE_MODE", &env_val) && !env_val.empty()) {
+        const std::string low = to_lower_ascii(trim(env_val));
+        if (low == "notify" || low == "auto" || low == "off") {
+            res.config.update_mode = low;
+        }
+    }
+    if (get_env_utf8("PLYFS_UPDATE_CHANNEL", &env_val) && !env_val.empty()) {
+        const std::string low = to_lower_ascii(trim(env_val));
+        if (low == "stable" || low == "beta") {
+            res.config.update_channel = low;
         }
     }
     if (get_env_utf8("PLYFS_CACHE_DIR", &env_val) || get_env_utf8("UNIONFS_CACHE_DIR", &env_val)) {

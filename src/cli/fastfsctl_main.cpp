@@ -38,6 +38,7 @@
 #include "plyfs_cli_help.h"
 #include "edition_guidance.h"
 #include "doctor_smoke.h"
+#include "update_cmd.h"
 #include "unmount_dump.h"
 #include <io.h>
 #include <iostream>
@@ -4146,6 +4147,9 @@ int run_doctor(int argc, wchar_t **argv)
                   "  Dokany 2 : winget install Dokan-dev.Dokan2");
         }
     }
+#ifdef PLYFS_VERSION_STRING
+    plyfs_cli::maybe_print_cached_update_hint(PLYFS_VERSION_STRING, json, zh);
+#endif
     return any_frontend_ready ? static_cast<int>(ExitCode::Ok) : 1;
 }
 
@@ -4555,6 +4559,14 @@ int wmain(int argc, wchar_t **argv)
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"settings") == 0) {
         return run_settings_cli(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && std::wcscmp(argv[1], L"update") == 0) {
+#ifdef PLYFS_VERSION_STRING
+        const char *ver_str = PLYFS_VERSION_STRING;
+#else
+        const char *ver_str = "0.0.0";
+#endif
+        return plyfs_cli::run_update_cli(kCliName, ver_str, argc - 2, argv + 2, plyfs_cli::is_zh());
     }
     if (argc >= 2 && std::wcscmp(argv[1], L"cleanup-shadow") == 0) {
         return run_cleanup_shadow(argc - 2, argv + 2);

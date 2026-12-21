@@ -4042,3 +4042,15 @@ add_dependencies(test_writable_backends_and_vhdx unionfs-plugin-manifest)
 unionfs_copy_runtime_dlls(test_writable_backends_and_vhdx)
 
 
+
+# Signed update manifest (Ed25519 + SHA-256 + anti-rollback + edition pinning)
+add_executable(test_update_manifest
+    tests/test_update_manifest.cpp
+)
+target_include_directories(test_update_manifest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(test_update_manifest PRIVATE
+    plyfs-update-core
+    plyfs-runtime-config
+)

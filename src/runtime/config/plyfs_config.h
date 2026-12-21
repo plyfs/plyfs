@@ -72,6 +72,16 @@ struct PlyfsConfig {
     std::string disk_cache_dir;
     bool has_disk_cache_budget_mb = false;
     uint64_t disk_cache_budget_mb = 1024;
+
+    // 自动更新与提醒策略（[update] 段，纯用户可控）
+    // update_mode: "notify"（默认：后台检查并提醒）| "auto"（无活跃挂载自动静默更新）| "off"（关闭联网检查）
+    std::string update_mode = "notify";
+    // update_channel: "stable"（默认）| "beta"
+    std::string update_channel = "stable";
+    // 后台检查间隔（小时），范围 [1, 720]，默认 24
+    uint32_t update_check_interval_hours = 24;
+    // 是否允许后台自动附带内核驱动更新（默认 false，避免静默触发重启）
+    bool update_auto_driver = false;
 };
 
 struct ConfigLoadResult {
