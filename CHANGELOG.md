@@ -4,6 +4,21 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-21
+
+### Added
+- **Orthogonal `env` / `sandbox` / `cowgit` Architecture (Phases 1–3, #42)**:
+  - **Phase 1**: Zero-pollution config layering (`.git/cowgit.toml` > `~/.config/plyfs/config.toml` > `.cowgit.toml`), `cowgit enable` / `disable`, 21-tool MCP server with self-recovery (`worktree_mount`, `recover`), and automatic >7-day soft-trash GC (`cowgit trash list/restore/purge`).
+  - **Phase 2**: FUSE3 Scratch Submount bypassing `SlabUpper` WAL (`scratch_paths` / `scratch` TOML alias) and declarative Ecosystem Profiles (`node`, `rust`, `python`, `go`, `java`, etc.) with `cowgit env inspect` and `--no-profile`.
+  - **Phase 3**: Lockfile SHA-256 environment index (`cowgit env register` / `env resolve` & `worktree add --env auto`) and general non-Git directory sandboxes (`cowgit env sandbox` & `cowgit env run`), verified by 24-scenario POSIX E2E.
+- **Ed25519 Signed Updates & Silent Auto-Updater (#37)**: Added Ed25519 signature verification for update manifests, silent no-UAC auto-updater, Settings UI integration, and CI release manifest signing.
+- **Lifecycle Hardening & Recovery (#36, #38, #39, #40, #41)**: Added built-in frontend fallback, `-C` working-directory flag, `desired_state` tracking, `cowgit worktree mount --all`, Linux systemd `KillMode=process`, `EBUSY` unmount guards, short control-socket paths, and native Linux `mkfs` tool detection.
+
+### Fixed
+- **Symlink Preservation on `sandbox snapshot` / `reset` (#43)**: Switched `copy_tree` and `copy_dir_recursive_small` from `fs::relative` to `lexically_relative` so symlink targets are preserved intact across snapshot and reset cycles.
+- **Windows UTF-8 & CJK/Unicode Workspace Paths (#43)**: Embedded `<activeCodePage>UTF-8</activeCodePage>` and `<longPathAware>true</longPathAware>` in Windows `VFT_APP` manifests, decoded Windows `argv` via `CommandLineToArgvW`, and routed `cowgit` path conversions through UTF-8 (`path_from_utf8` / `to_generic_string`) to prevent `std::filesystem::filesystem_error` on non-ASCII directories.
+- **Windows WinFsp + `SlabUpper` Overwrite Truncation (`plyfs-plugins-gpl#1`)**: Truncated non-NTFS upper layers when `CbSetFileSize` shrinks `AllocationSize < FileSize` (e.g., PowerShell `Set-Content` / .NET `SetLength(0)`), matching NTFS `FileAllocationInformation` semantics.
+
 ## [0.5.4] - 2026-12-20
 
 ### Added
