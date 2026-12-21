@@ -545,4 +545,142 @@ assert by_path["'"$WT_INTENT"'"]["desired_state"] == "unmounted", by_path
   git -C "$BASE" branch -D feat/reboot-sim feat/intent-unmount >/dev/null
 fi
 
+
+echo "--- 11) Chaos: SIGKILL worker -> ENOTCONN stale mount self-healing ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_KILL="$WORK/wt_sigkill_chaos"
+  "$COWGIT" -C "$BASE" worktree add "$WT_KILL" -b feat/chaos-sigkill >/dev/null
+  printf 'survive-sigkill\n' > "$WT_KILL/untracked_sigkill.txt"
+  printf 'edited-before-kill\n' >> "$WT_KILL/README.md"
+
+  KILL_ID="$("$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for w in d["worktrees"]:
+    if w["path"] == "'"$WT_KILL"'":
+        print(w["id"])
+        break
+')"
+  KILL_META="$(find "$(dirname "$BASE")/.cowgit/worktrees" -maxdepth 2 -name meta -type d | grep "$KILL_ID" | head -n 1)"
+  test -f "$KILL_META/mounted.json"
+  KILL_PID="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("start_ticks", 0) > 0, d
+print(d["pid"])
+' "$KILL_META/mounted.json")"
+  test -n "$KILL_PID" && test "$KILL_PID" -gt 0
+  kill -9 "$KILL_PID"
+  sleep 0.3
+
+  # Must detect dead worker / stale mount and self-heal on mount without losing data
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+by_path = {w["path"]: w for w in d["worktrees"]}
+assert by_path["'"$WT_KILL"'"]["mounted"] is False, by_path["'"$WT_KILL"'"]
+'
+  "$COWGIT" -C "$BASE" worktree mount "$WT_KILL" >/dev/null
+  grep -qx 'survive-sigkill' "$WT_KILL/untracked_sigkill.txt"
+  grep -q 'edited-before-kill' "$WT_KILL/README.md"
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_KILL" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-sigkill >/dev/null
+fi
+
+echo "--- 12) Chaos: PID reuse safety (forged mounted.json must never kill innocent process) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_PID="$WORK/wt_pid_reuse"
+  "$COWGIT" -C "$BASE" worktree add "$WT_PID" -b feat/chaos-pid >/dev/null
+  META_DIR="$("$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys, os
+d = json.load(sys.stdin)
+for w in d["worktrees"]:
+    if w["path"] == "'"$WT_PID"'":
+        # Derive meta dir from .cowgit/worktrees/<id>/meta
+        print(w["id"])
+        break
+')"
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_PID" >/dev/null
+
+  sleep 30 &
+  INNOCENT_PID=$!
+  COWGIT_META="$(find "$(dirname "$BASE")/.cowgit/worktrees" -maxdepth 2 -name meta -type d | grep "$META_DIR" | head -n 1)"
+  test -d "$COWGIT_META"
+  printf '{"pid": %s, "frontend": "fuse3", "mount_point": "%s"}\n' "$INNOCENT_PID" "$WT_PID" > "$COWGIT_META/mounted.json"
+
+  # Status must see it as unmounted (cmdline != plyfs-fuse-overlay), and unmount must NOT kill INNOCENT_PID
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+by_path = {w["path"]: w for w in d["worktrees"]}
+assert by_path["'"$WT_PID"'"]["mounted"] is False, by_path["'"$WT_PID"'"]
+'
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_PID" >/dev/null
+  kill -0 "$INNOCENT_PID"
+  kill "$INNOCENT_PID" >/dev/null 2>&1 || true
+  wait "$INNOCENT_PID" >/dev/null 2>&1 || true
+
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_PID" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-pid >/dev/null
+fi
+
+echo "--- 13) Chaos: EBUSY lock-holder diagnostics & non-empty unmounted dir guard ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_BUSY="$WORK/wt_busy_guard"
+  "$COWGIT" -C "$BASE" worktree add "$WT_BUSY" -b feat/chaos-busy >/dev/null
+
+  # Hold cwd inside the mountpoint from a background subshell
+  (cd "$WT_BUSY" && sleep 15) &
+  HOLDER_PID=$!
+  sleep 0.3
+
+  BUSY_ERR="$("$COWGIT" -C "$BASE" worktree unmount "$WT_BUSY" 2>&1 || true)"
+  echo "$BUSY_ERR" | grep -q 'busy'
+  echo "$BUSY_ERR" | grep -q "PID $HOLDER_PID"
+
+  kill "$HOLDER_PID" >/dev/null 2>&1 || true
+  wait "$HOLDER_PID" >/dev/null 2>&1 || true
+
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_BUSY" >/dev/null
+
+  # Drop an accidental file into the unmounted mountpoint -> remount MUST refuse so it isn't shadowed
+  printf 'accidental-write\n' > "$WT_BUSY/accidental.txt"
+  NONEMPTY_ERR="$("$COWGIT" -C "$BASE" worktree mount "$WT_BUSY" 2>&1 || true)"
+  echo "$NONEMPTY_ERR" | grep -q 'non-empty'
+  echo "$NONEMPTY_ERR" | grep -q 'accidental.txt'
+
+  rm -f "$WT_BUSY/accidental.txt"
+  "$COWGIT" -C "$BASE" worktree mount "$WT_BUSY" >/dev/null
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_BUSY" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-busy >/dev/null
+fi
+
+echo "--- 14) Chaos: Spaces in mountpoint path (/proc/mounts \\040) & git worktree prune protection ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_SPACE="$WORK/wt with spaces"
+  "$COWGIT" -C "$BASE" worktree add "$WT_SPACE" -b feat/chaos-space >/dev/null
+  printf 'space-untracked\n' > "$WT_SPACE/space_file.txt"
+
+  # Must report mounted=True even though /proc/mounts encodes spaces as \040
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+by_path = {w["path"]: w for w in d["worktrees"]}
+assert by_path["'"$WT_SPACE"'"]["mounted"] is True, by_path["'"$WT_SPACE"'"]
+'
+
+  # Unmount and run `git worktree prune` -> locked worktree metadata MUST survive
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_SPACE" >/dev/null
+  git -C "$BASE" worktree prune
+  git -C "$BASE" worktree list | grep -q 'wt with spaces'
+
+  # Remount and verify untracked file & git status are completely intact
+  "$COWGIT" -C "$BASE" worktree mount "$WT_SPACE" >/dev/null
+  grep -qx 'space-untracked' "$WT_SPACE/space_file.txt"
+  git -C "$WT_SPACE" status --short | grep -q 'space_file.txt'
+
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_SPACE" >/dev/null
+  git -C "$BASE" branch -D feat/chaos-space >/dev/null
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="
