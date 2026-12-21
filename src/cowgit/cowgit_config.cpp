@@ -427,6 +427,7 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
         cfg.source_file = to_generic_string(toml_path);
         parse_toml_string_array(txt, "share_ignored", &cfg.share_ignored);
         parse_toml_string_array(txt, "scratch_paths", &cfg.scratch_paths);
+        parse_toml_string_array(txt, "scratch", &cfg.scratch_paths);
         bool np = false;
         if (parse_toml_bool(txt, "no_profile", &np)) cfg.no_profile = np;
         parse_toml_string(txt, "mount_base", &cfg.mount_base);
@@ -473,6 +474,7 @@ RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
         parse_toml_string_array(local_txt, "share_ignored", &local_share);
         std::vector<std::string> local_scratch;
         parse_toml_string_array(local_txt, "scratch_paths", &local_scratch);
+        parse_toml_string_array(local_txt, "scratch", &local_scratch);
         cfg.scratch_paths.insert(cfg.scratch_paths.end(), local_scratch.begin(), local_scratch.end());
         bool local_np = false;
         if (parse_toml_bool(local_txt, "no_profile", &local_np)) cfg.no_profile = local_np;

@@ -61,8 +61,9 @@ bool copy_dir_recursive_small(const fs::path &src, const fs::path &dst, std::str
             if (err_out) *err_out = "walk failed: " + ec.message();
             return false;
         }
-        const fs::path rel = fs::relative(it.path(), src, ec);
-        if (ec) continue;
+        // Use lexically_relative (NOT fs::relative) so symlinks are never dereferenced to their target path!
+        const fs::path rel = it.path().lexically_relative(src);
+        if (rel.empty()) continue;
         const fs::path target = dst / rel;
         if (it.is_directory(ec)) {
             fs::create_directories(target, ec);
