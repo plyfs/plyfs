@@ -57,7 +57,7 @@ constexpr char kMonitorOption[] = "";
 void print_usage() {
     std::printf(
         "cowgit %s — Instant Copy-on-Write Git Workspaces & AI Agent Sandboxes (powered by PlyFS)\n\n"
-        "Usage: cowgit [--store-dir <dir>] [--json] <command> [args...]\n\n"
+        "Usage: cowgit [-C <dir>] [--store-dir <dir>] [--json] <command> [args...]\n\n"
         "Instant Sandbox Flow:\n"
         "  run [--name <n>] [--keep] [--no-dirty] [--upper slab|local] [--on-exit ask|apply|discard|keep] [--] <cmd...>\n"
         "                                    Run command/agent in an instant COW sandbox of current repo\n\n"
@@ -117,11 +117,51 @@ void print_usage() {
         "  setup [targets...] [options]      Zero-friction onboarding alias (mcp status / mcp install)\n"
         "  shim <enable|disable|status>      Manage opt-in reversible PATH Git shim\n\n"
         "Options:\n"
+        "  -C <dir>                          Run as if started in <dir> (like git -C)\n"
         "  --store-dir <dir>                 Override .cowgit/ store root\n"
         "  --json                            Machine-readable JSON output\n"
         "  -v, --version                     Show version\n"
         "  -h, --help                        Show help\n",
         COWGIT_VERSION_STRING, kMonitorOption, kMonitorOption);
+}
+
+const char *default_local_upper_label() noexcept {
+#if defined(_WIN32)
+    return "ntfs";
+#elif defined(__APPLE__)
+    return "apfs";
+#else
+    return "posix";
+#endif
+}
+
+bool binary_in_path(const std::string &name) {
+    const char *path_env = std::getenv("PATH");
+    if (!path_env || !*path_env) return false;
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    std::string p(path_env);
+    std::size_t start = 0;
+    while (start <= p.size()) {
+        std::size_t end = p.find(sep, start);
+        if (end == std::string::npos) end = p.size();
+        std::string dir = p.substr(start, end - start);
+        if (!dir.empty()) {
+            std::error_code ec;
+            fs::path cand = fs::path(dir) / name;
+            if (fs::is_regular_file(cand, ec)) return true;
+#ifdef _WIN32
+            fs::path cand_exe = fs::path(dir) / (name + ".exe");
+            if (fs::is_regular_file(cand_exe, ec)) return true;
+#endif
+        }
+        if (end == p.size()) break;
+        start = end + 1;
+    }
+    return false;
 }
 
 void print_error(bool as_json, const std::string &msg) {
@@ -727,6 +767,14 @@ int cmd_slab(const std::vector<std::string> &args,
                     static_cast<unsigned long long>(before.slab_bytes),
                     static_cast<unsigned long long>(after.slab_bytes),
                     reclaimed_pct, ms);
+    } else if (after.slab_bytes > before.slab_bytes) {
+        const unsigned long long delta =
+            static_cast<unsigned long long>(after.slab_bytes - before.slab_bytes);
+        std::printf("Compacted %s: %llu B -> %llu B (+%llu B index/footer overhead) in %.2f ms\n",
+                    entry.id.c_str(),
+                    static_cast<unsigned long long>(before.slab_bytes),
+                    static_cast<unsigned long long>(after.slab_bytes),
+                    delta, ms);
     } else {
         std::printf("Compacted %s: %llu B -> %llu B (%.1f%% reclaimed) in %.2f ms\n",
                     entry.id.c_str(),
@@ -1138,7 +1186,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
                         json::quote(e.git_dir_abs).c_str(),
                         json::quote(e.cow_dir_abs).c_str(),
                         json::quote(e.frontend).c_str(),
-                        json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend).c_str());
+                        json::quote(e.upper_backend.empty() ? default_local_upper_label() : e.upper_backend).c_str());
             if (!warn.empty()) {
                 std::printf(", \"warning\": %s", json::quote(warn).c_str());
             }
@@ -1803,7 +1851,7 @@ int cmd_worktree(const std::vector<std::string> &args,
                         json::quote(e.mount_point_abs).c_str(),
                         json::quote(e.branch).c_str(),
                         json::quote(e.frontend).c_str(),
-                        json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend).c_str(),
+                        json::quote(e.upper_backend.empty() ? default_local_upper_label() : e.upper_backend).c_str(),
                         json::string_array(e.share_ignored).c_str());
             if (!warn.empty()) {
                 std::printf(", \"warning\": %s", json::quote(warn).c_str());
@@ -3671,13 +3719,18 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
     const DokanQuarantineInfo quarantine = engine_check_dokan_quarantine(cg_root, reg_entries);
 
     const fs::path env_tool = resolve_env_tool_script();
+    std::vector<std::string> env_builders;
+    for (const char *b : {"mkdwarfs", "mksquashfs", "mkfs.erofs"}) {
+        if (binary_in_path(b)) env_builders.emplace_back(b);
+    }
+    const bool has_mkdwarfs = std::find(env_builders.begin(), env_builders.end(), "mkdwarfs") != env_builders.end();
     const bool ready = git_ok && eng.ready;
     if (as_json) {
         std::printf("{\"ok\": %s, \"version\": %s, \"platform\": %s, "
                     "\"git_ok\": %s, \"git_version\": %s, "
                     "\"engine_ready\": %s, \"default_frontend\": %s, "
                     "\"available_frontends\": %s, \"engine_detail\": %s, "
-                    "\"env_tool_ok\": %s, \"env_tool\": %s, "
+                    "\"env_tool_ok\": %s, \"env_tool\": %s, \"env_builders\": %s, "
                     "\"dokan_quarantined\": %s, \"dokan_quarantine_reason\": %s, "
                     "\"in_git_repo\": %s, \"repo_root\": %s}\n",
                     ready ? "true" : "false",
@@ -3691,6 +3744,7 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     json::quote(eng.detail).c_str(),
                     env_tool.empty() ? "false" : "true",
                     json::quote(env_tool.empty() ? "" : to_generic_string(env_tool)).c_str(),
+                    json::string_array(env_builders).c_str(),
                     quarantine.tripped ? "true" : "false",
                     json::quote(quarantine.reason).c_str(),
                     in_repo ? "true" : "false",
@@ -3702,9 +3756,20 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
                     eng.ready ? "OK" : "NOT READY",
                     eng.default_frontend.c_str(),
                     eng.detail.c_str());
-        std::printf("  env tool  : %s%s\n",
-                    env_tool.empty() ? "MISSING" : "OK",
-                    env_tool.empty() ? "" : (" (" + to_generic_string(env_tool) + ")").c_str());
+        if (env_tool.empty()) {
+            std::printf("  env tool  : MISSING\n");
+        } else if (has_mkdwarfs) {
+            std::printf("  env tool  : OK (%s; builders: %s)\n",
+                        to_generic_string(env_tool).c_str(),
+                        json::string_array(env_builders).c_str());
+        } else if (!env_builders.empty()) {
+            std::printf("  env tool  : PARTIAL (%s; builders: %s — install mkdwarfs for `env seal`)\n",
+                        to_generic_string(env_tool).c_str(),
+                        json::string_array(env_builders).c_str());
+        } else {
+            std::printf("  env tool  : PARTIAL (%s; no image builders found — install mkdwarfs/squashfs-tools/erofs-utils)\n",
+                        to_generic_string(env_tool).c_str());
+        }
         if (quarantine.tripped) {
             std::printf("  dokany    : QUARANTINED (%s; entry=%s) — run `cowgit recover --cleanup-only` or `cowgit recover --resume-dokan`\n",
                         quarantine.reason.c_str(), quarantine.entry_id.c_str());
@@ -3887,7 +3952,14 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (pos.empty() && a == "--store-dir" && i + 1 < argc) {
+        if (pos.empty() && a == "-C" && i + 1 < argc) {
+            std::error_code ch_ec;
+            fs::current_path(argv[++i], ch_ec);
+            if (ch_ec) {
+                print_error(as_json, std::string("cannot change directory to '") + argv[i] + "': " + ch_ec.message());
+                return 1;
+            }
+        } else if (pos.empty() && a == "--store-dir" && i + 1 < argc) {
             explicit_store_dir = argv[++i];
         } else if (a == "--json") {
             as_json = true;

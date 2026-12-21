@@ -344,6 +344,9 @@ def resolve_tool_location(
         return (None, None)
 
     if spec.env_kind == "wsl":
+        if os.name != "nt":
+            np = shutil.which(spec.tool_exe)
+            return ("posix", np) if np else (None, None)
         wp = cached_wsl(spec.tool_exe)
         return ("wsl", wp) if wp else (None, None)
 
@@ -470,14 +473,18 @@ def pack_one(
             run_checked(cmd, env=win_env, dry_run=dry_run)
 
     elif spec.name in ("erofs-lz4", "erofs-lz4hc", "erofs-raw"):
-        inner = [tool_path, "-x-1", "-d0"]
+        flags = ["-x-1", "-d0"]
         if spec.name == "erofs-lz4":
-            inner.append("-zlz4")
+            flags.append("-zlz4")
         elif spec.name == "erofs-lz4hc":
             lvl = 9 if level is None else level
-            inner.append(f"-zlz4hc,level={lvl}")
-        inner.extend(["__MKFS_OUT__", to_wsl_path(src)])
-        run_checked(build_wsl_staged_cmd(wsl_distro, to_wsl_path(out), spec.ext, inner), dry_run=dry_run)
+            flags.append(f"-zlz4hc,level={lvl}")
+        if mode == "wsl":
+            inner = [tool_path, *flags, "__MKFS_OUT__", to_wsl_path(src)]
+            run_checked(build_wsl_staged_cmd(wsl_distro, to_wsl_path(out), spec.ext, inner), dry_run=dry_run)
+        else:
+            cmd = [tool_path, *flags, str(out), str(src)]
+            run_checked(cmd, env=win_env, dry_run=dry_run)
 
     elif spec.name in ("wim-lzx", "wim-xpress"):
         comp = "lzx" if spec.name == "wim-lzx" else "xpress"
@@ -500,12 +507,18 @@ def pack_one(
 
     elif spec.name in ("ext4", "ext2"):
         size_mb, inodes = estimate_ext_fs_params(src_bytes, file_count, dir_count)
-        fs_flags = ["-q", "-F", "-m", "0", "-N", str(inodes), "-d", to_wsl_path(src)]
-        if spec.name == "ext2":
-            inner = [tool_path, "-t", "ext2", *fs_flags, "__MKFS_OUT__", f"{size_mb}M"]
+        if mode == "wsl":
+            fs_flags = ["-q", "-F", "-m", "0", "-N", str(inodes), "-d", to_wsl_path(src)]
+            inner = ([tool_path, "-t", "ext2", *fs_flags, "__MKFS_OUT__", f"{size_mb}M"]
+                     if spec.name == "ext2"
+                     else [tool_path, *fs_flags, "__MKFS_OUT__", f"{size_mb}M"])
+            run_checked(build_wsl_staged_cmd(wsl_distro, to_wsl_path(out), spec.ext, inner), dry_run=dry_run)
         else:
-            inner = [tool_path, *fs_flags, "__MKFS_OUT__", f"{size_mb}M"]
-        run_checked(build_wsl_staged_cmd(wsl_distro, to_wsl_path(out), spec.ext, inner), dry_run=dry_run)
+            fs_flags = ["-q", "-F", "-m", "0", "-N", str(inodes), "-d", str(src)]
+            cmd = ([tool_path, "-t", "ext2", *fs_flags, str(out), f"{size_mb}M"]
+                   if spec.name == "ext2"
+                   else [tool_path, *fs_flags, str(out), f"{size_mb}M"])
+            run_checked(cmd, env=win_env, dry_run=dry_run)
 
     elif spec.name == "vhdx-ext4":
         size_mb, inodes = estimate_ext_fs_params(src_bytes, file_count, dir_count)

@@ -146,6 +146,8 @@ jobs:
           printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | "$STG/bin/cowgit" mcp | grep -q 'worktree_remove'
           if [ "$(uname -s)" = "Darwin" ]; then
             sh tests/test_cowgit_posix_e2e.sh "$STG/bin/cowgit"
+          elif [ "$(uname -s)" = "Linux" ] && [ -r /dev/fuse ] && [ -w /dev/fuse ]; then
+            PATH="$STG/bin:$PATH" sh tests/test_cowgit_posix_e2e.sh "$STG/bin/cowgit"
           fi
       - name: Run Python SDK & M2/M3 protocol/mount E2E tests
         run: |
