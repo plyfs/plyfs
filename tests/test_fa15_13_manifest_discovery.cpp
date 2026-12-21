@@ -751,6 +751,38 @@ int main()
             CHECK("plyfs probe --rw --frontend dokan 放行内置 ntfs 目录 rw",
                   run_cmd(L"\"" + plyfs_exe + L"\" probe " + dir_q + L" --rw --frontend dokan --json", &r_dokan) &&
                   r_dokan.exit_code == 0);
+
+            // 验证配置了未在 plugins.manifest 登记的外部默认前端时，plyfs doctor 不再假绿
+            SetEnvironmentVariableW(L"PLYFS_DEFAULT_FRONTEND", L"missing_ext_fe");
+            CmdResult r_doc;
+            const bool doc_ran = run_cmd(L"\"" + plyfs_exe + L"\" doctor --json", &r_doc);
+            SetEnvironmentVariableW(L"PLYFS_DEFAULT_FRONTEND", nullptr);
+            CHECK("plyfs doctor --json 检测未登记的默认外部前端并报告回退",
+                  doc_ran &&
+                  r_doc.out.find("\"configured_default_frontend\":\"missing_ext_fe\"") != std::string::npos &&
+                  r_doc.out.find("\"configured_frontend_missing\":true") != std::string::npos &&
+                  r_doc.out.find("\"effective_frontend\":\"missing_ext_fe\"") == std::string::npos);
+        }
+
+        // 验证 PluginLoader 区分「插件未在 plugins.manifest 中登记」与「manifest 不可读」
+        {
+            const std::wstring unlisted_dir = work_root + L"\\unlisted_plugins";
+            CreateDirectoryW(unlisted_dir.c_str(), nullptr);
+            write_binary_file(unlisted_dir + L"\\plugins.manifest", "unionfs-plugin-manifest-v1\n", 27);
+            write_binary_file(unlisted_dir + L"\\vdisk-frontend.dll", "MZdummy", 7);
+            fastfs::runtime::PluginLoader unlisted_loader(unlisted_dir);
+            fastfs::runtime::PluginLoadResult lr{};
+            std::string lerr;
+            CHECK("PluginLoader 明确区分未登记插件而非误报 manifest 不可读",
+                  !unlisted_loader.load_fixed(L"vdisk-frontend.dll", false, &lr, &lerr) &&
+                  lerr.find("plugins.manifest") != std::string::npos &&
+                  lerr.find("不可读") == std::string::npos);
+
+            DeleteFileW((unlisted_dir + L"\\plugins.manifest").c_str());
+            lerr.clear();
+            CHECK("PluginLoader 在 plugins.manifest 缺失时仍报不可读并附具体原因",
+                  !unlisted_loader.load_fixed(L"vdisk-frontend.dll", false, &lr, &lerr) &&
+                  lerr.find("不可读") != std::string::npos);
         }
     }
 

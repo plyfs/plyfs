@@ -553,11 +553,12 @@ int run_direct_mount_inprocess(const std::wstring &source,
     const bool is_fusewire = is_fusewire_uri_w(source);
     const bool has_cow = !cow_dir.empty();
     const bool is_drive_mp = plyfs_cli::is_windows_drive_mount_point_w(mount_point);
+    const bool explicit_custom_frontend = !custom_frontend_name.empty();
     std::string effective_custom_frontend = custom_frontend_name;
     if (effective_custom_frontend.empty() && explicit_frontend == FrontendType::Auto) {
         effective_custom_frontend = fastfs::worker::resolve_configured_external_frontend_name();
     }
-    const bool use_custom_frontend = !effective_custom_frontend.empty();
+    bool use_custom_frontend = !effective_custom_frontend.empty();
 
     FrontendType requested_type = explicit_frontend;
     if (!use_custom_frontend && requested_type == FrontendType::Auto && !is_drive_mp &&
@@ -713,12 +714,41 @@ int run_direct_mount_inprocess(const std::wstring &source,
         plugin_dll += L"-frontend.dll";
         fastfs::runtime::PluginLoadResult load_res{};
         std::string load_err;
-        if (!loader.load_fixed(plugin_dll.c_str(), false, &load_res, &load_err)) {
-            std::fprintf(stderr, "%s: mount --direct 外部前端插件加载失败 (%ls): %s\n",
-                         kCliName, plugin_dll.c_str(), load_err.c_str());
-            return static_cast<int>(ExitCode::ManagerRejected);
+        const bool loaded_ok = loader.load_fixed(
+            plugin_dll.c_str(), !explicit_custom_frontend, &load_res, &load_err);
+        const bool available_ok = loaded_ok &&
+            load_res != fastfs::runtime::PluginLoadResult::Missing &&
+            vfsbridge_frontend_name_available(effective_custom_frontend.c_str());
+        if (!available_ok) {
+            const bool zh_ui = plyfs_cli::detect_zh_ui();
+            const std::string reason = !loaded_ok
+                ? load_err
+                : (load_res == fastfs::runtime::PluginLoadResult::Missing
+                       ? (zh_ui ? "插件文件不存在" : "plugin file not found")
+                       : (zh_ui ? "插件未注册对应前端" : "plugin did not register frontend"));
+            if (explicit_custom_frontend) {
+                std::fprintf(stderr, "%s: mount --direct 外部前端插件加载失败 (%ls): %s\n",
+                             kCliName, plugin_dll.c_str(), reason.c_str());
+                return static_cast<int>(ExitCode::ManagerRejected);
+            }
+            std::fprintf(
+                stderr,
+                zh_ui
+                    ? "%s: 警告: 配置的默认外部前端 '%s' (%ls) 当前不可用（%s），将自动回退到内置前端（可运行 'plyfs config set default_frontend auto' 消除此提示）\n"
+                    : "%s: warning: configured default external frontend '%s' (%ls) is unavailable (%s); falling back to built-in frontend (run 'plyfs config set default_frontend auto' to silence)\n",
+                kCliName, effective_custom_frontend.c_str(), plugin_dll.c_str(), reason.c_str());
+            use_custom_frontend = false;
+            effective_custom_frontend.clear();
+            if (!probed_ok) {
+                std::fprintf(stderr, "%s: mount --direct 探测失败: %s\n",
+                             kCliName, probe_error.c_str());
+                return static_cast<int>(ExitCode::SourceRejected);
+            }
         }
-    } else if (requested_type == FrontendType::Dokan) {
+    }
+
+    if (!use_custom_frontend) {
+    if (requested_type == FrontendType::Dokan) {
         if (!load_frontend_plugin(L"dokany-frontend.dll", false)) {
             return static_cast<int>(ExitCode::ManagerRejected);
         }
@@ -812,6 +842,7 @@ int run_direct_mount_inprocess(const std::wstring &source,
             frontend_ready = true;
         }
         (void)frontend_ready;
+    }
     }
 
     if ((is_sftp || is_fusewire) && !is_drive_mp &&
@@ -3327,10 +3358,12 @@ int run_mount_control(const char *command, int argc, wchar_t **argv)
                     static_cast<unsigned long long>(dump_res.dirs_created),
                     static_cast<unsigned long long>(dump_res.bytes_copied));
             }
+#ifdef PLYFS_CLI_BRAND
             append_unmount_history_entry_cli(
                 pre_unmount_src_w, pre_unmount_mp_w, dump_to_dir,
                 is_ram ? "ram-dump" : "dump",
                 "plyfs mount \"" + wide_to_utf8_cli(dump_to_dir) + "\"");
+#endif
         }
     }
     fastfs::manager::ProductManagerMountControlResult result;
@@ -3987,6 +4020,7 @@ int run_doctor(int argc, wchar_t **argv)
     const std::string ext_fe_cfg =
         fastfs::worker::resolve_configured_external_frontend_name();
     std::string external_frontends_summary;
+    bool ext_fe_cfg_registered = false;
     {
         const std::wstring plug_dir = fastfs::manifest::executable_plugins_directory();
         fastfs::manifest::PluginManifest pm;
@@ -3996,16 +4030,23 @@ int run_doctor(int argc, wchar_t **argv)
             for (size_t i = 0; i < ext_fes.size(); ++i) {
                 if (i > 0) external_frontends_summary += ", ";
                 external_frontends_summary += ext_fes[i].frontend;
+                if (!ext_fe_cfg.empty() && ext_fes[i].frontend == ext_fe_cfg) {
+                    ext_fe_cfg_registered = true;
+                }
             }
         }
     }
+    const bool ext_fe_cfg_missing = !ext_fe_cfg.empty() && !ext_fe_cfg_registered;
     const std::string effective_frontend_display =
-        !ext_fe_cfg.empty() ? ext_fe_cfg : std::string(effective_frontend);
+        (!ext_fe_cfg.empty() && ext_fe_cfg_registered)
+            ? ext_fe_cfg
+            : std::string(effective_frontend);
     if (json) {
         std::printf(
             "{\"ok\":%s,\"command\":\"doctor\",\"dokany_ready\":%s,"
             "\"dokany_driver_version\":%lu,\"projfs_ready\":%s,"
             "\"effective_frontend\":\"%s\",\"external_frontends\":\"%s\","
+            "\"configured_default_frontend\":\"%s\",\"configured_frontend_missing\":%s,"
             "\"dll_present\":%s,\"driver_present\":%s,"
             "\"service_registered\":%s,\"service_running\":%s,"
             "\"service_state_unknown\":%s,\"service_state\":%lu,"
@@ -4019,6 +4060,8 @@ int run_doctor(int argc, wchar_t **argv)
             rep.ready() ? "true" : "false",
             json_escape(effective_frontend_display).c_str(),
             json_escape(external_frontends_summary).c_str(),
+            json_escape(ext_fe_cfg).c_str(),
+            ext_fe_cfg_missing ? "true" : "false",
             rep.dll_present ? "true" : "false",
             rep.driver_present ? "true" : "false",
             rep.service_registered ? "true" : "false",
@@ -4057,6 +4100,14 @@ int run_doctor(int argc, wchar_t **argv)
             std::printf("external_frontends: %s\n", external_frontends_summary.c_str());
         }
         std::printf("%s\n", hint.c_str());
+        if (ext_fe_cfg_missing) {
+            std::printf(
+                zh
+                    ? "警告: 配置的默认外部前端 '%s' 未在 plugins.manifest 中登记（可能被公开版升级覆盖），挂载将自动回退到 '%s'；请重新安装对应插件包，或运行 `plyfs config set default_frontend auto` 消除此警告。\n"
+                    : "Warning: configured default external frontend '%s' is not registered in plugins.manifest (possibly overwritten by an upgrade); mounts will fall back to '%s'. Reinstall the plugin package or run `plyfs config set default_frontend auto`.\n",
+                ext_fe_cfg.c_str(),
+                effective_frontend_display.c_str());
+        }
         if (!plugins_integrity.healthy) {
             std::printf(zh
                 ? "警告: 检测到 PlyFS 插件清单 (plugins.manifest) 与磁盘 DLL 不一致（%zu 项: %s），服务侧挂载将被安全策略拒绝；请重新运行最新版安装程序修复。\n"

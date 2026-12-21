@@ -105,20 +105,28 @@ bool has_explicit_manifest_license(
            entry.license != "unknown";
 }
 
-bool lookup_manifest_entry(const std::wstring &plugins_dir,
-                           const std::wstring &name,
-                           fastfs::manifest::ManifestPluginEntry *entry)
+enum class ManifestLookupStatus {
+    Ok,
+    Unreadable,
+    NotListed,
+};
+
+ManifestLookupStatus lookup_manifest_entry(const std::wstring &plugins_dir,
+                                           const std::wstring &name,
+                                           fastfs::manifest::ManifestPluginEntry *entry,
+                                           std::string *detail_error)
 {
-    if (entry == nullptr) return false;
+    if (entry == nullptr) return ManifestLookupStatus::Unreadable;
     *entry = {};
+    if (detail_error != nullptr) detail_error->clear();
     fastfs::manifest::PluginManifest manifest;
-    if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, nullptr)) {
-        return false;
+    if (!fastfs::manifest::load_plugin_manifest(plugins_dir, &manifest, detail_error)) {
+        return ManifestLookupStatus::Unreadable;
     }
     const auto *found = fastfs::manifest::find_plugin(manifest, name);
-    if (found == nullptr) return false;
+    if (found == nullptr) return ManifestLookupStatus::NotListed;
     *entry = *found;
-    return true;
+    return ManifestLookupStatus::Ok;
 }
 
 bool sha256_file(HANDLE file, std::array<uint8_t, 32> *digest)
@@ -297,7 +305,8 @@ bool PluginLoader::is_manifest_allowed_name(const std::wstring &name) const
     if (is_allowed_name(name)) return true;
     if (!is_safe_plugin_filename(name) || is_known_name(name)) return false;
     fastfs::manifest::ManifestPluginEntry manifest;
-    return lookup_manifest_entry(plugins_dir_, name, &manifest) &&
+    return lookup_manifest_entry(plugins_dir_, name, &manifest, nullptr) ==
+               ManifestLookupStatus::Ok &&
            has_explicit_manifest_license(manifest) &&
            fastfs::manifest::is_license_allowed_for_package(manifest.license);
 }
@@ -364,9 +373,20 @@ bool PluginLoader::load_fixed(const std::wstring &name,
         return fail("插件目录或文件身份校验失败");
     }
     fastfs::manifest::ManifestPluginEntry manifest;
-    if (!lookup_manifest_entry(plugins_dir_, name, &manifest)) {
+    std::string manifest_err;
+    const ManifestLookupStatus lookup_status =
+        lookup_manifest_entry(plugins_dir_, name, &manifest, &manifest_err);
+    if (lookup_status == ManifestLookupStatus::Unreadable) {
         CloseHandle(keeper);
+        if (!manifest_err.empty()) {
+            const std::string msg = "插件 artifact manifest 不可读 (" + manifest_err + ")";
+            return fail(msg.c_str());
+        }
         return fail("插件 artifact manifest 不可读");
+    }
+    if (lookup_status == ManifestLookupStatus::NotListed) {
+        CloseHandle(keeper);
+        return fail("插件未在 plugins.manifest 中登记（可能被升级覆盖，请重新安装对应插件包或切换 default_frontend）");
     }
     if (!fixed_allowed) {
         if (!has_explicit_manifest_license(manifest) ||
