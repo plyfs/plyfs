@@ -221,24 +221,69 @@ bool is_winfsp_runtime_available() {
     return false;
 }
 
-bool is_pid_alive(long long pid) {
+uint64_t get_process_creation_ticks(HANDLE h) {
+    if (!h) return 0;
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!GetProcessTimes(h, &ct, &et, &kt, &ut)) return 0;
+    return (static_cast<uint64_t>(ct.dwHighDateTime) << 32) | static_cast<uint64_t>(ct.dwLowDateTime);
+}
+
+bool is_cowgit_process_handle(HANDLE h) {
+    wchar_t buf[32768];
+    DWORD sz = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    if (!QueryFullProcessImageNameW(h, 0, buf, &sz) || sz == 0) return false;
+    std::wstring path(buf, sz);
+    const std::size_t slash = path.find_last_of(L"\\/");
+    std::wstring base = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    for (wchar_t &c : base) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return base == L"cowgit.exe" || base == L"git-cow.exe";
+}
+
+bool read_pid_file_info(const fs::path &p, long long *pid_out, uint64_t *creation_ticks_out) {
+    if (pid_out) *pid_out = -1;
+    if (creation_ticks_out) *creation_ticks_out = 0;
+    std::string s;
+    if (!read_text_file(p, &s)) return false;
+    std::istringstream iss(s);
+    long long pid = -1;
+    if (!(iss >> pid) || pid <= 0) return false;
+    if (pid_out) *pid_out = pid;
+    uint64_t ct = 0;
+    if (iss >> ct && creation_ticks_out) {
+        *creation_ticks_out = ct;
+    }
+    return true;
+}
+
+long long read_pid_file(const fs::path &p) {
+    long long pid = -1;
+    read_pid_file_info(p, &pid, nullptr);
+    return pid;
+}
+
+// Verify PID is alive, is actually cowgit.exe/git-cow.exe, and matches recorded creation timestamp (if any).
+// Prevents TerminateProcess() on an innocent recycled PID after Windows reboot.
+bool is_worker_pid_alive(long long pid, uint64_t expected_creation_ticks) {
     if (pid <= 0) return false;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (!h) return false;
     DWORD code = 0;
     bool alive = (GetExitCodeProcess(h, &code) != FALSE && code == STILL_ACTIVE);
+    if (alive && expected_creation_ticks > 0) {
+        const uint64_t cur_ct = get_process_creation_ticks(h);
+        if (cur_ct != expected_creation_ticks) alive = false;
+    }
+    if (alive && !is_cowgit_process_handle(h)) {
+        alive = false;
+    }
     CloseHandle(h);
     return alive;
 }
 
-long long read_pid_file(const fs::path &p) {
-    std::string s;
-    if (!read_text_file(p, &s)) return -1;
-    try {
-        return std::stoll(s);
-    } catch (...) {
-        return -1;
-    }
+bool is_pid_alive(long long pid) {
+    return is_worker_pid_alive(pid, 0);
 }
 
 bool is_reparse_point_w(const std::wstring &p) {
@@ -605,7 +650,10 @@ bool engine_cleanup_dangling_entry(const StoreEntry &entry,
                                    std::string *err_out) {
     const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
     const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
-    const long long pid = read_pid_file(pid_path);
+    long long pid = -1;
+    uint64_t pid_ct = 0;
+    read_pid_file_info(pid_path, &pid, &pid_ct);
+    const bool worker_alive = is_worker_pid_alive(pid, pid_ct);
     if (!is_pid_alive(pid)) {
         std::error_code ec;
         fs::remove(pid_path, ec);
@@ -1174,7 +1222,11 @@ bool engine_mount(const StoreEntry &entry,
     }
 
     const long long worker_pid = static_cast<long long>(pi.dwProcessId);
-    write_text_file_atomic(pid_path, std::to_string(worker_pid) + "\n");
+    const uint64_t worker_ct = get_process_creation_ticks(pi.hProcess);
+    write_text_file_atomic(
+        pid_path,
+        worker_ct > 0 ? (std::to_string(worker_pid) + " " + std::to_string(worker_ct) + "\n")
+                      : (std::to_string(worker_pid) + "\n"));
     write_text_file_atomic(event_path, stop_event_name + "\n");
     write_text_file_atomic(fe_path, frontend + "\n");
 
@@ -1271,10 +1323,11 @@ bool engine_unmount(const StoreEntry &entry,
         CloseHandle(ev);
     }
 
-    if (pid > 0) {
+    if (worker_alive && pid > 0) {
         HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
                                 FALSE, static_cast<DWORD>(pid));
-        if (hp) {
+        if (hp && is_cowgit_process_handle(hp) &&
+            (pid_ct == 0 || get_process_creation_ticks(hp) == pid_ct)) {
             DWORD w = WaitForSingleObject(hp, unmount_wait_ms);
             if (w == WAIT_TIMEOUT) {
                 if (is_dokan_fe && !env_flag_enabled_w(L"PLYFS_DOKANY_ALLOW_FORCE_KILL")) {
@@ -1291,8 +1344,8 @@ bool engine_unmount(const StoreEntry &entry,
                 TerminateProcess(hp, 1);
                 WaitForSingleObject(hp, 2000);
             }
-            CloseHandle(hp);
         }
+        if (hp) CloseHandle(hp);
     }
 
     std::error_code ec;
@@ -1335,7 +1388,8 @@ MountStatus engine_status(const StoreEntry &entry) {
     MountStatus st;
     const fs::path pid_path = fs::path(entry.meta_dir_abs) / "mount.pid";
     const fs::path fe_path = fs::path(entry.meta_dir_abs) / "mount.frontend";
-    st.pid = read_pid_file(pid_path);
+    uint64_t pid_ct = 0;
+    read_pid_file_info(pid_path, &st.pid, &pid_ct);
     if (read_text_file(fe_path, &st.frontend)) {
         while (!st.frontend.empty() && (st.frontend.back() == '\n' || st.frontend.back() == '\r')) {
             st.frontend.pop_back();
@@ -1343,7 +1397,8 @@ MountStatus engine_status(const StoreEntry &entry) {
     }
     if (st.frontend.empty()) st.frontend = entry.frontend.empty() ? default_platform_frontend() : entry.frontend;
 
-    const bool alive = is_pid_alive(st.pid);
+    const bool alive = is_worker_pid_alive(st.pid, pid_ct);
+    if (!alive) st.pid = -1;
     const bool mp_reparse = is_reparse_point_w(to_win_path(entry.mount_point_abs));
     st.mounted = alive && mp_reparse;
     if (st.mounted) {

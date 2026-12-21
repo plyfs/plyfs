@@ -767,4 +767,74 @@ PYMCP
   git -C "$BASE" branch -D feat/chaos-mcp >/dev/null
 fi
 
+
+echo "--- 17) Chaos Wave 3: 4-way concurrent worktree add & remove registry locking stress ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  PIDS=""
+  for idx in 1 2 3 4; do
+    "$COWGIT" -C "$BASE" worktree add "$WORK/wt_conc_$idx" -b "feat/chaos-conc-$idx" >/dev/null &
+    PIDS="$PIDS $!"
+  done
+  for p in $PIDS; do
+    wait "$p"
+  done
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = {w["path"]: w["mounted"] for w in d["worktrees"]}
+for idx in (1, 2, 3, 4):
+    p = "'"$WORK"'/wt_conc_" + str(idx)
+    assert paths.get(p) is True, (p, paths)
+'
+  for idx in 1 2 3 4; do
+    printf 'conc-%s\n' "$idx" > "$WORK/wt_conc_$idx/marker.txt"
+  done
+  for idx in 1 2 3 4; do
+    grep -qx "conc-$idx" "$WORK/wt_conc_$idx/marker.txt"
+  done
+  PIDS=""
+  for idx in 1 2 3 4; do
+    "$COWGIT" -C "$BASE" worktree remove --force --purge "$WORK/wt_conc_$idx" >/dev/null &
+    PIDS="$PIDS $!"
+  done
+  for p in $PIDS; do
+    wait "$p"
+  done
+  "$COWGIT" -C "$BASE" --json worktree list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = {w["path"] for w in d["worktrees"]}
+for idx in (1, 2, 3, 4):
+    assert ("'"$WORK"'/wt_conc_" + str(idx)) not in paths, paths
+'
+  git -C "$BASE" branch -D feat/chaos-conc-1 feat/chaos-conc-2 feat/chaos-conc-3 feat/chaos-conc-4 >/dev/null
+fi
+
+echo "--- 18) Chaos Wave 3: Soft-trash restore path-traversal guard & untracked data recovery ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_TRASH="$WORK/wt_trash_test"
+  "$COWGIT" -C "$BASE" worktree add "$WT_TRASH" -b feat/chaos-trash >/dev/null
+  printf 'salvage-me-from-trash\n' > "$WT_TRASH/lost_treasure.txt"
+  # Remove WITHOUT --purge so it lands in 7-day soft-trash
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_TRASH" >/dev/null
+
+  # Traversal attempt must be rejected
+  TRAV_ERR="$("$COWGIT" -C "$BASE" trash restore '../escape' 2>&1 || true)"
+  echo "$TRAV_ERR" | grep -q 'invalid trash item name'
+
+  TRASH_NAME="$("$COWGIT" -C "$BASE" --json trash list | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+matches = [it["name"] for it in d["items"] if "chaos-trash" in it["name"]]
+assert matches, d
+print(matches[-1])
+')"
+  RESTORE_DIR="$WORK/trash_restored_out"
+  "$COWGIT" -C "$BASE" trash restore "$TRASH_NAME" --to "$RESTORE_DIR" >/dev/null
+  grep -qx 'salvage-me-from-trash' "$RESTORE_DIR/cow/lost_treasure.txt"
+  rm -rf "$RESTORE_DIR"
+  "$COWGIT" -C "$BASE" trash purge --all >/dev/null
+  git -C "$BASE" branch -D feat/chaos-trash >/dev/null
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

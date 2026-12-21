@@ -4000,6 +4000,12 @@ int cmd_trash(const std::vector<std::string> &args,
             return 2;
         }
         const std::string name = args[1];
+        if (name.empty() || name == "." || name == ".." ||
+            name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+            name.find("..") != std::string::npos) {
+            print_error(as_json, "invalid trash item name (must be a single directory name inside .cowgit/trash): " + name);
+            return 2;
+        }
         std::string dest_arg;
         for (size_t i = 2; i < args.size(); ++i) {
             if ((args[i] == "--to" || args[i] == "-o") && i + 1 < args.size()) dest_arg = args[++i];
@@ -4011,6 +4017,10 @@ int cmd_trash(const std::vector<std::string> &args,
             return 1;
         }
         const fs::path dest = dest_arg.empty() ? (cg_root / "restored" / name) : fs::path(dest_arg);
+        if (fs::exists(dest, ec)) {
+            print_error(as_json, "restore destination already exists: " + dest.string());
+            return 1;
+        }
         fs::create_directories(dest.parent_path(), ec);
         fs::rename(src, dest, ec);
         if (ec) {
