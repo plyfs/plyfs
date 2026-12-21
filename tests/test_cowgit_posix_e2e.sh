@@ -277,7 +277,7 @@ expected = {
     "sandbox_create", "sandbox_list", "sandbox_snapshot", "sandbox_reset",
     "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
     "sandbox_reset_env", "sandbox_exec", "cowgit_doctor",
-    "worktree_add", "worktree_list", "worktree_remove", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
+    "worktree_add", "worktree_list", "worktree_remove", "worktree_mount", "recover", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 
@@ -835,6 +835,356 @@ print(matches[-1])
   rm -rf "$RESTORE_DIR"
   "$COWGIT" -C "$BASE" trash purge --all >/dev/null
   git -C "$BASE" branch -D feat/chaos-trash >/dev/null
+fi
+
+echo "--- 19) Phase 1: Zero-pollution cowgit enable/disable & config layering (.git/cowgit.toml > global > .cowgit.toml) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  ZREPO="$WORK/zero_pollution_repo"
+  mkdir -p "$ZREPO"
+  git -C "$ZREPO" init -q
+  git -C "$ZREPO" config user.email "e2e@plyfs.local"
+  git -C "$ZREPO" config user.name "PlyFS E2E"
+  printf 'hello\n' > "$ZREPO/README.md"
+  git -C "$ZREPO" add README.md
+  git -C "$ZREPO" commit -q -m "init"
+
+  # 19a) `cowgit enable` writes `.git/cowgit.toml` without polluting `git status`
+  "$COWGIT" -C "$ZREPO" --json enable | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["enabled"] is True, d
+assert d["config_file"].endswith("/.git/cowgit.toml"), d
+'
+  [ -z "$(git -C "$ZREPO" status --porcelain)" ]
+
+  # 19b) Global PLYFS_CONFIG sets mount_base; `.git/cowgit.toml` overrides it
+  GCFG="$WORK/global_plyfs_config.toml"
+  GMB="$WORK/global_mounts"
+  LMB="$WORK/local_mounts"
+  printf 'mount_base = "%s"\nshim_dirs = ["%s"]\n' "$GMB" "$WORK" > "$GCFG"
+
+  PLYFS_CONFIG="$GCFG" "$COWGIT" -C "$ZREPO" --json worktree add -b feat/global-mb | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["path"].startswith("'"$GMB"'/"), d
+'
+  "$COWGIT" -C "$ZREPO" worktree remove --force --purge "$GMB/"* >/dev/null
+  git -C "$ZREPO" branch -D feat/global-mb >/dev/null
+
+  # Now set mount_base in `.git/cowgit.toml` — must override global PLYFS_CONFIG
+  printf '\nmount_base = "%s"\n' "$LMB" >> "$ZREPO/.git/cowgit.toml"
+  PLYFS_CONFIG="$GCFG" "$COWGIT" -C "$ZREPO" --json worktree add -b feat/local-mb | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["path"].startswith("'"$LMB"'/"), d
+'
+  "$COWGIT" -C "$ZREPO" worktree remove --force --purge "$LMB/"* >/dev/null
+  git -C "$ZREPO" branch -D feat/local-mb >/dev/null
+
+  # 19c) `cowgit disable` updates `enabled = false` while preserving `mount_base`
+  "$COWGIT" -C "$ZREPO" --json disable | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["enabled"] is False, d
+'
+  grep -q '^enabled = false$' "$ZREPO/.git/cowgit.toml"
+  grep -q "^mount_base = \"$LMB\"$" "$ZREPO/.git/cowgit.toml"
+  [ -z "$(git -C "$ZREPO" status --porcelain)" ]
+fi
+
+echo "--- 20) Phase 1: MCP self-recovery (worktree_mount & recover) + auto >7-day trash GC ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_MCP="$WORK/wt_mcp_rec"
+  "$COWGIT" -C "$BASE" worktree add "$WT_MCP" -b feat/mcp-recover >/dev/null
+  printf 'keep-me-across-mcp-remount\n' > "$WT_MCP/agent_note.txt"
+  "$COWGIT" -C "$BASE" unmount "$WT_MCP" >/dev/null
+
+  # Run MCP JSON-RPC session: tools/list (21 tools), worktree_add conflict -> worktree_mount -> verify file
+  python3 - "$COWGIT" "$BASE" "$WT_MCP" << 'PYEOF'
+import json, subprocess, sys
+
+cowgit, base, wt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "worktree_add", "arguments": {"base_repo": base, "path": wt_path, "branch": "feat/mcp-dup"}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "worktree_mount", "arguments": {"base_repo": base, "path": wt_path}}},
+]
+payload = "".join(json.dumps(r) + "\n" for r in reqs)
+proc = subprocess.run([cowgit, "mcp"], input=payload, text=True, capture_output=True, check=True)
+resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+by_id = {r["id"]: r for r in resps}
+
+tools = [t["name"] for t in by_id[2]["result"]["tools"]]
+assert "worktree_mount" in tools and "recover" in tools, tools
+assert len(tools) >= 21, len(tools)
+
+c3 = json.loads(by_id[3]["result"]["content"][0]["text"])
+assert c3["error_code"] == "ERR_UNMOUNTED_ENTRY_CONFLICT", c3
+assert "worktree_mount" in c3["hint"], c3
+
+c4 = json.loads(by_id[4]["result"]["content"][0]["text"])
+assert c4["ok"] is True and c4["status"] == "mounted", c4
+PYEOF
+
+  grep -qx 'keep-me-across-mcp-remount' "$WT_MCP/agent_note.txt"
+
+  # Simulate worker crash & recover via MCP `recover` tool
+  WT_PID="$("$COWGIT" -C "$BASE" --json status "$WT_MCP" | python3 -c 'import json, sys; print(json.load(sys.stdin)["pid"])')"
+  kill -9 "$WT_PID" 2>/dev/null || true
+  sleep 0.4
+  fusermount3 -uz "$WT_MCP" 2>/dev/null || true
+  sleep 0.2
+
+  python3 - "$COWGIT" "$BASE" "$WT_MCP" << 'PYEOF'
+import json, subprocess, sys
+
+cowgit, base, wt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recover", "arguments": {"base_repo": base}}},
+]
+payload = "".join(json.dumps(r) + "\n" for r in reqs)
+proc = subprocess.run([cowgit, "mcp"], input=payload, text=True, capture_output=True, check=True)
+resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+by_id = {r["id"]: r for r in resps}
+c2 = json.loads(by_id[2]["result"]["content"][0]["text"])
+assert c2["ok"] is True and c2["recovered"] >= 1, c2
+PYEOF
+
+  grep -qx 'keep-me-across-mcp-remount' "$WT_MCP/agent_note.txt"
+  "$COWGIT" -C "$BASE" worktree remove --force --purge "$WT_MCP" >/dev/null
+  git -C "$BASE" branch -D feat/mcp-recover >/dev/null
+
+  # Auto >7-day trash GC check
+  TRASH_DIR="$("$COWGIT" -C "$BASE" --json trash list | python3 -c 'import json, sys; print(json.load(sys.stdin)["trash_root"])')"
+  mkdir -p "$TRASH_DIR/expired_gc_item" "$TRASH_DIR/fresh_gc_item"
+  touch -d "10 days ago" "$TRASH_DIR/expired_gc_item"
+  "$COWGIT" -C "$BASE" recover >/dev/null
+  [ ! -d "$TRASH_DIR/expired_gc_item" ]
+  [ -d "$TRASH_DIR/fresh_gc_item" ]
+  rm -rf "$TRASH_DIR/fresh_gc_item"
+fi
+
+echo "--- 21) Phase 2: Scratch/Ephemeral Submount bypassing SlabUpper WAL & excluded from diff/apply ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  SB_SCRATCH_JSON="$("$COWGIT" -C "$BASE" --json sandbox create --name scratch-slab --upper slab --scratch target)"
+  SB_SCRATCH_ID="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  SB_SCRATCH_VIEW="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  SB_SCRATCH_COW="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cow_dir"])')"
+  SB_SCRATCH_STORE="$(dirname "$SB_SCRATCH_COW")"
+
+  mkdir -p "$SB_SCRATCH_VIEW/target/debug"
+  printf 'heavy-build-artifact\n' > "$SB_SCRATCH_VIEW/target/debug/app.o"
+  printf 'real-source-change\n' > "$SB_SCRATCH_VIEW/phase2_src.txt"
+
+  grep -qx 'heavy-build-artifact' "$SB_SCRATCH_VIEW/target/debug/app.o"
+  # When plyfs-fuse-overlay supports --scratch, artifact lands directly in native host scratch dir (bypassing SlabUpper WAL)
+  OVERLAY_BIN="$(dirname "$COWGIT")/plyfs-fuse-overlay"
+  [ -x "$OVERLAY_BIN" ] || OVERLAY_BIN="plyfs-fuse-overlay"
+  if "$OVERLAY_BIN" --help 2>&1 | grep -q -- '--scratch'; then
+    grep -qx 'heavy-build-artifact' "$SB_SCRATCH_STORE/scratch/target/debug/app.o"
+  fi
+
+  # Diff must contain ONLY phase2_src.txt and ZERO target/* entries
+  "$COWGIT" -C "$BASE" --json sandbox diff "$SB_SCRATCH_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "phase2_src.txt" in paths, paths
+assert not any(p == "target" or p.startswith("target/") for p in paths), paths
+'
+  "$COWGIT" -C "$BASE" sandbox apply "$SB_SCRATCH_ID" >/dev/null
+  grep -qx 'real-source-change' "$BASE/phase2_src.txt"
+  [ ! -e "$BASE/target/debug/app.o" ]
+  rm -f "$BASE/phase2_src.txt"
+  "$COWGIT" -C "$BASE" sandbox destroy "$SB_SCRATCH_ID" --force --purge >/dev/null
+fi
+
+echo "--- 22) Phase 2: Declarative Ecosystem Profiles (env inspect, auto-scratch, --no-profile & env injection) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  PREPO="$WORK/profile_polyglot_repo"
+  mkdir -p "$PREPO"
+  git -C "$PREPO" init -q
+  git -C "$PREPO" config user.email "e2e@plyfs.local"
+  git -C "$PREPO" config user.name "PlyFS E2E"
+  printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$PREPO/Cargo.toml"
+  printf '{"name":"demo"}\n' > "$PREPO/package.json"
+  printf '{"lockfileVersion":3}\n' > "$PREPO/package-lock.json"
+  printf '[project]\nname = "demo"\n' > "$PREPO/pyproject.toml"
+  git -C "$PREPO" add Cargo.toml package.json package-lock.json pyproject.toml
+  git -C "$PREPO" commit -q -m "polyglot init"
+
+  # 22a) `cowgit env inspect` detects Rust, Node, Python profiles transparently
+  "$COWGIT" -C "$PREPO" --json env inspect | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["disabled"] is False, d
+for p in ("rust", "node", "python"):
+    assert p in d["profiles"], d
+for sp in ("target", ".next", ".pytest_cache"):
+    assert sp in d["scratch_paths"], d
+assert any(b["lockfile"] == "package-lock.json" and b["mount_target"] == "node_modules" for b in d["env_bindings"]), d
+assert d["env_vars"].get("PYTHONDONTWRITEBYTECODE") == "1", d
+'
+
+  # 22b) `--no-profile` disables all profile detection
+  "$COWGIT" -C "$PREPO" --json env inspect --no-profile | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["disabled"] is True, d
+assert d["profiles"] == [] and d["scratch_paths"] == [], d
+'
+
+  # 22c) Auto-profile routes `target/` to scratch (zero diff noise), whereas `--no-profile` keeps `target/` in CoW upper
+  PSB_AUTO="$("$COWGIT" -C "$PREPO" --json sandbox create --name prof-auto)"
+  PSB_AUTO_ID="$(printf '%s' "$PSB_AUTO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  PSB_AUTO_VIEW="$(printf '%s' "$PSB_AUTO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  mkdir -p "$PSB_AUTO_VIEW/target"
+  printf 'cargo-out\n' > "$PSB_AUTO_VIEW/target/auto.bin"
+  "$COWGIT" -C "$PREPO" --json sandbox diff "$PSB_AUTO_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert not any(p.startswith("target") for p in paths), paths
+'
+  "$COWGIT" -C "$PREPO" sandbox destroy "$PSB_AUTO_ID" --force --purge >/dev/null
+
+  PSB_RAW="$("$COWGIT" -C "$PREPO" --json sandbox create --name prof-raw --no-profile)"
+  PSB_RAW_ID="$(printf '%s' "$PSB_RAW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  PSB_RAW_VIEW="$(printf '%s' "$PSB_RAW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  mkdir -p "$PSB_RAW_VIEW/target"
+  printf 'raw-cow-out\n' > "$PSB_RAW_VIEW/target/raw.bin"
+  "$COWGIT" -C "$PREPO" --json sandbox diff "$PSB_RAW_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "target/raw.bin" in paths, paths
+'
+  "$COWGIT" -C "$PREPO" sandbox destroy "$PSB_RAW_ID" --force --purge >/dev/null
+
+  # 22d) `cowgit run` injects PYTHONDONTWRITEBYTECODE=1 by default, and skips it with --no-profile
+  ENV_OUT_ON="$WORK/prof_env_on.txt"
+  ENV_OUT_OFF="$WORK/prof_env_off.txt"
+  env -u PYTHONDONTWRITEBYTECODE "$COWGIT" -C "$PREPO" run --on-exit discard -- sh -c 'printf "%s" "${PYTHONDONTWRITEBYTECODE:-UNSET}" > "'"$ENV_OUT_ON"'"' >/dev/null
+  grep -qx '1' "$ENV_OUT_ON"
+  env -u PYTHONDONTWRITEBYTECODE "$COWGIT" -C "$PREPO" run --no-profile --on-exit discard -- sh -c 'printf "%s" "${PYTHONDONTWRITEBYTECODE:-UNSET}" > "'"$ENV_OUT_OFF"'"' >/dev/null
+  grep -qx 'UNSET' "$ENV_OUT_OFF"
+fi
+
+echo "--- 23) Phase 3: Lockfile-Hash Env Index (env register/resolve & worktree add --env auto) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  P3_STORE="$WORK/env_store_p3"
+  P3_REPO="$WORK/lockfile_env_repo"
+  P3_DEPS_V1="$WORK/deps_node_v1"
+  mkdir -p "$P3_STORE" "$P3_REPO" "$P3_DEPS_V1/left-pad"
+  printf 'module.exports = "v1-from-env";\n' > "$P3_DEPS_V1/left-pad/index.js"
+
+  git -C "$P3_REPO" init -q
+  git -C "$P3_REPO" config user.email "e2e@plyfs.local"
+  git -C "$P3_REPO" config user.name "PlyFS E2E"
+  printf '{"name":"p3-demo"}\n' > "$P3_REPO/package.json"
+  printf '{"lockfileVersion":3,"version":"1.0.0"}\n' > "$P3_REPO/package-lock.json"
+  git -C "$P3_REPO" add package.json package-lock.json
+  git -C "$P3_REPO" commit -q -m "v1 lockfile"
+
+  git -C "$P3_REPO" checkout -q -b branch-v2
+  printf '{"lockfileVersion":3,"version":"2.0.0-different"}\n' > "$P3_REPO/package-lock.json"
+  git -C "$P3_REPO" commit -q -am "v2 lockfile"
+  git -C "$P3_REPO" checkout -q -
+
+  # 23a) Register v1 deps keyed by exact SHA-256 of v1 package-lock.json
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" --json env register "$P3_DEPS_V1" \
+    --lockfile "$P3_REPO/package-lock.json" --mount node_modules --name node-v1 | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and len(d["lockfile_sha256"]) == 64, d
+'
+
+  # 23b) `env resolve` hits on HEAD (v1) and misses on branch-v2 (different lockfile hash)
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json env resolve | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+ms = [m for m in d["matches"] if m["lockfile"] == "package-lock.json"]
+assert len(ms) == 1 and ms[0]["matched"] is True and ms[0]["mount_target"] == "node_modules", ms
+'
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json env resolve --ref branch-v2 | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+ms = [m for m in d["matches"] if m["lockfile"] == "package-lock.json"]
+assert len(ms) == 1 and ms[0]["matched"] is False, ms
+'
+
+  # 23c) `worktree add --env auto` mounts v1 node_modules on matching lockfile, NEVER on mismatched branch-v2
+  WT_ENV_HIT="$WORK/wt_p3_env_hit"
+  WT_ENV_MISS="$WORK/wt_p3_env_miss"
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json worktree add "$WT_ENV_HIT" -b feat/p3-hit --env auto | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and len(d.get("env_submounts", [])) == 1, d
+'
+  grep -q 'v1-from-env' "$WT_ENV_HIT/node_modules/left-pad/index.js"
+
+  PLYFS_ENV_STORE="$P3_STORE" "$COWGIT" -C "$P3_REPO" --json worktree add "$WT_ENV_MISS" -b feat/p3-miss branch-v2 --env auto | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d.get("env_submounts", []) == [], d
+'
+  [ ! -e "$WT_ENV_MISS/node_modules/left-pad/index.js" ]
+
+  "$COWGIT" -C "$P3_REPO" worktree remove "$WT_ENV_HIT" --force --purge >/dev/null
+  "$COWGIT" -C "$P3_REPO" worktree remove "$WT_ENV_MISS" --force --purge >/dev/null
+fi
+
+echo "--- 24) Phase 3: General Non-Git Directory Sandbox (cowgit env sandbox & cowgit env run) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  PLAIN_DIR="$WORK/plain_non_git_workspace"
+  mkdir -p "$PLAIN_DIR/sub"
+  printf 'mode=prod\n' > "$PLAIN_DIR/config.ini"
+  printf 'hello-plain\n' > "$PLAIN_DIR/sub/data.txt"
+
+  # 24a) Create non-Git sandbox via `cowgit env sandbox create`
+  PSB_OUT="$("$COWGIT" --json env sandbox create "$PLAIN_DIR" --name plain-sb)"
+  PSB_ID="$(printf '%s' "$PSB_OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["git_dir"] == "", d
+print(d["id"])
+')"
+  PSB_VIEW="$(printf '%s' "$PSB_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+
+  grep -qx 'mode=prod' "$PSB_VIEW/config.ini"
+  [ ! -e "$PSB_VIEW/.git" ]
+
+  # 24b) Mutate inside sandbox -> original plain dir untouched
+  printf 'mode=staging\n' > "$PSB_VIEW/config.ini"
+  printf 'created-in-sandbox\n' > "$PSB_VIEW/extra.txt"
+  grep -qx 'mode=prod' "$PLAIN_DIR/config.ini"
+  [ ! -e "$PLAIN_DIR/extra.txt" ]
+
+  # 24c) `env sandbox diff` reports both changes; `promote` cleanly rejects non-Git sandbox
+  "$COWGIT" -C "$PLAIN_DIR" --json env sandbox diff "$PSB_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "config.ini" in paths and "extra.txt" in paths, paths
+'
+  PROMOTE_ERR="$("$COWGIT" -C "$PLAIN_DIR" env sandbox promote "$PSB_ID" --branch nope 2>&1 || true)"
+  echo "$PROMOTE_ERR" | grep -q 'Git-backed sandbox'
+
+  # 24d) `env sandbox apply` writes changes back to plain dir, then `destroy` cleans up
+  "$COWGIT" -C "$PLAIN_DIR" env sandbox apply "$PSB_ID" >/dev/null
+  grep -qx 'mode=staging' "$PLAIN_DIR/config.ini"
+  grep -qx 'created-in-sandbox' "$PLAIN_DIR/extra.txt"
+  "$COWGIT" -C "$PLAIN_DIR" env sandbox destroy "$PSB_ID" --force --purge >/dev/null
+
+  # 24e) `cowgit env run` works on non-Git directory with automatic discard
+  "$COWGIT" -C "$PLAIN_DIR" env run --on-exit discard -- sh -c 'printf "tmp\n" > ephemeral.txt && grep -qx "mode=staging" config.ini' >/dev/null
+  [ ! -e "$PLAIN_DIR/ephemeral.txt" ]
 fi
 
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

@@ -48,6 +48,12 @@ public:
               bool read_only = false,
               const std::string &upper_backend = "auto");
 
+    /// Register an ephemeral/scratch submount (`rel_prefix` -> native POSIX `host_dir`).
+    /// Reads/writes under `rel_prefix` bypass upper/SlabUpper WAL directly to `host_dir`.
+    bool add_scratch_mount(const std::string &rel_prefix,
+                           const std::string &host_dir,
+                           std::string *err_out = nullptr);
+
     void close() noexcept;
     bool is_open() const noexcept { return upper_fd_ >= 0 && lower_ != nullptr; }
     bool is_slab_upper() const noexcept { return use_slab_; }
@@ -170,6 +176,20 @@ private:
 #endif
     int copy_up_locked(const std::vector<std::string> &segs);
     int materialize_subtree_locked(const std::vector<std::string> &segs);
+    struct ScratchMount {
+        std::string prefix;
+        std::vector<std::string> segs;
+        std::string host_dir;
+        int root_fd = -1;
+    };
+
+    bool match_scratch_locked(const std::vector<std::string> &segs,
+                              const ScratchMount **sm_out,
+                              std::vector<std::string> *rel_out) const;
+    bool is_scratch_ancestor_locked(const std::vector<std::string> &segs) const;
+    int open_scratch_dir_locked(int root_fd,
+                                const std::vector<std::string> &rel,
+                                int *dir_fd_out) const;
     int remove_upper_dir_contents_locked(int dir_fd, bool only_markers);
     int recover_upper_dir_temps(int dir_fd);
 
@@ -183,6 +203,7 @@ private:
     std::unique_ptr<::Backend> slab_;
 #endif
     std::string upper_dir_;
+    std::vector<ScratchMount> scratch_mounts_;
     SymlinkPolicy symlink_policy_ = SymlinkPolicy::RejectEscape;
     std::size_t recovered_temp_cleaned_ = 0;
     std::atomic<uint64_t> tmp_seq_{1};

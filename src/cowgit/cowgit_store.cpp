@@ -216,6 +216,8 @@ std::string serialize_entry_json(const StoreEntry &e) {
        << "  \"include_dirty\": " << (e.include_dirty ? "true" : "false") << ",\n"
        << "  \"share_ignored\": " << json::string_array(e.share_ignored) << ",\n"
        << "  \"env_submounts\": " << json::string_array(e.env_submounts) << ",\n"
+       << "  \"scratch_submounts\": " << json::string_array(e.scratch_submounts) << ",\n"
+       << "  \"active_profiles\": " << json::string_array(e.active_profiles) << ",\n"
        << "  \"desired_state\": " << json::quote(e.desired_state.empty() ? "mounted" : e.desired_state) << ",\n"
        << "  \"created_at\": " << json::quote(e.created_at.empty() ? iso_utc_now() : e.created_at) << "\n"
        << "}";
@@ -248,6 +250,8 @@ bool deserialize_entry_json(const std::string &obj, StoreEntry *out) {
     json::get_bool(obj, "include_dirty", &e.include_dirty);
     json::get_string_array(obj, "share_ignored", &e.share_ignored);
     json::get_string_array(obj, "env_submounts", &e.env_submounts);
+    json::get_string_array(obj, "scratch_submounts", &e.scratch_submounts);
+    json::get_string_array(obj, "active_profiles", &e.active_profiles);
     if (!json::get_string(obj, "desired_state", &e.desired_state) || e.desired_state.empty()) {
         e.desired_state = "mounted";
     }

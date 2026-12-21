@@ -1106,7 +1106,13 @@ bool engine_mount(const StoreEntry &entry,
     }
 
     if (entry.kind == EntryKind::Sandbox) {
-        if (opts.base_is_managed_repo) {
+        if (entry.git_dir_abs.empty()) {
+            // Non-Git general directory sandbox (Phase 3): plain NTFS lower without .git virtualization.
+            wargs.push_back("--lower");
+            wargs.push_back(entry.base_repo);
+            wargs.push_back("--lower-backend");
+            wargs.push_back("ntfs");
+        } else if (opts.base_is_managed_repo) {
             // Base is a managed repo: mount sandbox HEAD gitdir (+ base cow/ if include_dirty)
             wargs.push_back("--need-git");
             wargs.push_back("--lower");
@@ -1136,8 +1142,10 @@ bool engine_mount(const StoreEntry &entry,
             wargs.push_back("--lower-backend");
             wargs.push_back("gitfs");
         }
-        wargs.push_back("--gitfile-target");
-        wargs.push_back(entry.git_dir_abs);
+        if (!entry.git_dir_abs.empty()) {
+            wargs.push_back("--gitfile-target");
+            wargs.push_back(entry.git_dir_abs);
+        }
     } else if (entry.kind == EntryKind::Worktree) {
         wargs.push_back("--need-git");
         wargs.push_back("--lower");

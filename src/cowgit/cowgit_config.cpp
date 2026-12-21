@@ -245,7 +245,136 @@ void parse_toml_env_sections(const std::string &content,
     flush_section();
 }
 
+bool parse_toml_bool(const std::string &content,
+                     const std::string &key,
+                     bool *out) {
+    std::string raw;
+    parse_toml_string(content, key, &raw);
+    if (raw.empty()) return false;
+    std::string low = trim(raw);
+    for (char &c : low) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (low == "true" || low == "1" || low == "yes") {
+        if (out) *out = true;
+        return true;
+    }
+    if (low == "false" || low == "0" || low == "no") {
+        if (out) *out = false;
+        return true;
+    }
+    return false;
+}
+
+void merge_env_submounts(std::vector<std::string> *base_list,
+                         const std::vector<std::string> &overrides) {
+    if (!base_list) return;
+    for (const auto &ov : overrides) {
+        const std::size_t eq = ov.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string prefix = ov.substr(0, eq);
+        bool replaced = false;
+        for (auto &cur : *base_list) {
+            const std::size_t ceq = cur.find('=');
+            if (ceq != std::string::npos && cur.substr(0, ceq) == prefix) {
+                cur = ov;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) base_list->push_back(ov);
+    }
+}
+
 } // namespace
+
+fs::path global_user_config_path() {
+    if (const char *env_cfg = std::getenv("PLYFS_CONFIG")) {
+        if (*env_cfg) return fs::path(expand_home_prefix(env_cfg));
+    }
+#ifdef _WIN32
+    if (const char *appdata = std::getenv("APPDATA")) {
+        if (*appdata) return fs::path(appdata) / "PlyFS" / "config.toml";
+    }
+    return get_user_home_dir() / ".config" / "plyfs" / "config.toml";
+#else
+    if (const char *xdg = std::getenv("XDG_CONFIG_HOME")) {
+        if (*xdg) return fs::path(xdg) / "plyfs" / "config.toml";
+    }
+    return get_user_home_dir() / ".config" / "plyfs" / "config.toml";
+#endif
+}
+
+GlobalUserConfig load_global_user_config() {
+    GlobalUserConfig gcfg;
+    const fs::path p = global_user_config_path();
+    std::string txt;
+    if (!read_text_file(p, &txt)) return gcfg;
+    gcfg.source_file = to_generic_string(p);
+    parse_toml_string(txt, "mount_base", &gcfg.mount_base);
+    parse_toml_string(txt, "upper_mode", &gcfg.upper_mode);
+    if (gcfg.upper_mode.empty()) {
+        parse_toml_string(txt, "upper_backend", &gcfg.upper_mode);
+    }
+    parse_toml_string(txt, "frontend", &gcfg.frontend);
+    if (gcfg.frontend.empty()) {
+        parse_toml_string(txt, "default_frontend", &gcfg.frontend);
+    }
+    std::vector<std::string> raw_dirs;
+    parse_toml_string_array(txt, "shim_dirs", &raw_dirs);
+    for (auto &d : raw_dirs) {
+        std::string exp = expand_home_prefix(trim(d));
+        if (!exp.empty()) gcfg.shim_dirs.push_back(to_generic_string(normalize_abs_path(exp)));
+    }
+    return gcfg;
+}
+
+fs::path resolve_local_repo_config_path(const fs::path &repo_root) {
+    if (repo_root.empty()) return {};
+    std::error_code ec;
+    const fs::path dot_git = repo_root / ".git";
+    if (fs::is_directory(dot_git, ec)) {
+        return dot_git / "cowgit.toml";
+    }
+    if (fs::is_regular_file(dot_git, ec)) {
+        std::string txt;
+        if (read_text_file(dot_git, &txt)) {
+            const std::string prefix = "gitdir:";
+            std::string first_line = txt;
+            const auto nl = first_line.find_first_of("\r\n");
+            if (nl != std::string::npos) first_line.resize(nl);
+            first_line = trim(first_line);
+            if (first_line.rfind(prefix, 0) == 0) {
+                fs::path gd(trim(first_line.substr(prefix.size())));
+                if (!gd.is_absolute()) gd = normalize_abs_path(repo_root / gd);
+                else gd = normalize_abs_path(gd);
+                std::string commondir_txt;
+                if (read_text_file(gd / "commondir", &commondir_txt)) {
+                    const auto cnl = commondir_txt.find_first_of("\r\n");
+                    if (cnl != std::string::npos) commondir_txt.resize(cnl);
+                    fs::path cd(trim(commondir_txt));
+                    if (!cd.empty()) {
+                        gd = cd.is_absolute() ? normalize_abs_path(cd) : normalize_abs_path(gd / cd);
+                    }
+                }
+                if (fs::is_directory(gd, ec)) {
+                    return gd / "cowgit.toml";
+                }
+            }
+        }
+    }
+    return {};
+}
+
+bool is_dir_in_global_shim_dirs(const fs::path &dir) {
+    const GlobalUserConfig gcfg = load_global_user_config();
+    if (gcfg.shim_dirs.empty()) return false;
+    const fs::path abs_dir = normalize_abs_path(dir);
+    for (const auto &sd : gcfg.shim_dirs) {
+        if (is_same_or_subpath(abs_dir, fs::path(sd))) return true;
+    }
+    return false;
+}
 
 std::string resolve_upper_backend(const std::string &explicit_opt,
                                   const std::string &repo_cfg_mode,
@@ -291,25 +420,91 @@ std::string resolve_upper_backend(const std::string &explicit_opt,
 RepoCowgitConfig load_repo_config(const fs::path &repo_root) {
     RepoCowgitConfig cfg;
     std::string txt;
+
+    // Layer 1 (lowest file layer): tracked `.cowgit.toml` or `.cursor/worktrees.json`
     const fs::path toml_path = repo_root / ".cowgit.toml";
     if (read_text_file(toml_path, &txt)) {
         cfg.source_file = to_generic_string(toml_path);
         parse_toml_string_array(txt, "share_ignored", &cfg.share_ignored);
+        parse_toml_string_array(txt, "scratch_paths", &cfg.scratch_paths);
+        bool np = false;
+        if (parse_toml_bool(txt, "no_profile", &np)) cfg.no_profile = np;
         parse_toml_string(txt, "mount_base", &cfg.mount_base);
         parse_toml_string(txt, "upper_mode", &cfg.upper_mode);
         if (cfg.upper_mode.empty()) {
             parse_toml_string(txt, "upper_backend", &cfg.upper_mode);
         }
+        parse_toml_string(txt, "frontend", &cfg.frontend);
+        if (cfg.frontend.empty()) {
+            parse_toml_string(txt, "default_frontend", &cfg.frontend);
+        }
+        bool en = false;
+        if (parse_toml_bool(txt, "enabled", &en)) {
+            cfg.enabled_set = true;
+            cfg.enabled = en;
+        }
         std::vector<std::string> raw_envs;
         parse_toml_env_sections(txt, &raw_envs);
         cfg.env_submounts = normalize_env_submounts(raw_envs, repo_root);
-        return cfg;
+    } else {
+        const fs::path cursor_path = repo_root / ".cursor" / "worktrees.json";
+        if (read_text_file(cursor_path, &txt)) {
+            cfg.source_file = to_generic_string(cursor_path);
+            extract_cursor_worktrees_paths(txt, &cfg.share_ignored);
+        }
     }
-    const fs::path cursor_path = repo_root / ".cursor" / "worktrees.json";
-    if (read_text_file(cursor_path, &txt)) {
-        cfg.source_file = to_generic_string(cursor_path);
-        extract_cursor_worktrees_paths(txt, &cfg.share_ignored);
+
+    // Layer 2: machine-local global user config (`~/.config/plyfs/config.toml`)
+    const GlobalUserConfig gcfg = load_global_user_config();
+    if (!gcfg.source_file.empty()) {
+        cfg.global_source_file = gcfg.source_file;
+        if (!gcfg.mount_base.empty()) cfg.mount_base = gcfg.mount_base;
+        if (!gcfg.upper_mode.empty()) cfg.upper_mode = gcfg.upper_mode;
+        if (!gcfg.frontend.empty()) cfg.frontend = gcfg.frontend;
     }
+
+    // Layer 3 (highest file layer): untracked per-repo `.git/cowgit.toml`
+    const fs::path local_path = resolve_local_repo_config_path(repo_root);
+    std::string local_txt;
+    if (!local_path.empty() && read_text_file(local_path, &local_txt)) {
+        cfg.local_source_file = to_generic_string(local_path);
+        if (cfg.source_file.empty()) cfg.source_file = cfg.local_source_file;
+        std::vector<std::string> local_share;
+        parse_toml_string_array(local_txt, "share_ignored", &local_share);
+        std::vector<std::string> local_scratch;
+        parse_toml_string_array(local_txt, "scratch_paths", &local_scratch);
+        cfg.scratch_paths.insert(cfg.scratch_paths.end(), local_scratch.begin(), local_scratch.end());
+        bool local_np = false;
+        if (parse_toml_bool(local_txt, "no_profile", &local_np)) cfg.no_profile = local_np;
+        cfg.share_ignored.insert(cfg.share_ignored.end(), local_share.begin(), local_share.end());
+
+        std::string local_mb;
+        parse_toml_string(local_txt, "mount_base", &local_mb);
+        if (!local_mb.empty()) cfg.mount_base = local_mb;
+
+        std::string local_um;
+        parse_toml_string(local_txt, "upper_mode", &local_um);
+        if (local_um.empty()) parse_toml_string(local_txt, "upper_backend", &local_um);
+        if (!local_um.empty()) cfg.upper_mode = local_um;
+
+        std::string local_fe;
+        parse_toml_string(local_txt, "frontend", &local_fe);
+        if (local_fe.empty()) parse_toml_string(local_txt, "default_frontend", &local_fe);
+        if (!local_fe.empty()) cfg.frontend = local_fe;
+
+        bool local_en = false;
+        if (parse_toml_bool(local_txt, "enabled", &local_en)) {
+            cfg.enabled_set = true;
+            cfg.enabled = local_en;
+        }
+
+        std::vector<std::string> local_raw_envs;
+        parse_toml_env_sections(local_txt, &local_raw_envs);
+        if (!local_raw_envs.empty()) {
+            merge_env_submounts(&cfg.env_submounts, normalize_env_submounts(local_raw_envs, repo_root));
+        }
+    }
+
     return cfg;
 }
 
@@ -326,13 +521,13 @@ bool resolve_entry_mount_point(const fs::path &base_repo,
         return true;
     }
     if (!rcfg.mount_base.empty()) {
-        const fs::path raw_mb(rcfg.mount_base);
+        const fs::path raw_mb(expand_home_prefix(rcfg.mount_base));
         const fs::path abs_mb = raw_mb.is_absolute()
                                     ? normalize_abs_path(raw_mb)
                                     : normalize_abs_path(base_repo / raw_mb);
         if (is_same_or_subpath(abs_mb, base_repo)) {
             if (err_out) {
-                *err_out = "mount_base in .cowgit.toml cannot be inside base_repo "
+                *err_out = "mount_base cannot be inside base_repo "
                            "(would cause recursive overlay mount); use a sibling path like '../_cowgit_mounts': " +
                            to_generic_string(abs_mb);
             }

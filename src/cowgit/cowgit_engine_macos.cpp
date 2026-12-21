@@ -216,8 +216,10 @@ bool engine_mount(const StoreEntry &entry,
                 return false;
             }
         }
-        if (!write_protected_gitfile(mp, entry.git_dir_abs, err_out)) {
-            return false;
+        if (!entry.git_dir_abs.empty()) {
+            if (!write_protected_gitfile(mp, entry.git_dir_abs, err_out)) {
+                return false;
+            }
         }
     } else if (entry.kind == EntryKind::Worktree) {
         auto co = run_process(

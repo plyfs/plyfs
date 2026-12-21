@@ -369,6 +369,7 @@ set_target_properties(plyfs-sshfs PROPERTIES
 add_library(cowgit_core STATIC
     src/cowgit/cowgit_store.cpp
     src/cowgit/cowgit_config.cpp
+    src/cowgit/cowgit_profiles.cpp
     src/cowgit/cowgit_git.cpp
     src/cowgit/cowgit_diff.cpp
     src/cowgit/cowgit_mcp.cpp

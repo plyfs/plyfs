@@ -35,6 +35,7 @@ endif()
 set(COWGIT_SOURCES
     "${PLYFS_ROOT}/src/cowgit/cowgit_store.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_config.cpp"
+    "${PLYFS_ROOT}/src/cowgit/cowgit_profiles.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_git.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_diff.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_mcp.cpp"

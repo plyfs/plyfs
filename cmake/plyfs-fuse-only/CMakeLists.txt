@@ -286,6 +286,7 @@ endif()
 set(PLYFS_COWGIT_SOURCES
     "${UNIONFS_ROOT}/src/cowgit/cowgit_store.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_config.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_profiles.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_git.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_diff.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_mcp.cpp"

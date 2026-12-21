@@ -330,7 +330,13 @@ bool engine_mount(const StoreEntry &entry,
     std::vector<std::string> argv = {overlay_bin};
 
     if (entry.kind == EntryKind::Sandbox) {
-        if (entry.include_dirty && !opts.base_is_managed_repo) {
+        if (entry.git_dir_abs.empty()) {
+            // Non-Git general directory sandbox (Phase 3): plain 1:1 CoW directory lower.
+            argv.insert(argv.end(), {
+                "--lower", entry.base_repo,
+                "--lower-type", "dir",
+            });
+        } else if (entry.include_dirty && !opts.base_is_managed_repo) {
             // Native repo 1:1 filtered directory lower (inherits dirty edits + node_modules/target)
             // with top-level `.git` excluded and virtual read-only `/.git` redirected to sandbox/.git!
             argv.insert(argv.end(), {
@@ -378,6 +384,22 @@ bool engine_mount(const StoreEntry &entry,
 
     for (const auto &sm : entry.env_submounts) {
         argv.insert(argv.end(), {"--submount", sm});
+    }
+    if (!entry.scratch_submounts.empty()) {
+        static std::string cached_bin;
+        static bool cached_supports_scratch = false;
+        const std::string &bin_s = overlay_bin;
+        if (cached_bin != bin_s) {
+            cached_bin = bin_s;
+            auto hr = run_process({bin_s, "--help"});
+            const std::string combined = hr.stdout_str + "\n" + hr.stderr_str;
+            cached_supports_scratch = (combined.find("--scratch") != std::string::npos);
+        }
+        if (cached_supports_scratch) {
+            for (const auto &sc : entry.scratch_submounts) {
+                argv.insert(argv.end(), {"--scratch", sc});
+            }
+        }
     }
 
     std::string upper_backend = "auto";
