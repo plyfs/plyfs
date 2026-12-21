@@ -60,6 +60,11 @@ struct WorkspaceConfig {
     std::vector<std::string> default_share_ignored;
 };
 
+/// Construct a filesystem path from a UTF-8 string safely on all platforms
+/// (uses MultiByteToWideChar(CP_UTF8) on Windows so non-ASCII paths never throw
+/// under MinGW libstdc++ "C" locale).
+fs::path path_from_utf8(const std::string &s);
+
 /// Normalize a path string using forward slashes for portable JSON/gitfile output.
 std::string to_generic_string(const fs::path &p);
 

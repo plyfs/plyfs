@@ -27,3 +27,5 @@ BEGIN
         VALUE "Translation", 0x409, 1200
     END
 END
+
+@UNIONFS_MANIFEST_RC_LINE@
