@@ -1303,9 +1303,19 @@ bool engine_unmount(const StoreEntry &entry,
     const fs::path mp(entry.mount_point_abs);
     cleanup_dangling_mountpoint(mp);
 
-    // Wait briefly for OS mountpoint tear-down to settle before writing sentinel
-    for (int i = 0; i < 20; ++i) {
-        if (!is_reparse_point_w(to_win_path(entry.mount_point_abs))) break;
+    // Wait for OS mountpoint tear-down to settle so immediate same-path reuse
+    // does not race with WinFsp/Dokan kernel namespace release.
+    const std::wstring wmp = to_win_path(entry.mount_point_abs);
+    for (int i = 0; i < 40; ++i) {
+        const DWORD attrs = GetFileAttributesW(wmp.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) break;
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            if (is_dokan_fe) break;
+            // WinFsp mountpoint should disappear once torn down; try removing stale empty dir.
+            if (RemoveDirectoryW(wmp.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+        } else {
+            cleanup_dangling_mountpoint(mp);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 

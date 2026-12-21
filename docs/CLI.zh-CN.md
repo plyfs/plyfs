@@ -230,6 +230,8 @@ cowgit sandbox promote <id> --branch feat/exp-1   # 或回写工作区: cowgit s
 cowgit sandbox destroy <id>
 
 # 标准 clean-HEAD Worktree，通过 .cowgit.toml 或 --share-ignored 共享 node_modules/.venv
+
+> **多分支并行编译提示**：`--share-ignored target` 适合同分支复用构建缓存；若多个工作树在不同分支上并发编译，建议为各工作树设置独立 `CARGO_TARGET_DIR`（或独立构建目录），避免共享缓存指纹互相踩踏触发重编。
 cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>

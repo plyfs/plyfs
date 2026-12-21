@@ -105,6 +105,10 @@ bool remove_worktree_metadata(const fs::path &base_repo,
                               const fs::path &wt_git_dir,
                               std::string *err_out = nullptr);
 
+/// Delete a local branch ref (`refs/heads/<branch>`) created during a rolled-back worktree add.
+bool delete_local_branch_ref(const fs::path &common_git_dir,
+                             const std::string &branch);
+
 /// Append normalized env submount prefixes to a sandbox's private `<git_dir>/info/exclude`
 /// so edits under mounted env directories stay private to Git inside the sandbox without
 /// touching the base repository's configuration.
