@@ -308,6 +308,7 @@ target_link_libraries(fastfsctl PRIVATE
     fastfs-projfs-preflight
     fastfs-control-sdk-static
     plyfs-runtime-config
+    plyfs-update-core
 )
 target_link_options(fastfsctl PRIVATE -municode)
 set_target_properties(fastfsctl PROPERTIES
@@ -339,6 +340,7 @@ target_link_libraries(plyfs PRIVATE
     fastfs-projfs-preflight
     fastfs-control-sdk-static
     plyfs-runtime-config
+    plyfs-update-core
     ws2_32
 )
 target_link_options(plyfs PRIVATE -municode)

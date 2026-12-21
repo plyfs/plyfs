@@ -194,6 +194,27 @@ if(WIN32)
     target_link_libraries(plyfs-runtime-config PUBLIC shell32 ole32)
 endif()
 
+# 签名更新清单验签（Ed25519 + SHA-256 + install-meta/update-state + WinHTTP HTTPS 拉取，纯 MIT）
+add_library(plyfs-update-core STATIC
+    src/runtime/update/ed25519_verify.cpp
+    src/runtime/update/update_manifest.cpp
+    src/runtime/update/update_http_win.cpp
+)
+target_include_directories(plyfs-update-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(DEFINED PLYFS_UPDATE_RELEASE_PUBKEY_HEX AND NOT PLYFS_UPDATE_RELEASE_PUBKEY_HEX STREQUAL "")
+    target_compile_definitions(plyfs-update-core PRIVATE
+        PLYFS_UPDATE_RELEASE_PUBKEY_HEX="${PLYFS_UPDATE_RELEASE_PUBKEY_HEX}"
+    )
+endif()
+if(DEFINED PLYFS_UPDATE_BACKUP_PUBKEY_HEX AND NOT PLYFS_UPDATE_BACKUP_PUBKEY_HEX STREQUAL "")
+    target_compile_definitions(plyfs-update-core PRIVATE
+        PLYFS_UPDATE_BACKUP_PUBKEY_HEX="${PLYFS_UPDATE_BACKUP_PUBKEY_HEX}"
+    )
+endif()
+if(WIN32)
+    target_link_libraries(plyfs-update-core PUBLIC winhttp shell32 ole32)
+endif()
+
 if(NOT _UNIONFS_EXTERNAL_PLYFS)
     set_target_properties(vfsbridge PROPERTIES
         OUTPUT_NAME "plyfs"
