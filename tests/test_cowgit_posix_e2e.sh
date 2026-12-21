@@ -968,4 +968,110 @@ PYEOF
   rm -rf "$TRASH_DIR/fresh_gc_item"
 fi
 
+echo "--- 21) Phase 2: Scratch/Ephemeral Submount bypassing SlabUpper WAL & excluded from diff/apply ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  SB_SCRATCH_JSON="$("$COWGIT" -C "$BASE" --json sandbox create --name scratch-slab --upper slab --scratch target)"
+  SB_SCRATCH_ID="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  SB_SCRATCH_VIEW="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  SB_SCRATCH_COW="$(printf '%s' "$SB_SCRATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cow_dir"])')"
+  SB_SCRATCH_STORE="$(dirname "$SB_SCRATCH_COW")"
+
+  mkdir -p "$SB_SCRATCH_VIEW/target/debug"
+  printf 'heavy-build-artifact\n' > "$SB_SCRATCH_VIEW/target/debug/app.o"
+  printf 'real-source-change\n' > "$SB_SCRATCH_VIEW/phase2_src.txt"
+
+  grep -qx 'heavy-build-artifact' "$SB_SCRATCH_VIEW/target/debug/app.o"
+  # When plyfs-fuse-overlay supports --scratch, artifact lands directly in native host scratch dir (bypassing SlabUpper WAL)
+  OVERLAY_BIN="$(dirname "$COWGIT")/plyfs-fuse-overlay"
+  [ -x "$OVERLAY_BIN" ] || OVERLAY_BIN="plyfs-fuse-overlay"
+  if "$OVERLAY_BIN" --help 2>&1 | grep -q -- '--scratch'; then
+    grep -qx 'heavy-build-artifact' "$SB_SCRATCH_STORE/scratch/target/debug/app.o"
+  fi
+
+  # Diff must contain ONLY phase2_src.txt and ZERO target/* entries
+  "$COWGIT" -C "$BASE" --json sandbox diff "$SB_SCRATCH_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "phase2_src.txt" in paths, paths
+assert not any(p == "target" or p.startswith("target/") for p in paths), paths
+'
+  "$COWGIT" -C "$BASE" sandbox apply "$SB_SCRATCH_ID" >/dev/null
+  grep -qx 'real-source-change' "$BASE/phase2_src.txt"
+  [ ! -e "$BASE/target/debug/app.o" ]
+  rm -f "$BASE/phase2_src.txt"
+  "$COWGIT" -C "$BASE" sandbox destroy "$SB_SCRATCH_ID" --force --purge >/dev/null
+fi
+
+echo "--- 22) Phase 2: Declarative Ecosystem Profiles (env inspect, auto-scratch, --no-profile & env injection) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  PREPO="$WORK/profile_polyglot_repo"
+  mkdir -p "$PREPO"
+  git -C "$PREPO" init -q
+  git -C "$PREPO" config user.email "e2e@plyfs.local"
+  git -C "$PREPO" config user.name "PlyFS E2E"
+  printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$PREPO/Cargo.toml"
+  printf '{"name":"demo"}\n' > "$PREPO/package.json"
+  printf '{"lockfileVersion":3}\n' > "$PREPO/package-lock.json"
+  printf '[project]\nname = "demo"\n' > "$PREPO/pyproject.toml"
+  git -C "$PREPO" add Cargo.toml package.json package-lock.json pyproject.toml
+  git -C "$PREPO" commit -q -m "polyglot init"
+
+  # 22a) `cowgit env inspect` detects Rust, Node, Python profiles transparently
+  "$COWGIT" -C "$PREPO" --json env inspect | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["disabled"] is False, d
+for p in ("rust", "node", "python"):
+    assert p in d["profiles"], d
+for sp in ("target", ".next", ".pytest_cache"):
+    assert sp in d["scratch_paths"], d
+assert any(b["lockfile"] == "package-lock.json" and b["mount_target"] == "node_modules" for b in d["env_bindings"]), d
+assert d["env_vars"].get("PYTHONDONTWRITEBYTECODE") == "1", d
+'
+
+  # 22b) `--no-profile` disables all profile detection
+  "$COWGIT" -C "$PREPO" --json env inspect --no-profile | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["disabled"] is True, d
+assert d["profiles"] == [] and d["scratch_paths"] == [], d
+'
+
+  # 22c) Auto-profile routes `target/` to scratch (zero diff noise), whereas `--no-profile` keeps `target/` in CoW upper
+  PSB_AUTO="$("$COWGIT" -C "$PREPO" --json sandbox create --name prof-auto)"
+  PSB_AUTO_ID="$(printf '%s' "$PSB_AUTO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  PSB_AUTO_VIEW="$(printf '%s' "$PSB_AUTO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  mkdir -p "$PSB_AUTO_VIEW/target"
+  printf 'cargo-out\n' > "$PSB_AUTO_VIEW/target/auto.bin"
+  "$COWGIT" -C "$PREPO" --json sandbox diff "$PSB_AUTO_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert not any(p.startswith("target") for p in paths), paths
+'
+  "$COWGIT" -C "$PREPO" sandbox destroy "$PSB_AUTO_ID" --force --purge >/dev/null
+
+  PSB_RAW="$("$COWGIT" -C "$PREPO" --json sandbox create --name prof-raw --no-profile)"
+  PSB_RAW_ID="$(printf '%s' "$PSB_RAW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+  PSB_RAW_VIEW="$(printf '%s' "$PSB_RAW" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+  mkdir -p "$PSB_RAW_VIEW/target"
+  printf 'raw-cow-out\n' > "$PSB_RAW_VIEW/target/raw.bin"
+  "$COWGIT" -C "$PREPO" --json sandbox diff "$PSB_RAW_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "target/raw.bin" in paths, paths
+'
+  "$COWGIT" -C "$PREPO" sandbox destroy "$PSB_RAW_ID" --force --purge >/dev/null
+
+  # 22d) `cowgit run` injects PYTHONDONTWRITEBYTECODE=1 by default, and skips it with --no-profile
+  ENV_OUT_ON="$WORK/prof_env_on.txt"
+  ENV_OUT_OFF="$WORK/prof_env_off.txt"
+  env -u PYTHONDONTWRITEBYTECODE "$COWGIT" -C "$PREPO" run --on-exit discard -- sh -c 'printf "%s" "${PYTHONDONTWRITEBYTECODE:-UNSET}" > "'"$ENV_OUT_ON"'"' >/dev/null
+  grep -qx '1' "$ENV_OUT_ON"
+  env -u PYTHONDONTWRITEBYTECODE "$COWGIT" -C "$PREPO" run --no-profile --on-exit discard -- sh -c 'printf "%s" "${PYTHONDONTWRITEBYTECODE:-UNSET}" > "'"$ENV_OUT_OFF"'"' >/dev/null
+  grep -qx 'UNSET' "$ENV_OUT_OFF"
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

@@ -79,7 +79,7 @@ void print_usage(const char *prog) {
         stderr,
         "Usage: %s --lower <dir|archive|gitdir|image_or_url> [--lower-type "
         "auto|dir|git|zip|tar|tar.gz|tar.zst|image|iso|udf|asar|wim|ext2|ext4|exfat|erofs|f2fs|apfs|btrfs|xfs] "
-        "--upper <dir> [--upper-backend auto|posix|slab] --mount <dir> "
+        "--upper <dir> [--upper-backend auto|posix|slab] [--scratch <prefix=dir>] --mount <dir> "
         "[--snapshots <dir>] [--cache-dir <dir>] [--cache-file <path>] "
         "[--http-cache sparse|none|full] [--fallback-download] "
         "[--exclude-top <name>] [--extra-lower <dir>] [--extra-include <relpath>] "
@@ -328,6 +328,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> extra_lowers;
     std::vector<std::string> extra_includes;
     std::vector<std::string> submount_specs;
+    std::vector<std::string> scratch_specs;
     std::vector<std::string> cow_lowers;
     std::string gitfile_target;
     plyfs_fuse::SymlinkPolicy symlink_policy =
@@ -371,6 +372,8 @@ int main(int argc, char **argv) {
             extra_includes.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--submount") == 0 && i + 1 < argc) {
             submount_specs.emplace_back(argv[++i]);
+        } else if (std::strcmp(arg, "--scratch") == 0 && i + 1 < argc) {
+            scratch_specs.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--cow-lower") == 0 && i + 1 < argc) {
             cow_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
@@ -754,6 +757,26 @@ int main(int argc, char **argv) {
         plyfs_instance_release(inst);
         plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
         return 1;
+    }
+    for (const auto &spec : scratch_specs) {
+        const std::size_t eq = spec.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+            std::fprintf(stderr, "invalid --scratch spec (expected prefix=host_dir): %s\n", spec.c_str());
+            store.close();
+            plyfs_instance_close(inst);
+            plyfs_instance_release(inst);
+            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+            return 2;
+        }
+        std::string sc_err;
+        if (!store.add_scratch_mount(spec.substr(0, eq), spec.substr(eq + 1), &sc_err)) {
+            std::fprintf(stderr, "add scratch mount failed (%s): %s\n", spec.c_str(), sc_err.c_str());
+            store.close();
+            plyfs_instance_close(inst);
+            plyfs_instance_release(inst);
+            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+            return 1;
+        }
     }
 
     OverlayControlThread ctl(control_sock, snapshots_dir, mount_dir, lower,

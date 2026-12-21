@@ -379,6 +379,22 @@ bool engine_mount(const StoreEntry &entry,
     for (const auto &sm : entry.env_submounts) {
         argv.insert(argv.end(), {"--submount", sm});
     }
+    if (!entry.scratch_submounts.empty()) {
+        static std::string cached_bin;
+        static bool cached_supports_scratch = false;
+        const std::string &bin_s = overlay_bin;
+        if (cached_bin != bin_s) {
+            cached_bin = bin_s;
+            auto hr = run_process({bin_s, "--help"});
+            const std::string combined = hr.stdout_str + "\n" + hr.stderr_str;
+            cached_supports_scratch = (combined.find("--scratch") != std::string::npos);
+        }
+        if (cached_supports_scratch) {
+            for (const auto &sc : entry.scratch_submounts) {
+                argv.insert(argv.end(), {"--scratch", sc});
+            }
+        }
+    }
 
     std::string upper_backend = "auto";
     if (entry.upper_backend == "slab") {

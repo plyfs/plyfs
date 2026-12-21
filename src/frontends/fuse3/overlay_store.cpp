@@ -7,6 +7,7 @@
 #include "overlay_store.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -502,12 +503,114 @@ void OverlayStore::close() noexcept {
 #endif
     use_slab_ = false;
     read_only_ = false;
+    for (auto &sm : scratch_mounts_) {
+        if (sm.root_fd >= 0) {
+            ::close(sm.root_fd);
+            sm.root_fd = -1;
+        }
+    }
+    scratch_mounts_.clear();
     if (upper_fd_ >= 0) {
         ::close(upper_fd_);
         upper_fd_ = -1;
     }
     upper_dir_.clear();
     lower_.reset();
+}
+
+bool OverlayStore::add_scratch_mount(const std::string &rel_prefix,
+                                     const std::string &host_dir,
+                                     std::string *err_out) {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    std::string fp = rel_prefix;
+    for (char &c : fp) {
+        if (c == '\\') c = '/';
+    }
+    while (!fp.empty() && fp.front() == '/') fp.erase(fp.begin());
+    while (!fp.empty() && fp.back() == '/') fp.pop_back();
+    if (fp.empty()) {
+        if (err_out) *err_out = "scratch mount prefix cannot be empty";
+        return false;
+    }
+    std::vector<std::string> segs;
+    const std::string slash_fp = "/" + fp;
+    if (parse_segments(slash_fp.c_str(), &segs, false) != 0 || segs.empty()) {
+        if (err_out) *err_out = "invalid scratch mount prefix: " + rel_prefix;
+        return false;
+    }
+    if (segs[0] == ".git") {
+        if (err_out) *err_out = "scratch mount prefix cannot target .git";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(host_dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating scratch host dir '" + host_dir + "': " + ec.message();
+        return false;
+    }
+    const int fd = ::open(host_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err_out) *err_out = "failed opening scratch host dir '" + host_dir + "': " + std::strerror(errno);
+        return false;
+    }
+    for (auto &sm : scratch_mounts_) {
+        if (sm.segs == segs) {
+            if (sm.root_fd >= 0) ::close(sm.root_fd);
+            sm.host_dir = host_dir;
+            sm.root_fd = fd;
+            return true;
+        }
+    }
+    ScratchMount sm;
+    sm.prefix = fp;
+    sm.segs = std::move(segs);
+    sm.host_dir = host_dir;
+    sm.root_fd = fd;
+    scratch_mounts_.push_back(std::move(sm));
+    return true;
+}
+
+bool OverlayStore::match_scratch_locked(const std::vector<std::string> &segs,
+                                        const ScratchMount **sm_out,
+                                        std::vector<std::string> *rel_out) const {
+    const ScratchMount *best = nullptr;
+    for (const auto &sm : scratch_mounts_) {
+        if (sm.root_fd < 0 || segs.size() < sm.segs.size()) continue;
+        if (std::equal(sm.segs.begin(), sm.segs.end(), segs.begin())) {
+            if (!best || sm.segs.size() > best->segs.size()) {
+                best = &sm;
+            }
+        }
+    }
+    if (!best) return false;
+    if (sm_out) *sm_out = best;
+    if (rel_out) {
+        rel_out->assign(segs.begin() + static_cast<std::ptrdiff_t>(best->segs.size()), segs.end());
+    }
+    return true;
+}
+
+bool OverlayStore::is_scratch_ancestor_locked(const std::vector<std::string> &segs) const {
+    for (const auto &sm : scratch_mounts_) {
+        if (sm.root_fd < 0 || segs.size() >= sm.segs.size()) continue;
+        if (std::equal(segs.begin(), segs.end(), sm.segs.begin())) return true;
+    }
+    return false;
+}
+
+int OverlayStore::open_scratch_dir_locked(int root_fd,
+                                          const std::vector<std::string> &rel,
+                                          int *dir_fd_out) const {
+    int cur = ::openat(root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur < 0) return -errno;
+    for (const auto &seg : rel) {
+        const int next = ::openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::close(cur);
+        if (next < 0) return -errno;
+        cur = next;
+    }
+    *dir_fd_out = cur;
+    return 0;
 }
 
 int OverlayStore::recover_upper_dir_temps(int dir_fd) {
@@ -964,9 +1067,31 @@ int OverlayStore::stat_path(const char *fuse_path, struct stat *st_out) const {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
 
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) {
+            return ::fstat(sm->root_fd, st_out) == 0 ? 0 : -errno;
+        }
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::fstatat(pguard.get(), rel.back().c_str(), st_out, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+    }
+
     LookupResult res;
     const int lr = lookup_locked(segs, &res);
-    if (lr != 0) return lr;
+    if (lr != 0) {
+        if (lr == -ENOENT && is_scratch_ancestor_locked(segs)) {
+            *st_out = upper_root_st_;
+            st_out->st_mode = S_IFDIR | 0755;
+            st_out->st_nlink = 2;
+            return 0;
+        }
+        return lr;
+    }
     *st_out = res.st;
     return 0;
 }
@@ -1195,7 +1320,61 @@ int OverlayStore::list_dir(
     std::vector<std::string> segs;
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
-    return list_dir_locked(segs, entries_out);
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        entries_out->clear();
+        int dfd = -1;
+        const int rc = open_scratch_dir_locked(sm->root_fd, rel, &dfd);
+        if (rc != 0) return rc;
+        DIR *dir = ::fdopendir(dfd);
+        if (!dir) {
+            const int e = errno;
+            ::close(dfd);
+            return -e;
+        }
+        while (struct dirent *de = ::readdir(dir)) {
+            const char *nm = de->d_name;
+            if (!nm || std::strcmp(nm, ".") == 0 || std::strcmp(nm, "..") == 0) continue;
+            struct stat st{};
+            if (::fstatat(dfd, nm, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            plyfs::ViewEntry ve;
+            ve.name = nm;
+            if (S_ISDIR(st.st_mode)) ve.kind = plyfs::ViewEntryKind::Directory;
+            else if (S_ISREG(st.st_mode)) { ve.kind = plyfs::ViewEntryKind::File; ve.size = static_cast<uint64_t>(st.st_size); }
+            else if (S_ISLNK(st.st_mode)) { ve.kind = plyfs::ViewEntryKind::Symlink; ve.size = static_cast<uint64_t>(st.st_size); }
+            else ve.kind = plyfs::ViewEntryKind::Other;
+            entries_out->push_back(std::move(ve));
+        }
+        ::closedir(dir);
+        return 0;
+    }
+
+    const int rc = list_dir_locked(segs, entries_out);
+    if (rc != 0 && !(rc == -ENOENT && is_scratch_ancestor_locked(segs))) return rc;
+    if (rc != 0) entries_out->clear();
+
+    for (const auto &sc : scratch_mounts_) {
+        if (sc.root_fd < 0 || segs.size() >= sc.segs.size()) continue;
+        if (!std::equal(segs.begin(), segs.end(), sc.segs.begin())) continue;
+        const std::string &child = sc.segs[segs.size()];
+        bool present = false;
+        for (auto &ve : *entries_out) {
+            if (ve.name == child) {
+                ve.kind = plyfs::ViewEntryKind::Directory;
+                present = true;
+                break;
+            }
+        }
+        if (!present) {
+            plyfs::ViewEntry ve;
+            ve.name = child;
+            ve.kind = plyfs::ViewEntryKind::Directory;
+            entries_out->push_back(std::move(ve));
+        }
+    }
+    return 0;
 }
 
 int OverlayStore::read_symlink_locked(const std::vector<std::string> &segs,
@@ -1270,6 +1449,23 @@ int OverlayStore::read_symlink(const char *fuse_path,
     std::vector<std::string> segs;
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EINVAL;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        char buf[4096];
+        const ssize_t n = ::readlinkat(pguard.get(), rel.back().c_str(), buf, sizeof(buf) - 1);
+        if (n < 0) return -errno;
+        target_out->assign(buf, static_cast<std::size_t>(n));
+        return 0;
+    }
+
     return read_symlink_locked(segs, target_out);
 }
 
@@ -1443,6 +1639,38 @@ int OverlayStore::open_file(const char *fuse_path,
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
 
+    {
+        std::shared_lock<std::shared_mutex> slk(mu_);
+        const ScratchMount *sm = nullptr;
+        std::vector<std::string> rel;
+        if (match_scratch_locked(segs, &sm, &rel)) {
+            if (rel.empty()) return -EISDIR;
+            int pfd = -1;
+            std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+            const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+            if (rc != 0) return rc;
+            ScopedFd pguard(pfd);
+            int oflags = (flags & O_ACCMODE) | O_NOFOLLOW | O_CLOEXEC;
+            if (flags & O_TRUNC) oflags |= O_TRUNC;
+            if (flags & O_APPEND) oflags |= O_APPEND;
+            const int fd = ::openat(pguard.get(), rel.back().c_str(), oflags);
+            if (fd < 0) return -errno;
+            auto oh = std::make_shared<OpenHandle>();
+            oh->is_upper = true;
+            oh->is_slab = false;
+            oh->upper_fd = fd;
+            oh->fuse_path = join_fuse_path(segs);
+            const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> hlk(handles_mu_);
+                open_handles_.emplace_back(hid, std::move(oh));
+            }
+            *handle_out = hid;
+            if (is_upper_out) *is_upper_out = true;
+            return 0;
+        }
+    }
+
     if (!wants_write) {
         std::shared_lock<std::shared_mutex> lk(mu_);
         LookupResult res;
@@ -1582,6 +1810,35 @@ int OverlayStore::create_file(const char *fuse_path,
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EISDIR;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        int oflags = O_CREAT | ((flags & O_ACCMODE) == O_RDONLY ? O_WRONLY : (flags & O_ACCMODE)) | O_NOFOLLOW | O_CLOEXEC;
+        if (flags & O_TRUNC) oflags |= O_TRUNC;
+        if (flags & O_EXCL) oflags |= O_EXCL;
+        if (flags & O_APPEND) oflags |= O_APPEND;
+        const int fd = ::openat(pguard.get(), rel.back().c_str(), oflags, mode & 0777);
+        if (fd < 0) return -errno;
+        auto oh = std::make_shared<OpenHandle>();
+        oh->is_upper = true;
+        oh->is_slab = false;
+        oh->upper_fd = fd;
+        oh->fuse_path = join_fuse_path(segs);
+        const uint64_t hid = next_handle_.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> hlk(handles_mu_);
+            open_handles_.emplace_back(hid, std::move(oh));
+        }
+        *handle_out = hid;
+        return 0;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -1820,6 +2077,20 @@ int OverlayStore::truncate_path(const char *fuse_path, off_t size) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EISDIR;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        ScopedFd fd(::openat(pguard.get(), rel.back().c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (fd.get() < 0) return -errno;
+        return ::ftruncate(fd.get(), size) == 0 ? 0 : -errno;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -1859,6 +2130,18 @@ int OverlayStore::chmod_path(const char *fuse_path, mode_t mode) {
     std::vector<std::string> segs;
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return ::fchmod(sm->root_fd, mode & 07777) == 0 ? 0 : -errno;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::fchmodat(pguard.get(), rel.back().c_str(), mode & 07777, 0) == 0 ? 0 : -errno;
+    }
     if (!segs.empty() && lower_ &&
         lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
@@ -1920,6 +2203,18 @@ int OverlayStore::utimens_path(const char *fuse_path,
     std::vector<std::string> segs;
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return ::futimens(sm->root_fd, tv) == 0 ? 0 : -errno;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::utimensat(pguard.get(), rel.back().c_str(), tv, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+    }
     if (!segs.empty() && lower_ &&
         lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
@@ -1987,6 +2282,18 @@ int OverlayStore::mkdir_path(const char *fuse_path, mode_t mode) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EEXIST;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EEXIST;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::mkdirat(pguard.get(), rel.back().c_str(), mode & 0777) == 0 ? 0 : -errno;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -2080,6 +2387,18 @@ int OverlayStore::unlink_path(const char *fuse_path) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EISDIR;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EBUSY;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::unlinkat(pguard.get(), rel.back().c_str(), 0) == 0 ? 0 : -errno;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -2181,6 +2500,18 @@ int OverlayStore::rmdir_path(const char *fuse_path) {
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EBUSY;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EBUSY;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::unlinkat(pguard.get(), rel.back().c_str(), AT_REMOVEDIR) == 0 ? 0 : -errno;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -2249,6 +2580,18 @@ int OverlayStore::symlink_path(const char *target, const char *linkpath) {
     const int pr = parse_segments(linkpath, &segs);
     if (pr != 0) return pr;
     if (segs.empty()) return -EEXIST;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return -EEXIST;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::symlinkat(target, pguard.get(), rel.back().c_str()) == 0 ? 0 : -errno;
+    }
     if (lower_ && lower_->is_protected_path(join_fuse_path(segs).c_str())) {
         return -EROFS;
     }
@@ -2327,6 +2670,27 @@ int OverlayStore::rename_path(const char *from_path,
     const int tp = parse_segments(to_path, &to_segs);
     if (tp != 0) return tp;
     if (from_segs.empty() || to_segs.empty()) return -EBUSY;
+    {
+        const ScratchMount *sm_from = nullptr, *sm_to = nullptr;
+        std::vector<std::string> rel_from, rel_to;
+        const bool in_from = match_scratch_locked(from_segs, &sm_from, &rel_from);
+        const bool in_to = match_scratch_locked(to_segs, &sm_to, &rel_to);
+        if (in_from || in_to) {
+            if (!in_from || !in_to || sm_from != sm_to) return -EXDEV;
+            if (from_segs == to_segs) return 0;
+            if (rel_from.empty() || rel_to.empty()) return -EBUSY;
+            int fpfd = -1, tpfd = -1;
+            std::vector<std::string> fpar(rel_from.begin(), rel_from.end() - 1);
+            std::vector<std::string> tpar(rel_to.begin(), rel_to.end() - 1);
+            const int frc = open_scratch_dir_locked(sm_from->root_fd, fpar, &fpfd);
+            if (frc != 0) return frc;
+            ScopedFd fguard(fpfd);
+            const int trc = open_scratch_dir_locked(sm_to->root_fd, tpar, &tpfd);
+            if (trc != 0) return trc;
+            ScopedFd tguard(tpfd);
+            return ::renameat(fguard.get(), rel_from.back().c_str(), tguard.get(), rel_to.back().c_str()) == 0 ? 0 : -errno;
+        }
+    }
     if (lower_ &&
         (lower_->is_protected_path(join_fuse_path(from_segs).c_str()) ||
          lower_->is_protected_path(join_fuse_path(to_segs).c_str()))) {
@@ -2468,6 +2832,18 @@ int OverlayStore::access_path(const char *fuse_path, int mask) const {
     std::vector<std::string> segs;
     const int pr = parse_segments(fuse_path, &segs);
     if (pr != 0) return pr;
+
+    const ScratchMount *sm = nullptr;
+    std::vector<std::string> rel;
+    if (match_scratch_locked(segs, &sm, &rel)) {
+        if (rel.empty()) return 0;
+        int pfd = -1;
+        std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
+        const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
+        if (rc != 0) return rc;
+        ScopedFd pguard(pfd);
+        return ::faccessat(pguard.get(), rel.back().c_str(), mask, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : -errno;
+    }
 
     LookupResult res;
     const int lr = lookup_locked(segs, &res);

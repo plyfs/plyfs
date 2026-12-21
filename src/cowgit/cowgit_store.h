@@ -47,7 +47,9 @@ struct StoreEntry {
     bool fsmonitor = false;    // remember --fsmonitor across mount/recover/reboot
     bool include_dirty = true;
     std::vector<std::string> share_ignored;
-    std::vector<std::string> env_submounts; // "<rel_prefix>=<abs_source_path>"
+    std::vector<std::string> env_submounts;     // "<rel_prefix>=<abs_source_path>"
+    std::vector<std::string> scratch_submounts; // "<rel_prefix>=<abs_host_scratch_dir>"
+    std::vector<std::string> active_profiles;   // Detected ecosystem profiles (e.g. "rust", "node")
     std::string desired_state = "mounted"; // "mounted" | "unmounted"
     std::string created_at;
 };

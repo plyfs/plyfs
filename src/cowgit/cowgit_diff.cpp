@@ -75,8 +75,13 @@ std::vector<std::string> resolve_effective_excludes(const fs::path &cow_dir,
     if (!cow_dir.empty()) {
         const fs::path state_json = cow_dir.parent_path() / "meta" / "state.json";
         StoreEntry entry;
-        if (read_entry_state(state_json, &entry) && !entry.env_submounts.empty()) {
-            combined.insert(combined.end(), entry.env_submounts.begin(), entry.env_submounts.end());
+        if (read_entry_state(state_json, &entry)) {
+            if (!entry.env_submounts.empty()) {
+                combined.insert(combined.end(), entry.env_submounts.begin(), entry.env_submounts.end());
+            }
+            if (!entry.scratch_submounts.empty()) {
+                combined.insert(combined.end(), entry.scratch_submounts.begin(), entry.scratch_submounts.end());
+            }
         }
     }
     return extract_submount_prefixes(combined);

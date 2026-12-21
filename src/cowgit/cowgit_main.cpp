@@ -5,6 +5,7 @@
  */
 
 #include "cowgit_config.h"
+#include "cowgit_profiles.h"
 #include "cowgit_diff.h"
 #include "cowgit_engine.h"
 #include "cowgit_git.h"
@@ -191,7 +192,9 @@ bool create_sandbox_impl(const fs::path &base_path,
                          StoreEntry *entry_out,
                          std::string *err_out,
                          const std::vector<std::string> &cli_submounts = {},
-                         const std::string &upper_backend = "") {
+                         const std::string &upper_backend = "",
+                         const std::vector<std::string> &cli_scratch = {},
+                         bool no_profile = false) {
     BaseRepoInfo base;
     if (!detect_base_repo(base_path, explicit_store_dir, &base, err_out)) {
         return false;
@@ -269,7 +272,17 @@ bool create_sandbox_impl(const fs::path &base_path,
         raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
         e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
     }
+    {
+        const ProfileDetectionResult prof =
+            detect_ecosystem_profiles(base.repo_root, no_profile || rcfg.no_profile);
+        e.active_profiles = prof.matched_profiles;
+        std::vector<std::string> raw_scratch = cli_scratch;
+        raw_scratch.insert(raw_scratch.end(), rcfg.scratch_paths.begin(), rcfg.scratch_paths.end());
+        raw_scratch.insert(raw_scratch.end(), prof.scratch_paths.begin(), prof.scratch_paths.end());
+        e.scratch_submounts = materialize_scratch_submounts(raw_scratch, sb_dir);
+    }
     append_submounts_to_git_exclude(git_dir, e.env_submounts);
+    append_submounts_to_git_exclude(git_dir, e.scratch_submounts);
 
     if (!write_entry_state(e, err_out)) {
         fs::remove_all(sb_dir, ec);
@@ -1032,6 +1045,92 @@ int cmd_env(const std::vector<std::string> &args,
     }
 
     const std::string &sub = args[0];
+    if (sub == "inspect") {
+        std::string target_dir = ".";
+        bool no_profile = false;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit env inspect [dir] [--no-profile] [--json]\n"
+                            "Shows detected ecosystem profiles, scratch submount paths, lockfile -> env bindings,\n"
+                            "injected runtime env vars, and active layered config files.\n");
+                return 0;
+            } else if (args[i] == "--no-profile") {
+                no_profile = true;
+            } else if (!args[i].empty() && args[i][0] != '-') {
+                target_dir = args[i];
+            } else {
+                print_error(as_json, "unknown option for env inspect: " + args[i]);
+                return 2;
+            }
+        }
+        std::error_code ec;
+        fs::path root = normalize_abs_path(fs::path(target_dir));
+        BaseRepoInfo base;
+        if (detect_base_repo(root, explicit_store_dir, &base, nullptr)) {
+            root = base.repo_root;
+        }
+        const RepoCowgitConfig rcfg = load_repo_config(root);
+        const ProfileDetectionResult prof =
+            detect_ecosystem_profiles(root, no_profile || rcfg.no_profile);
+        std::vector<std::string> all_scratch = rcfg.scratch_paths;
+        all_scratch.insert(all_scratch.end(), prof.scratch_paths.begin(), prof.scratch_paths.end());
+        all_scratch = normalize_scratch_prefixes(all_scratch);
+
+        if (as_json) {
+            std::ostringstream os;
+            os << "{\"ok\": true"
+               << ", \"root\": " << json::quote(to_generic_string(root))
+               << ", \"disabled\": " << (prof.disabled ? "true" : "false")
+               << ", \"profiles\": " << json::string_array(prof.matched_profiles)
+               << ", \"scratch_paths\": " << json::string_array(all_scratch)
+               << ", \"env_bindings\": [";
+            for (std::size_t i = 0; i < prof.env_bindings.size(); ++i) {
+                if (i > 0) os << ", ";
+                const auto &b = prof.env_bindings[i];
+                os << "{\"profile\": " << json::quote(b.profile_name)
+                   << ", \"lockfile\": " << json::quote(b.lockfile)
+                   << ", \"mount_target\": " << json::quote(b.mount_target) << "}";
+            }
+            os << "], \"env_vars\": {";
+            for (std::size_t i = 0; i < prof.env_vars.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << json::quote(prof.env_vars[i].first) << ": " << json::quote(prof.env_vars[i].second);
+            }
+            os << "}, \"config_sources\": {"
+               << "\"repo\": " << json::quote(rcfg.source_file)
+               << ", \"global\": " << json::quote(rcfg.global_source_file)
+               << ", \"local\": " << json::quote(rcfg.local_source_file)
+               << "}}\n";
+            std::fputs(os.str().c_str(), stdout);
+        } else {
+            std::printf("PlyFS Env Inspect (%s)\n", to_generic_string(root).c_str());
+            std::printf("  profiles      : %s\n",
+                        prof.disabled ? "disabled (--no-profile)"
+                                      : (prof.matched_profiles.empty() ? "none" : json::string_array(prof.matched_profiles).c_str()));
+            std::printf("  scratch_paths : %s\n",
+                        all_scratch.empty() ? "none" : json::string_array(all_scratch).c_str());
+            if (!prof.env_bindings.empty()) {
+                std::printf("  env_bindings  :\n");
+                for (const auto &b : prof.env_bindings) {
+                    std::printf("    - [%s] %s -> %s\n",
+                                b.profile_name.c_str(), b.lockfile.c_str(),
+                                b.mount_target.empty() ? "(lockfile only)" : b.mount_target.c_str());
+                }
+            }
+            if (!prof.env_vars.empty()) {
+                std::printf("  env_vars      :\n");
+                for (const auto &ev : prof.env_vars) {
+                    std::printf("    - %s=%s\n", ev.first.c_str(), ev.second.c_str());
+                }
+            }
+            if (!rcfg.local_source_file.empty()) std::printf("  local_config  : %s\n", rcfg.local_source_file.c_str());
+            if (!rcfg.global_source_file.empty()) std::printf("  global_config : %s\n", rcfg.global_source_file.c_str());
+            if (!rcfg.source_file.empty() && rcfg.source_file != rcfg.local_source_file) {
+                std::printf("  repo_config   : %s\n", rcfg.source_file.c_str());
+            }
+        }
+        return 0;
+    }
     if (sub == "reset") {
         if (args.size() < 2 || args[1] == "-h" || args[1] == "--help") {
             std::printf("Usage: cowgit env reset <id|path> [--mount <prefix>]\n");
@@ -1178,7 +1277,9 @@ int cmd_sandbox(const std::vector<std::string> &args,
         std::string frontend = "auto";
         std::string upper_backend;
         bool include_dirty = true;
+        bool no_profile = false;
         std::vector<std::string> cli_submounts;
+        std::vector<std::string> cli_scratch;
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
                 std::printf("Usage: cowgit sandbox create [base] [--name <n>] [--no-dirty] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]\n");
@@ -1191,6 +1292,10 @@ int cmd_sandbox(const std::vector<std::string> &args,
                 upper_backend = args[++i];
             } else if (args[i] == "--submount" && i + 1 < args.size()) {
                 cli_submounts.push_back(args[++i]);
+            } else if (args[i] == "--scratch" && i + 1 < args.size()) {
+                cli_scratch.push_back(args[++i]);
+            } else if (args[i] == "--no-profile") {
+                no_profile = true;
             } else if (args[i] == "--no-dirty") {
                 include_dirty = false;
             } else if (!args[i].empty() && args[i][0] != '-') {
@@ -1202,7 +1307,8 @@ int cmd_sandbox(const std::vector<std::string> &args,
         }
         StoreEntry e;
         if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty,
-                                 frontend, &e, &err, cli_submounts, upper_backend)) {
+                                 frontend, &e, &err, cli_submounts, upper_backend,
+                                 cli_scratch, no_profile)) {
             print_error(as_json, err);
             return 1;
         }
@@ -1511,6 +1617,8 @@ int cmd_run(const std::vector<std::string> &args,
     std::string upper_backend;
     bool keep = false;
     bool include_dirty = true;
+    bool no_profile = false;
+    std::vector<std::string> cli_scratch;
     std::string on_exit = "ask"; // ask | apply | discard | keep
     std::vector<std::string> cmd_argv;
 
@@ -1535,6 +1643,10 @@ int cmd_run(const std::vector<std::string> &args,
             on_exit = "keep";
         } else if (args[i] == "--no-dirty") {
             include_dirty = false;
+        } else if (args[i] == "--no-profile") {
+            no_profile = true;
+        } else if (args[i] == "--scratch" && i + 1 < args.size()) {
+            cli_scratch.push_back(args[++i]);
         } else if (args[i] == "--on-exit" && i + 1 < args.size()) {
             on_exit = args[++i];
         } else {
@@ -1550,7 +1662,8 @@ int cmd_run(const std::vector<std::string> &args,
     StoreEntry sb;
     std::string err;
     if (!create_sandbox_impl(".", explicit_store_dir, name.empty() ? "run" : name,
-                             include_dirty, "auto", &sb, &err, {}, upper_backend)) {
+                             include_dirty, "auto", &sb, &err, {}, upper_backend,
+                             cli_scratch, no_profile)) {
         print_error(as_json, err);
         return 1;
     }
@@ -1559,6 +1672,22 @@ int cmd_run(const std::vector<std::string> &args,
     if (!as_json) {
         std::fprintf(stderr, "[cowgit] Running in isolated COW sandbox: %s (base untouched: %s)\n",
                      sb.mount_point_abs.c_str(), sb.base_repo.c_str());
+    }
+
+    // Inject declarative profile runtime env vars (only when not already set by user).
+    {
+        const RepoCowgitConfig rcfg_run = load_repo_config(sb.base_repo);
+        const ProfileDetectionResult prof_run =
+            detect_ecosystem_profiles(sb.base_repo, no_profile || rcfg_run.no_profile);
+        for (const auto &ev : prof_run.env_vars) {
+            if (!std::getenv(ev.first.c_str())) {
+#ifdef _WIN32
+                _putenv_s(ev.first.c_str(), ev.second.c_str());
+#else
+                ::setenv(ev.first.c_str(), ev.second.c_str(), 0);
+#endif
+            }
+        }
     }
 
     const int child_rc = run_interactive_process(cmd_argv, sb.mount_point_abs);
@@ -1669,6 +1798,8 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::string upper_backend;
         std::vector<std::string> cli_share;
         std::vector<std::string> cli_submounts;
+        std::vector<std::string> cli_scratch;
+        bool no_profile = false;
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
@@ -1695,6 +1826,10 @@ int cmd_worktree(const std::vector<std::string> &args,
                 cli_share.push_back(args[++i]);
             } else if (args[i] == "--submount" && i + 1 < args.size()) {
                 cli_submounts.push_back(args[++i]);
+            } else if (args[i] == "--scratch" && i + 1 < args.size()) {
+                cli_scratch.push_back(args[++i]);
+            } else if (args[i] == "--no-profile") {
+                no_profile = true;
             } else if (!args[i].empty() && args[i][0] != '-') {
                 if (explicit_path.empty()) explicit_path = args[i];
                 else start_ref = args[i];
@@ -1859,6 +1994,15 @@ int cmd_worktree(const std::vector<std::string> &args,
             std::vector<std::string> raw_sm = cli_submounts;
             raw_sm.insert(raw_sm.end(), rcfg.env_submounts.begin(), rcfg.env_submounts.end());
             e.env_submounts = normalize_env_submounts(raw_sm, base.repo_root);
+        }
+        {
+            const ProfileDetectionResult prof =
+                detect_ecosystem_profiles(base.repo_root, no_profile || rcfg.no_profile);
+            e.active_profiles = prof.matched_profiles;
+            std::vector<std::string> raw_scratch = cli_scratch;
+            raw_scratch.insert(raw_scratch.end(), rcfg.scratch_paths.begin(), rcfg.scratch_paths.end());
+            raw_scratch.insert(raw_scratch.end(), prof.scratch_paths.begin(), prof.scratch_paths.end());
+            e.scratch_submounts = materialize_scratch_submounts(raw_scratch, wt_store);
         }
 
         if (!write_entry_state(e, &err)) {

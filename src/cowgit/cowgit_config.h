@@ -19,6 +19,8 @@ namespace fs = std::filesystem;
 struct RepoCowgitConfig {
     std::vector<std::string> share_ignored;
     std::vector<std::string> env_submounts; // Normalized "<rel_prefix>=<abs_source_path>" from [env.*]
+    std::vector<std::string> scratch_paths; // Relative paths routed to Scratch/Ephemeral Submounts
+    bool no_profile = false;                // Explicit opt-out of declarative ecosystem profiles
     std::string mount_base; // Optional non-dot mount root (relative to repo_root or absolute)
     std::string upper_mode; // Optional "auto" | "slab" | "ntfs"
     std::string frontend;   // Optional default frontend ("auto" | "fuse3" | "winfsp" | "dokan" | "apfs")
