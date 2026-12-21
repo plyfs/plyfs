@@ -653,8 +653,7 @@ bool engine_cleanup_dangling_entry(const StoreEntry &entry,
     long long pid = -1;
     uint64_t pid_ct = 0;
     read_pid_file_info(pid_path, &pid, &pid_ct);
-    const bool worker_alive = is_worker_pid_alive(pid, pid_ct);
-    if (!is_pid_alive(pid)) {
+    if (!is_worker_pid_alive(pid, pid_ct)) {
         std::error_code ec;
         fs::remove(pid_path, ec);
         fs::remove(ready_path, ec);
@@ -1299,7 +1298,10 @@ bool engine_unmount(const StoreEntry &entry,
     const fs::path event_path = fs::path(entry.meta_dir_abs) / "mount.event";
     const fs::path fe_path = fs::path(entry.meta_dir_abs) / "mount.frontend";
     const fs::path ready_path = fs::path(entry.meta_dir_abs) / "worker.ready";
-    const long long pid = read_pid_file(pid_path);
+    long long pid = -1;
+    uint64_t pid_ct = 0;
+    read_pid_file_info(pid_path, &pid, &pid_ct);
+    const bool worker_alive = is_worker_pid_alive(pid, pid_ct);
 
     std::string active_fe = entry.frontend;
     if (read_text_file(fe_path, &active_fe)) {
