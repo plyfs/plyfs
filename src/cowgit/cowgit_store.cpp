@@ -836,7 +836,8 @@ bool prepare_mountpoint_for_mount(const fs::path &mount_point,
         } else {
             if (err_out) {
                 *err_out = "refusing to mount onto non-empty directory containing '" +
-                           fname + "': " + mount_point.string();
+                           fname + "': " + mount_point.string() +
+                           " (move or remove files written while unmounted so mounting does not shadow them)";
             }
             return false;
         }

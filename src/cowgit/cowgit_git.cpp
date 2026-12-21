@@ -1024,10 +1024,16 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
         head_content = commit_sha + "\n";
     }
 
-    // Standard git linked worktree metadata files: HEAD, commondir, gitdir
+    // Standard git linked worktree metadata files: HEAD, commondir, gitdir, locked
+    // Writing `locked` prevents `git worktree prune` / `git gc` from deleting worktree metadata
+    // if the host reboots or the CoW mount is temporarily unmounted.
     if (!write_text_file_atomic(wt_git_dir / "HEAD", head_content, err_out) ||
         !write_text_file_atomic(wt_git_dir / "commondir", "../..\n", err_out) ||
-        !write_text_file_atomic(wt_git_dir / "gitdir", to_generic_string(mount_point / ".git") + "\n", err_out)) {
+        !write_text_file_atomic(wt_git_dir / "gitdir", to_generic_string(mount_point / ".git") + "\n", err_out) ||
+        !write_text_file_atomic(
+            wt_git_dir / "locked",
+            "managed by cowgit (use 'cowgit worktree remove' to delete; prevents git worktree prune while unmounted)\n",
+            err_out)) {
         fs::remove_all(wt_git_dir, ec);
         if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
         return false;

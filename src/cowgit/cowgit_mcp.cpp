@@ -1045,6 +1045,8 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"frontend\":" << json::quote(e.frontend)
                << ",\"mounted\":" << (st.mounted ? "true" : "false")
                << ",\"active\":" << (st.mounted ? "true" : "false")
+               << ",\"desired_state\":" << json::quote(e.desired_state.empty() ? "mounted" : e.desired_state)
+               << ",\"pending_remount\":" << ((!st.mounted && e.desired_state != "unmounted") ? "true" : "false")
                << ",\"pid\":" << st.pid << "}";
         }
         os << "]}";
@@ -1096,6 +1098,46 @@ std::string handle_tool_call(const std::string &tool_name,
         if (!resolve_entry_mount_point(base.repo_root, wt_store / "view", rcfg, entry_id,
                                        explicit_path, &mount_point, &err)) {
             return make_classified_error_result(err);
+        }
+        {
+            std::vector<StoreEntry> existing_reg;
+            load_registry(base.cowgit_root, &existing_reg);
+            const std::string want_mp = to_generic_string(normalize_abs_path(mount_point));
+            for (const auto &reg_e : existing_reg) {
+                if (reg_e.mount_point_abs.empty()) continue;
+                const std::string reg_mp = to_generic_string(normalize_abs_path(reg_e.mount_point_abs));
+#ifdef _WIN32
+                bool same_mp = (reg_mp.size() == want_mp.size());
+                for (std::size_t ci = 0; same_mp && ci < reg_mp.size(); ++ci) {
+                    if (std::tolower(static_cast<unsigned char>(reg_mp[ci])) !=
+                        std::tolower(static_cast<unsigned char>(want_mp[ci]))) same_mp = false;
+                }
+#else
+                const bool same_mp = (reg_mp == want_mp);
+#endif
+                if (same_mp) {
+                    if (engine_status(reg_e).mounted) {
+                        return make_structured_error_result(
+                            "ERR_MOUNTPOINT_IN_USE",
+                            "mountpoint is already in use by active entry '" + reg_e.id +
+                                "' (" + reg_e.mount_point_abs + "); remove or unmount it first",
+                            "user_action",
+                            "choose_other_path_or_remove",
+                            "Use a different path or remove the existing worktree first.");
+                    }
+                    return make_structured_error_result(
+                        "ERR_UNMOUNTED_ENTRY_CONFLICT",
+                        "existing unmounted " + std::string(entry_kind_name(reg_e.kind)) +
+                            " '" + reg_e.id + "' is already bound to '" + reg_e.mount_point_abs +
+                            "'. Run 'cowgit worktree mount " + reg_e.mount_point_abs +
+                            "' to restore it (preserving untracked files), or 'cowgit worktree remove " +
+                            reg_e.mount_point_abs + " --force' to discard it first.",
+                        "user_action",
+                        "remount_or_remove_existing",
+                        "Run 'cowgit worktree mount " + reg_e.mount_point_abs +
+                            "' to restore the existing worktree instead of creating a duplicate.");
+                }
+            }
         }
         const fs::path cow_dir = wt_store / "cow";
         const fs::path snaps_dir = wt_store / "snapshots";
@@ -1155,6 +1197,7 @@ std::string handle_tool_call(const std::string &tool_name,
 
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
             fs::remove_all(wt_store, ec);
             return make_classified_error_result(err);
         }
@@ -1168,6 +1211,7 @@ std::string handle_tool_call(const std::string &tool_name,
 #endif
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
             cleanup_external_mountpoint(e);
             fs::remove_all(wt_store, ec);
             return make_classified_error_result(err);
@@ -1176,13 +1220,21 @@ std::string handle_tool_call(const std::string &tool_name,
         upsert_registry_entry(base.cowgit_root, e);
         const MountStatus st = engine_status(e);
         const auto warn = engine_last_mount_warning();
+        const std::string default_ub =
+#ifdef _WIN32
+            "ntfs";
+#elif defined(__APPLE__)
+            "apfs";
+#else
+            "posix";
+#endif
         const std::string res = "{\"ok\":true,\"id\":" + json::quote(e.id) +
                                 ",\"path\":" + json::quote(e.mount_point_abs) +
                                 ",\"mountpoint\":" + json::quote(e.mount_point_abs) +
                                 ",\"base_repo\":" + json::quote(e.base_repo) +
                                 ",\"branch\":" + json::quote(e.branch) +
                                 ",\"frontend\":" + json::quote(e.frontend) +
-                                ",\"upper_backend\":" + json::quote(e.upper_backend.empty() ? "ntfs" : e.upper_backend) +
+                                ",\"upper_backend\":" + json::quote(e.upper_backend.empty() ? default_ub : e.upper_backend) +
                                 ",\"pid\":" + std::to_string(st.pid) +
                                 ",\"share_ignored\":" + json::string_array(e.share_ignored) +
                                 (warn.empty() ? "" : ",\"warning\":" + json::quote(warn)) + "}";
@@ -1213,6 +1265,8 @@ std::string handle_tool_call(const std::string &tool_name,
                << ",\"frontend\":" << json::quote(e.frontend)
                << ",\"mounted\":" << (st.mounted ? "true" : "false")
                << ",\"active\":" << (st.mounted ? "true" : "false")
+               << ",\"desired_state\":" << json::quote(e.desired_state.empty() ? "mounted" : e.desired_state)
+               << ",\"pending_remount\":" << ((!st.mounted && e.desired_state != "unmounted") ? "true" : "false")
                << ",\"pid\":" << st.pid
                << ",\"share_ignored\":" << json::string_array(e.share_ignored) << "}";
         }

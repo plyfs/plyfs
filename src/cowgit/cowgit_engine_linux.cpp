@@ -10,6 +10,7 @@
 #include "cowgit_git.h"
 #include "cowgit_json.h"
 
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -43,6 +44,28 @@ std::string find_overlay_binary() {
     return "plyfs-fuse-overlay";
 }
 
+// /proc/mounts encodes spaces (\040), tabs (\011), newlines (\012), and backslashes (\134) as 3-digit octal escapes.
+std::string unescape_proc_mount_field(const std::string &raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 3 < raw.size() &&
+            raw[i + 1] >= '0' && raw[i + 1] <= '7' &&
+            raw[i + 2] >= '0' && raw[i + 2] <= '7' &&
+            raw[i + 3] >= '0' && raw[i + 3] <= '7') {
+            const unsigned val =
+                static_cast<unsigned>(raw[i + 1] - '0') * 64u +
+                static_cast<unsigned>(raw[i + 2] - '0') * 8u +
+                static_cast<unsigned>(raw[i + 3] - '0');
+            out.push_back(static_cast<char>(val & 0xffu));
+            i += 3;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
 bool is_mounted_in_proc(const fs::path &mount_point) {
     const std::string want = to_generic_string(normalize_abs_path(mount_point));
     std::ifstream ifs("/proc/mounts");
@@ -52,21 +75,122 @@ bool is_mounted_in_proc(const fs::path &mount_point) {
         std::istringstream iss(line);
         std::string src, mp;
         if (iss >> src >> mp) {
-            if (mp == want) return true;
+            if (unescape_proc_mount_field(mp) == want) return true;
         }
     }
     return false;
 }
 
-bool read_mounted_pid(const fs::path &meta_dir, long long *pid_out) {
-    std::string txt;
-    if (!read_text_file(meta_dir / "mounted.json", &txt)) return false;
-    return json::get_int64(txt, "pid", pid_out) && *pid_out > 0;
+bool is_mountpoint_enotconn(const fs::path &mount_point) {
+    struct stat st{};
+    return ::lstat(mount_point.c_str(), &st) != 0 && errno == ENOTCONN;
 }
 
-bool pid_alive(long long pid) {
+bool read_proc_stat_fields(long long pid, char *state_out, long long *start_ticks_out) {
     if (pid <= 0) return false;
-    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+    std::string stat_txt;
+    if (!read_text_file(fs::path("/proc") / std::to_string(pid) / "stat", &stat_txt)) {
+        return false;
+    }
+    const std::size_t rparen = stat_txt.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= stat_txt.size()) return false;
+    std::istringstream iss(stat_txt.substr(rparen + 2));
+    std::string tok;
+    // Field 3 (state) is token index 0; field 22 (starttime) is token index 19.
+    for (int idx = 0; idx <= 19; ++idx) {
+        if (!(iss >> tok)) return false;
+        if (idx == 0 && state_out && !tok.empty()) {
+            *state_out = tok[0];
+        }
+        if (idx == 19 && start_ticks_out) {
+            try {
+                *start_ticks_out = std::stoll(tok);
+            } catch (...) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool proc_cmdline_is_overlay_worker(long long pid) {
+    if (pid <= 0) return false;
+    std::ifstream ifs(fs::path("/proc") / std::to_string(pid) / "cmdline", std::ios::binary);
+    if (!ifs) return false;
+    std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (raw.empty()) return false;
+    return raw.find("plyfs-fuse-overlay") != std::string::npos;
+}
+
+bool read_mounted_info(const fs::path &meta_dir, long long *pid_out, long long *start_ticks_out) {
+    if (pid_out) *pid_out = -1;
+    if (start_ticks_out) *start_ticks_out = -1;
+    std::string txt;
+    if (!read_text_file(meta_dir / "mounted.json", &txt)) return false;
+    long long pid = -1;
+    if (!json::get_int64(txt, "pid", &pid) || pid <= 0) return false;
+    if (pid_out) *pid_out = pid;
+    long long ticks = -1;
+    if (start_ticks_out && json::get_int64(txt, "start_ticks", &ticks) && ticks > 0) {
+        *start_ticks_out = ticks;
+    }
+    return true;
+}
+
+// Verify PID is alive, non-zombie, matches recorded start_ticks (if any), and is actually plyfs-fuse-overlay.
+// Prevents killing an innocent process after host reboot or PID wrap-around.
+bool worker_pid_alive(long long pid, long long expected_start_ticks) {
+    if (pid <= 0) return false;
+    if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno != EPERM) return false;
+    char state = '\0';
+    long long cur_ticks = -1;
+    if (!read_proc_stat_fields(pid, &state, &cur_ticks)) return false;
+    if (state == 'Z' || state == 'X') return false;
+    if (expected_start_ticks > 0 && cur_ticks != expected_start_ticks) return false;
+    return proc_cmdline_is_overlay_worker(pid);
+}
+
+bool detach_stale_linux_mount(const fs::path &mp) {
+    if (!is_mounted_in_proc(mp) && !is_mountpoint_enotconn(mp)) return true;
+    const std::string mp_s = mp.string();
+    auto r = run_process({"fusermount3", "-u", mp_s});
+    if (r.exit_code != 0) r = run_process({"fusermount", "-u", mp_s});
+    if (r.exit_code != 0) r = run_process({"umount", mp_s});
+    if (is_mounted_in_proc(mp) || is_mountpoint_enotconn(mp)) {
+        // Worker is confirmed dead; lazy-detach stale ENOTCONN mount so remount/cleanup can proceed.
+        r = run_process({"fusermount3", "-uz", mp_s});
+        if (r.exit_code != 0) r = run_process({"fusermount", "-uz", mp_s});
+        if (r.exit_code != 0) r = run_process({"umount", "-l", mp_s});
+    }
+    for (int i = 0; i < 20; ++i) {
+        if (!is_mounted_in_proc(mp) && !is_mountpoint_enotconn(mp)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return !is_mounted_in_proc(mp) && !is_mountpoint_enotconn(mp);
+}
+
+bool path_is_under_mount(const std::string &candidate, const std::string &mp_generic) {
+    if (candidate.empty() || mp_generic.empty()) return false;
+    std::string c = candidate;
+    const std::string deleted_suffix = " (deleted)";
+    if (c.size() > deleted_suffix.size() &&
+        c.compare(c.size() - deleted_suffix.size(), deleted_suffix.size(), deleted_suffix) == 0) {
+        c.resize(c.size() - deleted_suffix.size());
+    }
+    while (c.size() > 1 && c.back() == '/') c.pop_back();
+    if (c == mp_generic) return true;
+    if (mp_generic == "/") return !c.empty() && c[0] == '/';
+    return c.size() > mp_generic.size() &&
+           c.compare(0, mp_generic.size(), mp_generic) == 0 &&
+           c[mp_generic.size()] == '/';
+}
+
+std::string read_proc_link_target(const fs::path &p) {
+    char buf[4096];
+    const ssize_t n = ::readlink(p.c_str(), buf, sizeof(buf) - 1);
+    if (n <= 0) return {};
+    buf[n] = '\0';
+    return std::string(buf, static_cast<std::size_t>(n));
 }
 
 std::string tail_file(const fs::path &p, std::size_t max_chars = 600) {
@@ -142,14 +266,16 @@ MountStatus engine_status(const StoreEntry &entry) {
     const fs::path meta(entry.meta_dir_abs);
     const fs::path mp(entry.mount_point_abs);
     long long pid = -1;
-    const bool has_pid = read_mounted_pid(meta, &pid);
-    const bool alive = has_pid && pid_alive(pid);
-    const bool proc_m = is_mounted_in_proc(mp);
+    long long start_ticks = -1;
+    const bool has_pid = read_mounted_info(meta, &pid, &start_ticks);
+    const bool alive = has_pid && worker_pid_alive(pid, start_ticks);
+    const bool enotconn = is_mountpoint_enotconn(mp);
+    const bool proc_m = is_mounted_in_proc(mp) || enotconn;
     st.pid = alive ? pid : -1;
-    st.mounted = alive && proc_m;
+    st.mounted = alive && proc_m && !enotconn;
     if (st.mounted) {
         st.detail = "mounted";
-    } else if (proc_m && !alive) {
+    } else if (proc_m && (!alive || enotconn)) {
         st.detail = "stale mount (worker dead)";
     } else {
         st.detail = "unmounted";
@@ -179,9 +305,15 @@ bool engine_mount(const StoreEntry &entry,
     fs::create_directories(entry.snapshots_dir_abs, ec);
     fs::create_directories(meta, ec);
 
-    // Clean any stale mount first
-    if (is_mounted_in_proc(mp)) {
-        run_process({"fusermount3", "-u", mp.string()});
+    // Clean any stale / ENOTCONN mount left behind by SIGKILL or OOM before preparing mountpoint
+    if (is_mounted_in_proc(mp) || is_mountpoint_enotconn(mp)) {
+        if (!detach_stale_linux_mount(mp)) {
+            if (err_out) {
+                *err_out = "failed detaching stale FUSE mount at " + mp.string() +
+                           " (try: fusermount3 -uz \"" + mp.string() + "\")";
+            }
+            return false;
+        }
     }
 
     if (!prepare_mountpoint_for_mount(mp, false, err_out)) {
@@ -328,10 +460,16 @@ bool engine_mount(const StoreEntry &entry,
         return false;
     }
 
+    long long start_ticks = -1;
+    read_proc_stat_fields(static_cast<long long>(pid), nullptr, &start_ticks);
+
     std::ostringstream mj;
     mj << "{\n"
-       << "  \"pid\": " << static_cast<long long>(pid) << ",\n"
-       << "  \"frontend\": \"fuse3\",\n"
+       << "  \"pid\": " << static_cast<long long>(pid) << ",\n";
+    if (start_ticks > 0) {
+        mj << "  \"start_ticks\": " << start_ticks << ",\n";
+    }
+    mj << "  \"frontend\": \"fuse3\",\n"
        << "  \"mount_point\": " << json::quote(entry.mount_point_abs) << ",\n"
        << "  \"control_sock\": " << json::quote(control_sock.string()) << "\n"
        << "}\n";
@@ -346,36 +484,79 @@ bool engine_unmount(const StoreEntry &entry,
     const fs::path meta(entry.meta_dir_abs);
 
     long long pid = -1;
-    const bool has_pid = read_mounted_pid(meta, &pid);
+    long long start_ticks = -1;
+    const bool has_pid = read_mounted_info(meta, &pid, &start_ticks);
+    const bool alive = has_pid && worker_pid_alive(pid, start_ticks);
 
-    if (is_mounted_in_proc(mp)) {
-        auto r = run_process({"fusermount3", "-u", mp.string()});
-        if (r.exit_code != 0) {
-            r = run_process({"fusermount", "-u", mp.string()});
-        }
-        if (r.exit_code != 0) {
-            r = run_process({"umount", mp.string()});
-        }
-        if (r.exit_code != 0 && has_pid && pid_alive(pid)) {
-            ::kill(static_cast<pid_t>(pid), SIGTERM);
-            for (int i = 0; i < 40 && is_mounted_in_proc(mp); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (is_mounted_in_proc(mp) || is_mountpoint_enotconn(mp)) {
+        if (!alive || is_mountpoint_enotconn(mp)) {
+            if (!detach_stale_linux_mount(mp)) {
+                if (err_out) {
+                    *err_out = "failed to detach stale mount " + mp.string() +
+                               " (try: fusermount3 -uz \"" + mp.string() + "\")";
+                }
+                return false;
             }
-        }
-        if (is_mounted_in_proc(mp)) {
-            if (err_out) *err_out = "failed to unmount " + mp.string() + " (directory may be busy)";
-            return false;
+        } else {
+            auto r = run_process({"fusermount3", "-u", mp.string()});
+            if (r.exit_code != 0) {
+                r = run_process({"fusermount", "-u", mp.string()});
+            }
+            if (r.exit_code != 0) {
+                r = run_process({"umount", mp.string()});
+            }
+            if (r.exit_code != 0 && is_mounted_in_proc(mp)) {
+                // Check for active lock holders BEFORE signaling the worker so we never
+                // kill a healthy FUSE daemon and strand live shells with ENOTCONN.
+                const auto holders = engine_list_lock_holders(mp);
+                if (!holders.empty()) {
+                    if (err_out) {
+                        std::ostringstream os;
+                        os << "failed to unmount " << mp.string() << " (directory is busy; held by ";
+                        for (std::size_t i = 0; i < holders.size(); ++i) {
+                            if (i > 0) os << ", ";
+                            os << holders[i].app_name << " [PID " << holders[i].pid << "]";
+                        }
+                        os << ")";
+                        *err_out = os.str();
+                    }
+                    return false;
+                }
+                if (worker_pid_alive(pid, start_ticks)) {
+                    ::kill(static_cast<pid_t>(pid), SIGTERM);
+                    for (int i = 0; i < 40 && is_mounted_in_proc(mp); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                }
+            }
+            if (is_mounted_in_proc(mp)) {
+                if (err_out) {
+                    const auto holders = engine_list_lock_holders(mp);
+                    std::ostringstream os;
+                    os << "failed to unmount " << mp.string() << " (directory is busy";
+                    if (!holders.empty()) {
+                        os << "; held by ";
+                        for (std::size_t i = 0; i < holders.size(); ++i) {
+                            if (i > 0) os << ", ";
+                            os << holders[i].app_name << " [PID " << holders[i].pid << "]";
+                        }
+                    }
+                    os << ")";
+                    *err_out = os.str();
+                }
+                return false;
+            }
         }
     }
 
-    if (has_pid && pid_alive(pid)) {
+    if (alive && worker_pid_alive(pid, start_ticks)) {
         // Wait for graceful exit after fusermount3 -u so SlabUpper finishes flushing P+Q stripes & RS Footer
-        for (int i = 0; i < 60 && pid_alive(pid); ++i) {
+        for (int i = 0; i < 60 && worker_pid_alive(pid, start_ticks); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (pid_alive(pid)) {
+        if (worker_pid_alive(pid, start_ticks)) {
             ::kill(static_cast<pid_t>(pid), SIGTERM);
-            for (int i = 0; i < 40 && pid_alive(pid); ++i) {
+            for (int i = 0; i < 40 && worker_pid_alive(pid, start_ticks); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }
@@ -428,8 +609,61 @@ DokanQuarantineInfo engine_check_dokan_quarantine(const fs::path &,
     return {};
 }
 
-std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &) {
-    return {};
+std::vector<LockHolderInfo> engine_list_lock_holders(const fs::path &mount_point) {
+    std::vector<LockHolderInfo> holders;
+    if (mount_point.empty()) return holders;
+    const std::string mp_generic = to_generic_string(normalize_abs_path(mount_point));
+    if (mp_generic.empty()) return holders;
+
+    const long long self_pid = static_cast<long long>(::getpid());
+    std::error_code ec;
+    for (const auto &proc_ent : fs::directory_iterator("/proc", ec)) {
+        if (ec) break;
+        const std::string name = proc_ent.path().filename().string();
+        if (name.empty() || !std::isdigit(static_cast<unsigned char>(name[0]))) continue;
+        bool all_digits = true;
+        for (char c : name) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (!all_digits) continue;
+        long long pid = -1;
+        try {
+            pid = std::stoll(name);
+        } catch (...) {
+            continue;
+        }
+        if (pid <= 0 || pid == self_pid) continue;
+        if (proc_cmdline_is_overlay_worker(pid)) continue;
+
+        bool matched = false;
+        const std::string cwd_target = read_proc_link_target(proc_ent.path() / "cwd");
+        if (path_is_under_mount(cwd_target, mp_generic)) {
+            matched = true;
+        } else {
+            std::error_code fd_ec;
+            const fs::path fd_dir = proc_ent.path() / "fd";
+            for (const auto &fd_ent : fs::directory_iterator(fd_dir, fd_ec)) {
+                if (fd_ec) break;
+                const std::string fd_target = read_proc_link_target(fd_ent.path());
+                if (path_is_under_mount(fd_target, mp_generic)) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) continue;
+
+        std::string comm;
+        read_text_file(proc_ent.path() / "comm", &comm);
+        while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+        if (comm.empty()) comm = "pid-" + name;
+        holders.push_back(LockHolderInfo{pid, comm});
+        if (holders.size() >= 16) break;
+    }
+    return holders;
 }
 
 std::string engine_last_mount_warning() {
@@ -441,6 +675,10 @@ void engine_clear_dokan_quarantine(const fs::path &) {}
 bool engine_cleanup_dangling_entry(const StoreEntry &entry,
                                    bool write_sentinel,
                                    std::string *err_out) {
+    const fs::path mp(entry.mount_point_abs);
+    if (!mp.empty() && (is_mounted_in_proc(mp) || is_mountpoint_enotconn(mp))) {
+        detach_stale_linux_mount(mp);
+    }
     if (write_sentinel) {
         return write_unmounted_sentinel(entry, err_out);
     }
