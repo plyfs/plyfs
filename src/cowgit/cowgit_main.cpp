@@ -1582,6 +1582,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         std::string explicit_path;
         std::string branch;
         bool create_branch = false;
+        bool detach = false;
         std::string start_ref = "HEAD";
         bool fsmonitor = false;
         std::string base_opt = ".";
@@ -1592,7 +1593,9 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         for (std::size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "-h" || args[i] == "--help") {
-                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]%s\n", kMonitorOption);
+                std::printf("Usage: cowgit worktree add [path] [-b <branch>] [--detach] [ref] [--share-ignored <p>] [--base <dir>] [--frontend <f>] [--upper slab|local] [--submount <rel=src>]%s\n"
+                            "Tip: --share-ignored target speeds up same-branch builds; for parallel builds across different branches, isolate CARGO_TARGET_DIR per worktree.\n",
+                            kMonitorOption);
                 return 0;
 #ifdef _WIN32
             } else if (args[i] == "--fsmonitor") {
@@ -1601,6 +1604,8 @@ int cmd_worktree(const std::vector<std::string> &args,
             } else if (args[i] == "-b" && i + 1 < args.size()) {
                 branch = args[++i];
                 create_branch = true;
+            } else if (args[i] == "-d" || args[i] == "--detach") {
+                detach = true;
             } else if (args[i] == "--base" && i + 1 < args.size()) {
                 base_opt = args[++i];
             } else if (args[i] == "--frontend" && i + 1 < args.size()) {
@@ -1631,6 +1636,37 @@ int cmd_worktree(const std::vector<std::string> &args,
         }
         ensure_cowgit_excluded(base);
 
+        // Match `git worktree add <path> <existing-branch>`: if positional ref is an existing
+        // local branch (and neither -b nor --detach was given), attach to that branch instead
+        // of leaving the worktree in detached HEAD.
+        if (!create_branch && !detach && branch.empty() && !start_ref.empty() && start_ref != "HEAD") {
+            const std::string cand_ref = "refs/heads/" + start_ref;
+            auto chk = run_process({"git", "--git-dir", base.common_git_dir.string(),
+                                    "show-ref", "--verify", "--quiet", cand_ref});
+            if (chk.exit_code == 0) {
+                auto wtl = run_process({"git", "--git-dir", base.common_git_dir.string(),
+                                        "worktree", "list", "--porcelain"});
+                if (wtl.exit_code == 0) {
+                    std::istringstream iss(wtl.stdout_str);
+                    std::string line, cur_wt;
+                    auto trim_l = [](std::string s) {
+                        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+                        return s;
+                    };
+                    while (std::getline(iss, line)) {
+                        line = trim_l(line);
+                        if (line.rfind("worktree ", 0) == 0) {
+                            cur_wt = line.substr(9);
+                        } else if (line == ("branch " + cand_ref)) {
+                            print_error(as_json, "'" + start_ref + "' is already used by worktree at '" + cur_wt + "'");
+                            return 1;
+                        }
+                    }
+                }
+                branch = start_ref;
+            }
+        }
+
         const std::string repo_slug = sanitize_slug(base.repo_root.filename().string(), "repo");
         const std::string wt_label = !branch.empty()
                                          ? sanitize_slug(branch, "wt")
@@ -1648,6 +1684,30 @@ int cmd_worktree(const std::vector<std::string> &args,
             print_error(as_json, err);
             return 1;
         }
+        // Refuse creating a duplicate worktree onto a path already registered as an active CowGit entry.
+        {
+            const std::string want_mp = to_generic_string(normalize_abs_path(mount_point));
+            std::vector<StoreEntry> reg_entries;
+            load_registry(base.cowgit_root, &reg_entries);
+            for (const auto &reg_e : reg_entries) {
+                const std::string reg_mp = to_generic_string(normalize_abs_path(reg_e.mount_point_abs));
+#ifdef _WIN32
+                auto low_s = [](std::string s) {
+                    for (char &c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    return s;
+                };
+                const bool same_mp = (low_s(reg_mp) == low_s(want_mp));
+#else
+                const bool same_mp = (reg_mp == want_mp);
+#endif
+                if (same_mp && engine_status(reg_e).mounted) {
+                    print_error(as_json, "mountpoint is already in use by active entry '" + reg_e.id +
+                                         "' (" + reg_e.mount_point_abs + "); remove or unmount it first");
+                    return 1;
+                }
+            }
+        }
+
         const fs::path cow_dir = wt_store / "cow";
         const fs::path snaps_dir = wt_store / "snapshots";
         const fs::path meta_dir = wt_store / "meta";
@@ -1714,6 +1774,7 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         if (!write_entry_state(e, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
             fs::remove_all(wt_store, ec);
             print_error(as_json, err);
             return 1;
@@ -1726,6 +1787,7 @@ int cmd_worktree(const std::vector<std::string> &args,
         mopts.fsmonitor = fsmonitor;
         if (!engine_mount(e, mopts, &err)) {
             remove_worktree_metadata(base.repo_root, wt_git_dir);
+            if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
             cleanup_external_mountpoint(e);
             fs::remove_all(wt_store, ec);
             print_error(as_json, err);
@@ -2051,22 +2113,33 @@ int cmd_worktree(const std::vector<std::string> &args,
         return 0;
     }
 
-    if (args.size() < 2) {
-        print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
-        return 2;
-    }
-
-    fs::path cg_root;
-    StoreEntry entry;
-    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
-        print_error(as_json, err);
-        return 1;
-    }
-
     if (sub == "remove") {
         bool purge = false;
-        for (std::size_t i = 2; i < args.size(); ++i) {
-            if (args[i] == "--purge") purge = true;
+        std::string target_arg;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "-h" || args[i] == "--help") {
+                std::printf("Usage: cowgit worktree remove [-f|--force] [--purge] <id|path>\n");
+                return 0;
+            } else if (args[i] == "--purge") {
+                purge = true;
+            } else if (args[i] == "-f" || args[i] == "--force") {
+                // accepted for parity with `git worktree remove --force <path>`
+            } else if (!args[i].empty() && args[i][0] != '-' && target_arg.empty()) {
+                target_arg = args[i];
+            } else {
+                print_error(as_json, "unknown option for worktree remove: " + args[i]);
+                return 2;
+            }
+        }
+        if (target_arg.empty()) {
+            print_error(as_json, "missing worktree id/path for: cowgit worktree remove");
+            return 2;
+        }
+        fs::path cg_root;
+        StoreEntry entry;
+        if (!resolve_entry_anywhere(target_arg, explicit_store_dir, &cg_root, &entry, &err)) {
+            print_error(as_json, err);
+            return 1;
         }
         std::string trash_path;
         if (!destroy_entry_impl(cg_root, entry, true, &err, purge, &trash_path)) {
@@ -2092,6 +2165,19 @@ int cmd_worktree(const std::vector<std::string> &args,
         }
         return 0;
     }
+
+    if (args.size() < 2) {
+        print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
+        return 2;
+    }
+
+    fs::path cg_root;
+    StoreEntry entry;
+    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
+    }
+
     if (sub == "mount") {
         MountOptions mopts;
         mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;

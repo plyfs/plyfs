@@ -1029,6 +1029,7 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
         !write_text_file_atomic(wt_git_dir / "commondir", "../..\n", err_out) ||
         !write_text_file_atomic(wt_git_dir / "gitdir", to_generic_string(mount_point / ".git") + "\n", err_out)) {
         fs::remove_all(wt_git_dir, ec);
+        if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
         return false;
     }
 #ifdef _WIN32
@@ -1044,6 +1045,7 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
     const fs::path idx_cache = base.cowgit_root.empty() ? fs::path{} : (base.cowgit_root / "cache" / "index");
     if (!populate_index_for_commit(wt_git_dir, commit_sha, idx_cache, err_out)) {
         fs::remove_all(wt_git_dir, ec);
+        if (create_branch && !branch.empty()) delete_local_branch_ref(base.common_git_dir, branch);
         return false;
     }
 
@@ -1058,6 +1060,14 @@ bool create_worktree_metadata(const BaseRepoInfo &base,
 
     *wt_git_dir_out = wt_git_dir;
     return true;
+}
+
+bool delete_local_branch_ref(const fs::path &common_git_dir,
+                             const std::string &branch) {
+    if (common_git_dir.empty() || branch.empty()) return false;
+    auto r = run_process({"git", "--git-dir", common_git_dir.string(),
+                          "update-ref", "-d", "refs/heads/" + branch});
+    return r.exit_code == 0;
 }
 
 bool remove_worktree_metadata(const fs::path &base_repo,

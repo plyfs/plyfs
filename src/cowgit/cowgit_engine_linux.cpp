@@ -76,6 +76,37 @@ std::string tail_file(const fs::path &p, std::size_t max_chars = 600) {
     return txt;
 }
 
+// Keep Unix domain control socket path well under Linux sun_path limit (108 bytes)
+// even when the worktree/repo path is deeply nested.
+fs::path resolve_linux_control_sock(const StoreEntry &entry) {
+    uint64_t h = 14695981039346656037ull;
+    const std::string key = !entry.meta_dir_abs.empty() ? entry.meta_dir_abs : entry.mount_point_abs;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 10995981039346656037ull;
+        h ^= (h >> 33);
+    }
+    char hex[32];
+    std::snprintf(hex, sizeof(hex), "cg-%016llx.sock", static_cast<unsigned long long>(h));
+
+    std::error_code ec;
+    fs::path base_dir;
+    if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg && std::strlen(xdg) <= 64) {
+        fs::path cand = fs::path(xdg) / "plyfs";
+        fs::create_directories(cand, ec);
+        if (!ec && ::access(cand.c_str(), W_OK | X_OK) == 0) {
+            base_dir = cand;
+        }
+    }
+    if (base_dir.empty()) {
+        base_dir = fs::path("/tmp") / ("plyfs-uid-" + std::to_string(static_cast<unsigned long long>(::geteuid())));
+        ec.clear();
+        fs::create_directories(base_dir, ec);
+        ::chmod(base_dir.c_str(), 0700);
+    }
+    return base_dir / hex;
+}
+
 } // namespace
 
 const char *default_platform_frontend() noexcept {
@@ -158,7 +189,7 @@ bool engine_mount(const StoreEntry &entry,
     }
 
     const fs::path ready_file = meta / "ready";
-    const fs::path control_sock = meta / "control.sock";
+    const fs::path control_sock = resolve_linux_control_sock(entry);
     const fs::path log_file = meta / "mount.log";
     fs::remove(ready_file, ec);
     fs::remove(control_sock, ec);
@@ -301,7 +332,8 @@ bool engine_mount(const StoreEntry &entry,
     mj << "{\n"
        << "  \"pid\": " << static_cast<long long>(pid) << ",\n"
        << "  \"frontend\": \"fuse3\",\n"
-       << "  \"mount_point\": " << json::quote(entry.mount_point_abs) << "\n"
+       << "  \"mount_point\": " << json::quote(entry.mount_point_abs) << ",\n"
+       << "  \"control_sock\": " << json::quote(control_sock.string()) << "\n"
        << "}\n";
     write_text_file_atomic(meta / "mounted.json", mj.str());
     return true;
@@ -350,6 +382,12 @@ bool engine_unmount(const StoreEntry &entry,
     }
 
     std::error_code ec;
+    std::string mj_txt, recorded_sock;
+    if (read_text_file(meta / "mounted.json", &mj_txt) &&
+        json::get_string(mj_txt, "control_sock", &recorded_sock) && !recorded_sock.empty()) {
+        fs::remove(fs::path(recorded_sock), ec);
+    }
+    fs::remove(resolve_linux_control_sock(entry), ec);
     fs::remove(meta / "mounted.json", ec);
     fs::remove(meta / "ready", ec);
     fs::remove(meta / "control.sock", ec);

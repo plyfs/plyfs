@@ -231,6 +231,8 @@ cowgit sandbox promote <id> --branch feat/exp-1   # or: cowgit sandbox apply <id
 cowgit sandbox destroy <id>
 
 # Standard clean-HEAD worktree sharing gitignored dependencies (.cowgit.toml or --share-ignored)
+
+> **Parallel multi-branch builds**: `--share-ignored target` is ideal for reusing build caches on the same branch; when compiling *different* branches concurrently across worktrees, isolate `CARGO_TARGET_DIR` (or per-worktree build directories) to avoid cache fingerprint thrashing.
 cowgit worktree add ../feat-x -b feat/x --share-ignored node_modules
 cowgit worktree list
 cowgit worktree remove <id>
