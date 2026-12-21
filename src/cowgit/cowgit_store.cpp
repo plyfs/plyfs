@@ -279,8 +279,49 @@ bool parse_entry_kind(const std::string &s, EntryKind *out) noexcept {
     return false;
 }
 
+fs::path path_from_utf8(const std::string &s) {
+#ifdef _WIN32
+    if (s.empty()) return {};
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                   static_cast<int>(s.size()), nullptr, 0);
+    if (need > 0) {
+        std::wstring w(static_cast<std::size_t>(need), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                            static_cast<int>(s.size()), &w[0], need);
+        return fs::path(w);
+    }
+    need = MultiByteToWideChar(CP_ACP, 0, s.data(),
+                               static_cast<int>(s.size()), nullptr, 0);
+    if (need > 0) {
+        std::wstring w(static_cast<std::size_t>(need), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.data(),
+                            static_cast<int>(s.size()), &w[0], need);
+        return fs::path(w);
+    }
+    return {};
+#else
+    return fs::path(s);
+#endif
+}
+
 std::string to_generic_string(const fs::path &p) {
+#ifdef _WIN32
+    const std::wstring w = p.generic_wstring();
+    std::string s;
+    if (!w.empty()) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, w.data(),
+                                       static_cast<int>(w.size()),
+                                       nullptr, 0, nullptr, nullptr);
+        if (need > 0) {
+            s.resize(static_cast<std::size_t>(need));
+            WideCharToMultiByte(CP_UTF8, 0, w.data(),
+                                static_cast<int>(w.size()),
+                                &s[0], need, nullptr, nullptr);
+        }
+    }
+#else
     std::string s = p.generic_string();
+#endif
     while (s.size() > 1 && s.back() == '/') {
         if (s.size() == 3 && s[1] == ':') break; // keep "D:/"
         s.pop_back();
@@ -293,19 +334,19 @@ fs::path normalize_abs_path(const fs::path &p) {
 #ifdef _WIN32
     // Translate MSYS2 / Git-Bash (`/d/foo`) and Cygwin (`/cygdrive/d/foo`) drive paths
     // so `msys64/usr/bin/git.exe` output doesn't become `D:/d/foo`.
-    std::string raw = p.generic_string();
+    std::string raw = to_generic_string(p);
     if (raw.size() >= 11 && raw.compare(0, 10, "/cygdrive/") == 0 &&
         std::isalpha(static_cast<unsigned char>(raw[10])) &&
         (raw.size() == 11 || raw[11] == '/')) {
         const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[10])));
         raw = std::string(1, drive) + ":" + (raw.size() == 11 ? "/" : raw.substr(11));
-        input = fs::path(raw);
+        input = path_from_utf8(raw);
     } else if (raw.size() >= 2 && raw[0] == '/' &&
                std::isalpha(static_cast<unsigned char>(raw[1])) &&
                (raw.size() == 2 || raw[2] == '/')) {
         const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(raw[1])));
         raw = std::string(1, drive) + ":" + (raw.size() == 2 ? "/" : raw.substr(2));
-        input = fs::path(raw);
+        input = path_from_utf8(raw);
     }
 #endif
     std::error_code ec;
@@ -414,7 +455,8 @@ bool write_text_file_atomic(const fs::path &path,
             return false;
         }
     }
-    const fs::path tmp = path.string() + ".tmp." + generate_short_id(path.string());
+    fs::path tmp = path;
+    tmp += ".tmp." + generate_short_id(to_generic_string(path));
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -712,7 +754,9 @@ bool register_global_cowgit_root(const fs::path &cowgit_root) {
     const fs::path idx = global_workspace_index_path();
     if (idx.empty()) return false;
     ScopedFileLock lk;
-    if (!lk.lock(fs::path(idx.string() + ".lock"), 5000, nullptr)) {
+    fs::path lk_path = idx;
+    lk_path += ".lock";
+    if (!lk.lock(lk_path, 5000, nullptr)) {
         return false;
     }
     const fs::path norm = normalize_abs_path(cowgit_root);
@@ -756,14 +800,14 @@ bool find_registry_entry(const fs::path &cowgit_root,
     if (!out) return false;
     std::vector<StoreEntry> entries;
     load_registry(cowgit_root, &entries);
-    const std::string norm_q = to_generic_string(normalize_abs_path(id_or_path));
+    const std::string norm_q = to_generic_string(normalize_abs_path(path_from_utf8(id_or_path)));
     for (const auto &e : entries) {
         if (e.id == id_or_path || e.name == id_or_path) {
             *out = e;
             return true;
         }
         if (!e.mount_point_abs.empty() &&
-            to_generic_string(normalize_abs_path(e.mount_point_abs)) == norm_q) {
+            to_generic_string(normalize_abs_path(path_from_utf8(e.mount_point_abs))) == norm_q) {
             *out = e;
             return true;
         }

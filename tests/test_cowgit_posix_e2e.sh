@@ -1176,6 +1176,15 @@ assert "config.ini" in paths and "extra.txt" in paths, paths
   PROMOTE_ERR="$("$COWGIT" -C "$PLAIN_DIR" env sandbox promote "$PSB_ID" --branch nope 2>&1 || true)"
   echo "$PROMOTE_ERR" | grep -q 'Git-backed sandbox'
 
+  # 24c2) Snapshot + reset with relative symlink must preserve both target file and symlink (no fs::relative deref bug)
+  ln -s config.ini "$PSB_VIEW/cfg-link.ini"
+  PSB_SNAP="$("$COWGIT" -C "$PLAIN_DIR" --json env sandbox snapshot "$PSB_ID" --label sym-cp | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot_id"])')"
+  printf 'mode=broken
+' > "$PSB_VIEW/config.ini"
+  "$COWGIT" -C "$PLAIN_DIR" env sandbox reset "$PSB_ID" --snapshot "$PSB_SNAP" >/dev/null
+  grep -qx 'mode=staging' "$PSB_VIEW/config.ini"
+  [ -L "$PSB_VIEW/cfg-link.ini" ]
+
   # 24d) `env sandbox apply` writes changes back to plain dir, then `destroy` cleans up
   "$COWGIT" -C "$PLAIN_DIR" env sandbox apply "$PSB_ID" >/dev/null
   grep -qx 'mode=staging' "$PLAIN_DIR/config.ini"

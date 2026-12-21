@@ -20,6 +20,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 #ifdef PLYFS_HAVE_SLAB_BACKEND
 #include "unionfs/slab_backend.h"
@@ -210,7 +211,7 @@ bool create_sandbox_impl(const fs::path &base_path,
         // Phase 3: General non-Git directory sandbox support
         const fs::path abs_base = normalize_abs_path(base_path);
         if (!fs::is_directory(abs_base, ec)) {
-            if (err_out) *err_out = detect_err.empty() ? ("base directory does not exist: " + abs_base.string()) : detect_err;
+            if (err_out) *err_out = detect_err.empty() ? ("base directory does not exist: " + to_generic_string(abs_base)) : detect_err;
             return false;
         }
         if (!include_dirty) {
@@ -228,9 +229,9 @@ bool create_sandbox_impl(const fs::path &base_path,
         ensure_cowgit_excluded(base);
     }
 
-    const std::string repo_slug = sanitize_slug(root_dir.filename().string(), "dir");
+    const std::string repo_slug = sanitize_slug(to_generic_string(root_dir.filename()), "dir");
     const std::string sb_slug = sanitize_slug(name_opt.empty() ? "sb" : name_opt, "sb");
-    const std::string short_id = generate_short_id(root_dir.string() + sb_slug);
+    const std::string short_id = generate_short_id(to_generic_string(root_dir) + sb_slug);
     const std::string entry_id = repo_slug + "__" + sb_slug + "-" + short_id;
 
     const fs::path sb_dir = cowgit_root / "sandboxes" / entry_id;
@@ -1491,7 +1492,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
             }
         }
         StoreEntry e;
-        if (!create_sandbox_impl(base_path, explicit_store_dir, name, include_dirty,
+        if (!create_sandbox_impl(path_from_utf8(base_path), explicit_store_dir, name, include_dirty,
                                  frontend, &e, &err, cli_submounts, upper_backend,
                                  cli_scratch, no_profile, env_auto)) {
             print_error(as_json, err);
@@ -1529,7 +1530,7 @@ int cmd_sandbox(const std::vector<std::string> &args,
             std::printf("Usage: cowgit sandbox list [base]\n");
             return 0;
         }
-        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
+        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? path_from_utf8(args[1]) : fs::current_path();
         const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
         std::vector<StoreEntry> all;
         load_registry(cg_root, &all);
@@ -2277,7 +2278,7 @@ int cmd_worktree(const std::vector<std::string> &args,
             std::printf("Usage: cowgit worktree list [base]\n");
             return 0;
         }
-        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? fs::path(args[1]) : fs::current_path();
+        const fs::path base_p = (args.size() >= 2 && args[1][0] != '-') ? path_from_utf8(args[1]) : fs::current_path();
         const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
         std::vector<StoreEntry> all;
         load_registry(cg_root, &all);
@@ -4579,6 +4580,40 @@ int cmd_trash(const std::vector<std::string> &args,
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    std::vector<std::string> win_utf8_storage;
+    std::vector<char *> win_utf8_argv;
+    {
+        int wargc = 0;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (wargv && wargc > 0) {
+            win_utf8_storage.reserve(static_cast<std::size_t>(wargc));
+            win_utf8_argv.reserve(static_cast<std::size_t>(wargc) + 1);
+            for (int wi = 0; wi < wargc; ++wi) {
+                const wchar_t *ws = wargv[wi];
+                std::string u8;
+                if (ws && *ws) {
+                    int wlen = static_cast<int>(std::wcslen(ws));
+                    int need = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0, nullptr, nullptr);
+                    if (need > 0) {
+                        u8.resize(static_cast<std::size_t>(need));
+                        WideCharToMultiByte(CP_UTF8, 0, ws, wlen, &u8[0], need, nullptr, nullptr);
+                    }
+                }
+                win_utf8_storage.push_back(std::move(u8));
+            }
+            LocalFree(wargv);
+            for (auto &s : win_utf8_storage) {
+                win_utf8_argv.push_back(&s[0]);
+            }
+            win_utf8_argv.push_back(nullptr);
+            argc = static_cast<int>(win_utf8_storage.size());
+            argv = win_utf8_argv.data();
+        }
+    }
+#endif
     if (argc >= 2 && std::string(argv[1]) == "--cowgit-cli") {
         // Explicit CLI dispatch marker (used when shim/git.exe is a file copy on Windows).
         for (int i = 1; i + 1 < argc; ++i) {
@@ -4609,7 +4644,7 @@ int main(int argc, char **argv) {
         const std::string a = argv[i];
         if (pos.empty() && a == "-C" && i + 1 < argc) {
             std::error_code ch_ec;
-            fs::current_path(argv[++i], ch_ec);
+            fs::current_path(path_from_utf8(argv[++i]), ch_ec);
             if (ch_ec) {
                 print_error(as_json, std::string("cannot change directory to '") + argv[i] + "': " + ch_ec.message());
                 return 1;

@@ -44,6 +44,12 @@ function(unionfs_add_version_resource target file_type original_filename interna
     set(UNIONFS_ORIGINAL_FILENAME "${original_filename}")
     set(UNIONFS_INTERNAL_NAME "${internal_name}")
     set(UNIONFS_FILE_DESCRIPTION "${description}")
+    if(file_type STREQUAL "VFT_APP")
+        file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/plyfs-utf8.manifest" _utf8_manifest_path)
+        set(UNIONFS_MANIFEST_RC_LINE "1 24 \"${_utf8_manifest_path}\"")
+    else()
+        set(UNIONFS_MANIFEST_RC_LINE "")
+    endif()
     set(_version_rc "${UNIONFS_VERSION_RC_DIR}/${target}.rc")
     configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fastfs-version.rc.in"

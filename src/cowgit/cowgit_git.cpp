@@ -61,8 +61,9 @@ bool copy_dir_recursive_small(const fs::path &src, const fs::path &dst, std::str
             if (err_out) *err_out = "walk failed: " + ec.message();
             return false;
         }
-        const fs::path rel = fs::relative(it.path(), src, ec);
-        if (ec) continue;
+        // Use lexically_relative (NOT fs::relative) so symlinks are never dereferenced to their target path!
+        const fs::path rel = it.path().lexically_relative(src);
+        if (rel.empty()) continue;
         const fs::path target = dst / rel;
         if (it.is_directory(ec)) {
             fs::create_directories(target, ec);
@@ -359,7 +360,7 @@ std::wstring build_cmdline_w(const std::vector<std::string> &argv) {
 
 std::wstring normalize_win_cwd(const fs::path &cwd) {
     if (cwd.empty()) return {};
-    std::wstring w = utf8_to_wide_git(cwd.string());
+    std::wstring w = cwd.wstring();
     for (wchar_t &c : w) {
         if (c == L'/') c = L'\\';
     }
@@ -609,7 +610,7 @@ bool detect_base_repo(const fs::path &path,
     // 1. Check if `abs_in` is a registered managed `.cowgit` repo (even when unmounted)
     const fs::path cg_root = resolve_cowgit_root(abs_in, explicit_store_dir);
     StoreEntry reg_entry;
-    if (find_registry_entry(cg_root, abs_in.string(), &reg_entry) &&
+    if (find_registry_entry(cg_root, to_generic_string(abs_in), &reg_entry) &&
         reg_entry.kind == EntryKind::Repo) {
         BaseRepoInfo info;
         info.kind = BaseRepoKind::ManagedCowgit;
@@ -866,7 +867,8 @@ void prune_index_cache_dir(const fs::path &cache_dir, size_t max_entries = 16) {
 bool atomic_copy_file(const fs::path &src, const fs::path &dst, std::string *err_out) {
     std::error_code ec;
     if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
-    const fs::path tmp = dst.string() + ".tmp." + generate_short_id(dst.string());
+    fs::path tmp = dst;
+    tmp += ".tmp." + generate_short_id(to_generic_string(dst));
     fs::copy_file(src, tmp, fs::copy_options::overwrite_existing, ec);
     if (ec) {
         if (err_out) *err_out = "failed copying cached index: " + ec.message();
