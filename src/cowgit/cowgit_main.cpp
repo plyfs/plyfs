@@ -375,6 +375,35 @@ void append_cowgit_unmount_history(const std::string &kind,
         << "}\n";
 }
 
+size_t purge_expired_trash_in_root(const fs::path &cowgit_root,
+                                   int older_than_days = 7,
+                                   bool purge_all = false) {
+    size_t removed = 0;
+    std::error_code ec;
+    const fs::path trash_root = cowgit_root / "trash";
+    if (!fs::is_directory(trash_root, ec)) return 0;
+    const auto now_ft = fs::file_time_type::clock::now();
+    for (const auto &it : fs::directory_iterator(trash_root, ec)) {
+        if (!it.is_directory(ec)) continue;
+        bool should_rm = purge_all;
+        if (!should_rm) {
+            std::error_code tec;
+            const auto mtime = it.last_write_time(tec);
+            if (!tec) {
+                const auto age_hours =
+                    std::chrono::duration_cast<std::chrono::hours>(now_ft - mtime).count();
+                if (age_hours >= older_than_days * 24) should_rm = true;
+            }
+        }
+        if (should_rm) {
+            std::error_code rec;
+            remove_all_force(it.path(), rec);
+            if (!rec) ++removed;
+        }
+    }
+    return removed;
+}
+
 bool destroy_entry_impl(const fs::path &cowgit_root,
                         const StoreEntry &entry,
                         bool force,
@@ -431,6 +460,8 @@ bool destroy_entry_impl(const fs::path &cowgit_root,
         append_cowgit_unmount_history(
             "cowgit-trash", entry, trash_str,
             "cowgit trash restore " + trash_dest.filename().string());
+        // Best-effort automatic GC of soft-trash entries older than 7 days.
+        (void)purge_expired_trash_in_root(cowgit_root, 7, false);
     } else {
         remove_all_force(entry.store_dir_abs, ec);
         if (ec) {
@@ -3402,6 +3433,9 @@ int cmd_recover(const std::vector<std::string> &args,
     bool first = true;
 
     for (const auto &cur_root : target_roots) {
+        if (!dry_run) {
+            (void)purge_expired_trash_in_root(cur_root, 7, false);
+        }
         std::vector<StoreEntry> entries;
         load_registry(cur_root, &entries);
         total_entries += entries.size();
@@ -3781,16 +3815,40 @@ int cmd_service(const std::vector<std::string> &args,
 #else
     const fs::path unit = get_user_home_dir() / ".config" / "systemd" / "user" / "cowgit-recover.service";
     std::error_code ec;
+    auto check_linux_linger = [&]() -> std::pair<bool, std::string> {
+        const char *u = std::getenv("USER");
+        std::string user_name = (u && *u) ? std::string(u) : std::string{};
+        std::vector<std::string> cmd = {"loginctl", "show-user"};
+        if (!user_name.empty()) cmd.push_back(user_name);
+        cmd.push_back("-p");
+        cmd.push_back("Linger");
+        cmd.push_back("--value");
+        auto lr = run_process(cmd);
+        if (lr.exit_code != 0) return {true, ""}; // loginctl unavailable (e.g. container); skip warning
+        std::string v = lr.stdout_str;
+        while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+        if (v == "yes") return {true, ""};
+        std::string who = user_name.empty() ? "$USER" : user_name;
+        return {false, "systemd user linger is not enabled (Linger=" + (v.empty() ? "no" : v) +
+                           "); auto-recover may not run until interactive login. Enable with: sudo loginctl enable-linger " + who};
+    };
     if (sub == "status") {
         const bool installed = fs::is_regular_file(unit, ec);
+        const auto linger = check_linux_linger();
         if (as_json) {
             std::printf("{\"ok\": true, \"platform\": \"linux\", \"mechanism\": \"systemd_user\", "
-                        "\"installed\": %s, \"unit_path\": %s, \"known_roots\": %zu, \"known_entries\": %zu}\n",
+                        "\"installed\": %s, \"unit_path\": %s, \"known_roots\": %zu, \"known_entries\": %zu, "
+                        "\"linger_enabled\": %s, \"linger_warning\": %s}\n",
                         installed ? "true" : "false", json::quote(to_generic_string(unit)).c_str(),
-                        known_roots.size(), known_entries);
+                        known_roots.size(), known_entries,
+                        linger.first ? "true" : "false",
+                        json::quote(linger.second).c_str());
         } else {
             std::printf("CowGit Auto-Recover Service (systemd --user): %s (%s)\n",
                         installed ? "installed" : "not installed", to_generic_string(unit).c_str());
+            if (!linger.first) {
+                std::printf("  Warning: %s\n", linger.second.c_str());
+            }
         }
         return 0;
     }
@@ -3806,8 +3864,19 @@ int cmd_service(const std::vector<std::string> &args,
         }
         (void)run_process({"systemctl", "--user", "daemon-reload"});
         (void)run_process({"systemctl", "--user", "enable", "cowgit-recover.service"});
-        if (as_json) std::printf("{\"ok\": true, \"installed\": true, \"unit_path\": %s}\n", json::quote(to_generic_string(unit)).c_str());
-        else std::printf("Installed systemd user service at %s\n", to_generic_string(unit).c_str());
+        const auto linger = check_linux_linger();
+        if (as_json) {
+            std::printf("{\"ok\": true, \"installed\": true, \"unit_path\": %s, "
+                        "\"linger_enabled\": %s, \"linger_warning\": %s}\n",
+                        json::quote(to_generic_string(unit)).c_str(),
+                        linger.first ? "true" : "false",
+                        json::quote(linger.second).c_str());
+        } else {
+            std::printf("Installed systemd user service at %s\n", to_generic_string(unit).c_str());
+            if (!linger.first) {
+                std::printf("Warning: %s\n", linger.second.c_str());
+            }
+        }
         return 0;
     }
     if (sub == "uninstall") {
@@ -3939,6 +4008,91 @@ int cmd_doctor(const std::string &explicit_store_dir, bool as_json) {
 
 } // namespace
 
+int cmd_enable_disable(bool enable,
+                       const std::vector<std::string> &args,
+                       const std::string &explicit_store_dir,
+                       bool as_json) {
+    if (!args.empty() && (args[0] == "-h" || args[0] == "--help")) {
+        std::printf(
+            "Usage: cowgit %s [--json]\n\n"
+            "%s CowGit for the current repository without polluting tracked files.\n"
+            "Writes `enabled = %s` to `.git/cowgit.toml` (untracked by Git).\n",
+            enable ? "enable" : "disable",
+            enable ? "Enable" : "Disable",
+            enable ? "true" : "false");
+        return 0;
+    }
+    std::error_code ec;
+    const fs::path cwd = normalize_abs_path(fs::current_path(ec));
+    BaseRepoInfo base;
+    std::string err;
+    if (!detect_base_repo(cwd, explicit_store_dir, &base, &err)) {
+        print_error(as_json, err.empty() ? "not inside a Git repository" : err);
+        return 1;
+    }
+    const fs::path local_cfg = base.common_git_dir / "cowgit.toml";
+    std::string existing;
+    read_text_file(local_cfg, &existing);
+
+    const std::string target_line = std::string("enabled = ") + (enable ? "true" : "false");
+    std::ostringstream out;
+    bool replaced = false;
+    bool in_section = false;
+    std::istringstream iss(existing);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string trimmed = line;
+        while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) trimmed.pop_back();
+        std::size_t p0 = 0;
+        while (p0 < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[p0]))) ++p0;
+        trimmed = trimmed.substr(p0);
+        if (!trimmed.empty() && trimmed.front() == '[') {
+            if (!replaced && !in_section) {
+                out << target_line << "\n";
+                replaced = true;
+            }
+            in_section = true;
+        }
+        if (!in_section && !replaced) {
+            const std::size_t eq = trimmed.find('=');
+            if (eq != std::string::npos) {
+                std::string k = trimmed.substr(0, eq);
+                while (!k.empty() && std::isspace(static_cast<unsigned char>(k.back()))) k.pop_back();
+                if (k == "enabled") {
+                    out << target_line << "\n";
+                    replaced = true;
+                    continue;
+                }
+            }
+        }
+        out << line << "\n";
+    }
+    if (!replaced) {
+        if (existing.empty()) {
+            out << "# Machine-local CowGit overrides (untracked by Git)\n";
+        }
+        out << target_line << "\n";
+    }
+    std::string werr;
+    if (!write_text_file_atomic(local_cfg, out.str(), &werr)) {
+        print_error(as_json, werr);
+        return 1;
+    }
+    if (as_json) {
+        std::printf("{\"ok\": true, \"enabled\": %s, \"repo_root\": %s, \"config_file\": %s}\n",
+                    enable ? "true" : "false",
+                    json::quote(to_generic_string(base.repo_root)).c_str(),
+                    json::quote(to_generic_string(local_cfg)).c_str());
+    } else {
+        std::printf("%s CowGit for %s (wrote `enabled = %s` to %s; untracked by Git)\n",
+                    enable ? "Enabled" : "Disabled",
+                    to_generic_string(base.repo_root).c_str(),
+                    enable ? "true" : "false",
+                    to_generic_string(local_cfg).c_str());
+    }
+    return 0;
+}
+
 int cmd_trash(const std::vector<std::string> &args,
               const std::string &explicit_store_dir,
               bool as_json) {
@@ -4051,28 +4205,7 @@ int cmd_trash(const std::vector<std::string> &args,
                 older_than_days = std::max(0, std::atoi(args[++i].c_str()));
             }
         }
-        size_t removed = 0;
-        std::error_code ec;
-        const auto now_ft = fs::file_time_type::clock::now();
-        if (fs::is_directory(trash_root, ec)) {
-            for (const auto &it : fs::directory_iterator(trash_root, ec)) {
-                if (!it.is_directory(ec)) continue;
-                bool should_rm = purge_all;
-                if (!should_rm) {
-                    const auto mtime = it.last_write_time(ec);
-                    if (!ec) {
-                        const auto age_hours =
-                            std::chrono::duration_cast<std::chrono::hours>(now_ft - mtime).count();
-                        if (age_hours >= older_than_days * 24) should_rm = true;
-                    }
-                }
-                if (should_rm) {
-                    std::error_code rec;
-                    remove_all_force(it.path(), rec);
-                    if (!rec) ++removed;
-                }
-            }
-        }
+        const size_t removed = purge_expired_trash_in_root(cg_root, older_than_days, purge_all);
         if (as_json) {
             std::printf("{\"ok\": true, \"purged\": %zu}\n", removed);
         } else {
@@ -4156,6 +4289,8 @@ int main(int argc, char **argv) {
         fwd.insert(fwd.end(), sub.begin(), sub.end());
         return cmd_mcp(fwd, explicit_store_dir, as_json);
     }
+    if (cmd == "enable") return cmd_enable_disable(true, sub, explicit_store_dir, as_json);
+    if (cmd == "disable") return cmd_enable_disable(false, sub, explicit_store_dir, as_json);
     if (cmd == "shim") return cmd_shim(sub, as_json);
     if (cmd == "workspace") return cmd_workspace(sub, explicit_store_dir, as_json);
     if (cmd == "sandbox") return cmd_sandbox(sub, explicit_store_dir, as_json);

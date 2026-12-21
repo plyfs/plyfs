@@ -392,12 +392,35 @@ bool current_dir_is_workspace_root(const fs::path &dir) {
     return load_workspace_config(cg_root, &wcfg) && wcfg.is_workspace;
 }
 
-bool repo_has_cowgit_opt_in(const fs::path &dir) {
+fs::path find_enclosing_git_root(const fs::path &start_dir) {
     std::error_code ec;
-    if (fs::is_regular_file(dir / ".cowgit.toml", ec)) return true;
-    if (fs::is_regular_file(dir / ".cursor" / "worktrees.json", ec)) return true;
+    fs::path cur = normalize_abs_path(start_dir);
+    for (int depth = 0; depth < 32 && !cur.empty(); ++depth) {
+        if (fs::exists(cur / ".git", ec)) return cur;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return start_dir;
+}
+
+bool repo_is_explicitly_disabled(const fs::path &dir) {
+    const fs::path root = find_enclosing_git_root(dir);
+    const RepoCowgitConfig rcfg = load_repo_config(root);
+    return rcfg.enabled_set && !rcfg.enabled;
+}
+
+bool repo_has_cowgit_opt_in(const fs::path &dir) {
+    const fs::path root = find_enclosing_git_root(dir);
+    const RepoCowgitConfig rcfg = load_repo_config(root);
+    if (rcfg.enabled_set) return rcfg.enabled;
+    std::error_code ec;
+    if (!rcfg.local_source_file.empty()) return true;
+    if (fs::is_regular_file(root / ".cowgit.toml", ec)) return true;
+    if (fs::is_regular_file(root / ".cursor" / "worktrees.json", ec)) return true;
+    if (is_dir_in_global_shim_dirs(root)) return true;
     bool found_store = false;
-    resolve_cowgit_root(dir, "", &found_store, false);
+    resolve_cowgit_root(root, "", &found_store, false);
     return found_store;
 }
 
@@ -739,8 +762,9 @@ int run_git_shim_dispatch(int argc, char **argv) {
     if (cmd_idx + 1 < argc && std::string(argv[cmd_idx]) == "worktree" &&
         std::string(argv[cmd_idx + 1]) == "add" &&
         is_compatible_cowgit_worktree_add(argc, argv, cmd_idx + 2)) {
-        const bool opt_in = repo_has_cowgit_opt_in(target_cwd);
-        if (opt_in || is_inside_native_work_tree(real_git, target_cwd)) {
+        const bool disabled = repo_is_explicitly_disabled(target_cwd);
+        const bool opt_in = !disabled && repo_has_cowgit_opt_in(target_cwd);
+        if (!disabled && (opt_in || is_inside_native_work_tree(real_git, target_cwd))) {
             std::vector<std::string> args = {cowgit_cli.string(), "--cowgit-cli", "worktree", "add"};
             for (int i = cmd_idx + 2; i < argc; ++i) args.push_back(argv[i]);
             auto r = run_process(args, target_cwd);

@@ -277,7 +277,7 @@ expected = {
     "sandbox_create", "sandbox_list", "sandbox_snapshot", "sandbox_reset",
     "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
     "sandbox_reset_env", "sandbox_exec", "cowgit_doctor",
-    "worktree_add", "worktree_list", "worktree_remove", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
+    "worktree_add", "worktree_list", "worktree_remove", "worktree_mount", "recover", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 
@@ -835,6 +835,137 @@ print(matches[-1])
   rm -rf "$RESTORE_DIR"
   "$COWGIT" -C "$BASE" trash purge --all >/dev/null
   git -C "$BASE" branch -D feat/chaos-trash >/dev/null
+fi
+
+echo "--- 19) Phase 1: Zero-pollution cowgit enable/disable & config layering (.git/cowgit.toml > global > .cowgit.toml) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  ZREPO="$WORK/zero_pollution_repo"
+  mkdir -p "$ZREPO"
+  git -C "$ZREPO" init -q
+  git -C "$ZREPO" config user.email "e2e@plyfs.local"
+  git -C "$ZREPO" config user.name "PlyFS E2E"
+  printf 'hello\n' > "$ZREPO/README.md"
+  git -C "$ZREPO" add README.md
+  git -C "$ZREPO" commit -q -m "init"
+
+  # 19a) `cowgit enable` writes `.git/cowgit.toml` without polluting `git status`
+  "$COWGIT" -C "$ZREPO" --json enable | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["enabled"] is True, d
+assert d["config_file"].endswith("/.git/cowgit.toml"), d
+'
+  [ -z "$(git -C "$ZREPO" status --porcelain)" ]
+
+  # 19b) Global PLYFS_CONFIG sets mount_base; `.git/cowgit.toml` overrides it
+  GCFG="$WORK/global_plyfs_config.toml"
+  GMB="$WORK/global_mounts"
+  LMB="$WORK/local_mounts"
+  printf 'mount_base = "%s"\nshim_dirs = ["%s"]\n' "$GMB" "$WORK" > "$GCFG"
+
+  PLYFS_CONFIG="$GCFG" "$COWGIT" -C "$ZREPO" --json worktree add -b feat/global-mb | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["path"].startswith("'"$GMB"'/"), d
+'
+  "$COWGIT" -C "$ZREPO" worktree remove --force --purge "$GMB/"* >/dev/null
+  git -C "$ZREPO" branch -D feat/global-mb >/dev/null
+
+  # Now set mount_base in `.git/cowgit.toml` — must override global PLYFS_CONFIG
+  printf '\nmount_base = "%s"\n' "$LMB" >> "$ZREPO/.git/cowgit.toml"
+  PLYFS_CONFIG="$GCFG" "$COWGIT" -C "$ZREPO" --json worktree add -b feat/local-mb | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+assert d["path"].startswith("'"$LMB"'/"), d
+'
+  "$COWGIT" -C "$ZREPO" worktree remove --force --purge "$LMB/"* >/dev/null
+  git -C "$ZREPO" branch -D feat/local-mb >/dev/null
+
+  # 19c) `cowgit disable` updates `enabled = false` while preserving `mount_base`
+  "$COWGIT" -C "$ZREPO" --json disable | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["enabled"] is False, d
+'
+  grep -q '^enabled = false$' "$ZREPO/.git/cowgit.toml"
+  grep -q "^mount_base = \"$LMB\"$" "$ZREPO/.git/cowgit.toml"
+  [ -z "$(git -C "$ZREPO" status --porcelain)" ]
+fi
+
+echo "--- 20) Phase 1: MCP self-recovery (worktree_mount & recover) + auto >7-day trash GC ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_MCP="$WORK/wt_mcp_rec"
+  "$COWGIT" -C "$BASE" worktree add "$WT_MCP" -b feat/mcp-recover >/dev/null
+  printf 'keep-me-across-mcp-remount\n' > "$WT_MCP/agent_note.txt"
+  "$COWGIT" -C "$BASE" unmount "$WT_MCP" >/dev/null
+
+  # Run MCP JSON-RPC session: tools/list (21 tools), worktree_add conflict -> worktree_mount -> verify file
+  python3 - "$COWGIT" "$BASE" "$WT_MCP" << 'PYEOF'
+import json, subprocess, sys
+
+cowgit, base, wt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "worktree_add", "arguments": {"base_repo": base, "path": wt_path, "branch": "feat/mcp-dup"}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "worktree_mount", "arguments": {"base_repo": base, "path": wt_path}}},
+]
+payload = "".join(json.dumps(r) + "\n" for r in reqs)
+proc = subprocess.run([cowgit, "mcp"], input=payload, text=True, capture_output=True, check=True)
+resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+by_id = {r["id"]: r for r in resps}
+
+tools = [t["name"] for t in by_id[2]["result"]["tools"]]
+assert "worktree_mount" in tools and "recover" in tools, tools
+assert len(tools) >= 21, len(tools)
+
+c3 = json.loads(by_id[3]["result"]["content"][0]["text"])
+assert c3["error_code"] == "ERR_UNMOUNTED_ENTRY_CONFLICT", c3
+assert "worktree_mount" in c3["hint"], c3
+
+c4 = json.loads(by_id[4]["result"]["content"][0]["text"])
+assert c4["ok"] is True and c4["status"] == "mounted", c4
+PYEOF
+
+  grep -qx 'keep-me-across-mcp-remount' "$WT_MCP/agent_note.txt"
+
+  # Simulate worker crash & recover via MCP `recover` tool
+  WT_PID="$("$COWGIT" -C "$BASE" --json status "$WT_MCP" | python3 -c 'import json, sys; print(json.load(sys.stdin)["pid"])')"
+  kill -9 "$WT_PID" 2>/dev/null || true
+  sleep 0.4
+  fusermount3 -uz "$WT_MCP" 2>/dev/null || true
+  sleep 0.2
+
+  python3 - "$COWGIT" "$BASE" "$WT_MCP" << 'PYEOF'
+import json, subprocess, sys
+
+cowgit, base, wt_path = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recover", "arguments": {"base_repo": base}}},
+]
+payload = "".join(json.dumps(r) + "\n" for r in reqs)
+proc = subprocess.run([cowgit, "mcp"], input=payload, text=True, capture_output=True, check=True)
+resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+by_id = {r["id"]: r for r in resps}
+c2 = json.loads(by_id[2]["result"]["content"][0]["text"])
+assert c2["ok"] is True and c2["recovered"] >= 1, c2
+PYEOF
+
+  grep -qx 'keep-me-across-mcp-remount' "$WT_MCP/agent_note.txt"
+  "$COWGIT" -C "$BASE" worktree remove --force --purge "$WT_MCP" >/dev/null
+  git -C "$BASE" branch -D feat/mcp-recover >/dev/null
+
+  # Auto >7-day trash GC check
+  TRASH_DIR="$("$COWGIT" -C "$BASE" --json trash list | python3 -c 'import json, sys; print(json.load(sys.stdin)["trash_root"])')"
+  mkdir -p "$TRASH_DIR/expired_gc_item" "$TRASH_DIR/fresh_gc_item"
+  touch -d "10 days ago" "$TRASH_DIR/expired_gc_item"
+  "$COWGIT" -C "$BASE" recover >/dev/null
+  [ ! -d "$TRASH_DIR/expired_gc_item" ]
+  [ -d "$TRASH_DIR/fresh_gc_item" ]
+  rm -rf "$TRASH_DIR/fresh_gc_item"
 fi
 
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

@@ -251,6 +251,23 @@ std::string build_tools_list_json() {
         "\"worktree_id\":{\"type\":\"string\",\"description\":\"Worktree ID or mounted path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional base repo path if MCP server CWD differs from repo.\"}"
         "}}},"
+        "{\"name\":\"worktree_mount\","
+        "\"description\":\"Remount an existing unmounted CowGit worktree (by worktree_id or path) or all unmounted worktrees in base_repo (all=true), preserving uncommitted and untracked upper data.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"worktree_id\":{\"type\":\"string\",\"description\":\"Worktree ID or mount path to remount.\"},"
+        "\"path\":{\"type\":\"string\",\"description\":\"Optional alias for worktree_id when identifying a worktree by its mount path.\"},"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository (defaults to current working directory).\"},"
+        "\"all\":{\"type\":\"boolean\",\"description\":\"Remount all unmounted worktrees in base_repo (default false).\"},"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
+        "}}},"
+        "{\"name\":\"recover\","
+        "\"description\":\"Scan and remount unmounted CowGit worktrees and sandboxes whose worker exited after a crash, reboot, or upgrade.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository (defaults to current working directory).\"},"
+        "\"all\":{\"type\":\"boolean\",\"description\":\"Recover across all known .cowgit roots in the machine-wide workspace index (default false).\"},"
+        "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Report what would be recovered without mounting (default false).\"},"
+        "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
+        "}}},"
         "{\"name\":\"plyfs_inspect\","
         "\"description\":\"Zero-extract read-only inspection of disk images, archives, containers, or remote URIs (28+ formats: .qcow2, .vhdx, .vmdk, .squashfs, .erofs, .ext4, .btrfs, .fat32, .wim, .dwarfs, .iso, .zip, .tar.*, sftp://). Prefer over 7z/tar/qemu-nbd.\","
         "\"inputSchema\":{\"type\":\"object\",\"required\":[\"image\"],\"properties\":{"
@@ -1129,13 +1146,13 @@ std::string handle_tool_call(const std::string &tool_name,
                         "ERR_UNMOUNTED_ENTRY_CONFLICT",
                         "existing unmounted " + std::string(entry_kind_name(reg_e.kind)) +
                             " '" + reg_e.id + "' is already bound to '" + reg_e.mount_point_abs +
-                            "'. Run 'cowgit worktree mount " + reg_e.mount_point_abs +
-                            "' to restore it (preserving untracked files), or 'cowgit worktree remove " +
-                            reg_e.mount_point_abs + " --force' to discard it first.",
-                        "user_action",
-                        "remount_or_remove_existing",
-                        "Run 'cowgit worktree mount " + reg_e.mount_point_abs +
-                            "' to restore the existing worktree instead of creating a duplicate.");
+                            "'. Call MCP tool 'worktree_mount' (or 'cowgit worktree mount " + reg_e.mount_point_abs +
+                            "') to restore it without losing untracked files, or call 'worktree_remove' to discard it first.",
+                        "auto_retry",
+                        "call_worktree_mount",
+                        "Call worktree_mount with worktree_id='" + reg_e.id +
+                            "' (or path='" + reg_e.mount_point_abs +
+                            "') to restore the existing worktree, or worktree_remove to discard it.");
                 }
             }
         }
@@ -1300,6 +1317,245 @@ std::string handle_tool_call(const std::string &tool_name,
         remove_all_force(entry.store_dir_abs, ec);
         remove_registry_entry(cg_root, entry.id);
         return make_tool_result("{\"ok\":true,\"removed\":" + json::quote(entry.id) + "}", false);
+    }
+
+    if (tool_name == "worktree_mount") {
+        std::string worktree_id;
+        std::string path_arg;
+        std::string base_repo;
+        std::string frontend;
+        bool mount_all = false;
+        json::get_string(args_json, "worktree_id", &worktree_id);
+        json::get_string(args_json, "path", &path_arg);
+        json::get_string(args_json, "base_repo", &base_repo);
+        json::get_string(args_json, "frontend", &frontend);
+        json::get_bool(args_json, "all", &mount_all);
+        if (worktree_id.empty()) worktree_id = path_arg;
+
+        if (mount_all) {
+            const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+            std::vector<StoreEntry> all;
+            load_registry(cg_root, &all);
+            std::size_t mounted = 0, already_mounted = 0, failed = 0;
+            std::ostringstream items;
+            bool first = true;
+            for (auto &e : all) {
+                if (e.kind != EntryKind::Worktree) continue;
+                const MountStatus st = engine_status(e);
+                if (st.mounted) {
+                    ++already_mounted;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"already_mounted\",\"pid\":" << st.pid << "}";
+                    continue;
+                }
+                std::error_code pre_ec;
+                if (!e.git_dir_abs.empty() && !fs::exists(e.git_dir_abs, pre_ec)) {
+                    ++failed;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"failed\",\"error\":"
+                          << json::quote("git metadata missing at " + e.git_dir_abs) << "}";
+                    continue;
+                }
+                MountOptions mopts;
+                mopts.frontend = frontend.empty() ? (e.frontend.empty() ? "auto" : e.frontend) : frontend;
+                mopts.upper_backend = e.upper_backend;
+                std::string err;
+                if (engine_mount(e, mopts, &err)) {
+                    e.desired_state = "mounted";
+                    write_entry_state(e, nullptr);
+                    upsert_registry_entry(cg_root, e);
+                    const MountStatus nst = engine_status(e);
+                    ++mounted;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"mounted\",\"pid\":" << nst.pid << "}";
+                } else {
+                    ++failed;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"failed\",\"error\":" << json::quote(err) << "}";
+                }
+            }
+            std::ostringstream os;
+            os << "{\"ok\":" << (failed == 0 ? "true" : "false")
+               << ",\"all\":true,\"mounted\":" << mounted
+               << ",\"already_mounted\":" << already_mounted
+               << ",\"failed\":" << failed
+               << ",\"results\":[" << items.str() << "]}";
+            return make_tool_result(os.str(), failed != 0);
+        }
+
+        if (worktree_id.empty()) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT",
+                "missing required argument: provide worktree_id, path, or all=true",
+                "auto_retry", "fix_arguments",
+                "Call worktree_list with base_repo to retrieve worktree_id, or pass all=true.");
+        }
+        fs::path cg_root;
+        StoreEntry entry;
+        std::string err;
+        if (!resolve_mcp_entry(worktree_id, base_repo, explicit_store_dir, &cg_root, &entry, &err)) {
+            return make_classified_error_result(err);
+        }
+        if (entry.kind != EntryKind::Worktree) {
+            return make_structured_error_result(
+                "ERR_INVALID_ARGUMENT", "entry is not a worktree: " + entry.id,
+                "auto_retry", "fix_arguments",
+                "Use recover for sandboxes or worktree_list to find a worktree_id.");
+        }
+        const MountStatus st = engine_status(entry);
+        if (st.mounted) {
+            const std::string res = "{\"ok\":true,\"status\":\"already_mounted\",\"id\":" + json::quote(entry.id) +
+                                    ",\"path\":" + json::quote(entry.mount_point_abs) +
+                                    ",\"frontend\":" + json::quote(st.frontend.empty() ? entry.frontend : st.frontend) +
+                                    ",\"pid\":" + std::to_string(st.pid) + "}";
+            return make_tool_result(res, false);
+        }
+        std::error_code pre_ec;
+        if (!entry.git_dir_abs.empty() && !fs::exists(entry.git_dir_abs, pre_ec)) {
+            return make_structured_error_result(
+                "ERR_GIT_METADATA_MISSING",
+                "git metadata missing at " + entry.git_dir_abs +
+                    " (base repo may have been moved or deleted; call worktree_remove to clean up)",
+                "user_action", "call_worktree_remove",
+                "Call worktree_remove with worktree_id='" + entry.id + "' to clean up the orphaned entry.");
+        }
+        MountOptions mopts;
+        mopts.frontend = frontend.empty() ? (entry.frontend.empty() ? "auto" : entry.frontend) : frontend;
+        mopts.upper_backend = entry.upper_backend;
+        if (!engine_mount(entry, mopts, &err)) {
+            return make_classified_error_result(err);
+        }
+        entry.desired_state = "mounted";
+        write_entry_state(entry, nullptr);
+        upsert_registry_entry(cg_root, entry);
+        const MountStatus nst = engine_status(entry);
+        const std::string res = "{\"ok\":true,\"status\":\"mounted\",\"id\":" + json::quote(entry.id) +
+                                ",\"path\":" + json::quote(entry.mount_point_abs) +
+                                ",\"frontend\":" + json::quote(nst.frontend.empty() ? entry.frontend : nst.frontend) +
+                                ",\"pid\":" + std::to_string(nst.pid) + "}";
+        return make_tool_result(res, false);
+    }
+
+    if (tool_name == "recover") {
+        std::string base_repo;
+        std::string frontend;
+        bool recover_all = false;
+        bool dry_run = false;
+        json::get_string(args_json, "base_repo", &base_repo);
+        json::get_string(args_json, "frontend", &frontend);
+        json::get_bool(args_json, "all", &recover_all);
+        json::get_bool(args_json, "dry_run", &dry_run);
+
+        std::vector<fs::path> target_roots;
+        if (recover_all) {
+            target_roots = load_global_cowgit_roots();
+            const fs::path local_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+            std::error_code ec;
+            if (!local_root.empty() && fs::exists(local_root, ec)) {
+                const std::string ls = to_generic_string(normalize_abs_path(local_root));
+                bool dup = false;
+                for (const auto &r : target_roots) {
+                    if (to_generic_string(normalize_abs_path(r)) == ls) { dup = true; break; }
+                }
+                if (!dup) target_roots.push_back(local_root);
+            }
+        } else {
+            target_roots.push_back(resolve_store_root_for_list(base_repo, explicit_store_dir));
+        }
+
+        std::size_t already_mounted = 0, recovered = 0, skipped_unmounted = 0, failed = 0;
+        std::ostringstream items;
+        bool first = true;
+        for (const auto &cur_root : target_roots) {
+            std::vector<StoreEntry> entries;
+            load_registry(cur_root, &entries);
+            for (auto &e : entries) {
+                const MountStatus st = engine_status(e);
+                if (st.mounted) {
+                    ++already_mounted;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"already_mounted\"}";
+                    continue;
+                }
+                if (e.desired_state == "unmounted") {
+                    ++skipped_unmounted;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"skipped_unmounted\"}";
+                    continue;
+                }
+                std::error_code pre_ec;
+                const bool missing_git_meta =
+                    !(e.kind == EntryKind::Sandbox && e.include_dirty) &&
+                    !e.git_dir_abs.empty() && !fs::exists(e.git_dir_abs, pre_ec);
+                if (missing_git_meta) {
+                    ++failed;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"failed\",\"error\":"
+                          << json::quote("git metadata missing at " + e.git_dir_abs) << "}";
+                    continue;
+                }
+                if (dry_run) {
+                    ++recovered;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"would_recover\"}";
+                    continue;
+                }
+                MountOptions mopts;
+                mopts.frontend = frontend.empty() ? (e.frontend.empty() ? "auto" : e.frontend) : frontend;
+                mopts.upper_backend = e.upper_backend;
+                std::string err;
+                if (engine_mount(e, mopts, &err)) {
+                    ++recovered;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"recovered\"}";
+                } else {
+                    ++failed;
+                    if (!first) items << ",";
+                    first = false;
+                    items << "{\"id\":" << json::quote(e.id)
+                          << ",\"path\":" << json::quote(e.mount_point_abs)
+                          << ",\"status\":\"failed\",\"error\":" << json::quote(err) << "}";
+                }
+            }
+        }
+        std::ostringstream os;
+        os << "{\"ok\":" << (failed == 0 ? "true" : "false")
+           << ",\"all\":" << (recover_all ? "true" : "false")
+           << ",\"dry_run\":" << (dry_run ? "true" : "false")
+           << ",\"roots_scanned\":" << target_roots.size()
+           << ",\"already_mounted\":" << already_mounted
+           << ",\"recovered\":" << recovered
+           << ",\"skipped_unmounted\":" << skipped_unmounted
+           << ",\"failed\":" << failed
+           << ",\"results\":[" << items.str() << "]}";
+        return make_tool_result(os.str(), failed != 0);
     }
 
     std::string sandbox_id;

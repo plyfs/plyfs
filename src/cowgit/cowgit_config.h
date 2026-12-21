@@ -20,9 +20,35 @@ struct RepoCowgitConfig {
     std::vector<std::string> share_ignored;
     std::vector<std::string> env_submounts; // Normalized "<rel_prefix>=<abs_source_path>" from [env.*]
     std::string mount_base; // Optional non-dot mount root (relative to repo_root or absolute)
-    std::string upper_mode; // Optional "auto" | "slab" | "ntfs" from .cowgit.toml
+    std::string upper_mode; // Optional "auto" | "slab" | "ntfs"
+    std::string frontend;   // Optional default frontend ("auto" | "fuse3" | "winfsp" | "dokan" | "apfs")
+    bool enabled_set = false; // True when `.git/cowgit.toml` or `.cowgit.toml` sets `enabled = true|false`
+    bool enabled = false;     // Explicit opt-in / opt-out value when `enabled_set` is true
+    std::string source_file;
+    std::string local_source_file;
+    std::string global_source_file;
+};
+
+struct GlobalUserConfig {
+    std::string mount_base;
+    std::string upper_mode;
+    std::string frontend;
+    std::vector<std::string> shim_dirs;
     std::string source_file;
 };
+
+/// Path to machine-local global user config (`$PLYFS_CONFIG`, `$XDG_CONFIG_HOME/plyfs/config.toml`,
+/// `~/.config/plyfs/config.toml`, or `%APPDATA%/PlyFS/config.toml`).
+fs::path global_user_config_path();
+
+/// Load machine-local global user preferences from `global_user_config_path()`.
+GlobalUserConfig load_global_user_config();
+
+/// Resolve path to the untracked per-repo machine-local config (`.git/cowgit.toml`, or `<common_git_dir>/cowgit.toml`).
+fs::path resolve_local_repo_config_path(const fs::path &repo_root);
+
+/// Check whether `dir` is covered by any entry in global `shim_dirs`.
+bool is_dir_in_global_shim_dirs(const fs::path &dir);
 
 /// Resolve effective upper backend ("slab" | "ntfs" | "") from CLI/MCP > env > .cowgit.toml > smart default.
 std::string resolve_upper_backend(const std::string &explicit_opt,
