@@ -750,9 +750,77 @@ int run_git_shim_dispatch(int argc, char **argv) {
     fs::path target_cwd = normalize_abs_path(fs::current_path(cwd_ec));
     int cmd_idx = 1;
     while (cmd_idx + 1 < argc && std::string(argv[cmd_idx]) == "-C") {
-        const fs::path next_dir(argv[cmd_idx + 1]);
+        const fs::path next_dir(path_from_utf8(argv[cmd_idx + 1]));
         target_cwd = normalize_abs_path(next_dir.is_absolute() ? next_dir : (target_cwd / next_dir));
         cmd_idx += 2;
+    }
+
+    // 0. Zero-overhead on-demand auto-remount for non-systemd containers / post-reboot shells:
+    //    Only triggers when walking up from target_cwd finds NO `.git` (meaning the FUSE/CoW
+    //    worktree would otherwise fail with "fatal: not a git repository").
+    {
+        bool found_dot_git = false;
+        fs::path cur = target_cwd;
+        std::error_code gec;
+        for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+            if (fs::exists(cur / ".git", gec)) {
+                found_dot_git = true;
+                break;
+            }
+            const fs::path parent = cur.parent_path();
+            if (parent == cur) break;
+            cur = parent;
+        }
+        if (!found_dot_git && !cowgit_cli.empty()) {
+            std::string cwd_g = to_generic_string(target_cwd);
+            while (cwd_g.size() > 1 && cwd_g.back() == '/') cwd_g.pop_back();
+#ifdef _WIN32
+            const std::string cwd_cmp = to_lower_ascii(cwd_g);
+#else
+            const std::string cwd_cmp = cwd_g;
+#endif
+            const auto roots = load_global_cowgit_roots();
+            bool matched = false;
+            for (const auto &r : roots) {
+                std::vector<StoreEntry> entries;
+                load_registry(r, &entries);
+                for (const auto &e : entries) {
+                    if (e.kind != EntryKind::Worktree) continue;
+                    if (e.desired_state == "unmounted") continue;
+                    if (e.mount_point_abs.empty()) continue;
+                    std::string mp_g = to_generic_string(normalize_abs_path(path_from_utf8(e.mount_point_abs)));
+                    while (mp_g.size() > 1 && mp_g.back() == '/') mp_g.pop_back();
+#ifdef _WIN32
+                    const std::string mp_cmp = to_lower_ascii(mp_g);
+#else
+                    const std::string mp_cmp = mp_g;
+#endif
+                    const bool is_under = (cwd_cmp == mp_cmp) ||
+                                          (cwd_cmp.size() > mp_cmp.size() &&
+                                           cwd_cmp.compare(0, mp_cmp.size(), mp_cmp) == 0 &&
+                                           cwd_cmp[mp_cmp.size()] == '/');
+                    if (is_under) {
+                        auto mr = run_process({to_generic_string(cowgit_cli), "--cowgit-cli", "worktree", "mount", e.id, "--quiet"});
+                        if (mr.exit_code == 0) {
+                            if (!std::getenv("COWGIT_QUIET")) {
+                                std::fprintf(stderr, "[cowgit] auto-remounted '%s' at '%s'\n",
+                                             e.id.c_str(), e.mount_point_abs.c_str());
+                            }
+                        } else if (!std::getenv("COWGIT_QUIET")) {
+                            std::fprintf(stderr,
+                                         "[cowgit] worktree '%s' at '%s' is unmounted and auto-remount failed: %s\n"
+                                         "hint: run 'cowgit worktree remount \"%s\" --adopt-stray' to preserve stray files and remount.\n",
+                                         e.id.c_str(), e.mount_point_abs.c_str(),
+                                         mr.stderr_str.empty() ? "mount failed" : mr.stderr_str.c_str(),
+                                         e.mount_point_abs.c_str());
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) break;
+            }
+        }
     }
 
     // 1. Intercept compatible `git [-C <dir>] worktree add ...`:

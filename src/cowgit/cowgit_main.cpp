@@ -77,7 +77,8 @@ void print_usage() {
         "  worktree add [path] [-b <branch>] [ref] [--share-ignored <p>] [--base <dir>]%s\n"
         "  worktree list [base]\n"
         "  worktree remove <id|path> [--force] [--purge]\n"
-        "  worktree mount <id|path|--all>%s\n"
+        "  worktree mount <id|path|--all> [--adopt-stray] [--quiet]%s\n"
+        "  worktree remount [id|path] [--adopt-stray] [--quiet]\n"
         "  worktree unmount <id|path>\n"
         "  worktree switch <id|path> [ref] [-c <branch>] [--detach] [--force]\n"
         "  worktree reset <id|path> [--hard] [ref]\n"
@@ -2626,105 +2627,174 @@ int cmd_worktree(const std::vector<std::string> &args,
         return 0;
     }
 
-    if (sub == "mount" && args.size() >= 2 && args[1] == "--all") {
-        std::vector<fs::path> roots;
-        bool found_local = false;
-        const fs::path local_root = resolve_cowgit_root(fs::current_path(), explicit_store_dir, &found_local);
-        if (found_local) {
-            roots.push_back(local_root);
-        } else {
-            roots = load_global_cowgit_roots();
+    auto mount_with_stray_policy = [](const StoreEntry &e,
+                                      const MountOptions &mopts,
+                                      bool adopt_stray,
+                                      std::size_t *adopted_out,
+                                      std::string *merr) -> bool {
+        if (adopted_out) *adopted_out = 0;
+        fs::path stage_dir;
+        std::size_t staged_count = 0;
+        if (adopt_stray && !engine_status(e).mounted) {
+            if (!stage_stray_mountpoint_files(e, &stage_dir, &staged_count, merr)) {
+                return false;
+            }
         }
-        std::size_t already_mounted = 0, mounted_now = 0, skipped_unmounted = 0, failed = 0;
-        std::ostringstream items_json;
-        bool first_item = true;
-        for (const auto &r : roots) {
-            std::vector<StoreEntry> entries;
-            load_registry(r, &entries);
-            for (auto &e : entries) {
-                if (e.kind != EntryKind::Worktree) continue;
-                const MountStatus st = engine_status(e);
-                if (st.mounted) {
-                    ++already_mounted;
-                    continue;
+        if (!engine_mount(e, mopts, merr)) {
+            if (!stage_dir.empty()) {
+                rollback_staged_stray_files(stage_dir, path_from_utf8(e.mount_point_abs));
+            }
+            return false;
+        }
+        if (!stage_dir.empty()) {
+            std::string aerr;
+            if (!apply_staged_stray_files(stage_dir, path_from_utf8(e.mount_point_abs), &aerr)) {
+                if (merr) {
+                    *merr = "mounted worktree, but adopting stray files from " +
+                            to_generic_string(stage_dir) + " failed: " + aerr;
                 }
-                if (e.desired_state == "unmounted") {
-                    ++skipped_unmounted;
-                    continue;
-                }
-                MountOptions mopts;
-                mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
-                mopts.upper_backend = e.upper_backend;
+                return false;
+            }
+            if (adopted_out) *adopted_out = staged_count;
+        }
+        return true;
+    };
+
+    if (sub == "mount" || sub == "remount") {
+        bool mount_all = (sub == "remount");
+        bool explicit_all = false;
+        bool adopt_stray = false;
+        bool quiet = false;
+        bool cli_fsm = false;
+        (void)cli_fsm;
+        std::string target_arg;
+        for (std::size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--all") {
+                mount_all = true;
+                explicit_all = true;
+            } else if (args[i] == "--adopt-stray") {
+                adopt_stray = true;
+            } else if (args[i] == "--quiet" || args[i] == "-q") {
+                quiet = true;
+            } else if (args[i] == "--fsmonitor") {
 #ifdef _WIN32
-                mopts.fsmonitor = e.fsmonitor;
+                cli_fsm = true;
+#else
+                print_error(as_json, "--fsmonitor is only supported on Windows");
+                return 2;
 #endif
-                std::string merr;
-                if (engine_mount(e, mopts, &merr)) {
-                    ++mounted_now;
-                    e.desired_state = "mounted";
-                    write_entry_state(e);
-                    upsert_registry_entry(r, e);
-                    if (as_json) {
-                        if (!first_item) items_json << ",";
-                        first_item = false;
-                        items_json << "{\"id\":" << json::quote(e.id)
-                                   << ",\"status\":\"mounted\",\"path\":" << json::quote(e.mount_point_abs) << "}";
-                    } else {
-                        std::printf("Mounted worktree %s at %s\n", e.id.c_str(), e.mount_point_abs.c_str());
+            } else if (!args[i].empty() && args[i][0] == '-') {
+                print_error(as_json, std::string("usage: cowgit worktree ") + sub +
+                            " [<id|path>|--all] [--adopt-stray] [--quiet]" + kMonitorOption);
+                return 2;
+            } else if (target_arg.empty()) {
+                target_arg = args[i];
+                if (!explicit_all) mount_all = false;
+            } else {
+                print_error(as_json, std::string("usage: cowgit worktree ") + sub +
+                            " [<id|path>|--all] [--adopt-stray] [--quiet]" + kMonitorOption);
+                return 2;
+            }
+        }
+
+        if (mount_all) {
+            std::vector<fs::path> roots;
+            bool found_local = false;
+            const fs::path local_root = resolve_cowgit_root(fs::current_path(), explicit_store_dir, &found_local);
+            if (found_local) {
+                roots.push_back(local_root);
+            } else {
+                roots = load_global_cowgit_roots();
+            }
+            std::size_t already_mounted = 0, mounted_now = 0, skipped_unmounted = 0, failed = 0, adopted_total = 0;
+            std::ostringstream items_json;
+            bool first_item = true;
+            for (const auto &r : roots) {
+                std::vector<StoreEntry> entries;
+                load_registry(r, &entries);
+                for (auto &e : entries) {
+                    if (e.kind != EntryKind::Worktree) continue;
+                    const MountStatus st = engine_status(e);
+                    if (st.mounted) {
+                        ++already_mounted;
+                        continue;
                     }
-                } else {
-                    ++failed;
-                    if (as_json) {
-                        if (!first_item) items_json << ",";
-                        first_item = false;
-                        items_json << "{\"id\":" << json::quote(e.id)
-                                   << ",\"status\":\"failed\",\"error\":" << json::quote(merr) << "}";
+                    if (e.desired_state == "unmounted") {
+                        ++skipped_unmounted;
+                        continue;
+                    }
+                    MountOptions mopts;
+                    mopts.frontend = e.frontend.empty() ? "auto" : e.frontend;
+                    mopts.upper_backend = e.upper_backend;
+#ifdef _WIN32
+                    mopts.fsmonitor = cli_fsm || e.fsmonitor;
+#endif
+                    std::size_t adopted = 0;
+                    std::string merr;
+                    if (mount_with_stray_policy(e, mopts, adopt_stray, &adopted, &merr)) {
+                        ++mounted_now;
+                        adopted_total += adopted;
+                        e.desired_state = "mounted";
+                        write_entry_state(e);
+                        upsert_registry_entry(r, e);
+                        if (as_json) {
+                            if (!first_item) items_json << ",";
+                            first_item = false;
+                            items_json << "{\"id\":" << json::quote(e.id)
+                                       << ",\"status\":\"mounted\",\"path\":" << json::quote(e.mount_point_abs)
+                                       << ",\"adopted_stray\":" << adopted << "}";
+                        } else if (!quiet) {
+                            if (adopted > 0) {
+                                std::printf("Mounted worktree %s at %s (adopted %zu stray item(s))\n",
+                                            e.id.c_str(), e.mount_point_abs.c_str(), adopted);
+                            } else {
+                                std::printf("Mounted worktree %s at %s\n", e.id.c_str(), e.mount_point_abs.c_str());
+                            }
+                        }
                     } else {
-                        std::fprintf(stderr, "Failed to mount worktree %s (%s): %s\n",
-                                     e.id.c_str(), e.mount_point_abs.c_str(), merr.c_str());
+                        ++failed;
+                        if (as_json) {
+                            if (!first_item) items_json << ",";
+                            first_item = false;
+                            items_json << "{\"id\":" << json::quote(e.id)
+                                       << ",\"status\":\"failed\",\"error\":" << json::quote(merr) << "}";
+                        } else if (!quiet) {
+                            std::fprintf(stderr, "Failed to mount worktree %s (%s): %s\n",
+                                         e.id.c_str(), e.mount_point_abs.c_str(), merr.c_str());
+                        }
                     }
                 }
             }
+            if (as_json) {
+                std::printf("{\"ok\": %s, \"mounted\": %zu, \"already_mounted\": %zu, "
+                            "\"skipped_unmounted\": %zu, \"adopted_stray\": %zu, \"failed\": %zu, \"items\": [%s]}\n",
+                            failed == 0 ? "true" : "false", mounted_now, already_mounted,
+                            skipped_unmounted, adopted_total, failed, items_json.str().c_str());
+            } else if (!quiet || mounted_now > 0 || failed > 0) {
+                std::printf("Worktree %s --all: %zu mounted, %zu already mounted, %zu intentionally unmounted, %zu failed.\n",
+                            sub.c_str(), mounted_now, already_mounted, skipped_unmounted, failed);
+            }
+            return failed == 0 ? 0 : 1;
         }
-        if (as_json) {
-            std::printf("{\"ok\": %s, \"mounted\": %zu, \"already_mounted\": %zu, "
-                        "\"skipped_unmounted\": %zu, \"failed\": %zu, \"items\": [%s]}\n",
-                        failed == 0 ? "true" : "false", mounted_now, already_mounted,
-                        skipped_unmounted, failed, items_json.str().c_str());
-        } else {
-            std::printf("Worktree mount --all: %zu mounted, %zu already mounted, %zu intentionally unmounted, %zu failed.\n",
-                        mounted_now, already_mounted, skipped_unmounted, failed);
+
+        if (target_arg.empty()) {
+            print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
+            return 2;
         }
-        return failed == 0 ? 0 : 1;
-    }
-
-    if (args.size() < 2) {
-        print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
-        return 2;
-    }
-
-    fs::path cg_root;
-    StoreEntry entry;
-    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
-        print_error(as_json, err);
-        return 1;
-    }
-
-    if (sub == "mount") {
+        fs::path cg_root;
+        StoreEntry entry;
+        if (!resolve_entry_anywhere(target_arg, explicit_store_dir, &cg_root, &entry, &err)) {
+            print_error(as_json, err);
+            return 1;
+        }
         MountOptions mopts;
         mopts.frontend = entry.frontend.empty() ? "auto" : entry.frontend;
         mopts.upper_backend = entry.upper_backend;
 #ifdef _WIN32
-        const bool cli_fsm = args.size() == 3 && args[2] == "--fsmonitor";
         mopts.fsmonitor = cli_fsm || entry.fsmonitor;
-#else
-        const bool cli_fsm = false;
 #endif
-        if (args.size() > 2 && !cli_fsm) {
-            print_error(as_json, std::string("usage: cowgit worktree mount <id|path>") + kMonitorOption);
-            return 2;
-        }
-        if (!engine_mount(entry, mopts, &err)) {
+        std::size_t adopted = 0;
+        if (!mount_with_stray_policy(entry, mopts, adopt_stray, &adopted, &err)) {
             print_error(as_json, err);
             return 1;
         }
@@ -2745,14 +2815,32 @@ int cmd_worktree(const std::vector<std::string> &args,
         }
         const auto warn = engine_last_mount_warning();
         if (as_json) {
-            std::printf("{\"ok\": true, \"mounted\": %s", json::quote(entry.mount_point_abs).c_str());
+            std::printf("{\"ok\": true, \"mounted\": %s, \"adopted_stray\": %zu",
+                        json::quote(entry.mount_point_abs).c_str(), adopted);
             if (!warn.empty()) std::printf(", \"warning\": %s", json::quote(warn).c_str());
             std::printf("}\n");
-        } else {
-            std::printf("Mounted worktree %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+        } else if (!quiet) {
+            if (adopted > 0) {
+                std::printf("Mounted worktree %s at %s (adopted %zu stray item(s))\n",
+                            entry.id.c_str(), entry.mount_point_abs.c_str(), adopted);
+            } else {
+                std::printf("Mounted worktree %s at %s\n", entry.id.c_str(), entry.mount_point_abs.c_str());
+            }
             if (!warn.empty()) std::fprintf(stderr, "Warning: %s\n", warn.c_str());
         }
         return 0;
+    }
+
+    if (args.size() < 2) {
+        print_error(as_json, "missing worktree id/path for: cowgit worktree " + sub);
+        return 2;
+    }
+
+    fs::path cg_root;
+    StoreEntry entry;
+    if (!resolve_entry_anywhere(args[1], explicit_store_dir, &cg_root, &entry, &err)) {
+        print_error(as_json, err);
+        return 1;
     }
     if (sub == "unmount") {
         if (!engine_unmount(entry, true, &err)) {
@@ -3721,13 +3809,14 @@ int cmd_recover(const std::vector<std::string> &args,
     bool resume_dokan = false;
     bool cleanup_only = false;
     bool recover_all = false;
+    bool adopt_stray = false;
     std::string frontend_override;
     std::string target_dir;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
         if (a == "-h" || a == "--help") {
             std::printf(
-                "Usage: cowgit recover [dir] [--all] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
+                "Usage: cowgit recover [dir] [--all] [--adopt-stray] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
                 "Scans the nearest .cowgit/ registry (or all known roots with --all), cleans dangling mount junctions,\n"
                 "and re-mounts any entries whose worker exited after a crash, reboot, or upgrade.\n"
                 "  --all            Recover across all known .cowgit/ roots in the machine-wide workspace index\n"
@@ -3740,6 +3829,8 @@ int cmd_recover(const std::vector<std::string> &args,
             dry_run = true;
         } else if (a == "--resume-dokan" || a == "--clear-quarantine") {
             resume_dokan = true;
+        } else if (a == "--adopt-stray") {
+            adopt_stray = true;
         } else if (a == "--cleanup-only") {
             cleanup_only = true;
         } else if (a == "--frontend" && i + 1 < args.size()) {
@@ -3943,7 +4034,27 @@ int cmd_recover(const std::vector<std::string> &args,
                       " (base repo may have been moved or deleted; clean up with 'cowgit worktree remove " +
                       e.id + " --force')";
             }
-            if (!missing_git_meta && engine_mount(e, mopts, &err)) {
+            fs::path r_stage_dir;
+            std::size_t r_adopted = 0;
+            bool r_staged_ok = true;
+            if (!missing_git_meta && adopt_stray) {
+                r_staged_ok = stage_stray_mountpoint_files(e, &r_stage_dir, &r_adopted, &err);
+            }
+            bool r_mounted = false;
+            if (!missing_git_meta && r_staged_ok) {
+                r_mounted = engine_mount(e, mopts, &err);
+                if (!r_mounted && !r_stage_dir.empty()) {
+                    rollback_staged_stray_files(r_stage_dir, path_from_utf8(e.mount_point_abs));
+                } else if (r_mounted && !r_stage_dir.empty()) {
+                    std::string aerr;
+                    if (!apply_staged_stray_files(r_stage_dir, path_from_utf8(e.mount_point_abs), &aerr)) {
+                        err = "recovered mount, but adopting stray files failed: " + aerr;
+                        r_mounted = false;
+                    }
+                }
+            }
+            (void)r_adopted;
+            if (r_mounted) {
                 if (will_use_dokan) ++dokan_mounts_done;
                 if (fell_back_from_dokan) {
                     e.frontend = doc.default_frontend;
@@ -4174,8 +4285,48 @@ int cmd_service(const std::vector<std::string> &args,
         return 0;
     }
 #else
-    const fs::path unit = get_user_home_dir() / ".config" / "systemd" / "user" / "cowgit-recover.service";
+    const fs::path home_dir = get_user_home_dir();
+    const fs::path unit = home_dir / ".config" / "systemd" / "user" / "cowgit-recover.service";
+    const fs::path profile_rc = home_dir / ".profile";
+    const fs::path bash_rc = home_dir / ".bashrc";
+    constexpr const char *kAutoBegin = "# >>> cowgit-autoremount >>>";
+    constexpr const char *kAutoEnd = "# <<< cowgit-autoremount <<<";
     std::error_code ec;
+
+    auto systemd_user_available = [&]() -> bool {
+        auto sr = run_process({"systemctl", "--user", "show-environment"});
+        return sr.exit_code == 0;
+    };
+    auto has_rc_block = [&](const fs::path &rc) -> bool {
+        std::string body;
+        return read_text_file(rc, &body) && body.find(kAutoBegin) != std::string::npos;
+    };
+    auto upsert_rc_block = [&](const fs::path &rc, const std::string &block, std::string *werr) -> bool {
+        std::string body;
+        (void)read_text_file(rc, &body);
+        const std::size_t bpos = body.find(kAutoBegin);
+        const std::size_t epos = body.find(kAutoEnd);
+        if (bpos != std::string::npos && epos != std::string::npos && epos >= bpos) {
+            std::size_t after = epos + std::strlen(kAutoEnd);
+            if (after < body.size() && body[after] == '\n') ++after;
+            body.replace(bpos, after - bpos, block);
+        } else {
+            if (!body.empty() && body.back() != '\n') body.push_back('\n');
+            body += block;
+        }
+        return write_text_file_atomic(rc, body, werr);
+    };
+    auto remove_rc_block = [&](const fs::path &rc) {
+        std::string body;
+        if (!read_text_file(rc, &body)) return;
+        const std::size_t bpos = body.find(kAutoBegin);
+        const std::size_t epos = body.find(kAutoEnd);
+        if (bpos == std::string::npos || epos == std::string::npos || epos < bpos) return;
+        std::size_t after = epos + std::strlen(kAutoEnd);
+        if (after < body.size() && body[after] == '\n') ++after;
+        body.erase(bpos, after - bpos);
+        (void)write_text_file_atomic(rc, body, nullptr);
+    };
     auto check_linux_linger = [&]() -> std::pair<bool, std::string> {
         const char *u = std::getenv("USER");
         std::string user_name = (u && *u) ? std::string(u) : std::string{};
@@ -4193,20 +4344,31 @@ int cmd_service(const std::vector<std::string> &args,
         return {false, "systemd user linger is not enabled (Linger=" + (v.empty() ? "no" : v) +
                            "); auto-recover may not run until interactive login. Enable with: sudo loginctl enable-linger " + who};
     };
+
+    const bool has_systemd = systemd_user_available();
     if (sub == "status") {
-        const bool installed = fs::is_regular_file(unit, ec);
-        const auto linger = check_linux_linger();
+        const bool systemd_installed = fs::is_regular_file(unit, ec);
+        const bool profile_installed = has_rc_block(profile_rc) || has_rc_block(bash_rc);
+        const bool installed = has_systemd ? systemd_installed : (profile_installed || systemd_installed);
+        const char *mech = has_systemd ? "systemd_user" : (profile_installed ? "shell_profile" : "shell_profile");
+        const fs::path active_path = has_systemd ? unit : profile_rc;
+        const auto linger = has_systemd ? check_linux_linger() : std::pair<bool, std::string>{true, ""};
         if (as_json) {
-            std::printf("{\"ok\": true, \"platform\": \"linux\", \"mechanism\": \"systemd_user\", "
-                        "\"installed\": %s, \"unit_path\": %s, \"known_roots\": %zu, \"known_entries\": %zu, "
+            std::printf("{\"ok\": true, \"platform\": \"linux\", \"mechanism\": %s, "
+                        "\"systemd_available\": %s, \"installed\": %s, \"unit_path\": %s, "
+                        "\"known_roots\": %zu, \"known_entries\": %zu, "
                         "\"linger_enabled\": %s, \"linger_warning\": %s}\n",
-                        installed ? "true" : "false", json::quote(to_generic_string(unit)).c_str(),
+                        json::quote(mech).c_str(),
+                        has_systemd ? "true" : "false",
+                        installed ? "true" : "false", json::quote(to_generic_string(active_path)).c_str(),
                         known_roots.size(), known_entries,
                         linger.first ? "true" : "false",
                         json::quote(linger.second).c_str());
         } else {
-            std::printf("CowGit Auto-Recover Service (systemd --user): %s (%s)\n",
-                        installed ? "installed" : "not installed", to_generic_string(unit).c_str());
+            std::printf("CowGit Auto-Recover Service (%s): %s (%s)\n",
+                        has_systemd ? "systemd --user" : "shell profile fallback (no systemd --user)",
+                        installed ? "installed" : "not installed",
+                        to_generic_string(active_path).c_str());
             if (!linger.first) {
                 std::printf("  Warning: %s\n", linger.second.c_str());
             }
@@ -4214,6 +4376,32 @@ int cmd_service(const std::vector<std::string> &args,
         return 0;
     }
     if (sub == "install") {
+        if (!has_systemd) {
+            std::ostringstream blk;
+            blk << kAutoBegin << "\n"
+                << "if [ -x \"" << to_generic_string(self_exe) << "\" ]; then\n"
+                << "  \"" << to_generic_string(self_exe) << "\" worktree mount --all --quiet >/dev/null 2>&1 || true\n"
+                << "fi\n"
+                << kAutoEnd << "\n";
+            std::string werr;
+            if (!upsert_rc_block(profile_rc, blk.str(), &werr)) {
+                print_error(as_json, werr);
+                return 1;
+            }
+            if (fs::is_regular_file(bash_rc, ec)) {
+                (void)upsert_rc_block(bash_rc, blk.str(), nullptr);
+            }
+            if (as_json) {
+                std::printf("{\"ok\": true, \"mechanism\": \"shell_profile\", \"systemd_available\": false, "
+                            "\"installed\": true, \"unit_path\": %s}\n",
+                            json::quote(to_generic_string(profile_rc)).c_str());
+            } else {
+                std::printf("systemd --user is unavailable (container environment); installed shell auto-remount hook in %s%s\n",
+                            to_generic_string(profile_rc).c_str(),
+                            fs::is_regular_file(bash_rc, ec) ? " and ~/.bashrc" : "");
+            }
+            return 0;
+        }
         std::ostringstream ini;
         ini << "[Unit]\nDescription=CowGit Auto-Recover Virtual Workspaces\nAfter=default.target\n\n"
             << "[Service]\nType=oneshot\nKillMode=process\nExecStart=\"" << to_generic_string(self_exe) << "\" service run\n\n"
@@ -4227,7 +4415,8 @@ int cmd_service(const std::vector<std::string> &args,
         (void)run_process({"systemctl", "--user", "enable", "cowgit-recover.service"});
         const auto linger = check_linux_linger();
         if (as_json) {
-            std::printf("{\"ok\": true, \"installed\": true, \"unit_path\": %s, "
+            std::printf("{\"ok\": true, \"mechanism\": \"systemd_user\", \"systemd_available\": true, "
+                        "\"installed\": true, \"unit_path\": %s, "
                         "\"linger_enabled\": %s, \"linger_warning\": %s}\n",
                         json::quote(to_generic_string(unit)).c_str(),
                         linger.first ? "true" : "false",
@@ -4241,11 +4430,18 @@ int cmd_service(const std::vector<std::string> &args,
         return 0;
     }
     if (sub == "uninstall") {
-        (void)run_process({"systemctl", "--user", "disable", "cowgit-recover.service"});
-        fs::remove(unit, ec);
-        (void)run_process({"systemctl", "--user", "daemon-reload"});
-        if (as_json) std::printf("{\"ok\": true, \"installed\": false, \"unit_path\": %s}\n", json::quote(to_generic_string(unit)).c_str());
-        else std::printf("Uninstalled systemd user service (%s)\n", to_generic_string(unit).c_str());
+        if (has_systemd) {
+            (void)run_process({"systemctl", "--user", "disable", "cowgit-recover.service"});
+            fs::remove(unit, ec);
+            (void)run_process({"systemctl", "--user", "daemon-reload"});
+        } else {
+            fs::remove(unit, ec);
+        }
+        remove_rc_block(profile_rc);
+        remove_rc_block(bash_rc);
+        const fs::path active_path = has_systemd ? unit : profile_rc;
+        if (as_json) std::printf("{\"ok\": true, \"installed\": false, \"unit_path\": %s}\n", json::quote(to_generic_string(active_path)).c_str());
+        else std::printf("Uninstalled CowGit auto-recover hook (%s)\n", to_generic_string(active_path).c_str());
         return 0;
     }
 #endif
