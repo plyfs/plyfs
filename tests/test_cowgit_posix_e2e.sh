@@ -1284,4 +1284,57 @@ assert d["ok"] is True and d["installed"] is False, d
   git -C "$BASE" branch -D feat/stray-adopt >/dev/null
 fi
 
+echo "--- 26) Git 3.0 readiness: automatic SHA-256 objectFormat & reftable refStorage compatibility ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  # 26a) SHA-256 repository (64-char OIDs)
+  SHA256_REPO="$WORK/repo_sha256"
+  mkdir -p "$SHA256_REPO"
+  if git init -q --object-format=sha256 "$SHA256_REPO" 2>/dev/null; then
+    git -C "$SHA256_REPO" config user.email "e2e@plyfs.local"
+    git -C "$SHA256_REPO" config user.name "PlyFS E2E"
+    printf 'hello-sha256\n' > "$SHA256_REPO/app.txt"
+    git -C "$SHA256_REPO" add app.txt
+    git -C "$SHA256_REPO" commit -q -m "init sha256"
+    HEAD_LEN="$(git -C "$SHA256_REPO" rev-parse HEAD | tr -d '\n' | wc -c)"
+    [ "$HEAD_LEN" -eq 64 ]
+
+    SB256_JSON="$("$COWGIT" -C "$SHA256_REPO" --json sandbox create --name sb-sha256)"
+    SB256_ID="$(printf '%s' "$SB256_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+    SB256_VIEW="$(printf '%s' "$SB256_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+    grep -qx 'hello-sha256' "$SB256_VIEW/app.txt"
+    git -C "$SB256_VIEW" rev-parse HEAD | grep -qx "$(git -C "$SHA256_REPO" rev-parse HEAD)"
+    printf 'updated-in-sha256-sandbox\n' > "$SB256_VIEW/app.txt"
+    "$COWGIT" -C "$SHA256_REPO" --json sandbox diff "$SB256_ID" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+paths = [c["path"] for c in d.get("changes", [])]
+assert "app.txt" in paths, paths
+'
+    "$COWGIT" -C "$SHA256_REPO" sandbox apply "$SB256_ID" >/dev/null
+    grep -qx 'updated-in-sha256-sandbox' "$SHA256_REPO/app.txt"
+    "$COWGIT" -C "$SHA256_REPO" sandbox destroy "$SB256_ID" --force --purge >/dev/null
+  fi
+
+  # 26b) SHA-256 + reftable repository (Git 3.0 default format, when supported by host git >= 2.45)
+  RT_REPO="$WORK/repo_sha256_reftable"
+  mkdir -p "$RT_REPO"
+  if git init -q --object-format=sha256 --ref-format=reftable "$RT_REPO" 2>/dev/null; then
+    git -C "$RT_REPO" config user.email "e2e@plyfs.local"
+    git -C "$RT_REPO" config user.name "PlyFS E2E"
+    printf 'hello-reftable\n' > "$RT_REPO/rt.txt"
+    git -C "$RT_REPO" add rt.txt
+    git -C "$RT_REPO" commit -q -m "init reftable"
+
+    SBRT_JSON="$("$COWGIT" -C "$RT_REPO" --json sandbox create --name sb-reftable)"
+    SBRT_ID="$(printf '%s' "$SBRT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+    SBRT_VIEW="$(printf '%s' "$SBRT_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["view_path"])')"
+    grep -qx 'hello-reftable' "$SBRT_VIEW/rt.txt"
+    git -C "$SBRT_VIEW" rev-parse HEAD | grep -qx "$(git -C "$RT_REPO" rev-parse HEAD)"
+    printf 'updated-in-reftable-sandbox\n' > "$SBRT_VIEW/rt.txt"
+    "$COWGIT" -C "$RT_REPO" sandbox apply "$SBRT_ID" >/dev/null
+    grep -qx 'updated-in-reftable-sandbox' "$RT_REPO/rt.txt"
+    "$COWGIT" -C "$RT_REPO" sandbox destroy "$SBRT_ID" --force --purge >/dev/null
+  fi
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

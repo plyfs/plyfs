@@ -762,6 +762,13 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
         fs::copy_file(base.common_git_dir / "packed-refs", sandbox_git_dir / "packed-refs",
                       fs::copy_options::overwrite_existing, ec);
     }
+    // Git 3.0 / reftable compatibility: auto-detect and copy reftable/ backend metadata
+    const bool has_reftable = fs::is_directory(base.common_git_dir / "reftable", ec);
+    if (has_reftable) {
+        if (!copy_dir_recursive_small(base.common_git_dir / "reftable", sandbox_git_dir / "reftable", err_out)) {
+            return false;
+        }
+    }
     if (fs::is_regular_file(base.common_git_dir / "info" / "exclude", ec)) {
         fs::copy_file(base.common_git_dir / "info" / "exclude", sandbox_git_dir / "info" / "exclude",
                       fs::copy_options::overwrite_existing, ec);
@@ -773,10 +780,23 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
                       fs::copy_options::overwrite_existing, ec);
     }
 
-    // 4. Write sandbox config with gc.auto = 0 (anti-repack guard) and shared lfs.storage
+    // 4. Auto-detect Git 3.0 extensions (SHA-256 objectFormat, reftable refStorage)
+    auto read_local_cfg = [&](const char *key) -> std::string {
+        auto r = run_process({"git", "--git-dir", base.common_git_dir.string(), "config", "--local", "--get", key});
+        return (r.exit_code == 0) ? trim_ws(r.stdout_str) : std::string{};
+    };
+    const std::string ext_obj_fmt = read_local_cfg("extensions.objectFormat");
+    std::string ext_ref_storage = read_local_cfg("extensions.refStorage");
+    if (ext_ref_storage.empty() && has_reftable) {
+        ext_ref_storage = "reftable";
+    }
+    const bool needs_fmt_v1 = (!ext_obj_fmt.empty() && ext_obj_fmt != "sha1") ||
+                              (!ext_ref_storage.empty() && ext_ref_storage != "files");
+
+    // Write sandbox config with gc.auto = 0 (anti-repack guard) and shared lfs.storage
     std::ostringstream cfg;
     cfg << "[core]\n"
-        << "\trepositoryformatversion = 0\n"
+        << "\trepositoryformatversion = " << (needs_fmt_v1 ? "1" : "0") << "\n"
 #ifdef _WIN32
         << "\tfilemode = false\n"
 #else
@@ -788,6 +808,15 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
         // WinFsp directory mount points use `\Device\Volume{...}` reparse targets, which
         // Git for Windows misclassifies as symlinks when core.symlinks=true (`git diff` fails).
         cfg << "\tsymlinks = false\n";
+    }
+    if (needs_fmt_v1) {
+        cfg << "[extensions]\n";
+        if (!ext_obj_fmt.empty()) {
+            cfg << "\tobjectFormat = " << ext_obj_fmt << "\n";
+        }
+        if (!ext_ref_storage.empty()) {
+            cfg << "\trefStorage = " << ext_ref_storage << "\n";
+        }
     }
     cfg << "[gc]\n"
         << "\tauto = 0\n";
@@ -809,6 +838,12 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
     }
     if (!write_text_file_atomic(sandbox_git_dir / "config", cfg.str(), err_out)) {
         return false;
+    }
+
+    // For linked worktrees using reftable, per-worktree HEAD lives in base.git_dir/reftable,
+    // so sync sandbox HEAD explicitly after writing config with extensions.refStorage=reftable.
+    if (has_reftable && base.git_dir != base.common_git_dir && !base.head_commit.empty()) {
+        run_process({"git", "--git-dir", sandbox_git_dir.string(), "update-ref", "--no-deref", "HEAD", base.head_commit});
     }
 
     // If clean sandbox (!include_dirty) and base has HEAD, populate clean index from HEAD

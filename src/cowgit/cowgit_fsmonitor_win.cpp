@@ -69,7 +69,7 @@ bool read_directories(const fs::path &gitdir, const std::string &commit_sha, Dir
     dirs.clear();
     const auto result = run_process({"git", "--no-lazy-fetch", "--no-replace-objects",
         "--git-dir", to_generic_string(gitdir), "ls-tree", "--full-tree", "-rdz",
-        "--name-only", commit_sha.substr(0, 40)});
+        "--name-only", commit_sha});
     if (result.exit_code) return false;
     const auto &names = result.stdout_str;
     for (size_t start = 0; start < names.size();) {
@@ -87,7 +87,7 @@ bool diff_commits(const fs::path &gitdir, const std::string &old_sha,
                   const std::string &new_sha, Paths &paths) {
     const auto result = run_process({"git", "--no-lazy-fetch", "--no-replace-objects",
         "--git-dir", to_generic_string(gitdir), "diff-tree", "--no-commit-id",
-        "-r", "--name-only", "-z", old_sha.substr(0, 40), new_sha.substr(0, 40)});
+        "-r", "--name-only", "-z", old_sha, new_sha});
     if (result.exit_code != 0) return false;
     const auto &names = result.stdout_str;
     for (size_t start = 0; start < names.size();) {
@@ -102,8 +102,8 @@ bool diff_commits(const fs::path &gitdir, const std::string &old_sha,
     return true;
 }
 
-bool is_hex40(const std::string &s) {
-    return s.size() == 40 &&
+bool is_hex_oid(const std::string &s) {
+    return (s.size() == 40 || s.size() == 64) &&
            s.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
 }
 
@@ -139,7 +139,7 @@ std::string trim_eol(std::string s) {
     return s;
 }
 
-std::string lower_hex40(std::string s) {
+std::string lower_hex_oid(std::string s) {
     for (char &c : s) {
         if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
     }
@@ -148,7 +148,7 @@ std::string lower_hex40(std::string s) {
 
 struct HeadState {
     bool is_detached = false;
-    std::string commit_sha; // 40-char lowercase hex; empty if unreadable/unborn
+    std::string commit_sha; // 40-char (SHA-1) or 64-char (SHA-256) lowercase hex; empty if unreadable/unborn
     std::string ref_name;   // e.g. "refs/heads/main" when symbolic
     uint64_t head_mtime = 0;
     std::string key;        // unique identity for change detection
@@ -161,9 +161,9 @@ HeadState read_head_state(const fs::path &gitdir) {
     if (!read_file_with_mtime(gitdir / "HEAD", &head_raw, &head_mtime)) return st;
     st.head_mtime = head_mtime;
     std::string line = trim_eol(std::move(head_raw));
-    if (is_hex40(line)) {
+    if (is_hex_oid(line)) {
         st.is_detached = true;
-        st.commit_sha = lower_hex40(line);
+        st.commit_sha = lower_hex_oid(line);
         st.key = st.commit_sha + ":" + std::to_string(head_mtime);
         return st;
     }
@@ -188,10 +188,10 @@ HeadState read_head_state(const fs::path &gitdir) {
         uint64_t rm = 0;
         if (!read_file_with_mtime(root / fs::u8path(ref), &val, &rm)) return false;
         val = trim_eol(std::move(val));
-        if (!is_hex40(val)) return false;
+        if (!is_hex_oid(val)) return false;
         st.is_detached = false;
         st.ref_name = ref;
-        st.commit_sha = lower_hex40(val);
+        st.commit_sha = lower_hex_oid(val);
         st.key = "ref:" + ref + ":" + st.commit_sha + ":" + std::to_string(rm) + ":" + std::to_string(head_mtime);
         return true;
     };
@@ -199,7 +199,7 @@ HeadState read_head_state(const fs::path &gitdir) {
         return st;
     }
 
-    // Fallback to packed-refs
+    // Fallback to packed-refs (supports both 40-char SHA-1 and 64-char SHA-256 OIDs)
     std::string packed;
     uint64_t pm = 0;
     if (read_file_with_mtime(common / "packed-refs", &packed, &pm)) {
@@ -207,14 +207,47 @@ HeadState read_head_state(const fs::path &gitdir) {
         std::string pl;
         while (std::getline(iss, pl)) {
             pl = trim_eol(std::move(pl));
-            if (pl.size() > 41 && pl[0] != '#' && pl[0] != '^' && pl[40] == ' ' &&
-                pl.compare(41, pl.size() - 41, ref) == 0 && is_hex40(pl.substr(0, 40))) {
+            if (pl.empty() || pl[0] == '#' || pl[0] == '^') continue;
+            const auto sp = pl.find(' ');
+            if (sp != std::string::npos && (sp == 40 || sp == 64) &&
+                pl.compare(sp + 1, pl.size() - (sp + 1), ref) == 0 &&
+                is_hex_oid(pl.substr(0, sp))) {
                 st.is_detached = false;
                 st.ref_name = ref;
-                st.commit_sha = lower_hex40(pl.substr(0, 40));
+                st.commit_sha = lower_hex_oid(pl.substr(0, sp));
                 st.key = "ref:" + ref + ":" + st.commit_sha + ":p" + std::to_string(pm) + ":" + std::to_string(head_mtime);
                 return st;
             }
+        }
+    }
+
+    // Fallback to Git 3.0 reftable backend (HEAD stub is "ref: refs/heads/.invalid" or reftable/ exists)
+    std::error_code rec;
+    if (ref == "refs/heads/.invalid" ||
+        fs::is_directory(common / "reftable", rec) ||
+        fs::is_directory(gitdir / "reftable", rec)) {
+        uint64_t tm_local = 0;
+        uint64_t tm_common = 0;
+        read_file_with_mtime(gitdir / "reftable" / "tables.list", nullptr, &tm_local);
+        read_file_with_mtime(common / "reftable" / "tables.list", nullptr, &tm_common);
+        auto rev = run_process({"git", "--no-lazy-fetch", "--no-replace-objects",
+            "--git-dir", to_generic_string(gitdir), "rev-parse", "--verify", "-q", "HEAD"});
+        std::string oid = trim_eol(std::move(rev.stdout_str));
+        if (rev.exit_code == 0 && is_hex_oid(oid)) {
+            auto sym = run_process({"git", "--no-lazy-fetch", "--no-replace-objects",
+                "--git-dir", to_generic_string(gitdir), "symbolic-ref", "-q", "HEAD"});
+            st.commit_sha = lower_hex_oid(std::move(oid));
+            if (sym.exit_code == 0 && !trim_eol(sym.stdout_str).empty()) {
+                st.is_detached = false;
+                st.ref_name = trim_eol(std::move(sym.stdout_str));
+                st.key = "reftable:" + st.ref_name + ":" + st.commit_sha + ":" +
+                         std::to_string(tm_local) + ":" + std::to_string(tm_common);
+            } else {
+                st.is_detached = true;
+                st.key = "reftable:" + st.commit_sha + ":" +
+                         std::to_string(tm_local) + ":" + std::to_string(tm_common);
+            }
+            return st;
         }
     }
     return st;
@@ -368,12 +401,13 @@ std::string detached_head(const fs::path &head, uint64_t *checkout) {
                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (raw == INVALID_HANDLE_VALUE) return {};
     std::unique_ptr<void, decltype(&CloseHandle)> file(raw, CloseHandle);
-    char oid[42]{};
+    char oid[66]{};
     DWORD bytes = 0;
     FILETIME time{};
-    if (!ReadFile(raw, oid, sizeof(oid), &bytes, nullptr) || bytes != 41 || oid[40] != '\n' ||
+    if (!ReadFile(raw, oid, sizeof(oid), &bytes, nullptr) ||
+        !((bytes == 41 && oid[40] == '\n') || (bytes == 65 && oid[64] == '\n')) ||
         !GetFileTime(raw, nullptr, nullptr, &time)) return {};
-    std::string value(oid, 40);
+    std::string value(oid, bytes - 1);
     if (value.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
     const uint64_t ticks = (uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
     if (checkout) *checkout = ticks;
