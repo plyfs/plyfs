@@ -137,6 +137,23 @@ bool prepare_mountpoint_for_mount(const fs::path &mount_point,
                                   bool remove_dir_for_mount,
                                   std::string *err_out = nullptr);
 
+/// Stage any stray files/directories written into an unmounted mountpoint (ignoring
+/// `_COWGIT_NOT_MOUNTED.txt`) into a temporary staging directory under `entry.meta_dir_abs`
+/// so mounting can proceed without shadowing or losing them.
+bool stage_stray_mountpoint_files(const StoreEntry &entry,
+                                  fs::path *stage_dir_out,
+                                  std::size_t *count_out = nullptr,
+                                  std::string *err_out = nullptr);
+
+/// Merge staged stray files into a freshly mounted worktree and remove `stage_dir`.
+bool apply_staged_stray_files(const fs::path &stage_dir,
+                              const fs::path &mount_point,
+                              std::string *err_out = nullptr);
+
+/// Roll back staged stray files to `mount_point` if mounting failed.
+void rollback_staged_stray_files(const fs::path &stage_dir,
+                                 const fs::path &mount_point);
+
 /// Atomic text file write helper.
 bool write_text_file_atomic(const fs::path &path,
                             const std::string &content,

@@ -258,6 +258,7 @@ std::string build_tools_list_json() {
         "\"path\":{\"type\":\"string\",\"description\":\"Optional alias for worktree_id when identifying a worktree by its mount path.\"},"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the base Git repository (defaults to current working directory).\"},"
         "\"all\":{\"type\":\"boolean\",\"description\":\"Remount all unmounted worktrees in base_repo (default false).\"},"
+        "\"adopt_stray\":{\"type\":\"boolean\",\"description\":\"Migrate stray files written while unmounted into the upper layer before remounting (default false).\"},"
         "\"frontend\":{\"type\":\"string\",\"description\":\"Optional mount engine override (auto|fuse3|dokan|winfsp|apfs).\"}"
         "}}},"
         "{\"name\":\"recover\","
@@ -1325,12 +1326,36 @@ std::string handle_tool_call(const std::string &tool_name,
         std::string base_repo;
         std::string frontend;
         bool mount_all = false;
+        bool adopt_stray = false;
         json::get_string(args_json, "worktree_id", &worktree_id);
         json::get_string(args_json, "path", &path_arg);
         json::get_string(args_json, "base_repo", &base_repo);
         json::get_string(args_json, "frontend", &frontend);
         json::get_bool(args_json, "all", &mount_all);
+        json::get_bool(args_json, "adopt_stray", &adopt_stray);
         if (worktree_id.empty()) worktree_id = path_arg;
+
+        auto mcp_mount_entry = [&](const StoreEntry &me, const MountOptions &mopts, std::size_t *adopted_out, std::string *merr) -> bool {
+            if (adopted_out) *adopted_out = 0;
+            fs::path stage_dir;
+            std::size_t staged = 0;
+            if (adopt_stray && !engine_status(me).mounted) {
+                if (!stage_stray_mountpoint_files(me, &stage_dir, &staged, merr)) return false;
+            }
+            if (!engine_mount(me, mopts, merr)) {
+                if (!stage_dir.empty()) rollback_staged_stray_files(stage_dir, path_from_utf8(me.mount_point_abs));
+                return false;
+            }
+            if (!stage_dir.empty()) {
+                std::string aerr;
+                if (!apply_staged_stray_files(stage_dir, path_from_utf8(me.mount_point_abs), &aerr)) {
+                    if (merr) *merr = "mounted worktree, but adopting stray files failed: " + aerr;
+                    return false;
+                }
+                if (adopted_out) *adopted_out = staged;
+            }
+            return true;
+        };
 
         if (mount_all) {
             const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
@@ -1366,7 +1391,8 @@ std::string handle_tool_call(const std::string &tool_name,
                 mopts.frontend = frontend.empty() ? (e.frontend.empty() ? "auto" : e.frontend) : frontend;
                 mopts.upper_backend = e.upper_backend;
                 std::string err;
-                if (engine_mount(e, mopts, &err)) {
+                std::size_t adopted = 0;
+                if (mcp_mount_entry(e, mopts, &adopted, &err)) {
                     e.desired_state = "mounted";
                     write_entry_state(e, nullptr);
                     upsert_registry_entry(cg_root, e);
@@ -1376,7 +1402,8 @@ std::string handle_tool_call(const std::string &tool_name,
                     first = false;
                     items << "{\"id\":" << json::quote(e.id)
                           << ",\"path\":" << json::quote(e.mount_point_abs)
-                          << ",\"status\":\"mounted\",\"pid\":" << nst.pid << "}";
+                          << ",\"status\":\"mounted\",\"adopted_stray\":" << adopted
+                          << ",\"pid\":" << nst.pid << "}";
                 } else {
                     ++failed;
                     if (!first) items << ",";
@@ -1434,7 +1461,8 @@ std::string handle_tool_call(const std::string &tool_name,
         MountOptions mopts;
         mopts.frontend = frontend.empty() ? (entry.frontend.empty() ? "auto" : entry.frontend) : frontend;
         mopts.upper_backend = entry.upper_backend;
-        if (!engine_mount(entry, mopts, &err)) {
+        std::size_t adopted = 0;
+        if (!mcp_mount_entry(entry, mopts, &adopted, &err)) {
             return make_classified_error_result(err);
         }
         entry.desired_state = "mounted";
@@ -1443,6 +1471,7 @@ std::string handle_tool_call(const std::string &tool_name,
         const MountStatus nst = engine_status(entry);
         const std::string res = "{\"ok\":true,\"status\":\"mounted\",\"id\":" + json::quote(entry.id) +
                                 ",\"path\":" + json::quote(entry.mount_point_abs) +
+                                ",\"adopted_stray\":" + std::to_string(adopted) +
                                 ",\"frontend\":" + json::quote(nst.frontend.empty() ? entry.frontend : nst.frontend) +
                                 ",\"pid\":" + std::to_string(nst.pid) + "}";
         return make_tool_result(res, false);

@@ -1196,4 +1196,72 @@ assert "config.ini" in paths and "extra.txt" in paths, paths
   [ ! -e "$PLAIN_DIR/ephemeral.txt" ]
 fi
 
+echo "--- 25) Container reboot recovery: worktree remount, --adopt-stray, and non-systemd shell_profile service fallback ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  WT_STRAY="$WORK/wt_stray_adopt"
+  "$COWGIT" -C "$BASE" worktree add "$WT_STRAY" -b feat/stray-adopt >/dev/null
+  printf 'pre-reboot-upper\n' > "$WT_STRAY/before_reboot.txt"
+
+  # Simulate container reboot dropping FUSE mount while desired_state stays "mounted"
+  fusermount3 -u "$WT_STRAY" >/dev/null 2>&1 || umount "$WT_STRAY" >/dev/null 2>&1 || true
+  sleep 0.3
+
+  # Simulate an agent writing a stray file into the unmounted mountpoint directory
+  mkdir -p "$WT_STRAY/tests/local"
+  printf 'stray-script-payload\n' > "$WT_STRAY/tests/local/stray_probe.sh"
+
+  # 25a) Default `worktree remount <path>` must refuse without shadowing and suggest `--adopt-stray`
+  STRAY_ERR="$("$COWGIT" -C "$BASE" worktree remount "$WT_STRAY" 2>&1 || true)"
+  echo "$STRAY_ERR" | grep -q -- '--adopt-stray'
+  grep -qx 'stray-script-payload' "$WT_STRAY/tests/local/stray_probe.sh"
+
+  # 25b) `worktree remount <path> --adopt-stray` migrates stray files into mounted upper layer cleanly
+  ADOPT_JSON="$("$COWGIT" -C "$BASE" --json worktree remount "$WT_STRAY" --adopt-stray)"
+  printf '%s' "$ADOPT_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["adopted_stray"] >= 1, d
+'
+  grep -qx 'pre-reboot-upper' "$WT_STRAY/before_reboot.txt"
+  grep -qx 'stray-script-payload' "$WT_STRAY/tests/local/stray_probe.sh"
+  git -C "$WT_STRAY" rev-parse --is-inside-work-tree | grep -qx 'true'
+
+  # 25c) `worktree remount` (no target) + `--quiet` remounts all pending unmounted worktrees
+  fusermount3 -u "$WT_STRAY" >/dev/null 2>&1 || umount "$WT_STRAY" >/dev/null 2>&1 || true
+  sleep 0.3
+  "$COWGIT" -C "$BASE" worktree remount --quiet
+  grep -qx 'pre-reboot-upper' "$WT_STRAY/before_reboot.txt"
+  grep -qx 'stray-script-payload' "$WT_STRAY/tests/local/stray_probe.sh"
+
+  # 25d) Non-systemd container `service install|status|uninstall` shell_profile fallback (isolated HOME)
+  if ! systemctl --user show-environment >/dev/null 2>&1; then
+    TMP_HOME="$WORK/fake_home_service"
+    mkdir -p "$TMP_HOME"
+    printf '# existing bashrc\n' > "$TMP_HOME/.bashrc"
+    SVC_INST="$(HOME="$TMP_HOME" "$COWGIT" --json service install)"
+    printf '%s' "$SVC_INST" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["installed"] is True and d["mechanism"] == "shell_profile", d
+'
+    grep -q 'cowgit-autoremount' "$TMP_HOME/.profile"
+    grep -q 'cowgit-autoremount' "$TMP_HOME/.bashrc"
+    HOME="$TMP_HOME" "$COWGIT" --json service status | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["installed"] is True and d["mechanism"] == "shell_profile", d
+'
+    HOME="$TMP_HOME" "$COWGIT" --json service uninstall | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True and d["installed"] is False, d
+'
+    ! grep -q 'cowgit-autoremount' "$TMP_HOME/.profile"
+    ! grep -q 'cowgit-autoremount' "$TMP_HOME/.bashrc"
+  fi
+
+  "$COWGIT" -C "$BASE" worktree remove --force "$WT_STRAY" --purge >/dev/null
+  git -C "$BASE" branch -D feat/stray-adopt >/dev/null
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

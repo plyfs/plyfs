@@ -884,8 +884,8 @@ bool prepare_mountpoint_for_mount(const fs::path &mount_point,
         } else {
             if (err_out) {
                 *err_out = "refusing to mount onto non-empty directory containing '" +
-                           fname + "': " + mount_point.string() +
-                           " (move or remove files written while unmounted so mounting does not shadow them)";
+                           fname + "': " + to_generic_string(mount_point) +
+                           " (re-run with '--adopt-stray' to migrate files written while unmounted into the upper layer, or move/remove them first)";
             }
             return false;
         }
@@ -1040,6 +1040,189 @@ void cleanup_external_mountpoint(const StoreEntry &entry) {
 #else
     prepare_mountpoint_for_mount(mp, true);
 #endif
+}
+
+namespace {
+
+bool copy_stray_tree_into(const fs::path &src_root,
+                          const fs::path &dst_root,
+                          std::string *err_out) {
+    std::error_code ec;
+    fs::create_directories(dst_root, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating directory " + to_generic_string(dst_root) + ": " + ec.message();
+        return false;
+    }
+    for (auto it = fs::recursive_directory_iterator(src_root, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        const fs::path rel = it->path().lexically_relative(src_root);
+        if (rel.empty() || rel == ".") continue;
+        const fs::path dst = dst_root / rel;
+        std::error_code st_ec;
+        const fs::file_status st = fs::symlink_status(it->path(), st_ec);
+        if (st_ec) continue;
+        if (fs::is_symlink(st)) {
+            const fs::path target = fs::read_symlink(it->path(), st_ec);
+            if (!st_ec) {
+                fs::create_directories(dst.parent_path(), st_ec);
+                fs::remove(dst, st_ec);
+                fs::create_symlink(target, dst, st_ec);
+                if (st_ec && err_out) {
+                    *err_out = "failed adopting symlink '" + to_generic_string(rel) + "': " + st_ec.message();
+                    return false;
+                }
+            }
+        } else if (fs::is_directory(st)) {
+            fs::create_directories(dst, st_ec);
+            if (st_ec && err_out) {
+                *err_out = "failed creating adopted dir '" + to_generic_string(rel) + "': " + st_ec.message();
+                return false;
+            }
+        } else if (fs::is_regular_file(st)) {
+            fs::create_directories(dst.parent_path(), st_ec);
+            fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, st_ec);
+            if (st_ec) {
+                if (err_out) *err_out = "failed adopting file '" + to_generic_string(rel) + "': " + st_ec.message();
+                return false;
+            }
+        }
+    }
+    if (ec) {
+        if (err_out) *err_out = "failed scanning stray staging directory: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool move_or_copy_entry(const fs::path &src, const fs::path &dst, std::string *err_out) {
+    std::error_code ec;
+    fs::create_directories(dst.parent_path(), ec);
+    fs::rename(src, dst, ec);
+    if (!ec) return true;
+    ec.clear();
+    const fs::file_status st = fs::symlink_status(src, ec);
+    if (fs::is_directory(st)) {
+        if (!copy_stray_tree_into(src, dst, err_out)) return false;
+        remove_all_force(src, ec);
+        return true;
+    }
+    if (fs::is_symlink(st)) {
+        const fs::path target = fs::read_symlink(src, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed reading symlink " + to_generic_string(src) + ": " + ec.message();
+            return false;
+        }
+        fs::remove(dst, ec);
+        fs::create_symlink(target, dst, ec);
+        if (ec) {
+            if (err_out) *err_out = "failed staging symlink " + to_generic_string(src) + ": " + ec.message();
+            return false;
+        }
+        fs::remove(src, ec);
+        return true;
+    }
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed staging file " + to_generic_string(src) + ": " + ec.message();
+        return false;
+    }
+    fs::remove(src, ec);
+    return true;
+}
+
+} // namespace
+
+bool stage_stray_mountpoint_files(const StoreEntry &entry,
+                                  fs::path *stage_dir_out,
+                                  std::size_t *count_out,
+                                  std::string *err_out) {
+    if (stage_dir_out) stage_dir_out->clear();
+    if (count_out) *count_out = 0;
+
+    const fs::path mp = path_from_utf8(entry.mount_point_abs);
+    std::error_code ec;
+    if (!fs::exists(mp, ec) || !fs::is_directory(mp, ec)) {
+        return true;
+    }
+
+    std::vector<fs::path> stray;
+    for (const auto &it : fs::directory_iterator(mp, ec)) {
+        if (ec) {
+            if (err_out) *err_out = "failed scanning mountpoint for stray files: " + ec.message();
+            return false;
+        }
+        if (it.path().filename().string() == kSentinelFileName) continue;
+        stray.push_back(it.path());
+    }
+    if (stray.empty()) return true;
+
+    const fs::path meta = path_from_utf8(entry.meta_dir_abs);
+    fs::path stage_dir;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const fs::path cand = meta / ("stray-adopt-" + std::to_string(static_cast<long long>(std::time(nullptr))) +
+                                      (attempt == 0 ? "" : ("-" + std::to_string(attempt))));
+        ec.clear();
+        if (!fs::exists(cand, ec)) {
+            stage_dir = cand;
+            break;
+        }
+    }
+    if (stage_dir.empty()) {
+        if (err_out) *err_out = "failed allocating stray staging directory under " + to_generic_string(meta);
+        return false;
+    }
+    fs::create_directories(stage_dir, ec);
+    if (ec) {
+        if (err_out) *err_out = "failed creating stray staging directory: " + ec.message();
+        return false;
+    }
+
+    std::vector<fs::path> moved_names;
+    for (const auto &src : stray) {
+        const fs::path name = src.filename();
+        std::string merr;
+        if (!move_or_copy_entry(src, stage_dir / name, &merr)) {
+            // Roll back already-moved entries so no stray file is left stranded.
+            for (const auto &mn : moved_names) {
+                (void)move_or_copy_entry(stage_dir / mn, mp / mn, nullptr);
+            }
+            remove_all_force(stage_dir, ec);
+            if (err_out) *err_out = merr;
+            return false;
+        }
+        moved_names.push_back(name);
+    }
+
+    if (stage_dir_out) *stage_dir_out = stage_dir;
+    if (count_out) *count_out = moved_names.size();
+    return true;
+}
+
+bool apply_staged_stray_files(const fs::path &stage_dir,
+                              const fs::path &mount_point,
+                              std::string *err_out) {
+    if (stage_dir.empty()) return true;
+    std::error_code ec;
+    if (!fs::exists(stage_dir, ec)) return true;
+    if (!copy_stray_tree_into(stage_dir, mount_point, err_out)) {
+        return false;
+    }
+    remove_all_force(stage_dir, ec);
+    return true;
+}
+
+void rollback_staged_stray_files(const fs::path &stage_dir,
+                                 const fs::path &mount_point) {
+    if (stage_dir.empty()) return;
+    std::error_code ec;
+    if (!fs::exists(stage_dir, ec)) return;
+    fs::create_directories(mount_point, ec);
+    for (const auto &it : fs::directory_iterator(stage_dir, ec)) {
+        if (ec) break;
+        (void)move_or_copy_entry(it.path(), mount_point / it.path().filename(), nullptr);
+    }
+    remove_all_force(stage_dir, ec);
 }
 
 } // namespace cowgit
