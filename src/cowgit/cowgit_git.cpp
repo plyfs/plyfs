@@ -722,10 +722,17 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
                           std::string *err_out,
                           bool disable_symlinks) {
     std::error_code ec;
+    // Git 3.0 / reftable: in reftable repos, `.git/refs/heads` is a regular stub file, not a dir.
+    const bool has_reftable = fs::is_directory(base.common_git_dir / "reftable", ec);
+    ec.clear();
     fs::create_directories(sandbox_git_dir / "objects" / "info", ec);
     fs::create_directories(sandbox_git_dir / "objects" / "pack", ec);
-    fs::create_directories(sandbox_git_dir / "refs" / "heads", ec);
-    fs::create_directories(sandbox_git_dir / "refs" / "tags", ec);
+    if (has_reftable) {
+        fs::create_directories(sandbox_git_dir / "refs", ec);
+    } else {
+        fs::create_directories(sandbox_git_dir / "refs" / "heads", ec);
+        fs::create_directories(sandbox_git_dir / "refs" / "tags", ec);
+    }
     fs::create_directories(sandbox_git_dir / "info", ec);
     if (ec) {
         if (err_out) *err_out = "failed creating sandbox .git dirs: " + ec.message();
@@ -762,8 +769,7 @@ bool init_sandbox_git_dir(const BaseRepoInfo &base,
         fs::copy_file(base.common_git_dir / "packed-refs", sandbox_git_dir / "packed-refs",
                       fs::copy_options::overwrite_existing, ec);
     }
-    // Git 3.0 / reftable compatibility: auto-detect and copy reftable/ backend metadata
-    const bool has_reftable = fs::is_directory(base.common_git_dir / "reftable", ec);
+    // Git 3.0 / reftable compatibility: copy reftable/ backend metadata
     if (has_reftable) {
         if (!copy_dir_recursive_small(base.common_git_dir / "reftable", sandbox_git_dir / "reftable", err_out)) {
             return false;
@@ -956,7 +962,7 @@ bool populate_index_for_commit(const fs::path &git_dir,
                                const fs::path &index_cache_dir,
                                std::string *err_out) {
     const fs::path dst_index = git_dir / "index";
-    const bool usable_sha = commit_sha.size() == 40 &&
+    const bool usable_sha = (commit_sha.size() == 40 || commit_sha.size() == 64) &&
                             commit_sha.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
     if (!index_cache_dir.empty() && usable_sha) {
         std::string sha_low = commit_sha;
