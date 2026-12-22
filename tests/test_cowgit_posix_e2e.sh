@@ -1260,6 +1260,26 @@ assert d["ok"] is True and d["installed"] is False, d
     ! grep -q 'cowgit-autoremount' "$TMP_HOME/.bashrc"
   fi
 
+  # 25e) git shim zero-overhead on-demand auto-remount after reboot drop
+  fusermount3 -u "$WT_STRAY" >/dev/null 2>&1 || umount "$WT_STRAY" >/dev/null 2>&1 || true
+  sleep 0.3
+  SHIM_TEST_DIR="$WORK/shim_autoremount_bin"
+  mkdir -p "$SHIM_TEST_DIR"
+  ln -sf "$COWGIT" "$SHIM_TEST_DIR/git"
+  REAL_GIT_BIN="$(command -v git)"
+  SHIM_OUT="$(COWGIT_REAL_GIT="$REAL_GIT_BIN" "$SHIM_TEST_DIR/git" -C "$WT_STRAY" status --short 2>&1)"
+  echo "$SHIM_OUT" | grep -q 'auto-remounted'
+  grep -qx 'pre-reboot-upper' "$WT_STRAY/before_reboot.txt"
+  grep -qx 'stray-script-payload' "$WT_STRAY/tests/local/stray_probe.sh"
+
+  # 25f) `cowgit recover --adopt-stray` also migrates stray files into mounted upper layer
+  fusermount3 -u "$WT_STRAY" >/dev/null 2>&1 || umount "$WT_STRAY" >/dev/null 2>&1 || true
+  sleep 0.3
+  printf 'recover-stray-file\n' > "$WT_STRAY/from_recover.txt"
+  "$COWGIT" -C "$BASE" recover --adopt-stray >/dev/null
+  grep -qx 'recover-stray-file' "$WT_STRAY/from_recover.txt"
+  grep -qx 'pre-reboot-upper' "$WT_STRAY/before_reboot.txt"
+
   "$COWGIT" -C "$BASE" worktree remove --force "$WT_STRAY" --purge >/dev/null
   git -C "$BASE" branch -D feat/stray-adopt >/dev/null
 fi

@@ -3809,13 +3809,14 @@ int cmd_recover(const std::vector<std::string> &args,
     bool resume_dokan = false;
     bool cleanup_only = false;
     bool recover_all = false;
+    bool adopt_stray = false;
     std::string frontend_override;
     std::string target_dir;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto &a = args[i];
         if (a == "-h" || a == "--help") {
             std::printf(
-                "Usage: cowgit recover [dir] [--all] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
+                "Usage: cowgit recover [dir] [--all] [--adopt-stray] [--frontend <f>] [--dry-run] [--cleanup-only] [--resume-dokan]\n\n"
                 "Scans the nearest .cowgit/ registry (or all known roots with --all), cleans dangling mount junctions,\n"
                 "and re-mounts any entries whose worker exited after a crash, reboot, or upgrade.\n"
                 "  --all            Recover across all known .cowgit/ roots in the machine-wide workspace index\n"
@@ -3828,6 +3829,8 @@ int cmd_recover(const std::vector<std::string> &args,
             dry_run = true;
         } else if (a == "--resume-dokan" || a == "--clear-quarantine") {
             resume_dokan = true;
+        } else if (a == "--adopt-stray") {
+            adopt_stray = true;
         } else if (a == "--cleanup-only") {
             cleanup_only = true;
         } else if (a == "--frontend" && i + 1 < args.size()) {
@@ -4031,7 +4034,27 @@ int cmd_recover(const std::vector<std::string> &args,
                       " (base repo may have been moved or deleted; clean up with 'cowgit worktree remove " +
                       e.id + " --force')";
             }
-            if (!missing_git_meta && engine_mount(e, mopts, &err)) {
+            fs::path r_stage_dir;
+            std::size_t r_adopted = 0;
+            bool r_staged_ok = true;
+            if (!missing_git_meta && adopt_stray) {
+                r_staged_ok = stage_stray_mountpoint_files(e, &r_stage_dir, &r_adopted, &err);
+            }
+            bool r_mounted = false;
+            if (!missing_git_meta && r_staged_ok) {
+                r_mounted = engine_mount(e, mopts, &err);
+                if (!r_mounted && !r_stage_dir.empty()) {
+                    rollback_staged_stray_files(r_stage_dir, path_from_utf8(e.mount_point_abs));
+                } else if (r_mounted && !r_stage_dir.empty()) {
+                    std::string aerr;
+                    if (!apply_staged_stray_files(r_stage_dir, path_from_utf8(e.mount_point_abs), &aerr)) {
+                        err = "recovered mount, but adopting stray files failed: " + aerr;
+                        r_mounted = false;
+                    }
+                }
+            }
+            (void)r_adopted;
+            if (r_mounted) {
                 if (will_use_dokan) ++dokan_mounts_done;
                 if (fell_back_from_dokan) {
                     e.frontend = doc.default_frontend;
