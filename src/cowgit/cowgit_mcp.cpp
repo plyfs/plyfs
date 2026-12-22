@@ -26,7 +26,7 @@
 #include <vector>
 
 #ifndef COWGIT_VERSION_STRING
-#define COWGIT_VERSION_STRING "0.5.5"
+#define COWGIT_VERSION_STRING "0.5.6"
 #endif
 
 namespace cowgit {
@@ -407,7 +407,7 @@ McpErrorClassification classify_mcp_runtime_error(const std::string &err) {
             "ask_user",
             "install_plyfs_runtime_binary",
             "Required PlyFS mount helper binary (e.g. plyfs-fuse-overlay) was not found. "
-            "Ask the user to install PlyFS v0.5.5+ or verify PATH."
+            "Ask the user to install PlyFS v0.5.6+ or verify PATH."
         };
     }
     if (low.find("not a git repository") != std::string::npos ||
@@ -798,7 +798,7 @@ std::string handle_tool_call(const std::string &tool_name,
                 hint = "Global plyfs-env cache has entries; prefer CowGit sandbox/worktree COW sharing for instant isolated builds.";
             } else {
                 rec_action = "install_or_locate_env_tool";
-                hint = "Heavy dependency directories detected, but plyfs-env.py was not found (set PLYFS_ENV_TOOL or install PlyFS v0.5.5+).";
+                hint = "Heavy dependency directories detected, but plyfs-env.py was not found (set PLYFS_ENV_TOOL or install PlyFS v0.5.6+).";
             }
         }
 

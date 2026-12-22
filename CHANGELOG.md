@@ -4,6 +4,15 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-22
+
+### Added
+- **Container & Reboot Self-Healing for `cowgit` Worktrees (#45)**:
+  - **`cowgit worktree remount [id|path] [--adopt-stray] [--quiet]`**: Added dedicated `remount` alias (`remount` without a target remounts all pending worktrees) plus `--adopt-stray` on `worktree remount`, `worktree mount`, `cowgit recover`, and MCP `worktree_mount` to atomically stage stray files written into an unmounted mountpoint and migrate them into the mounted upper layer (with rollback on mount failure).
+  - **Non-Systemd Linux Container Auto-Remount Fallback**: Extended `cowgit service install | status | uninstall` with a `shell_profile` fallback (`~/.profile` and `~/.bashrc`) when `systemctl --user` is unavailable, automatically restoring `desired_state == "mounted"` worktrees on shell startup.
+  - **Zero-Overhead `git` Shim On-Demand Auto-Remount**: When invoked inside an unmounted CowGit worktree after a container restart, the `git` shim detects the dropped FUSE mount with zero overhead on normal repositories and transparently auto-remounts it (or prints a `--adopt-stray` recovery hint if stray files exist).
+  - **POSIX E2E Scenario 25a–25f**: Added end-to-end tests covering `worktree remount`, stray-file refusal and `--adopt-stray` migration, non-systemd `shell_profile` service lifecycle, `git`-shim auto-remount, and `cowgit recover --adopt-stray`.
+
 ## [0.5.5] - 2026-12-21
 
 ### Added
