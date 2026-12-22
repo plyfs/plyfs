@@ -1,6 +1,6 @@
 {
   "name": "plyfs-cowgit",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "Instant Copy-on-Write Git sandboxes, worktrees, env status, and zero-extract image inspection for AI coding agents via PlyFS & CowGit MCP (Windows WinFsp/Dokany, Linux FUSE3, macOS APFS).",
   "author": {
     "name": "PlyFS Contributors",

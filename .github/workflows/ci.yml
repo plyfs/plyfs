@@ -321,9 +321,9 @@ jobs:
           if (-not (Test-Path -LiteralPath $iscc)) {
             throw "ISCC.exe not found after lookup/install."
           }
-          & $iscc /Q "/DMyAppVersion=0.5.5" "/DMyPeVersion=0.5.5.0" "/DMyStageDir=$stage" "/DMyOutDir=$outDir" 'packaging\windows\plyfs-setup.iss'
+          & $iscc /Q "/DMyAppVersion=0.5.6" "/DMyPeVersion=0.5.6.0" "/DMyStageDir=$stage" "/DMyOutDir=$outDir" 'packaging\windows\plyfs-setup.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setupExe = Join-Path $outDir 'plyfs-setup-0.5.5-x64.exe'
+          $setupExe = Join-Path $outDir 'plyfs-setup-0.5.6-x64.exe'
           if (-not (Test-Path -LiteralPath $setupExe)) {
             throw "Expected installer output missing: $setupExe"
           }

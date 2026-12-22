@@ -141,7 +141,7 @@ function main() {
   if (!version) {
     lines.push(
       `[plyfs-cowgit] Plugin active, but 'cowgit' CLI was not found on PATH (repo: ${repoRoot}). ` +
-      `Do NOT install OS drivers silently; ask user first. Recommended install (PlyFS v0.5.5+): ` +
+      `Do NOT install OS drivers silently; ask user first. Recommended install (PlyFS v0.5.6+): ` +
       `Windows Full Desktop w/ WinFsp: 'irm https://plyfs.github.io/install-full.ps1 | iex'; ` +
       `Linux/macOS: 'curl -fsSL https://plyfs.github.io/install.sh | sh'.`
     );

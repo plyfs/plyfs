@@ -1,6 +1,6 @@
 # `plyfs-cowgit` Agent Plugin
 
-Official cross-harness AI coding agent plugin for **PlyFS & CowGit (`v0.5.5+`)**, packaging:
+Official cross-harness AI coding agent plugin for **PlyFS & CowGit (`v0.5.6+`)**, packaging:
 - **19-tool PlyFS & CowGit MCP Server** (`cowgit mcp`: 10 sandbox tools including `sandbox_exec` with timeout guard & `sandbox_reset_env`, 3 worktree tools, `cowgit_doctor`, `env_status`, and 4 zero-extract read-only `plyfs_*` image inspection tools).
 - **Concise Always-On Rule** (`rules/AGENTS.md`): teaches the agent when to use Copy-on-Write sandboxes/worktrees vs direct edits, cross-CWD `base_repo` hygiene, and cleanup discipline.
 - **On-Demand Workflow Skill** (`skills/cowgit/SKILL.md`): full 19-tool recipes, structured error recovery contract (`error_code` / `recovery_policy`), `.cowgit.toml` config, CLI fallbacks, and platform caveats.
@@ -10,7 +10,7 @@ Official cross-harness AI coding agent plugin for **PlyFS & CowGit (`v0.5.5+`)**
 
 ## Prerequisites
 
-Install **PlyFS & CowGit `v0.5.5+`** so `cowgit` is on your `PATH`:
+Install **PlyFS & CowGit `v0.5.6+`** so `cowgit` is on your `PATH`:
 
 - **Windows (MIT, Scoop)**:
   ```powershell
@@ -30,7 +30,7 @@ Install **PlyFS & CowGit `v0.5.5+`** so `cowgit` is on your `PATH`:
   curl -fsSL https://plyfs.github.io/install.sh | sh
   ```
 
-Verify: `cowgit --version` (should print `cowgit 0.5.5` or newer).
+Verify: `cowgit --version` (should print `cowgit 0.5.6` or newer).
 
 ---
 
