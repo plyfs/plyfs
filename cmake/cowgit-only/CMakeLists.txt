@@ -90,6 +90,11 @@ install(FILES
     "${PLYFS_ROOT}/tools/plyfs-env.py"
     "${PLYFS_ROOT}/tools/plyfs_env_store.py"
     "${PLYFS_ROOT}/tools/plyfs_env_idx02.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_dedup.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_npm_proxy.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_container.py"
+    "${PLYFS_ROOT}/tools/plyfs_devdrive.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_cli_ext.py"
     "${PLYFS_ROOT}/tools/mkfs-tool.py"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
 )
