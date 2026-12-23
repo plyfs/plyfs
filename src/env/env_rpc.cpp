@@ -13,6 +13,7 @@
 namespace plyfs_env {
 
 namespace {
+#ifndef _WIN32
 std::string escape_kv(const std::string &s) {
     std::string out;
     out.reserve(s.size());
@@ -75,7 +76,6 @@ std::map<std::string, std::string> parse_kv_payload(const std::string &body) {
     return out;
 }
 
-#ifndef _WIN32
 void write_all(int fd, const void *buf, size_t len) {
     const auto *p = static_cast<const uint8_t *>(buf);
     size_t sent = 0;

@@ -166,11 +166,18 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$STAGE"
           cmake --build bld-cowgit --parallel
           cmake --install bld-cowgit
+          cmake -G "$GEN" -S plyfs/cmake/plyfs-env-only -B bld-env -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DPLYFS_ENV_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$STAGE"
+          cmake --build bld-env --parallel
+          cmake --install bld-env
           install -m 0755 plyfs/tools/posix/plyfs "$STAGE/bin/plyfs"
           cp plyfs/LICENSE "$STAGE/LICENSE"
 
           echo "=== macOS Universal Binary & minos 13.0 Gates ==="
-          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit"; do
+          for f in "$STAGE/lib/libplyfs.dylib" "$STAGE/bin/plyfs-inspect" "$STAGE/bin/cowgit" "$STAGE/bin/plyfs-env"; do
             info=$(lipo -info "$f")
             echo "$info"
             echo "$info" | grep -q 'arm64'
@@ -214,7 +221,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -S plyfs -B bld-mit -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=mit-only -DUNIONFS_ENABLE_ARCFMT=OFF "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
-          cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
+          cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 4 || cmake --build bld-mit --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend -j 1
           cmake --install bld-mit --prefix stage-mit
       - shell: pwsh
         env:
@@ -384,7 +391,7 @@ jobs:
           test -f "$READER_DLL"
           (cd plyfs-plugins-gpl && python3 scripts/fetch_third_party_full.py && python3 scripts/fetch_third_party_full.py --check)
           cmake -S plyfs -B bld-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DPLYFS_BUILD_RUNTIME=ON -DUNIONFS_PACKAGE_MODE=full -DUNIONFS_ENABLE_ARCFMT=OFF "-DUNIONFS_DWARFS_SECTION_READER_DLL=$READER_DLL" "-DPLYFS_UPDATE_RELEASE_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_RELEASE_PUBKEY_HEX }}" "-DPLYFS_UPDATE_BACKUP_PUBKEY_HEX=${{ vars.PLYFS_UPDATE_BACKUP_PUBKEY_HEX }}" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
-          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
+          cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 4 || cmake --build bld-full --target vfsbridge unionfs_shared fastfs-block-container fastfs-service fastfs-manager fastfs-mount plyfs plyfs-rescue plyfs-env plyfs-sshfs cowgit git-cow fastfs-control-sdk plyfs-sdk fastfs-shell-command fastfs-shell-open fastfs-shell-register unionfs-plugin-manifest projfs-frontend winfsp-frontend dokany-frontend archive-backend squashfs-backend git-backend sftp-backend fat-backend ext2-backend exfat-backend iso-backend erofs-backend udf-backend asar-backend f2fs-backend wim-backend apfs-backend btrfs-backend xfs-backend dwarfs-backend ntfs-backend fuse2fs-backend -j 1
           cmake --install bld-full --prefix stage-full
       - shell: pwsh
         env:
@@ -467,19 +474,52 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           CHAN="stable"
           if [[ "${{ steps.mode.outputs.prerelease }}" == "true" ]]; then CHAN="beta"; fi
-          MIT_EXE="release-assets/plyfs-setup-${VER}-x64.exe"
-          if [[ -f "$MIT_EXE" ]]; then
-            python3 tools/release/generate_update_manifest.py \
-              --version "$VER" \
-              --channel "$CHAN" \
-              --edition mit \
-              --installer "$MIT_EXE" \
-              --download-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
-              --release-notes-url "https://github.com/plyfs/plyfs/releases/tag/v${VER}" \
-              --key-id release-2026 \
-              --private-key-env PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX \
-              --out "release-assets/${CHAN}-mit.json"
+          SETUP_EXE="release-assets/plyfs-setup-${VER}-x64.exe"
+          if [[ -f "$SETUP_EXE" ]]; then
+            for ED in mit full-gpl; do
+              python3 tools/release/generate_update_manifest.py \
+                --version "$VER" \
+                --channel "$CHAN" \
+                --edition "$ED" \
+                --installer "$SETUP_EXE" \
+                --download-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
+                --release-notes-url "https://github.com/plyfs/plyfs/releases/tag/v${VER}" \
+                --key-id release-2026 \
+                --private-key-env PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX \
+                --out "release-assets/${CHAN}-${ED}.json"
+            done
           fi
+      - name: Sync signed update manifests to plyfs.github.io/updates/ (when deploy token is configured)
+        env:
+          PLYFS_PAGES_DEPLOY_TOKEN: ${{ secrets.PLYFS_PAGES_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${PLYFS_PAGES_DEPLOY_TOKEN:-}" ]]; then
+            echo "Notice: PLYFS_PAGES_DEPLOY_TOKEN is not set; skipping automatic sync to plyfs/plyfs.github.io/updates/."
+            exit 0
+          fi
+          VER="${GITHUB_REF_NAME#v}"
+          CHAN="stable"
+          if [[ "${{ steps.mode.outputs.prerelease }}" == "true" ]]; then CHAN="beta"; fi
+          shopt -s nullglob
+          MANIFESTS=(release-assets/${CHAN}-*.json release-assets/${CHAN}-*.json.sig)
+          if [[ ${#MANIFESTS[@]} -eq 0 ]]; then
+            echo "Notice: no signed manifests generated for ${CHAN}; skipping Pages sync."
+            exit 0
+          fi
+          git clone --depth 1 "https://x-access-token:${PLYFS_PAGES_DEPLOY_TOKEN}@github.com/plyfs/plyfs.github.io.git" pages-repo
+          mkdir -p pages-repo/updates
+          cp -f "${MANIFESTS[@]}" pages-repo/updates/
+          cd pages-repo
+          git config user.name "plyfs-release-bot"
+          git config user.email "release-bot@plyfs.dev"
+          git add updates/
+          if git diff --cached --quiet; then
+            echo "plyfs.github.io/updates/ already up to date."
+            exit 0
+          fi
+          git commit -m "updates: publish signed ${CHAN} manifests for v${VER}"
+          git push origin main
       - uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ steps.mode.outputs.prerelease }}
