@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unified plyfs-env CLI launcher (resolves tools/plyfs-env.py from installed prefix or repo).
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+
+for cand in \
+  "$SCRIPT_DIR/../plyfs-env.py" \
+  "$SCRIPT_DIR/../share/plyfs/tools/plyfs-env.py" \
+  "$SCRIPT_DIR/../../tools/plyfs-env.py" \
+  "${PLYFS_TOOLS_DIR:-/nonexistent}/plyfs-env.py"; do
+  if [ -f "$cand" ]; then
+    exec python3 "$cand" "$@"
+  fi
+done
+
+echo "error: unable to locate plyfs-env.py relative to $SCRIPT_DIR" >&2
+exit 127

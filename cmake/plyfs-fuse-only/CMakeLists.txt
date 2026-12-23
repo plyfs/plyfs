@@ -428,7 +428,14 @@ if(PLYFS_FUSE_INSTALL)
     install(FILES
         "${UNIONFS_ROOT}/tools/plyfs-env.py"
         "${UNIONFS_ROOT}/tools/plyfs_env_store.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_idx02.py"
         "${UNIONFS_ROOT}/tools/mkfs-tool.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
+    )
+endif()
+
+if(EXISTS "${UNIONFS_ROOT}/tools/posix/plyfs-env")
+    install(PROGRAMS "${UNIONFS_ROOT}/tools/posix/plyfs-env"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
 endif()
