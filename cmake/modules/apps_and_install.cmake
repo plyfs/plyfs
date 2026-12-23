@@ -446,6 +446,26 @@ install(TARGETS plyfs-rescue
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
+# Standalone native C++17 plyfs-env control-plane CLI (zero third-party runtime deps).
+add_executable(plyfs-env
+    src/env/env_main.cpp
+    src/env/env_common.cpp
+    src/env/env_idx02.cpp
+    src/env/env_rpc.cpp
+    src/env/env_profiles.cpp
+    src/env/env_store.cpp
+    src/env/env_park.cpp
+    src/env/env_dedup.cpp
+    src/env/env_container.cpp
+    src/env/env_npm_proxy.cpp
+    src/env/env_devdrive.cpp
+)
+target_include_directories(plyfs-env PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/env)
+target_link_libraries(plyfs-env PRIVATE ws2_32)
+install(TARGETS plyfs-env
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+
 # 固定插件 allowlist 的本地 artifact manifest。它不是签名材料，发布时仍
 # 必须结合 T53 的 signer/hash/version 交付链；本地 loader 至少不会接受
 # 同名替换或没有构建记录的 DLL。名称显式列出，不能被 plugins/ 中的任意
