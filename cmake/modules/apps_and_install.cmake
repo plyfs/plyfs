@@ -465,7 +465,7 @@ add_executable(plyfs-env
     src/env/env_cas.cpp
     src/env/env_memo.cpp
 )
-target_include_directories(plyfs-env PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/env)
+target_include_directories(plyfs-env PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/env ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(plyfs-env PRIVATE ws2_32)
 install(TARGETS plyfs-env
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

@@ -291,6 +291,7 @@ set(PLYFS_COWGIT_SOURCES
     "${UNIONFS_ROOT}/src/cowgit/cowgit_git.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_diff.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_mcp.cpp"
+    "${UNIONFS_ROOT}/src/cowgit/cowgit_plaza.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_shim.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_engine_linux.cpp"
     "${UNIONFS_ROOT}/src/cowgit/cowgit_main.cpp"
