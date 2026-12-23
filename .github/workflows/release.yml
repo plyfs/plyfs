@@ -97,7 +97,7 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work \
             -e "VER=$VER" -e "ARCH=${{ matrix.arch }}" -e "NFPM_ARCH=${{ matrix.nfpm_arch }}" \
             alpine:3.21 sh -eu -c '
-              apk add --no-cache cmake ninja g++ pkgconf zlib-dev zlib-static zstd-dev zstd-static fuse3-dev fuse3-static binutils git curl tar coreutils
+              apk add --no-cache cmake ninja g++ pkgconf linux-headers zlib-dev zlib-static zstd-dev zstd-static fuse3-dev fuse3-static binutils git curl tar coreutils
               mkdir -p /tmp/merged /tmp/stage-musl
               cp -a /work/plyfs/. /tmp/merged/
               cp -a /work/backends/src/backends/. /tmp/merged/src/backends/

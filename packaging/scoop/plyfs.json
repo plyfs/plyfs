@@ -14,7 +14,8 @@
     "bin/plyfs-sshfs.exe",
     "bin/cowgit.exe",
     "bin/git-cow.exe",
-    "bin/plyfs-rescue.exe"
+    "bin/plyfs-rescue.exe",
+    "bin/plyfs-env.exe"
   ],
   "notes": "Run 'plyfs doctor' to verify Client-ProjFS readiness. Full GPL build (plyfs-windows-x64-full-gpl-0.5.7.zip) and optional copyleft plugins (plyfs-plugins-gpl-windows-x64-0.5.7.zip) are published separately.",
   "checkver": "github",

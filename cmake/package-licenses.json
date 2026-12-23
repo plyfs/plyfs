@@ -12,6 +12,7 @@
     "cowgit.exe",
     "git-cow.exe",
     "plyfs-rescue.exe",
+    "plyfs-env.exe",
     "plyfs-service.exe",
     "plyfs-manager.exe",
     "plyfs-worker.exe",
