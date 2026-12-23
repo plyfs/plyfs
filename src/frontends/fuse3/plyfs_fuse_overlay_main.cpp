@@ -25,6 +25,7 @@
 #endif
 #include "lower_source.h"
 #include "overlay_store.h"
+#include "plyidx02_index.h"
 #include "readonly_lower.h"
 #include "stacked_lower.h"
 
@@ -371,6 +372,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> scratch_specs;
     std::vector<std::string> cow_lowers;
     std::string gitfile_target;
+    std::string lower_index_path;
     plyfs_fuse::SymlinkPolicy symlink_policy =
         plyfs_fuse::SymlinkPolicy::RejectEscape;
     bool allow_remote = false;
@@ -418,6 +420,8 @@ int main(int argc, char **argv) {
             cow_lowers.emplace_back(argv[++i]);
         } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
             gitfile_target = argv[++i];
+        } else if (std::strcmp(arg, "--lower-index") == 0 && i + 1 < argc) {
+            lower_index_path = argv[++i];
         } else if (std::strcmp(arg, "--symlink-policy") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             if (std::strcmp(v, "reject-escape") == 0) {
@@ -587,6 +591,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         lower = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+        if (!lower_index_path.empty()) {
+            auto idx = std::make_shared<plyfs_fuse::PlyIdx02Index>();
+            if (!idx->open(lower_index_path, true, &lower_err)) {
+                std::fprintf(stderr, "open --lower-index failed: %s\n", lower_err.c_str());
+                plyfs_instance_close(inst);
+                plyfs_instance_release(inst);
+                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
+                return 1;
+            }
+            lower = std::make_shared<plyfs_fuse::IndexedLowerSource>(lower, idx);
+        }
 #ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
     } else if (use_image) {
         unionfs_backends::HttpRangeOptions http_opts =
