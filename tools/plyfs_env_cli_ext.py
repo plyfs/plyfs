@@ -160,6 +160,7 @@ def register_wave2_3_subparsers(
         with NpmCasProxy(upstream=args.upstream, cache_dir=cache_dir) as proxy:
             env = os.environ.copy()
             env["npm_config_registry"] = proxy.url
+            env["npm_config_replace_registry_host"] = "always"
             rc = subprocess.call(cmd, env=env, cwd=args.cwd or None)
         return rc
 
@@ -283,7 +284,7 @@ def register_wave2_3_subparsers(
 
     # ---- Wave 3A: container unpack / repack ----
     def cmd_container(args: argparse.Namespace) -> int:
-        from plyfs_env_container import repack_container, unpack_container
+        from plyfs_env_container import repack_container, unpack_container, verify_preflate_container
 
         if args.container_cmd == "unpack":
             res = unpack_container(Path(args.archive), Path(args.out), codec=args.codec)
@@ -308,6 +309,14 @@ def register_wave2_3_subparsers(
                     f"(sha256={res['repacked_sha256'][:16]}..., apk_sig_block={res['has_apk_sig_block']})"
                 )
             return 0 if res["bit_exact"] else 1
+        if args.container_cmd == "verify-preflate":
+            res = verify_preflate_container(Path(args.target), level=args.level)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                st = "OK" if res["ok"] else "FAILED"
+                print(f"preflate verify [{st}]: {res['target']} (files={res['files_processed']}, mismatches={res['mismatches']})")
+            return 0 if res["ok"] else 1
         raise ValueError(f"unknown container subcommand: {args.container_cmd}")
 
     pcnt = sub.add_parser(
@@ -327,6 +336,12 @@ def register_wave2_3_subparsers(
     pcnt_r.add_argument("out", help="Output archive path")
     pcnt_r.add_argument("--json", action="store_true")
     pcnt_r.set_defaults(func=cmd_container)
+
+    pcnt_v = cnt_sub.add_parser("verify-preflate", help="Run real preflate_util --verify --baseline on an archive or directory")
+    pcnt_v.add_argument("target", help="Archive file or directory")
+    pcnt_v.add_argument("-c", "--level", type=int, default=9, help="Zstd level (default: 9)")
+    pcnt_v.add_argument("--json", action="store_true")
+    pcnt_v.set_defaults(func=cmd_container)
 
     # ---- Wave 3B: devdrive status / plan ----
     def cmd_devdrive(args: argparse.Namespace) -> int:

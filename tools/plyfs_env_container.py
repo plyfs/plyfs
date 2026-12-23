@@ -156,6 +156,7 @@ def unpack_container(
     store_count = 0
     deflate_count = 0
     preflate_count = 0
+    preflate_fallback_reason = ""
     last_entry_end = first_off
 
     for idx, rec in enumerate(cd_records):
@@ -221,8 +222,11 @@ def unpack_container(
                         recon_rel = recon_tmp.name
                         preflate_count += 1
                         used_preflate = True
-                except Exception:
-                    pass
+                    elif not preflate_fallback_reason:
+                        preflate_fallback_reason = f"preflate_bin exited with rc={proc.returncode} (does not implement per-entry decode/encode; fell back to deflate_verbatim)"
+                except Exception as exc:
+                    if not preflate_fallback_reason:
+                        preflate_fallback_reason = f"preflate_bin error: {exc}"
                 finally:
                     cleanup = (raw_tmp, uncomp_tmp) if used_preflate else (raw_tmp, uncomp_tmp, recon_tmp)
                     for p in cleanup:
@@ -294,6 +298,11 @@ def unpack_container(
         "store_entries": store_count,
         "deflate_entries": deflate_count,
         "preflate_entries": preflate_count,
+        "preflate_fallback_reason": (
+            preflate_fallback_reason
+            if preflate_fallback_reason
+            else ("preflate_util not found on PATH" if codec == "preflate" and preflate_bin is None and deflate_count > 0 else "")
+        ),
         "signing_block_bytes": len(gap_bytes),
         "has_apk_sig_block": has_apk_sig_block,
     }
@@ -377,4 +386,37 @@ def repack_container(unpacked_dir: Path, out_archive: Path) -> dict:
         "store_entries": manifest["store_entries"],
         "deflate_entries": manifest["deflate_entries"],
         "preflate_entries": manifest["preflate_entries"],
+    }
+
+
+def verify_preflate_container(target_path: Path, *, level: int = 9) -> dict:
+    """Invoke real preflate_util (--verify --baseline) on an archive or directory."""
+    preflate_bin = _find_preflate_bin()
+    if preflate_bin is None:
+        raise ValueError("preflate_util not found (set PLYFS_PREFLATE_BIN or install into ~/.cache/plyfs-poc/bin/preflate_util)")
+    src = Path(target_path).resolve(strict=True)
+    proc = subprocess.run(
+        [str(preflate_bin), str(src), "-c", str(level), "--verify", "--baseline"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    files_processed = sum(1 for ln in lines if "Processing file:" in ln)
+    if files_processed == 0 and proc.returncode == 0:
+        files_processed = 1 if src.is_file() else sum(1 for p in src.rglob("*") if p.is_file())
+    mismatches = sum(
+        1 for ln in lines
+        if any(tok in ln.lower() for tok in ("mismatch", "panic", "assert", "verification failed"))
+    )
+    return {
+        "ok": proc.returncode == 0 and mismatches == 0,
+        "returncode": proc.returncode,
+        "preflate_bin": preflate_bin.as_posix(),
+        "target": src.as_posix(),
+        "level": level,
+        "files_processed": files_processed,
+        "mismatches": mismatches,
+        "output_tail": lines[-10:],
     }
