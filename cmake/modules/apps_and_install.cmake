@@ -373,6 +373,7 @@ add_library(cowgit_core STATIC
     src/cowgit/cowgit_git.cpp
     src/cowgit/cowgit_diff.cpp
     src/cowgit/cowgit_mcp.cpp
+    src/cowgit/cowgit_plaza.cpp
     src/cowgit/cowgit_shim.cpp
     src/cowgit/cowgit_engine_win.cpp
     src/cowgit/cowgit_index_seed_win.cpp

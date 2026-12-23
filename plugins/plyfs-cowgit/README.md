@@ -1,9 +1,9 @@
 # `plyfs-cowgit` Agent Plugin
 
 Official cross-harness AI coding agent plugin for **PlyFS & CowGit (`v0.5.7+`)**, packaging:
-- **19-tool PlyFS & CowGit MCP Server** (`cowgit mcp`: 10 sandbox tools including `sandbox_exec` with timeout guard & `sandbox_reset_env`, 3 worktree tools, `cowgit_doctor`, `env_status`, and 4 zero-extract read-only `plyfs_*` image inspection tools).
+- **30-tool PlyFS & CowGit MCP Server** (`cowgit mcp`: 10 sandbox tools including `sandbox_exec` with timeout guard & `sandbox_reset_env`, 3 worktree tools, `cowgit_doctor`, `env_status`, 4 zero-extract read-only `plyfs_*` image inspection tools, 4 `plaza_*` multi-agent lease/coordination tools, and 5 `env_*` (`plyfs-env` v2) disk/park/wake/dedup/npm-ci tools).
 - **Concise Always-On Rule** (`rules/AGENTS.md`): teaches the agent when to use Copy-on-Write sandboxes/worktrees vs direct edits, cross-CWD `base_repo` hygiene, and cleanup discipline.
-- **On-Demand Workflow Skill** (`skills/cowgit/SKILL.md`): full 19-tool recipes, structured error recovery contract (`error_code` / `recovery_policy`), `.cowgit.toml` config, CLI fallbacks, and platform caveats.
+- **On-Demand Workflow Skill** (`skills/cowgit/SKILL.md`): full 30-tool recipes, structured error recovery contract (`error_code` / `recovery_policy`), `.cowgit.toml` config, CLI fallbacks, and platform caveats.
 - **Lightweight `SessionStart` Hook** (`hooks.json` + `scripts/session-start.mjs`): detects Git repos, verifies `cowgit`, reads `.cowgit/registry.json`, and surfaces active/leftover sandboxes on session start or resume (silent in non-Git workspaces).
 
 ---
@@ -19,7 +19,7 @@ Install **PlyFS & CowGit `v0.5.7+`** so `cowgit` is on your `PATH`:
   ```
 - **Windows (Full GPL Setup with WinFsp & GPL Backends)**:
   ```powershell
-  irm https://plyfs.github.io/install-full.ps1 | iex
+  curl.exe -fsSL https://plyfs.github.io/install-full.ps1 -o $env:TEMP\plyfs-install.ps1; powershell -ExecutionPolicy Bypass -File $env:TEMP\plyfs-install.ps1
   ```
 - **macOS / Linuxbrew (Homebrew)**:
   ```bash
@@ -38,7 +38,7 @@ Verify: `cowgit --version` (should print `cowgit 0.5.7` or newer).
 
 ### Quickest Zero-Friction Setup (All Clients)
 
-Check detected clients and runtime readiness, then register the 19-tool MCP server in one command:
+Check detected clients and runtime readiness, then register the 30-tool MCP server in one command:
 
 ```bash
 cowgit setup                  # inspect detected clients, engine, plyfs CLI, and env tool

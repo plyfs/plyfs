@@ -11,6 +11,7 @@
 #include "cowgit_git.h"
 #include "cowgit_json.h"
 #include "cowgit_mcp.h"
+#include "cowgit_plaza.h"
 #include "cowgit_shim.h"
 #include "cowgit_store.h"
 #ifdef _WIN32
@@ -417,6 +418,32 @@ uint64_t entry_upper_disk_bytes(const StoreEntry &e) {
         if (eq != std::string::npos && eq + 1 < spec.size()) {
             total += dir_physical_bytes(path_from_utf8(spec.substr(eq + 1)));
         }
+    }
+    return total;
+}
+
+uint64_t entry_scratch_disk_bytes(const StoreEntry &e) {
+    uint64_t total = 0;
+    std::error_code ec;
+    auto dir_bytes = [&](const fs::path &dir) {
+        if (dir.empty() || !fs::exists(dir, ec)) return;
+        for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+             it != end; it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            if (it->is_regular_file(ec)) {
+                auto sz = it->file_size(ec);
+                if (!ec) total += static_cast<uint64_t>(sz);
+            }
+        }
+    };
+    for (const auto &spec : e.scratch_submounts) {
+        const auto eq = spec.find('=');
+        if (eq != std::string::npos && eq + 1 < spec.size()) {
+            dir_bytes(path_from_utf8(spec.substr(eq + 1)));
+        }
+    }
+    if (!e.store_dir_abs.empty()) {
+        dir_bytes(path_from_utf8(e.store_dir_abs) / "scratch");
     }
     return total;
 }
@@ -2383,18 +2410,21 @@ int cmd_worktree(const std::vector<std::string> &args,
                 if (e.kind != EntryKind::Worktree) continue;
                 const MountStatus st = engine_status(e);
                 const uint64_t ubytes = entry_upper_disk_bytes(e);
-                total_upper_bytes += ubytes;
+                const uint64_t sbytes = entry_scratch_disk_bytes(e);
+                total_upper_bytes += ubytes + sbytes;
                 if (!first) std::printf(", ");
                 first = false;
                 const std::string ds = e.desired_state.empty() ? "mounted" : e.desired_state;
-                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s, \"desired_state\": %s, \"upper_bytes\": %llu, \"upper_human\": %s}",
+                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s, \"desired_state\": %s, \"upper_bytes\": %llu, \"upper_human\": %s, \"scratch_bytes\": %llu, \"scratch_human\": %s}",
                             json::quote(e.id).c_str(),
                             json::quote(e.mount_point_abs).c_str(),
                             json::quote(e.branch).c_str(),
                             st.mounted ? "true" : "false",
                             json::quote(ds).c_str(),
                             static_cast<unsigned long long>(ubytes),
-                            json::quote(format_human_bytes(ubytes)).c_str());
+                            json::quote(format_human_bytes(ubytes)).c_str(),
+                            static_cast<unsigned long long>(sbytes),
+                            json::quote(format_human_bytes(sbytes)).c_str());
             }
             std::printf("], \"total_upper_bytes\": %llu, \"total_upper_human\": %s",
                         static_cast<unsigned long long>(total_upper_bytes),
@@ -2413,12 +2443,14 @@ int cmd_worktree(const std::vector<std::string> &args,
                 if (e.kind != EntryKind::Worktree) continue;
                 const MountStatus st = engine_status(e);
                 const uint64_t ubytes = entry_upper_disk_bytes(e);
-                total_upper_bytes += ubytes;
+                const uint64_t sbytes = entry_scratch_disk_bytes(e);
+                total_upper_bytes += ubytes + sbytes;
                 const bool wants_mount = (e.desired_state != "unmounted");
                 if (!st.mounted && wants_mount) ++pending_remount;
-                std::printf("%-36s  %-9s  %9s  %-16s  %s\n",
+                std::printf("%-36s  %-9s  UPPER:%9s  SCRATCH:%9s  %-16s  %s\n",
                             e.id.c_str(), st.mounted ? "mounted" : "unmounted",
                             format_human_bytes(ubytes).c_str(),
+                            format_human_bytes(sbytes).c_str(),
                             e.branch.empty() ? "(detached)" : e.branch.c_str(),
                             e.mount_point_abs.c_str());
             }
@@ -5018,6 +5050,7 @@ int main(int argc, char **argv) {
     if (cmd == "run") return cmd_run(sub, explicit_store_dir, as_json);
     if (cmd == "worktree") return cmd_worktree(sub, explicit_store_dir, as_json);
     if (cmd == "env") return cmd_env(sub, explicit_store_dir, as_json);
+    if (cmd == "plaza" || cmd == "lease") return cmd_plaza(sub, explicit_store_dir, as_json);
     if (cmd == "slab") return cmd_slab(sub, explicit_store_dir, as_json);
     if (cmd == "salvage") return cmd_salvage(sub, explicit_store_dir, as_json);
     if (cmd == "trash") return cmd_trash(sub, explicit_store_dir, as_json);

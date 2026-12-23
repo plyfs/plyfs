@@ -7,6 +7,7 @@
  */
 
 #include "cowgit_mcp.h"
+#include "cowgit_plaza.h"
 
 #include "cowgit_config.h"
 #include "cowgit_diff.h"
@@ -298,6 +299,69 @@ std::string build_tools_list_json() {
         "\"description\":\"Read-only inspection of plyfs-env tool availability, global ~/.plyfs/store/env cache entries, and heavy dependency directories (node_modules, .venv, target, etc.) in base_repo.\","
         "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
         "\"base_repo\":{\"type\":\"string\",\"description\":\"Optional path to the repository to scan for heavy dependency directories (defaults to current working directory).\"}"
+        "}}}"
+        ",{\"name\":\"plaza_claim\","
+        "\"description\":\"Claim a local file/directory scope lease in .cowgit/plaza/ to coordinate parallel agents (T1 non-blocking vs T2 conflict detection).\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"agent\",\"scope\"],\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository.\"},"
+        "\"agent\":{\"type\":\"string\",\"description\":\"Agent identifier.\"},"
+        "\"worktree_id\":{\"type\":\"string\",\"description\":\"Optional worktree or sandbox ID.\"},"
+        "\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"List of relative file/directory scopes to lease.\"},"
+        "\"summary\":{\"type\":\"string\",\"description\":\"Short one-line summary of planned work.\"},"
+        "\"ttl_sec\":{\"type\":\"integer\",\"description\":\"Lease TTL in seconds (default 3600).\"},"
+        "\"force\":{\"type\":\"boolean\",\"description\":\"Override T2 conflict (default false).\"}"
+        "}}},"
+        "{\"name\":\"plaza_release\","
+        "\"description\":\"Release active plaza lease(s) by lease_id, agent name, or worktree_id.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\"],\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository.\"},"
+        "\"target\":{\"type\":\"string\",\"description\":\"Lease ID, agent name, or worktree ID to release.\"}"
+        "}}},"
+        "{\"name\":\"plaza_status\","
+        "\"description\":\"Read active agent leases and the rolling 20-entry plaza feed (<300 tokens).\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository.\"},"
+        "\"limit\":{\"type\":\"integer\",\"description\":\"Max feed entries to return (default 20).\"}"
+        "}}},"
+        "{\"name\":\"plaza_post\","
+        "\"description\":\"Post a structured message (LEASE, CROSS_NOTICE, NEED_ACTION, MERGED) to the local plaza rolling feed.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"type\",\"agent\",\"summary\"],\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository.\"},"
+        "\"type\":{\"type\":\"string\",\"description\":\"Message type: LEASE | CROSS_NOTICE | NEED_ACTION | MERGED.\"},"
+        "\"agent\":{\"type\":\"string\",\"description\":\"Agent identifier.\"},"
+        "\"worktree_id\":{\"type\":\"string\",\"description\":\"Optional worktree or sandbox ID.\"},"
+        "\"summary\":{\"type\":\"string\",\"description\":\"Short message summary.\"},"
+        "\"scope\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional affected paths.\"}"
+        "}}},"
+        "{\"name\":\"env_status_du\","
+        "\"description\":\"Report physical UPPER and SCRATCH disk usage across all worktrees/sandboxes in base_repo plus soft-quota status.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"base_repo\":{\"type\":\"string\",\"description\":\"Path to the base Git repository.\"}"
+        "}}},"
+        "{\"name\":\"env_park\","
+        "\"description\":\"Archive/park a heavy dependency directory (e.g. node_modules, target) via native plyfs-env to reclaim disk space.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Directory path to park.\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 120000).\"}"
+        "}}},"
+        "{\"name\":\"env_wake\","
+        "\"description\":\"Restore/wake a previously parked dependency directory via native plyfs-env.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Directory path to wake.\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 120000).\"}"
+        "}}},"
+        "{\"name\":\"env_npm_ci\","
+        "\"description\":\"Run cached npm ci via native plyfs-env with COW deduplication and timeout guard.\","
+        "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+        "\"cwd\":{\"type\":\"string\",\"description\":\"Project directory containing package-lock.json.\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 180000).\"}"
+        "}}},"
+        "{\"name\":\"env_dedup\","
+        "\"description\":\"Run native plyfs-env dedup across a workspace or store to reclaim duplicate dependency blocks.\","
+        "\"inputSchema\":{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"Directory path to deduplicate.\"},"
+        "\"dry_run\":{\"type\":\"boolean\",\"description\":\"Preview savings without modifying files (default false).\"},"
+        "\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Execution timeout in milliseconds (default 120000).\"}"
         "}}}"
         "]}";
 }
@@ -751,6 +815,164 @@ std::string handle_tool_call(const std::string &tool_name,
            << ",\"truncated\":" << (trunc ? "true" : "false")
            << ",\"content\":" << json::quote(content) << "}";
         return make_tool_result(os.str(), false);
+    }
+
+
+    if (tool_name == "plaza_claim" || tool_name == "plaza_release" ||
+        tool_name == "plaza_status" || tool_name == "plaza_post") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+        std::string out_json, perr;
+        bool ok = false;
+        if (tool_name == "plaza_claim") {
+            std::string agent, worktree_id, summary;
+            std::vector<std::string> scope;
+            long long ttl = 3600;
+            bool force = false;
+            json::get_string(args_json, "agent", &agent);
+            json::get_string(args_json, "worktree_id", &worktree_id);
+            json::get_string(args_json, "summary", &summary);
+            json::get_string_array(args_json, "scope", &scope);
+            json::get_int64(args_json, "ttl_sec", &ttl);
+            json::get_bool(args_json, "force", &force);
+            ok = plaza_claim_lease(cg_root, agent, worktree_id, scope, summary, ttl, force, &out_json, &perr);
+        } else if (tool_name == "plaza_release") {
+            std::string target;
+            json::get_string(args_json, "target", &target);
+            ok = plaza_release_lease(cg_root, target, &out_json, &perr);
+        } else if (tool_name == "plaza_status") {
+            long long limit = 20;
+            json::get_int64(args_json, "limit", &limit);
+            ok = plaza_get_status(cg_root, limit > 0 ? static_cast<std::size_t>(limit) : 20, &out_json, &perr);
+        } else if (tool_name == "plaza_post") {
+            std::string type, agent, worktree_id, summary;
+            std::vector<std::string> scope;
+            json::get_string(args_json, "type", &type);
+            json::get_string(args_json, "agent", &agent);
+            json::get_string(args_json, "worktree_id", &worktree_id);
+            json::get_string(args_json, "summary", &summary);
+            json::get_string_array(args_json, "scope", &scope);
+            ok = plaza_post_message(cg_root, type, agent, worktree_id, summary, scope, &out_json, &perr);
+        }
+        if (!out_json.empty()) {
+            return make_tool_result(out_json, !ok);
+        }
+        return make_structured_error_result("ERR_PLAZA", perr, "auto_retry", "check_arguments", "Verify plaza tool arguments.");
+    }
+
+    if (tool_name == "env_status_du") {
+        std::string base_repo;
+        json::get_string(args_json, "base_repo", &base_repo);
+        const fs::path cg_root = resolve_store_root_for_list(base_repo, explicit_store_dir);
+        std::vector<StoreEntry> entries;
+        load_registry(cg_root, &entries);
+        auto dir_size = [](const fs::path &dir) -> std::uint64_t {
+            std::uint64_t bytes = 0;
+            std::error_code ec;
+            if (dir.empty() || !fs::exists(dir, ec)) return 0;
+            for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+                 it != end; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (it->is_regular_file(ec)) {
+                    auto sz = it->file_size(ec);
+                    if (!ec) bytes += static_cast<std::uint64_t>(sz);
+                }
+            }
+            return bytes;
+        };
+        std::uint64_t total_upper = 0, total_scratch = 0;
+        std::ostringstream os;
+        os << "{\"ok\":true,\"entries\":[";
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto &e = entries[i];
+            const std::uint64_t ub = dir_size(path_from_utf8(e.cow_dir_abs));
+            std::uint64_t sb = 0;
+            for (const auto &spec : e.scratch_submounts) {
+                const auto eq = spec.find('=');
+                if (eq != std::string::npos && eq + 1 < spec.size()) {
+                    sb += dir_size(path_from_utf8(spec.substr(eq + 1)));
+                }
+            }
+            if (!e.store_dir_abs.empty()) {
+                sb += dir_size(path_from_utf8(e.store_dir_abs) / "scratch");
+            }
+            total_upper += ub;
+            total_scratch += sb;
+            if (i > 0) os << ",";
+            os << "{\"id\":" << json::quote(e.id)
+               << ",\"kind\":" << json::quote(entry_kind_name(e.kind))
+               << ",\"upper_bytes\":" << ub
+               << ",\"scratch_bytes\":" << sb << "}";
+        }
+        constexpr std::uint64_t kSoftQuotaBytes = 50ULL * 1024ULL * 1024ULL * 1024ULL;
+        const bool quota_exceeded = (total_upper + total_scratch) >= kSoftQuotaBytes;
+        os << "],\"total_upper_bytes\":" << total_upper
+           << ",\"total_scratch_bytes\":" << total_scratch
+           << ",\"total_bytes\":" << (total_upper + total_scratch)
+           << ",\"soft_quota_bytes\":" << kSoftQuotaBytes
+           << ",\"quota_warning\":" << (quota_exceeded ? "true" : "false") << "}";
+        return make_tool_result(os.str(), false);
+    }
+
+    if (tool_name == "env_park" || tool_name == "env_wake" ||
+        tool_name == "env_npm_ci" || tool_name == "env_dedup") {
+        auto resolve_env_bin = []() -> std::string {
+            std::error_code ec;
+            const fs::path exe = current_executable_path();
+            if (!exe.empty()) {
+#ifdef _WIN32
+                const fs::path sibling = exe.parent_path() / "plyfs-env.exe";
+#else
+                const fs::path sibling = exe.parent_path() / "plyfs-env";
+#endif
+                if (fs::is_regular_file(sibling, ec)) return to_generic_string(sibling);
+            }
+            return "plyfs-env";
+        };
+        const std::string env_bin = resolve_env_bin();
+        long long timeout_ms = (tool_name == "env_npm_ci") ? 180000 : 120000;
+        json::get_int64(args_json, "timeout_ms", &timeout_ms);
+        if (timeout_ms < 1000) timeout_ms = 1000;
+        if (timeout_ms > 600000) timeout_ms = 600000;
+
+        std::vector<std::string> argv = {env_bin};
+        std::string cwd;
+        if (tool_name == "env_park" || tool_name == "env_wake") {
+            std::string target_path;
+            json::get_string(args_json, "path", &target_path);
+            if (target_path.empty()) {
+                return make_structured_error_result("ERR_INVALID_ARGUMENT", "path is required", "auto_retry", "pass_path", "Pass the directory path to park/wake.");
+            }
+            argv.push_back(tool_name == "env_park" ? "park" : "wake");
+            argv.push_back(target_path);
+        } else if (tool_name == "env_npm_ci") {
+            json::get_string(args_json, "cwd", &cwd);
+            argv.push_back("npm");
+            argv.push_back("ci");
+        } else if (tool_name == "env_dedup") {
+            std::string target_path;
+            bool dry_run = false;
+            json::get_string(args_json, "path", &target_path);
+            json::get_bool(args_json, "dry_run", &dry_run);
+            if (target_path.empty()) {
+                return make_structured_error_result("ERR_INVALID_ARGUMENT", "path is required", "auto_retry", "pass_path", "Pass the directory path to dedup.");
+            }
+            argv.push_back("dedup");
+            if (dry_run) argv.push_back("--dry-run");
+            argv.push_back(target_path);
+        }
+        const ProcessResult proc = run_process(argv, cwd, static_cast<int>(timeout_ms));
+        bool trunc_out = false, trunc_err = false;
+        const std::string out_s = truncate_output_bounded(proc.stdout_str, 16384, &trunc_out);
+        const std::string err_s = truncate_output_bounded(proc.stderr_str, 8192, &trunc_err);
+        std::ostringstream os;
+        os << "{\"ok\":" << (proc.exit_code == 0 ? "true" : "false")
+           << ",\"tool\":" << json::quote(tool_name)
+           << ",\"exit_code\":" << proc.exit_code
+           << ",\"stdout\":" << json::quote(out_s)
+           << ",\"stderr\":" << json::quote(err_s) << "}";
+        return make_tool_result(os.str(), proc.exit_code != 0);
     }
 
     if (tool_name == "env_status") {
