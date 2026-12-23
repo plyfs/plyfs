@@ -110,7 +110,7 @@ class NpmCasProxy:
                 return True
 
             def _handle_request(self, head_only: bool = False) -> None:
-                if self.path == "/__plyfs_health":
+                if self.path.split("?", 1)[0] == "/__plyfs_health":
                     with proxy._stats_lock:
                         payload = json.dumps({"ok": True, "upstream": proxy.upstream, "stats": dict(proxy.stats)}).encode("utf-8")
                     self.send_response(200)
@@ -172,10 +172,16 @@ class NpmCasProxy:
                         with os.fdopen(fd, "wb") as f:
                             f.write(body)
                         os.replace(tmp_name, data_path)
-                        meta_path.write_text(
-                            json.dumps({"path": self.path, "content_type": ctype, "size": len(body)}) + "\n",
-                            encoding="utf-8",
-                        )
+                        mfd, mtmp = tempfile.mkstemp(dir=proxy.cache_dir, prefix=".tmp-meta-")
+                        try:
+                            with os.fdopen(mfd, "w", encoding="utf-8") as mf:
+                                mf.write(json.dumps({"path": self.path, "content_type": ctype, "size": len(body)}) + "\n")
+                            os.replace(mtmp, meta_path)
+                        except Exception:
+                            try:
+                                os.unlink(mtmp)
+                            except OSError:
+                                pass
                     except Exception:
                         try:
                             os.unlink(tmp_name)

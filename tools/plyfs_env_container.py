@@ -224,7 +224,8 @@ def unpack_container(
                 except Exception:
                     pass
                 finally:
-                    for p in (raw_tmp, uncomp_tmp):
+                    cleanup = (raw_tmp, uncomp_tmp) if used_preflate else (raw_tmp, uncomp_tmp, recon_tmp)
+                    for p in cleanup:
                         try:
                             if p.exists():
                                 p.unlink()

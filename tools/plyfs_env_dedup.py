@@ -167,7 +167,7 @@ def dedup_directory(
                 if not is_linux:
                     continue
                 deduped, err = _dedupe_pair_linux(src, dst, size)
-                if err in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL, errno.EXDEV):
+                if err in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV):
                     unsupported_fs = True
                     continue
                 if err != 0:

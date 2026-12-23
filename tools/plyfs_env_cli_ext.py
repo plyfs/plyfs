@@ -211,12 +211,15 @@ def register_wave2_3_subparsers(
         parked_items: list[dict] = []
         reclaimed_bytes = 0
         if args.apply and not args.dry_run:
+            import shutil as _shutil
             park_dir = default_store_root() / "parked"
             park_dir.mkdir(parents=True, exist_ok=True)
+            use_sqsh = _shutil.which("mksquashfs") is not None and not args.tar
+            run_ts = int(time.time())
             for idx, item in enumerate(candidates):
                 src_p = Path(item["path"])
-                ext = ".tar.gz" if args.tar else ".sqsh"
-                safe_tag = f"{src_p.parent.name}_{src_p.name}_{idx}"
+                ext = ".sqsh" if use_sqsh else ".tar.gz"
+                safe_tag = f"{src_p.parent.name}_{src_p.name}_{run_ts}_{idx}"
                 out_arc = park_dir / f"{safe_tag}{ext}"
                 ns = argparse.Namespace(
                     source=str(src_p),
