@@ -16,6 +16,13 @@
 #include <fcntl.h>
 #include <mutex>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#ifndef FICLONE
+#  define FICLONE _IOW(0x94, 9, int)
+#endif
+#endif
 
 #ifndef RENAME_NOREPLACE
 #  define RENAME_NOREPLACE (1 << 0)
@@ -101,6 +108,12 @@ bool write_exact_fd(int fd, const void *buf, size_t len, int *errno_out) {
 }
 
 int copy_regular_fd(int src_fd, int dst_fd) {
+#ifdef __linux__
+    // Fast CoW reflink on XFS/Btrfs; falls back transparently on EXDEV/EOPNOTSUPP.
+    if (::ioctl(dst_fd, FICLONE, src_fd) == 0) {
+        return 0;
+    }
+#endif
     std::vector<uint8_t> buf(65536);
     for (;;) {
         const ssize_t n = ::read(src_fd, buf.data(), buf.size());
@@ -188,7 +201,6 @@ int copy_dir_tree_fd(int src_dir_fd, int dst_dir_fd) {
             if (crc != 0) return crc;
             struct timespec ts[2]{st.st_atim, st.st_mtim};
             ::futimens(dfd.get(), ts);
-            ::fsync(dfd.get());
         }
     }
     return 0;
@@ -2504,7 +2516,33 @@ int OverlayStore::rmdir_path(const char *fuse_path) {
     const ScratchMount *sm = nullptr;
     std::vector<std::string> rel;
     if (match_scratch_locked(segs, &sm, &rel)) {
-        if (rel.empty()) return -EBUSY;
+        if (rel.empty()) {
+            // Issue #48: allow `rm -rf <scratch_dir>` / `cargo clean` to succeed once
+            // contents are removed instead of failing with -EBUSY on the submount root.
+            ScopedFd dup_root(::openat(sm->root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (dup_root.get() < 0) return -errno;
+            const int raw_r = dup_root.release();
+            DIR *rdp = ::fdopendir(raw_r);
+            if (!rdp) {
+                const int saved = errno;
+                ::close(raw_r);
+                return -saved;
+            }
+            DirCloser rdc{rdp};
+            while (true) {
+                errno = 0;
+                struct dirent *rde = ::readdir(rdp);
+                if (!rde) {
+                    if (errno != 0) return -errno;
+                    break;
+                }
+                if (std::strcmp(rde->d_name, ".") != 0 &&
+                    std::strcmp(rde->d_name, "..") != 0) {
+                    return -ENOTEMPTY;
+                }
+            }
+            return 0;
+        }
         int pfd = -1;
         std::vector<std::string> parent_rel(rel.begin(), rel.end() - 1);
         const int rc = open_scratch_dir_locked(sm->root_fd, parent_rel, &pfd);
@@ -3035,6 +3073,167 @@ int OverlayStore::rollback_snapshot(const std::string &snapshots_dir,
     if (clr_rc != 0) return clr_rc;
 
     return copy_dir_tree_fd(snap_upper_fd.get(), upper_fd_);
+}
+
+int OverlayStore::delete_snapshot(const std::string &snapshots_dir,
+                                  const std::string &name) {
+    if (snapshots_dir.empty() || !is_valid_snapshot_name(name)) {
+        return -EINVAL;
+    }
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    const std::string snap_dir = snapshots_dir + "/" + name;
+    struct stat mst{}, ust{};
+    if (::lstat((snap_dir + "/snapshot.meta").c_str(), &mst) != 0 ||
+        !S_ISREG(mst.st_mode) ||
+        ::lstat((snap_dir + "/upper").c_str(), &ust) != 0 ||
+        !S_ISDIR(ust.st_mode)) {
+        return -ENOENT;
+    }
+    const std::string del_dir =
+        snapshots_dir + "/.del-" + name + "-" + std::to_string(::getpid()) +
+        "-" + std::to_string(tmp_seq_.fetch_add(1));
+    if (::rename(snap_dir.c_str(), del_dir.c_str()) != 0) {
+        return -errno;
+    }
+    ScopedFd dfd(::open(del_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (dfd.get() >= 0) {
+        const int clr_rc = clear_dir_tree_fd(dfd.get());
+        dfd.reset(-1);
+        if (clr_rc != 0) return clr_rc;
+    }
+    return ::rmdir(del_dir.c_str()) == 0 ? 0 : -errno;
+}
+
+namespace {
+
+int collect_upper_dirty_fd(int dir_fd,
+                           const std::string &prefix,
+                           std::vector<OverlayStore::UpperDirtyEntry> *entries_out,
+                           std::size_t max_entries,
+                           std::size_t *total_out,
+                           uint64_t *total_bytes_out) {
+    ScopedFd dup_fd(::openat(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dup_fd.get() < 0) return -errno;
+    const int raw = dup_fd.release();
+    DIR *dp = ::fdopendir(raw);
+    if (!dp) {
+        const int saved = errno;
+        ::close(raw);
+        return -saved;
+    }
+    DirCloser dc{dp};
+
+    std::vector<std::string> names;
+    while (true) {
+        errno = 0;
+        struct dirent *de = ::readdir(dp);
+        if (!de) {
+            if (errno != 0) return -errno;
+            break;
+        }
+        const std::string name = de->d_name;
+        if (name == "." || name == "..") continue;
+        if (is_copyup_temp_name(name)) continue;
+        names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+
+    for (const auto &name : names) {
+        struct stat st{};
+        if (::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        const std::string rel = prefix.empty() ? name : (prefix + "/" + name);
+        uint64_t phys = 0;
+        if (S_ISREG(st.st_mode)) {
+            phys = st.st_blocks > 0 ? static_cast<uint64_t>(st.st_blocks) * 512ULL
+                                    : static_cast<uint64_t>(st.st_size);
+        }
+        char kind = 'F';
+        if (name == kOpaqueMarker) {
+            kind = 'O';
+        } else if (name.size() > 3 && ends_with(name, kWhiteoutSuffix)) {
+            kind = 'W';
+        } else if (S_ISDIR(st.st_mode)) {
+            kind = 'D';
+        } else if (S_ISLNK(st.st_mode)) {
+            kind = 'L';
+        }
+        if (total_out) ++(*total_out);
+        if (total_bytes_out) *total_bytes_out += phys;
+        if (entries_out && entries_out->size() < max_entries) {
+            entries_out->push_back(OverlayStore::UpperDirtyEntry{rel, kind, phys});
+        }
+        if (S_ISDIR(st.st_mode)) {
+            ScopedFd sub(::openat(dir_fd, name.c_str(),
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (sub.get() >= 0) {
+                const int rc = collect_upper_dirty_fd(sub.get(), rel, entries_out,
+                                                      max_entries, total_out, total_bytes_out);
+                if (rc != 0) return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+int OverlayStore::list_upper_dirty(std::vector<UpperDirtyEntry> *entries_out,
+                                   std::size_t max_entries,
+                                   std::size_t *total_out,
+                                   uint64_t *total_bytes_out) const {
+    if (entries_out) entries_out->clear();
+    if (total_out) *total_out = 0;
+    if (total_bytes_out) *total_bytes_out = 0;
+
+    std::shared_lock<std::shared_mutex> lk(mu_);
+    if (upper_fd_ < 0) return -EBADF;
+
+#ifdef PLYFS_HAVE_SLAB_BACKEND
+    if (use_slab_ && slab_) {
+        std::vector<std::wstring> stack;
+        stack.push_back(L"/");
+        while (!stack.empty()) {
+            const std::wstring cur = stack.back();
+            stack.pop_back();
+            std::vector<::DirEntry> dents;
+            if (slab_->readdir(cur, &dents) != 0) continue;
+            std::sort(dents.begin(), dents.end(),
+                      [](const ::DirEntry &a, const ::DirEntry &b) { return a.name < b.name; });
+            for (const auto &d : dents) {
+                if (d.name == L"." || d.name == L"..") continue;
+                const std::wstring child_w = (cur == L"/") ? (L"/" + d.name) : (cur + L"/" + d.name);
+                const std::string rel = wide_to_utf8_ovl(child_w.substr(1));
+                const std::string leaf = wide_to_utf8_ovl(d.name);
+                ::FileStat fst{};
+                struct stat pst{};
+                const bool have_st = (slab_->stat(child_w, &fst) == 0);
+                if (have_st) slab_stat_to_posix_locked(fst, &pst);
+                const bool is_dir = have_st && S_ISDIR(pst.st_mode);
+                const bool is_lnk = have_st && S_ISLNK(pst.st_mode);
+                const uint64_t sz = (have_st && S_ISREG(pst.st_mode)) ? static_cast<uint64_t>(pst.st_size) : 0;
+                char kind = 'F';
+                if (leaf == kOpaqueMarker) kind = 'O';
+                else if (leaf.size() > 3 && ends_with(leaf, kWhiteoutSuffix)) kind = 'W';
+                else if (is_dir) kind = 'D';
+                else if (is_lnk) kind = 'L';
+                if (total_out) ++(*total_out);
+                if (total_bytes_out) *total_bytes_out += sz;
+                if (entries_out && entries_out->size() < max_entries) {
+                    entries_out->push_back(UpperDirtyEntry{rel, kind, sz});
+                }
+                if (is_dir) {
+                    stack.push_back(child_w);
+                }
+            }
+        }
+        return 0;
+    }
+#endif
+
+    return collect_upper_dirty_fd(upper_fd_, "", entries_out, max_entries,
+                                  total_out, total_bytes_out);
 }
 
 } // namespace plyfs_fuse
