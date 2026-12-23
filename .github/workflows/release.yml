@@ -464,13 +464,14 @@ jobs:
           fi
       - name: Generate and Ed25519-sign update manifests (when signing key is configured)
         env:
-          PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX: ${{ secrets.PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX }}
+          PLYFS_UPDATE_SIGNING_KEY: ${{ secrets.PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX }}
         run: |
           set -euo pipefail
-          if [[ -z "${PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX:-}" ]]; then
+          if [[ -z "${PLYFS_UPDATE_SIGNING_KEY:-}" ]]; then
             echo "Notice: PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX is not set; skipping signed update manifest generation."
             exit 0
           fi
+          python3 -c "import cryptography" 2>/dev/null || python3 -m pip install --quiet --break-system-packages cryptography
           VER="${GITHUB_REF_NAME#v}"
           CHAN="stable"
           if [[ "${{ steps.mode.outputs.prerelease }}" == "true" ]]; then CHAN="beta"; fi
@@ -481,11 +482,10 @@ jobs:
                 --version "$VER" \
                 --channel "$CHAN" \
                 --edition "$ED" \
-                --installer "$SETUP_EXE" \
-                --download-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
+                --win-x64-file "$SETUP_EXE" \
+                --win-x64-url "https://github.com/plyfs/plyfs/releases/download/v${VER}/plyfs-setup-${VER}-x64.exe" \
                 --release-notes-url "https://github.com/plyfs/plyfs/releases/tag/v${VER}" \
                 --key-id release-2026 \
-                --private-key-env PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX \
                 --out "release-assets/${CHAN}-${ED}.json"
             done
           fi
