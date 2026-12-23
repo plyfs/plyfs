@@ -39,6 +39,7 @@ set(COWGIT_SOURCES
     "${PLYFS_ROOT}/src/cowgit/cowgit_git.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_diff.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_mcp.cpp"
+    "${PLYFS_ROOT}/src/cowgit/cowgit_plaza.cpp"
     "${PLYFS_ROOT}/src/cowgit/cowgit_shim.cpp"
     "${COWGIT_ENGINE_SOURCE}"
     "${PLYFS_ROOT}/src/cowgit/cowgit_main.cpp"
