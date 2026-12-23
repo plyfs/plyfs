@@ -6,6 +6,7 @@
 namespace plyfs_env {
 
 namespace {
+#if !defined(_WIN32) && !defined(__APPLE__)
 std::string detect_linux_fstype(const fs::path &target) {
     std::error_code ec;
     fs::path p = fs::weakly_canonical(target, ec);
@@ -29,6 +30,7 @@ std::string detect_linux_fstype(const fs::path &target) {
     }
     return best_fs;
 }
+#endif
 }  // namespace
 
 Json devdrive_status(const fs::path &path) {

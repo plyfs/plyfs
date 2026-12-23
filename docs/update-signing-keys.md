@@ -40,8 +40,9 @@ In `plyfs/plyfs` **Settings -> Secrets and variables -> Actions**:
    - `PLYFS_UPDATE_BACKUP_PUBKEY_HEX` = contents of `backup-offline-2026.public.hex`
 2. **Secrets** (protected `release` Environment recommended):
    - `PLYFS_UPDATE_RELEASE_PRIVATE_KEY_HEX` = contents of `release-2026.private.hex`
+   - `PLYFS_PAGES_DEPLOY_TOKEN` = fine-grained PAT (Contents: Read & Write on `plyfs/plyfs.github.io`) to auto-publish signed `updates/*.json{,.sig}` on tag release
 
-When `release.yml` runs on a tag (`vX.Y.Z` or `vX.Y.Z-rc.1`), the `publish` job automatically generates and signs `<stable|beta>-mit.json` and `<stable|beta>-mit.json.sig` via `tools/release/generate_update_manifest.py` and attaches them to the GitHub Release.
+When `release.yml` runs on a tag (`vX.Y.Z` or `vX.Y.Z-rc.1`), the `publish` job automatically generates and signs `<stable|beta>-mit.json(.sig)` and `<stable|beta>-full-gpl.json(.sig)` via `tools/release/generate_update_manifest.py` and attaches them to the GitHub Release.
 
 ## 4. Publishing Manifests to `plyfs.github.io/updates/`
 
