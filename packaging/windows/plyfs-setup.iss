@@ -1606,7 +1606,7 @@ begin
   // Copy only the minimal privileged service closure (service + worker + runtime DLLs + plugins);
   // user-side CLI, Manager, Control SDK, and Explorer shell binaries stay exclusively in {app}\bin.
   Ok := Exec(SysDir + '\robocopy.exe',
-    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-sshfs.exe cowgit.exe git-cow.exe plyfs-rescue.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
+    '"' + SrcDir + '" "' + DstDir + '" /MIR /IS /IT /XF plyfs.exe plyfs-sshfs.exe cowgit.exe git-cow.exe plyfs-rescue.exe plyfs-env.exe plyfs-manager.exe plyfs-control-sdk.dll plyfs-shell-command.dll plyfs-shell-open.exe plyfs-shell-register.exe *.plyfs-old.* /R:2 /W:1 /NFL /NDL /NJH /NJS /NP',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Robocopy returns 0..7 for success, >=8 for errors.
   Result := Ok and (ResultCode >= 0) and (ResultCode <= 7);
