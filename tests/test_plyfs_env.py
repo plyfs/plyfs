@@ -437,6 +437,49 @@ class Wave2Tests(unittest.TestCase):
         self.assertFalse(old_nm.exists())
         self.assertTrue(new_nm.is_dir())
 
+    def test_windows_refs_dedup_struct_chunking_and_dispatch(self):
+        import ctypes
+        import errno
+        from unittest import mock
+
+        sys.path.insert(0, str(CLI.parent))
+        import plyfs_env_dedup as ded
+
+        # 64-bit x64 DUPLICATE_EXTENTS_DATA must be 32 bytes
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(ded.DuplicateExtentsData), 32)
+        self.assertEqual(ded.FSCTL_DUPLICATE_EXTENTS_TO_FILE, 0x00098344)
+        self.assertEqual(ded.FSCTL_SET_SPARSE, 0x000900C4)
+
+        # Cluster alignment math (4 KiB and 64 KiB clusters, tail rounding, >16 MiB chunking)
+        self.assertEqual(ded.compute_refs_aligned_chunks(5000, 4096), [(0, 8192)])
+        self.assertEqual(ded.compute_refs_aligned_chunks(65536, 65536), [(0, 65536)])
+        self.assertEqual(ded.compute_refs_aligned_chunks(70000, 65536), [(0, 131072)])
+        big = ded.compute_refs_aligned_chunks(20 * 1024 * 1024, 65536)
+        self.assertEqual(big, [(0, 16 * 1024 * 1024), (16 * 1024 * 1024, 4 * 1024 * 1024)])
+
+        # Mocked Windows dispatch: non-ReFS sets unsupported_fs=True; ReFS reports saved_bytes
+        d = self.root / "win_refs_mock"
+        d.mkdir()
+        payload = b"REFS-MOCK-DATA-0123456789ABCDEF" * 2048
+        (d / "x.bin").write_bytes(payload)
+        (d / "y.bin").write_bytes(payload)
+
+        with mock.patch.object(ded.platform, "system", return_value="Windows"), \
+             mock.patch.object(ded, "_dedupe_pair_windows", return_value=(0, errno.EOPNOTSUPP)):
+            r_ntfs = ded.dedup_directory(d, cooldown_sec=0)
+            self.assertTrue(r_ntfs["ok"])
+            self.assertTrue(r_ntfs["unsupported_fs"])
+            self.assertEqual(r_ntfs["deduped_files"], 0)
+
+        with mock.patch.object(ded.platform, "system", return_value="Windows"), \
+             mock.patch.object(ded, "_dedupe_pair_windows", return_value=(len(payload), 0)):
+            r_refs = ded.dedup_directory(d, cooldown_sec=0)
+            self.assertTrue(r_refs["ok"])
+            self.assertFalse(r_refs["unsupported_fs"])
+            self.assertEqual(r_refs["deduped_files"], 1)
+            self.assertEqual(r_refs["saved_bytes"], len(payload))
+
 
 class Wave3Tests(unittest.TestCase):
     def setUp(self):
