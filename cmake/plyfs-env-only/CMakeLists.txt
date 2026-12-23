@@ -23,8 +23,12 @@ add_library(plyfs_env_core STATIC
     "${PLYFS_ROOT}/src/env/env_container.cpp"
     "${PLYFS_ROOT}/src/env/env_npm_proxy.cpp"
     "${PLYFS_ROOT}/src/env/env_devdrive.cpp"
+    "${PLYFS_ROOT}/src/env/env_idx02_c.cpp"
+    "${PLYFS_ROOT}/src/env/env_fingerprint.cpp"
+    "${PLYFS_ROOT}/src/env/env_cas.cpp"
+    "${PLYFS_ROOT}/src/env/env_memo.cpp"
 )
-target_include_directories(plyfs_env_core PUBLIC "${PLYFS_ROOT}/src/env")
+target_include_directories(plyfs_env_core PUBLIC "${PLYFS_ROOT}/src/env" "${PLYFS_ROOT}/include")
 target_link_libraries(plyfs_env_core PUBLIC Threads::Threads)
 if(WIN32)
     target_link_libraries(plyfs_env_core PUBLIC ws2_32)
