@@ -177,11 +177,11 @@ cmake --install "$WORK/bld-backends"
 
 FUSE_REQ_ARCFMT="ON"
 FUSE_INSTALL_FASTGIT="ON"
-LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit plyfs-fastgit"
+LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit plyfs-fastgit plyfs-env"
 if [ "$MIT_ONLY" -eq 1 ]; then
     FUSE_REQ_ARCFMT="OFF"
     FUSE_INSTALL_FASTGIT="OFF"
-    LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit"
+    LINUX_BINS="plyfs-inspect plyfs-fuse-ro plyfs-daemon plyfs-ctl plyfs-fuse-overlay cowgit plyfs-env"
 fi
 
 cmake -G "$GENERATOR" \
@@ -200,6 +200,16 @@ cmake -G "$GENERATOR" \
     ${STATIC_FIND_ARG:+"$STATIC_FIND_ARG"}
 cmake --build "$WORK/bld-fuse" --parallel
 cmake --install "$WORK/bld-fuse"
+
+cmake -G "$GENERATOR" \
+    -S "$REPO/cmake/plyfs-env-only" \
+    -B "$WORK/bld-env" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$STAGE" \
+    -DPLYFS_ENV_BUILD_TESTS=OFF \
+    -DPLYFS_ENV_STATIC="$FUSE_STATIC_OPT"
+cmake --build "$WORK/bld-env" --parallel
+cmake --install "$WORK/bld-env" 
 
 echo
 echo "=== P3) ELF 依赖闭包、静态门禁与 GLIBC 符号上限校验 ==="

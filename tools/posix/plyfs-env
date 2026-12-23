@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unified plyfs-env CLI launcher (resolves tools/plyfs-env.py from installed prefix or repo).
+# Unified plyfs-env CLI launcher:
+# Prefers the native C++17 `plyfs-env` binary when present, falling back to `tools/plyfs-env.py`.
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
@@ -9,6 +10,22 @@ while [ -L "$SOURCE" ]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+SELF_REAL="$SCRIPT_DIR/$(basename "$SOURCE")"
+
+if [ "${PLYFS_ENV_USE_PYTHON:-0}" != "1" ]; then
+  for bin_cand in \
+    "${PLYFS_ENV_BIN:-}" \
+    "$SCRIPT_DIR/../../build-env-native/plyfs-env" \
+    "$SCRIPT_DIR/../../build/plyfs-env" \
+    "$SCRIPT_DIR/../bin/plyfs-env"; do
+    if [ -n "$bin_cand" ] && [ -x "$bin_cand" ]; then
+      BIN_REAL="$(cd -P "$(dirname "$bin_cand")" >/dev/null 2>&1 && pwd)/$(basename "$bin_cand")"
+      if [ "$BIN_REAL" != "$SELF_REAL" ]; then
+        exec "$bin_cand" "$@"
+      fi
+    fi
+  done
+fi
 
 for cand in \
   "$SCRIPT_DIR/../plyfs-env.py" \
@@ -20,5 +37,5 @@ for cand in \
   fi
 done
 
-echo "error: unable to locate plyfs-env.py relative to $SCRIPT_DIR" >&2
+echo "error: unable to locate native plyfs-env binary or plyfs-env.py relative to $SCRIPT_DIR" >&2
 exit 127
