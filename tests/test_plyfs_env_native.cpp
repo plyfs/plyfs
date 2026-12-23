@@ -7,6 +7,10 @@
 #include "env_park.h"
 #include "env_profiles.h"
 #include "env_store.h"
+#include "env_fingerprint.h"
+#include "env_cas.h"
+#include "env_memo.h"
+#include "plyfs/plyidx02_c.h"
 
 #include <cassert>
 #include <cstring>
@@ -121,6 +125,194 @@ int main() {
         Json plan = devdrive_plan(fs::temp_directory_path(), 64, 14, 50);
         CHECK(plan.get("ok")->as_bool() == true);
         CHECK(plan.get("toml_snippet")->as_string().find("[env.devdrive]") != std::string::npos);
+    }
+
+
+    // 9. HostEnvelope, CloneFallbackChain, InvariantGuard
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-env-fp-" + random_hex(6));
+        fs::create_directories(tmp);
+        HostEnvelope env = probe_host_envelope(tmp);
+        CHECK(!env.os.empty());
+        CHECK(!env.arch.empty());
+        CHECK(env.cache_schema_ver == kCacheSchemaVersion);
+        CHECK(env.config_hash.size() == 16);
+        HostEnvelope env2 = probe_host_envelope(tmp);
+        CHECK(env.config_hash == env2.config_hash);
+        auto chain = recommended_clone_chain(env);
+        CHECK(!chain.empty() && chain.back() == CloneStrategy::Copy);
+
+        fs::path f1 = tmp / "a.bin";
+        fs::path f2 = tmp / "b.bin";
+        write_file_bytes(f1, "clone-payload", 13);
+        CloneStrategy used = CloneStrategy::Overlay;
+        CHECK(clone_file_with_fallback(f1, f2, &used));
+        CHECK(used == CloneStrategy::Reflink || used == CloneStrategy::Copy);
+        CHECK(read_file_bytes(f2) == "clone-payload");
+        const std::string exp = sha256_hex_bytes("clone-payload", 13);
+        CHECK(verify_file_sha256_invariant(f2, exp, true));
+        bool threw = false;
+        try { verify_file_sha256_invariant(f2, std::string(64, '0'), true); }
+        catch (const EnvError &) { threw = true; }
+        CHECK(threw);
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+    // 10. Unified plyfs-cas: put/get, tamper detection, manifests, GC, LRU evict
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-env-cas-" + random_hex(6));
+        const std::string h1 = cas_put_bytes(tmp, "blob-one", 8);
+        const std::string h2 = cas_put_bytes(tmp, "blob-two-orphan", 15);
+        CHECK(h1.size() == 64 && h2.size() == 64);
+        CHECK(cas_get_bytes(tmp, h1, true) == "blob-one");
+
+        Json mf = Json::object();
+        mf.set("blob", h1);
+        cas_put_manifest(tmp, "unit", "k1", mf);
+        auto loaded = cas_get_manifest(tmp, "unit", "k1");
+        CHECK(loaded.has_value() && loaded->get("blob")->as_string() == h1);
+
+        // Tamper h2 -> read-time SHA-256 check fails closed
+        fs::path p2 = cas_blob_path(tmp, h2);
+        write_file_bytes(p2, "tampered-bytes!", 15);
+        bool tampered = false;
+        try { cas_get_bytes(tmp, h2, true); } catch (const EnvError &) { tampered = true; }
+        CHECK(tampered);
+
+        // GC removes unreferenced h2, keeps referenced h1
+        Json gc_dry = cas_gc(tmp, 0, true);
+        CHECK(gc_dry.get("removed_blobs")->as_int() == 1);
+        Json gc_real = cas_gc(tmp, 0, false);
+        CHECK(gc_real.get("removed_blobs")->as_int() == 1);
+        CHECK(gc_real.get("kept_blobs")->as_int() == 1);
+
+        // Evict with budget=0 evicts h1
+        Json ev = cas_evict(tmp, 0, false);
+        CHECK(ev.get("evicted_blobs")->as_int() == 1);
+        CHECK(ev.get("remaining_bytes")->as_int() == 0);
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+    // 11. plyfs-env memo: cold miss -> warm hit replay + FS diff restore
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-env-memo-" + random_hex(6));
+        fs::path work = tmp / "work";
+        fs::path store = tmp / "store";
+        fs::create_directories(work);
+        write_file_bytes(work / "in.txt", "abc", 3);
+
+        MemoOptions mopts;
+        mopts.workdir = work;
+#ifdef _WIN32
+        mopts.argv = {"cmd", "/c", "echo memo-ok && echo outdata>out.txt"};
+#else
+        mopts.argv = {"sh", "-c", "echo memo-ok && printf outdata > out.txt"};
+#endif
+        Json r1 = run_memoized_command(mopts, store);
+        CHECK(r1.get("cache_hit")->as_bool() == false);
+        CHECK(r1.get("exit_code")->as_int() == 0);
+        CHECK(r1.get("stdout")->as_string().find("memo-ok") != std::string::npos);
+        CHECK(fs::is_regular_file(work / "out.txt"));
+
+        // Remove output file and re-run -> warm hit restores out.txt!
+        fs::remove(work / "out.txt");
+        Json r2 = run_memoized_command(mopts, store);
+        CHECK(r2.get("cache_hit")->as_bool() == true);
+        CHECK(r2.get("restored_files")->as_int() == 1);
+        CHECK(read_file_bytes(work / "out.txt") == "outdata");
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+    // 12. Neutral read-only PLYIDX02 C ABI (include/plyfs/plyidx02_c.h)
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-idx02-c-" + random_hex(6));
+        fs::create_directories(tmp / "src" / "pkg");
+        write_file_bytes(tmp / "src" / "pkg" / "index.js", "module.exports=1;", 17);
+        build_plyidx02(tmp / "src", tmp / "idx", true);
+
+        plyidx02_handle_t *h = nullptr;
+        CHECK(plyidx02_open(path_utf8(tmp / "idx").c_str(), &h) == 0 && h != nullptr);
+        CHECK(plyidx02_generation(h) == 1);
+        CHECK(plyidx02_entry_count(h) == 2);
+
+        plyidx02_stat_t st{};
+        CHECK(plyidx02_stat(h, "pkg/index.js", &st) == 0);
+        CHECK(st.kind == 'F' && st.size == 17);
+
+        char hex[128]{};
+        CHECK(plyidx02_lookup_blob(h, "pkg/index.js", hex, sizeof(hex)) == 0);
+        CHECK(std::strlen(hex) == 32);
+
+        int child_count = 0;
+        auto cb = [](const char *name, const plyidx02_stat_t *, void *ctx) -> int {
+            if (std::strcmp(name, "index.js") == 0) ++(*static_cast<int *>(ctx));
+            return 0;
+        };
+        CHECK(plyidx02_readdir(h, "pkg", cb, &child_count) == 1);
+        CHECK(child_count == 1);
+        plyidx02_close(h);
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+
+    // 13. Zero-preflate STORE container bit-exact unpack/repack
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-store-zip-" + random_hex(6));
+        fs::create_directories(tmp);
+        const std::string name = "classes.dex";
+        const std::string payload = "DEX035-STORE-FASTPATH-PAYLOAD";
+        const uint32_t crc = crc32_bytes(payload.data(), payload.size());
+        auto push16 = [](std::string &s, uint16_t v) {
+            s.push_back(static_cast<char>(v & 0xFF));
+            s.push_back(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto push32 = [](std::string &s, uint32_t v) {
+            for (int i = 0; i < 4; ++i) s.push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
+        };
+        std::string zip;
+        // Local file header (method 0 = STORE)
+        zip.append("PK\x03\x04", 4);
+        push16(zip, 20); push16(zip, 0); push16(zip, 0);
+        push16(zip, 0); push16(zip, 0);
+        push32(zip, crc);
+        push32(zip, static_cast<uint32_t>(payload.size()));
+        push32(zip, static_cast<uint32_t>(payload.size()));
+        push16(zip, static_cast<uint16_t>(name.size()));
+        push16(zip, 0);
+        zip.append(name);
+        zip.append(payload);
+        const uint32_t cd_off = static_cast<uint32_t>(zip.size());
+        // Central directory header
+        zip.append("PK\x01\x02", 4);
+        push16(zip, 20); push16(zip, 20); push16(zip, 0); push16(zip, 0);
+        push16(zip, 0); push16(zip, 0);
+        push32(zip, crc);
+        push32(zip, static_cast<uint32_t>(payload.size()));
+        push32(zip, static_cast<uint32_t>(payload.size()));
+        push16(zip, static_cast<uint16_t>(name.size()));
+        push16(zip, 0); push16(zip, 0); push16(zip, 0); push16(zip, 0);
+        push32(zip, 0); push32(zip, 0);
+        zip.append(name);
+        const uint32_t cd_sz = static_cast<uint32_t>(zip.size()) - cd_off;
+        // EOCD
+        zip.append("PK\x05\x06", 4);
+        push16(zip, 0); push16(zip, 0); push16(zip, 1); push16(zip, 1);
+        push32(zip, cd_sz); push32(zip, cd_off); push16(zip, 0);
+
+        fs::path apk_in = tmp / "sample.apk";
+        fs::path apk_out = tmp / "repacked.apk";
+        write_file_bytes(apk_in, zip.data(), zip.size());
+        Json unp = container_unpack(apk_in, tmp / "unpacked", "store");
+        CHECK(unp.get("store_entries")->as_int() == 1 && unp.get("preflate_entries")->as_int() == 0);
+        Json rep = container_repack(tmp / "unpacked", apk_out);
+        CHECK(rep.get("bit_exact")->as_bool() == true);
+        CHECK(sha256_hex_file(apk_in) == sha256_hex_file(apk_out));
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
     }
 
     std::cout << "test_plyfs_env_native: ALL " << g_passed << " CHECKS PASSED\n";

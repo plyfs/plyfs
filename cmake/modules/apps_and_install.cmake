@@ -460,6 +460,10 @@ add_executable(plyfs-env
     src/env/env_container.cpp
     src/env/env_npm_proxy.cpp
     src/env/env_devdrive.cpp
+    src/env/env_idx02_c.cpp
+    src/env/env_fingerprint.cpp
+    src/env/env_cas.cpp
+    src/env/env_memo.cpp
 )
 target_include_directories(plyfs-env PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/env)
 target_link_libraries(plyfs-env PRIVATE ws2_32)

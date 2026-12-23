@@ -8,6 +8,9 @@
 #include "env_profiles.h"
 #include "env_rpc.h"
 #include "env_store.h"
+#include "env_fingerprint.h"
+#include "env_cas.h"
+#include "env_memo.h"
 
 #include <cstdio>
 #include <iostream>
@@ -39,7 +42,10 @@ void print_usage() {
         << "  npm-ci [cmd...]      Run npm command through local CAS proxy\n"
         << "  park-scan <root>     Scan and optionally auto-park idle env directories\n"
         << "  container unpack|repack|verify-preflate  Bit-exact ZIP/JAR/APK tools\n"
-        << "  devdrive status|plan Detect filesystem and plan PlyDevDrive tiers\n";
+        << "  devdrive status|plan Detect filesystem and plan PlyDevDrive tiers\n"
+        << "  fingerprint [path]   Static host envelope & clone fallback chain probe\n"
+        << "  cas gc|evict         Content-addressed store GC and LRU budget eviction\n"
+        << "  memo [opts] -- cmd   Opt-in command memoization backed by plyfs-cas\n";
 }
 
 std::string need_arg(const std::vector<std::string> &args, size_t &i, const std::string &flag) {
@@ -586,6 +592,86 @@ int dispatch(const std::vector<std::string> &args) {
             return 0;
         }
         throw EnvError("unknown devdrive subcommand: " + sub, 2);
+    }
+
+
+    if (cmd == "fingerprint") {
+        std::string target = ".";
+        bool as_json = true;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--json") as_json = true;
+            else if (starts_with(args[i], "-")) throw EnvError("unknown flag: " + args[i], 2);
+            else target = args[i];
+        }
+        Json r = host_envelope_to_json(probe_host_envelope(path_from_utf8(target)));
+        std::cout << r.dump(as_json ? 2 : 0) << "\n";
+        return 0;
+    }
+
+    if (cmd == "cas") {
+        if (args.size() < 2) throw EnvError("cas requires subcommand: gc | evict", 2);
+        const std::string &sub = args[1];
+        bool dry_run = false;
+        if (sub == "gc") {
+            int64_t grace_ms = 0;
+            for (size_t i = 2; i < args.size(); ++i) {
+                if (args[i] == "--grace-ms") grace_ms = std::stoll(need_arg(args, i, args[i]));
+                else if (args[i] == "--dry-run") dry_run = true;
+                else if (args[i] == "--json") {}
+                else throw EnvError("unknown flag: " + args[i], 2);
+            }
+            std::cout << cas_gc(store, grace_ms, dry_run).dump(2) << "\n";
+            return 0;
+        }
+        if (sub == "evict") {
+            uint64_t budget = 1024ULL * 1024ULL * 1024ULL;
+            for (size_t i = 2; i < args.size(); ++i) {
+                if (args[i] == "--budget") budget = std::stoull(need_arg(args, i, args[i]));
+                else if (args[i] == "--dry-run") dry_run = true;
+                else if (args[i] == "--json") {}
+                else throw EnvError("unknown flag: " + args[i], 2);
+            }
+            std::cout << cas_evict(store, budget, dry_run).dump(2) << "\n";
+            return 0;
+        }
+        throw EnvError("unknown cas subcommand: " + sub, 2);
+    }
+
+    if (cmd == "memo") {
+        MemoOptions mopts;
+        bool as_json = false;
+        size_t sep = args.size();
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--") { sep = i + 1; break; }
+            if (args[i] == "--allow-env") {
+                std::string raw = need_arg(args, i, args[i]);
+                size_t p = 0;
+                while (p < raw.size()) {
+                    size_t c = raw.find(',', p);
+                    if (c == std::string::npos) { mopts.allow_env.push_back(raw.substr(p)); break; }
+                    mopts.allow_env.push_back(raw.substr(p, c - p));
+                    p = c + 1;
+                }
+            } else if (args[i] == "--workdir") {
+                mopts.workdir = path_from_utf8(need_arg(args, i, args[i]));
+            } else if (args[i] == "--max-blob-bytes") {
+                mopts.max_cached_blob_bytes = std::stoull(need_arg(args, i, args[i]));
+            } else if (args[i] == "--json") {
+                as_json = true;
+            } else {
+                sep = i;
+                break;
+            }
+        }
+        for (size_t i = sep; i < args.size(); ++i) mopts.argv.push_back(args[i]);
+        Json r = run_memoized_command(mopts, store);
+        if (as_json) {
+            std::cout << r.dump(2) << "\n";
+        } else {
+            std::cout << r.get("stdout")->as_string();
+            std::cerr << r.get("stderr")->as_string();
+        }
+        return static_cast<int>(r.get("exit_code")->as_int());
     }
 
     throw EnvError("unknown command: " + cmd, 2);
