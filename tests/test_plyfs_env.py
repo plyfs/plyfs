@@ -292,5 +292,228 @@ class EnvV2Tests(unittest.TestCase):
         self.assertEqual((wake_all / "b.txt").read_text(encoding="utf-8"), "beta-payload")
 
 
+
+class Wave2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="plyfs-env-w2-")
+        self.root = Path(self.tmp.name)
+        self.store = self.root / "store"
+        self.env = {**os.environ, "PLYFS_ENV_STORE": str(self.store)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cli(self, *args, fail=False):
+        r = subprocess.run(
+            [sys.executable, str(CLI), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if fail:
+            self.assertNotEqual(r.returncode, 0, f"expected failure, got stdout={r.stdout}")
+            return r.stderr
+        self.assertEqual(r.returncode, 0, f"cli failed: {r.stderr}\n{r.stdout}")
+        return json.loads(r.stdout) if "--json" in args else r.stdout
+
+    def test_dedup_fideduperange_cooldown_and_hardlinks(self):
+        d = self.root / "dedup_target"
+        d.mkdir()
+        payload = (b"PLYFS-DEDUP-BLOCK-0123456789ABCDEF" * 2048)  # 64 KiB
+        f1 = d / "a.bin"
+        f2 = d / "b.bin"
+        f3 = d / "c.bin"
+        f1.write_bytes(payload)
+        f2.write_bytes(payload)
+        f3.write_bytes(payload)
+        os.link(f1, d / "a_hardlink.bin")
+        (d / "tiny.txt").write_bytes(b"small")
+
+        # Default cooldown (60s) skips freshly written files
+        r_cool = self.cli("dedup", str(d), "--json")
+        self.assertEqual(r_cool["deduped_files"], 0)
+        self.assertGreaterEqual(r_cool["skipped_cooldown"], 3)
+        self.assertEqual(r_cool["skipped_small"], 1)
+
+        # Dry-run with cooldown 0 reports 2 duplicate files
+        r_dry = self.cli("dedup", str(d), "--cooldown", "0", "--dry-run", "--json")
+        self.assertEqual(r_dry["duplicate_groups"], 1)
+        self.assertEqual(r_dry["deduped_files"], 2)
+        self.assertEqual(r_dry["saved_bytes"], len(payload) * 2)
+        self.assertEqual(r_dry["skipped_hardlink"], 1)
+
+        # Live kernel FIDEDUPERANGE run
+        r_live = self.cli("dedup", str(d), "--cooldown", "0", "--json")
+        self.assertTrue(r_live["ok"])
+        if not r_live["unsupported_fs"]:
+            self.assertEqual(r_live["deduped_files"], 2)
+            self.assertEqual(r_live["saved_bytes"], len(payload) * 2)
+        # Byte-for-byte integrity preserved
+        for fp in (f1, f2, f3):
+            self.assertEqual(fp.read_bytes(), payload)
+
+    def test_npm_proxy_root_path_cas_and_auth(self):
+        import http.server
+        import threading
+        import urllib.request
+
+        sys.path.insert(0, str(CLI.parent))
+        from plyfs_env_npm_proxy import NpmCasProxy
+
+        hits = []
+
+        class MockUpstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                hits.append((self.path, self.headers.get("Authorization")))
+                body = f"TGZ:{self.path}:{self.headers.get('Authorization', '')}".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        up = http.server.HTTPServer(("127.0.0.1", 0), MockUpstream)
+        up_port = up.server_address[1]
+        t = threading.Thread(target=up.serve_forever, daemon=True)
+        t.start()
+        try:
+            cache_dir = self.store / "npm-cas"
+            with NpmCasProxy(upstream=f"http://127.0.0.1:{up_port}", cache_dir=cache_dir) as proxy:
+                target = proxy.url.rstrip("/") + "/@acme/widget/-/widget-1.2.3.tgz"
+                req1 = urllib.request.Request(target, headers={"Authorization": "Bearer tok-A"})
+                with urllib.request.urlopen(req1) as resp1:
+                    self.assertEqual(resp1.headers.get("X-Plyfs-Cache"), "MISS")
+                    b1 = resp1.read()
+                    self.assertIn(b"Bearer tok-A", b1)
+
+                # Second request with same token must be a CAS HIT without contacting upstream
+                req2 = urllib.request.Request(target, headers={"Authorization": "Bearer tok-A"})
+                with urllib.request.urlopen(req2) as resp2:
+                    self.assertEqual(resp2.headers.get("X-Plyfs-Cache"), "HIT")
+                    self.assertEqual(resp2.read(), b1)
+                self.assertEqual(len(hits), 1)
+
+                # Different credential must not leak cached private tarball
+                req3 = urllib.request.Request(target, headers={"Authorization": "Bearer tok-B"})
+                with urllib.request.urlopen(req3) as resp3:
+                    self.assertEqual(resp3.headers.get("X-Plyfs-Cache"), "MISS")
+                    self.assertIn(b"Bearer tok-B", resp3.read())
+                self.assertEqual(len(hits), 2)
+        finally:
+            up.shutdown()
+            up.server_close()
+
+        # CLI smoke check
+        info = self.cli("npm-proxy", "--once-health", "--json")
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["url"].startswith("http://127.0.0.1:"))
+
+    def test_park_scan_dry_run_and_apply(self):
+        ws = self.root / "workspace"
+        old_nm = ws / "proj_old" / "node_modules"
+        new_nm = ws / "proj_new" / "node_modules"
+        old_nm.mkdir(parents=True)
+        new_nm.mkdir(parents=True)
+        old_file = old_nm / "index.js"
+        old_file.write_text("module.exports = 1;\n", encoding="utf-8")
+        (new_nm / "index.js").write_text("module.exports = 2;\n", encoding="utf-8")
+
+        # Backdate old_nm by 30 days
+        old_ts = os.path.getmtime(old_file) - 30 * 86400
+        os.utime(old_file, (old_ts, old_ts))
+        os.utime(old_nm, (old_ts, old_ts))
+
+        dry = self.cli("park-scan", str(ws), "--idle-days", "14", "--dry-run", "--json")
+        self.assertEqual(dry["candidates_count"], 1)
+        self.assertEqual(dry["parked_count"], 0)
+        self.assertTrue(old_nm.is_dir())
+
+        applied = self.cli("park-scan", str(ws), "--idle-days", "14", "--apply", "--json")
+        self.assertEqual(applied["candidates_count"], 1)
+        self.assertEqual(applied["parked_count"], 1)
+        self.assertFalse(old_nm.exists())
+        self.assertTrue(new_nm.is_dir())
+
+
+class Wave3Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="plyfs-env-w3-")
+        self.root = Path(self.tmp.name)
+        self.store = self.root / "store"
+        self.env = {**os.environ, "PLYFS_ENV_STORE": str(self.store)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cli(self, *args, fail=False):
+        r = subprocess.run(
+            [sys.executable, str(CLI), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if fail:
+            self.assertNotEqual(r.returncode, 0, f"expected failure, got stdout={r.stdout}")
+            return r.stderr
+        self.assertEqual(r.returncode, 0, f"cli failed: {r.stderr}\n{r.stdout}")
+        return json.loads(r.stdout) if "--json" in args else r.stdout
+
+    def _build_synthetic_apk_with_sig_block(self, out_apk: Path) -> None:
+        import struct
+        import zipfile
+
+        raw_zip = self.root / "raw.zip"
+        with zipfile.ZipFile(raw_zip, "w") as zf:
+            zf.writestr("lib/arm64-v8a/libnative.so", b"ELF-STORE-PAYLOAD-" * 512, compress_type=zipfile.ZIP_STORED)
+            zf.writestr("classes.dex", b"DEX-DEFLATE-PAYLOAD-" * 1024, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("AndroidManifest.xml", b"<manifest package=\"com.plyfs.demo\"/>", compress_type=zipfile.ZIP_DEFLATED)
+
+        buf = bytearray(raw_zip.read_bytes())
+        eocd_pos = buf.rfind(b"PK\x05\x06")
+        cd_size, cd_offset = struct.unpack_from("<II", buf, eocd_pos + 12)
+
+        # Build valid APK Signing Block v2/v3 structure right before Central Directory
+        sig_payload = b"\x00" * 128
+        block_size = len(sig_payload) + 8 + 16
+        apk_sig_block = struct.pack("<Q", block_size) + sig_payload + struct.pack("<Q", block_size) + b"APK Sig Block 42"
+
+        new_cd_offset = cd_offset + len(apk_sig_block)
+        rebuilt = bytes(buf[:cd_offset]) + apk_sig_block + bytes(buf[cd_offset:eocd_pos + 16]) + struct.pack("<I", new_cd_offset) + bytes(buf[eocd_pos + 20:])
+        out_apk.write_bytes(rebuilt)
+
+    def test_container_apk_sig_block_store_and_preflate_bit_exact(self):
+        apk = self.root / "app-release.apk"
+        self._build_synthetic_apk_with_sig_block(apk)
+
+        for codec in ("store", "preflate"):
+            unpacked = self.root / f"unpacked_{codec}"
+            repacked = self.root / f"repacked_{codec}.apk"
+            u = self.cli("container", "unpack", str(apk), str(unpacked), "--codec", codec, "--json")
+            self.assertTrue(u["ok"])
+            self.assertTrue(u["has_apk_sig_block"])
+            self.assertEqual(u["store_entries"], 1)
+            self.assertEqual(u["deflate_entries"], 2)
+
+            r = self.cli("container", "repack", str(unpacked), str(repacked), "--json")
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["bit_exact"])
+            self.assertEqual(r["repacked_sha256"], r["original_sha256"])
+            self.assertEqual(repacked.read_bytes(), apk.read_bytes())
+
+    def test_devdrive_status_and_plan(self):
+        st = self.cli("devdrive", "status", str(self.root), "--json")
+        self.assertTrue(st["ok"])
+        self.assertIn("filesystem", st)
+        self.assertIn("recommended_profile", st)
+
+        plan = self.cli("devdrive", "plan", str(self.root), "--slab-kib", "64", "--idle-days", "14", "--quota-gib", "50", "--json")
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["hybrid_tiers"]["hot_small_files"]["threshold_kib"], 64)
+        self.assertEqual(plan["hybrid_tiers"]["cold_auto_park"]["idle_days"], 14)
+        self.assertIn("[env.devdrive]", plan["toml_snippet"])
+
 if __name__ == "__main__":
     unittest.main()

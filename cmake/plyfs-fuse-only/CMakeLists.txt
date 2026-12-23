@@ -429,6 +429,11 @@ if(PLYFS_FUSE_INSTALL)
         "${UNIONFS_ROOT}/tools/plyfs-env.py"
         "${UNIONFS_ROOT}/tools/plyfs_env_store.py"
         "${UNIONFS_ROOT}/tools/plyfs_env_idx02.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_dedup.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_npm_proxy.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_container.py"
+        "${UNIONFS_ROOT}/tools/plyfs_devdrive.py"
+        "${UNIONFS_ROOT}/tools/plyfs_env_cli_ext.py"
         "${UNIONFS_ROOT}/tools/mkfs-tool.py"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
     )

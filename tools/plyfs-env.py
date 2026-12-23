@@ -893,6 +893,15 @@ def main() -> int:
     pwake.add_argument("--json", action="store_true")
     pwake.set_defaults(func=cmd_wake)
 
+    from plyfs_env_cli_ext import register_wave2_3_subparsers
+    register_wave2_3_subparsers(
+        sub,
+        default_store_root=default_store_root,
+        human_bytes=_human_bytes,
+        physical_dir_bytes=_physical_dir_bytes,
+        cmd_park_fn=cmd_park,
+    )
+
     args = p.parse_args()
     try:
         return args.func(args)
