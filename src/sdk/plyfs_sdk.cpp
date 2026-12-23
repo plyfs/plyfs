@@ -95,7 +95,7 @@ struct plyfs_mount_handle_t {
 
 namespace {
 
-constexpr const char *kSdkVersion = "0.5.6";
+constexpr const char *kSdkVersion = "0.5.7";
 
 thread_local std::string g_last_error;
 

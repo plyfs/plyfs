@@ -4,6 +4,17 @@ All notable changes for the Wave-1 open-source release and core VFS runtime are 
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-23
+
+### Added
+- **Zero-Dependency Native C++17 `plyfs-env` Control Plane (#49, #50, #51, #52)**:
+  - Rewrote the entire `plyfs-env` control plane in zero-dependency C++17 (`src/env/`, ~728 KB Linux / ~974 KB Windows binary) with 100% parity across all 19 commands and 23 subcommand routes.
+  - Added native `PLYIDX02` mmap lower index, `FICLONE` / `FIDEDUPERANGE` / Windows ReFS deduplication backends, root `npm` CAS proxy, `park-scan`, bit-exact APK/JAR container unpack/repack, `PlyDevDrive` planner, and real-world Dogfood E2E coverage.
+- **Git 3.0 `cowgit` Support (#47)**: Auto-detects Git 3.0 SHA-256 `objectFormat` and `reftable` `refStorage` repositories.
+- **Complete 5-Platform Release Matrix & Signed Auto-Update Manifests (#53)**:
+  - Shipped native `plyfs-env` across all 5 release targets (Linux x86_64/aarch64, macOS Universal, Windows MIT & Full-GPL).
+  - Generated and Ed25519-signed both `mit` and `full-gpl` update manifests (`stable-mit.json(.sig)` & `stable-full-gpl.json(.sig)`) for automatic sync to `https://plyfs.github.io/updates/`.
+
 ## [0.5.6] - 2026-12-22
 
 ### Added
