@@ -2165,8 +2165,17 @@ bool prune_upper_paths(const fs::path &cow_dir,
 
         auto rm_one = [&](const fs::path &p) -> bool {
             std::error_code rec;
-            if (!fs::exists(fs::symlink_status(p, rec))) return false;
+            const auto st = fs::symlink_status(p, rec);
+            if (!fs::exists(st)) return false;
             remove_all_force(p, rec);
+            if (rec && fs::is_directory(st)) {
+                // Issue #48 item 3: if removing a submount/busy dir root returns EBUSY,
+                // gracefully fall back to emptying its contents in place.
+                if (rec == std::errc::device_or_resource_busy) {
+                    std::string cerr;
+                    return clear_directory_contents(p, &cerr);
+                }
+            }
             return !rec;
         };
         bool touched = false;
