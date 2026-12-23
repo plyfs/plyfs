@@ -678,6 +678,78 @@ int main() {
     }
 #endif // PLYFS_FUSE_HAS_ARCFMT
 
+    // 4) Wave 1A: SNAP_DELETE + UPPER_DIRTY_LIST + Scratch Submount rmdir (#48 item 3)
+    {
+        const std::string w1a_lower = base + "/w1a_lower";
+        const std::string w1a_upper = base + "/w1a_upper";
+        const std::string w1a_snaps = base + "/w1a_snaps";
+        const std::string w1a_scratch = base + "/w1a_scratch_target";
+        ::mkdir(w1a_lower.c_str(), 0755);
+        ::mkdir(w1a_upper.c_str(), 0755);
+        ::mkdir(w1a_snaps.c_str(), 0755);
+        ::mkdir(w1a_scratch.c_str(), 0755);
+        write_bytes(w1a_lower + "/base.txt", "hello-base", 10);
+
+        auto wrl = std::make_shared<plyfs_fuse::ReadonlyLower>();
+        const bool wrl_ok = wrl->open_root(w1a_lower);
+        auto wdl = std::make_shared<plyfs_fuse::DirLowerSource>(wrl);
+        std::string werr;
+        plyfs_fuse::OverlayStore wstore;
+        const bool wopen = wrl_ok &&
+                           wstore.open(wdl, w1a_upper, plyfs_fuse::SymlinkPolicy::RejectEscape, &werr, false, "dir");
+        st.check("Wave1A OverlayStore 打开成功", wopen);
+        st.check("Wave1A 挂载 scratch submount /target 成功",
+                 wstore.add_scratch_mount("target", w1a_scratch, &werr));
+
+        // Create file inside /target, verify non-empty rmdir returns -ENOTEMPTY, then empty rmdir returns 0 (not -EBUSY)
+        uint64_t th = 0;
+        const int c_rc = wstore.create_file("/target/build.o", 0644, O_RDWR | O_CREAT | O_TRUNC, &th);
+        if (c_rc == 0) {
+            wstore.pwrite_handle(th, "OBJ", 3, 0);
+            wstore.release_handle(th);
+        }
+        st.check("Wave1A scratch /target 创建文件成功", c_rc == 0);
+        st.check("Wave1A 非空 scratch /target rmdir 返回 -ENOTEMPTY",
+                 wstore.rmdir_path("/target") == -ENOTEMPTY);
+        st.check("Wave1A 清空后 scratch /target rmdir 返回 0 (修复 #48 EBUSY)",
+                 wstore.unlink_path("/target/build.o") == 0 &&
+                 wstore.rmdir_path("/target") == 0);
+        uint64_t th2 = 0;
+        const int c_rc2 = wstore.create_file("/target/rebuilt.o", 0644, O_RDWR | O_CREAT | O_TRUNC, &th2);
+        if (c_rc2 == 0) wstore.release_handle(th2);
+        st.check("Wave1A rmdir 后 scratch /target 仍可继续写入", c_rc2 == 0);
+
+        // Dirty file + whiteout -> list_upper_dirty
+        uint64_t fh = 0;
+        if (wstore.create_file("/dirty.txt", 0644, O_RDWR | O_CREAT | O_TRUNC, &fh) == 0) {
+            wstore.pwrite_handle(fh, "dirty-payload-123456", 20, 0);
+            wstore.release_handle(fh);
+        }
+        wstore.unlink_path("/base.txt");
+        std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> dirty;
+        std::size_t total = 0;
+        uint64_t total_bytes = 0;
+        const int drc = wstore.list_upper_dirty(&dirty, 100, &total, &total_bytes);
+        bool saw_file = false, saw_wh = false;
+        for (const auto &e : dirty) {
+            if (e.path == "dirty.txt" && e.kind == 'F') saw_file = true;
+            if (e.path == "base.txt.wh" && e.kind == 'W') saw_wh = true;
+        }
+        st.check("Wave1A list_upper_dirty 返回脏文件与 whiteout 标记",
+                 drc == 0 && saw_file && saw_wh && total >= 2 && total_bytes > 0);
+
+        // Snapshot create + delete_snapshot
+        st.check("Wave1A create_snapshot('s_del') 成功",
+                 wstore.create_snapshot(w1a_snaps, "s_del") == 0);
+        std::vector<std::string> snames;
+        st.check("Wave1A delete_snapshot('s_del') 成功并从 list_snapshots 移除",
+                 wstore.delete_snapshot(w1a_snaps, "s_del") == 0 &&
+                 wstore.list_snapshots(w1a_snaps, &snames) == 0 &&
+                 snames.empty() &&
+                 wstore.delete_snapshot(w1a_snaps, "s_del") == -ENOENT);
+        wstore.close();
+    }
+
     rm_rf_tmp(base);
     std::printf("test_plyfs_fuse_overlay summary: %d/%d passed, %d failed\n",
                 st.tests - st.failures, st.tests, st.failures);

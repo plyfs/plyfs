@@ -29,6 +29,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <fstream>
 #include <cstring>
 #include <iostream>
@@ -372,6 +375,85 @@ fs::path cowgit_unmount_history_path() {
     }
     return {};
 #endif
+}
+
+uint64_t dir_physical_bytes(const fs::path &root) {
+    std::error_code ec;
+    if (root.empty() || !fs::exists(root, ec)) return 0;
+    uint64_t total = 0;
+    auto add_file_phys = [&](const fs::path &p) {
+#ifndef _WIN32
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) == 0) {
+            if (S_ISREG(st.st_mode)) {
+                total += (st.st_blocks > 0) ? (static_cast<uint64_t>(st.st_blocks) * 512ULL)
+                                            : static_cast<uint64_t>(st.st_size);
+            }
+            return;
+        }
+#endif
+        std::error_code fec;
+        if (fs::is_regular_file(p, fec)) {
+            const auto sz = fs::file_size(p, fec);
+            if (!fec) total += static_cast<uint64_t>(sz);
+        }
+    };
+    if (fs::is_regular_file(root, ec)) {
+        add_file_phys(root);
+        return total;
+    }
+    for (auto it = fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        add_file_phys(it->path());
+    }
+    return total;
+}
+
+uint64_t entry_upper_disk_bytes(const StoreEntry &e) {
+    uint64_t total = dir_physical_bytes(path_from_utf8(e.cow_dir_abs));
+    for (const auto &spec : e.scratch_submounts) {
+        const auto eq = spec.find('=');
+        if (eq != std::string::npos && eq + 1 < spec.size()) {
+            total += dir_physical_bytes(path_from_utf8(spec.substr(eq + 1)));
+        }
+    }
+    return total;
+}
+
+std::string format_human_bytes(uint64_t bytes) {
+    char buf[32];
+    const double b = static_cast<double>(bytes);
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return std::string(buf);
+}
+
+uint64_t upper_soft_quota_bytes() {
+    const char *env = std::getenv("COWGIT_UPPER_SOFT_QUOTA_MB");
+    if (env && *env) {
+        try {
+            const unsigned long long mb = std::stoull(env);
+            if (mb > 0) return mb * 1024ULL * 1024ULL;
+        } catch (...) {}
+    }
+    return 4096ULL * 1024ULL * 1024ULL; // 4 GiB default soft quota
+}
+
+bool has_cargo_share_target(const fs::path &repo_root, const std::vector<std::string> &share_ignored) {
+    std::error_code ec;
+    if (!fs::is_regular_file(repo_root / "Cargo.toml", ec)) return false;
+    for (const auto &p : share_ignored) {
+        if (p == "target" || p.rfind("target/", 0) == 0) return true;
+    }
+    return false;
 }
 
 std::string utc_timestamp_iso8601() {
@@ -2246,7 +2328,16 @@ int cmd_worktree(const std::vector<std::string> &args,
 
         upsert_registry_entry(base.cowgit_root, e);
 
-        const std::string warn = engine_last_mount_warning();
+        std::string warn = engine_last_mount_warning();
+        if (has_cargo_share_target(base.repo_root, e.share_ignored)) {
+            const std::string cargo_warn =
+                "Cargo workspace detected with --share-ignored target: concurrent cargo builds across "
+                "worktrees hash absolute paths into .fingerprint and can amplify COW upper size (+70% to GBs). "
+                "Prefer a shared host CARGO_TARGET_DIR (e.g. export CARGO_TARGET_DIR=$HOME/.cache/cargo-target) "
+                "or per-worktree --scratch target instead.";
+            if (!warn.empty()) warn += "; ";
+            warn += cargo_warn;
+        }
         if (as_json) {
             std::printf("{\"ok\": true, \"id\": %s, \"path\": %s, \"branch\": %s, \"frontend\": %s, \"upper_backend\": %s, \"share_ignored\": %s, \"env_submounts\": %s",
                         json::quote(e.id).c_str(),
@@ -2283,34 +2374,59 @@ int cmd_worktree(const std::vector<std::string> &args,
         const fs::path cg_root = resolve_cowgit_root(base_p, explicit_store_dir);
         std::vector<StoreEntry> all;
         load_registry(cg_root, &all);
+        const uint64_t quota_bytes = upper_soft_quota_bytes();
+        uint64_t total_upper_bytes = 0;
         if (as_json) {
             std::printf("{\"ok\": true, \"worktrees\": [");
             bool first = true;
             for (const auto &e : all) {
                 if (e.kind != EntryKind::Worktree) continue;
                 const MountStatus st = engine_status(e);
+                const uint64_t ubytes = entry_upper_disk_bytes(e);
+                total_upper_bytes += ubytes;
                 if (!first) std::printf(", ");
                 first = false;
                 const std::string ds = e.desired_state.empty() ? "mounted" : e.desired_state;
-                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s, \"desired_state\": %s}",
+                std::printf("{\"id\": %s, \"path\": %s, \"branch\": %s, \"mounted\": %s, \"desired_state\": %s, \"upper_bytes\": %llu, \"upper_human\": %s}",
                             json::quote(e.id).c_str(),
                             json::quote(e.mount_point_abs).c_str(),
                             json::quote(e.branch).c_str(),
                             st.mounted ? "true" : "false",
-                            json::quote(ds).c_str());
+                            json::quote(ds).c_str(),
+                            static_cast<unsigned long long>(ubytes),
+                            json::quote(format_human_bytes(ubytes)).c_str());
             }
-            std::printf("]}\n");
+            std::printf("], \"total_upper_bytes\": %llu, \"total_upper_human\": %s",
+                        static_cast<unsigned long long>(total_upper_bytes),
+                        json::quote(format_human_bytes(total_upper_bytes)).c_str());
+            if (total_upper_bytes >= quota_bytes) {
+                const std::string qw =
+                    "total worktree upper/scratch usage (" + format_human_bytes(total_upper_bytes) +
+                    ") exceeds soft quota (" + format_human_bytes(quota_bytes) +
+                    "); run 'cowgit worktree clean <id> -fdx' or use a shared CARGO_TARGET_DIR.";
+                std::printf(", \"quota_warning\": %s", json::quote(qw).c_str());
+            }
+            std::printf("}\n");
         } else {
             std::size_t pending_remount = 0;
             for (const auto &e : all) {
                 if (e.kind != EntryKind::Worktree) continue;
                 const MountStatus st = engine_status(e);
+                const uint64_t ubytes = entry_upper_disk_bytes(e);
+                total_upper_bytes += ubytes;
                 const bool wants_mount = (e.desired_state != "unmounted");
                 if (!st.mounted && wants_mount) ++pending_remount;
-                std::printf("%-36s  %-9s  %-16s  %s\n",
+                std::printf("%-36s  %-9s  %9s  %-16s  %s\n",
                             e.id.c_str(), st.mounted ? "mounted" : "unmounted",
+                            format_human_bytes(ubytes).c_str(),
                             e.branch.empty() ? "(detached)" : e.branch.c_str(),
                             e.mount_point_abs.c_str());
+            }
+            if (total_upper_bytes >= quota_bytes) {
+                std::printf("warning: total worktree upper/scratch usage is %s (soft quota %s); "
+                            "run 'cowgit worktree clean <id> -fdx' or share CARGO_TARGET_DIR to reclaim space.\n",
+                            format_human_bytes(total_upper_bytes).c_str(),
+                            format_human_bytes(quota_bytes).c_str());
             }
             if (pending_remount > 0) {
                 std::printf("hint: %zu unmounted worktree(s) expected to be mounted (e.g. after reboot); "
@@ -3002,6 +3118,20 @@ int cmd_worktree(const std::vector<std::string> &args,
             if (ok) removed_count = to_clean.size();
         } else {
             ok = prune_upper_paths(entry.cow_dir_abs, to_clean, &removed_count, &err);
+        }
+        if (ok && include_ignored && !entry.scratch_submounts.empty()) {
+            for (const auto &spec : entry.scratch_submounts) {
+                const auto eq = spec.find('=');
+                if (eq == std::string::npos || eq + 1 >= spec.size()) continue;
+                const fs::path sdir = path_from_utf8(spec.substr(eq + 1));
+                std::error_code sec;
+                if (fs::is_directory(sdir, sec)) {
+                    std::string serr;
+                    if (wipe_upper_fast(sdir, &serr)) {
+                        ++removed_count;
+                    }
+                }
+            }
         }
 
         if (was_mounted) {

@@ -89,9 +89,16 @@ install(TARGETS cowgit
 install(FILES
     "${PLYFS_ROOT}/tools/plyfs-env.py"
     "${PLYFS_ROOT}/tools/plyfs_env_store.py"
+    "${PLYFS_ROOT}/tools/plyfs_env_idx02.py"
     "${PLYFS_ROOT}/tools/mkfs-tool.py"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/plyfs/tools"
 )
 install(CODE "
     file(CREATE_LINK cowgit \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/git-cow\" SYMBOLIC)
 ")
+
+if(EXISTS "${PLYFS_ROOT}/tools/posix/plyfs-env")
+    install(PROGRAMS "${PLYFS_ROOT}/tools/posix/plyfs-env"
+        DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+endif()

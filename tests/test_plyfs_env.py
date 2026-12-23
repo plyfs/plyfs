@@ -188,5 +188,109 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(Path(resealed["manifest"]).exists())
 
 
+
+
+class EnvV2Tests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.store = self.root / "store"
+
+    def cli(self, *args, fail=False):
+        res = subprocess.run(
+            [sys.executable, CLI, *args],
+            capture_output=True,
+            encoding="utf-8",
+            env=dict(os.environ, PLYFS_ENV_STORE=str(self.store)),
+        )
+        if fail:
+            self.assertNotEqual(res.returncode, 0)
+            return res.stderr
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout) if "--json" in args else res.stdout
+
+    def test_plyidx02_dfl_symlinks_crc_and_generation_swap(self):
+        tree = self.root / "venv"
+        (tree / "bin").mkdir(parents=True)
+        py = tree / "bin" / "python3"
+        py.write_bytes(b"#!/bin/sh\necho ok\n")
+        os.chmod(py, 0o755)
+        (tree / "bin" / "python").symlink_to("python3")
+        (tree / "lib").mkdir()
+        (tree / "lib" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+        out_dir = self.root / "idx"
+        g1 = self.cli("index", "build", str(tree), "--out", str(out_dir), "--json")
+        self.assertEqual(g1["format"], "PLYIDX02")
+        self.assertEqual(g1["generation"], 1)
+        self.assertEqual((g1["dirs"], g1["files"], g1["symlinks"]), (2, 2, 1))
+
+        # Lookup symlink ('L'), regular executable ('F'), and dir ('D')
+        lk = self.cli("index", "lookup", str(out_dir), "bin/python", "--json")
+        self.assertTrue(lk["found"])
+        self.assertEqual(lk["entry"]["kind"], "L")
+        self.assertEqual(lk["entry"]["target"], "python3")
+
+        lf = self.cli("index", "lookup", str(out_dir), "bin/python3", "--json")
+        self.assertTrue(lf["found"] and lf["entry"]["kind"] == "F" and lf["entry"]["executable"])
+
+        # Generation-numbered atomic swap (gen-1 stays intact, gen-2 becomes current)
+        (tree / "lib" / "mod2.py").write_text("y = 2\n", encoding="utf-8")
+        g2 = self.cli("index", "build", str(tree), "--out", str(out_dir), "--json")
+        self.assertEqual(g2["generation"], 2)
+        self.assertTrue((out_dir / "index.gen-1.plyidx").is_file())
+        self.assertEqual((out_dir / "index.current").read_text(encoding="utf-8").strip(), "index.gen-2.plyidx")
+
+        # Tamper detection via CRC32
+        p2 = Path(g2["index_path"])
+        raw = bytearray(p2.read_bytes())
+        raw[-1] ^= 0xFF
+        p2.write_bytes(bytes(raw))
+        err = self.cli("index", "lookup", str(out_dir), "bin/python", fail=True)
+        self.assertIn("CRC32 mismatch", err)
+
+    def test_profile_rust_and_java_layered_m2_and_status_du(self):
+        repo = self.root / "poly_repo"
+        repo.mkdir()
+        (repo / "Cargo.toml").write_text('[package]\nname = "a"\n', encoding="utf-8")
+        (repo / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+
+        prof = self.cli("profile", str(repo), "--apply", "--json")
+        self.assertEqual(prof["archetype"], "polyglot")
+        ids = {p["id"] for p in prof["profiles"]}
+        self.assertEqual(ids, {"rust", "java"})
+        toml_body = (repo / ".cowgit.toml").read_text(encoding="utf-8")
+        self.assertIn('mode = "scratch_mode"', toml_body)
+        self.assertIn('mode = "layered_m2"', toml_body)
+        self.assertIn("snapshot_isolation = true", toml_body)
+
+        st = self.cli("status", str(repo), "--du", "--json")
+        self.assertEqual(st["profile"]["archetype"], "polyglot")
+        self.assertIn("du", st)
+
+    def test_park_and_wake_single_file_and_full(self):
+        src = self.root / "idle_env"
+        (src / "sub").mkdir(parents=True)
+        (src / "sub" / "a.txt").write_text("alpha-payload", encoding="utf-8")
+        (src / "b.txt").write_text("beta-payload", encoding="utf-8")
+
+        parked = self.cli("park", str(src), "--json")
+        self.assertFalse(src.exists())
+        arc = Path(parked["archive"])
+        self.assertTrue(arc.is_file())
+
+        # Single-file wake
+        wake_one = self.root / "wake_one"
+        self.cli("wake", str(arc), str(wake_one), "--file", "sub/a.txt", "--json")
+        self.assertEqual((wake_one / "sub" / "a.txt").read_text(encoding="utf-8"), "alpha-payload")
+        self.assertFalse((wake_one / "b.txt").exists())
+
+        # Full wake
+        wake_all = self.root / "wake_all"
+        self.cli("wake", str(arc), str(wake_all), "--json")
+        self.assertEqual((wake_all / "b.txt").read_text(encoding="utf-8"), "beta-payload")
+
+
 if __name__ == "__main__":
     unittest.main()

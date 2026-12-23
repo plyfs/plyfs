@@ -289,6 +289,46 @@ private:
             } else {
                 resp.fields["name"] = name;
             }
+        } else if (req.cmd == "SNAP_DELETE") {
+            const std::string name = req.fields["name"];
+            const int rc = store_->delete_snapshot(snapshots_dir_, name);
+            if (rc != 0) {
+                resp.ok = false;
+                resp.error_errno = -rc;
+                resp.error_code = "ERR";
+                resp.message = std::strerror(-rc);
+            } else {
+                resp.fields["name"] = name;
+            }
+        } else if (req.cmd == "UPPER_DIRTY_LIST") {
+            std::size_t limit = 1024;
+            auto lit = req.fields.find("limit");
+            if (lit != req.fields.end() && !lit->second.empty()) {
+                try {
+                    const unsigned long v = std::stoul(lit->second);
+                    if (v > 0 && v <= 65536) limit = static_cast<std::size_t>(v);
+                } catch (...) {}
+            }
+            std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> entries;
+            std::size_t total = 0;
+            uint64_t total_bytes = 0;
+            const int rc = store_->list_upper_dirty(&entries, limit, &total, &total_bytes);
+            if (rc != 0) {
+                resp.ok = false;
+                resp.error_errno = -rc;
+                resp.error_code = "ERR";
+                resp.message = std::strerror(-rc);
+            } else {
+                resp.fields["count"] = std::to_string(entries.size());
+                resp.fields["total"] = std::to_string(total);
+                resp.fields["total_bytes"] = std::to_string(total_bytes);
+                for (std::size_t i = 0; i < entries.size(); ++i) {
+                    resp.fields["e." + std::to_string(i)] =
+                        std::string(1, entries[i].kind) + "|" +
+                        std::to_string(entries[i].bytes) + "|" +
+                        entries[i].path;
+                }
+            }
         } else {
             resp.ok = false;
             resp.error_code = "EINVAL";

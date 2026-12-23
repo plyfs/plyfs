@@ -100,13 +100,25 @@ public:
     int access_path(const char *fuse_path, int mask) const;
     int stat_fs(struct statvfs *st_out) const;
 
-    // ---- Snapshot / Rollback ----
+    // ---- Snapshot / Rollback & Upper Inspection ----
+    struct UpperDirtyEntry {
+        std::string path;
+        char kind = 'F'; // 'F'=file, 'D'=dir, 'L'=symlink, 'W'=whiteout, 'O'=opaque
+        uint64_t bytes = 0;
+    };
+
     int create_snapshot(const std::string &snapshots_dir,
                         const std::string &name);
     int list_snapshots(const std::string &snapshots_dir,
                        std::vector<std::string> *names_out) const;
     int rollback_snapshot(const std::string &snapshots_dir,
                           const std::string &name);
+    int delete_snapshot(const std::string &snapshots_dir,
+                        const std::string &name);
+    int list_upper_dirty(std::vector<UpperDirtyEntry> *entries_out,
+                         std::size_t max_entries = 4096,
+                         std::size_t *total_out = nullptr,
+                         uint64_t *total_bytes_out = nullptr) const;
 
 private:
     struct LookupResult {
