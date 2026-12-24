@@ -1016,10 +1016,10 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
         std::vector<OverlayControlThread *> ctl_ptrs;
         pfds.reserve(1 + mounts.size());
         ctl_ptrs.reserve(mounts.size());
-        pfds.push_back(struct pollfd{listen_fd, POLLIN, 0});
+        pfds.push_back(pollfd{listen_fd, POLLIN, 0});
         for (const auto &kv : mounts) {
             if (kv.second && kv.second->ctl && kv.second->ctl->listen_fd() >= 0) {
-                pfds.push_back(struct pollfd{kv.second->ctl->listen_fd(), POLLIN, 0});
+                pfds.push_back(pollfd{kv.second->ctl->listen_fd(), POLLIN, 0});
                 ctl_ptrs.push_back(kv.second->ctl.get());
             }
         }
