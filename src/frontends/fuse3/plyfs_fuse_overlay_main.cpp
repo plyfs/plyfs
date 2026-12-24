@@ -833,8 +833,7 @@ struct MountedOverlayInstance {
 
     void stop_and_close() {
         if (fuse) {
-            struct fuse_session *se = fuse_get_session(fuse);
-            if (se) fuse_session_exit(se);
+            fuse_exit(fuse);
             fuse_unmount(fuse);
         }
         if (loop_thread.joinable()) {
