@@ -1147,7 +1147,7 @@ int main(int argc, char **argv) {
         std::string open_err;
         if (!single.open_and_mount(cfg, argv[0], &open_err)) {
             std::fprintf(stderr, "%s\n", open_err.c_str());
-            exit_rc = 1;
+            exit_rc = (open_err.find("--allow-remote") != std::string::npos) ? 2 : 1;
         } else {
             struct fuse_session *se = fuse_get_session(single.fuse);
             const bool sig_ok = (se != nullptr && fuse_set_signal_handlers(se) == 0);
