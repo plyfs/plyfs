@@ -1337,4 +1337,49 @@ assert "app.txt" in paths, paths
   fi
 fi
 
+echo "--- 27) Single-process multi-mount daemon (COWGIT_SINGLE_PROCESS=1) ---"
+if [ "$(uname -s)" = "Linux" ]; then
+  SP_SOCK="$WORK/sp-daemon.sock"
+  WT_SP1="$WORK/wt_single_proc_1"
+  WT_SP2="$WORK/wt_single_proc_2"
+  COWGIT_SINGLE_PROCESS=1 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP1" -b feat/sp-1 >/dev/null
+  COWGIT_SINGLE_PROCESS=1 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP2" -b feat/sp-2 >/dev/null
+
+  printf 'from-sp-1\n' > "$WT_SP1/sp_marker.txt"
+  printf 'from-sp-2\n' > "$WT_SP2/sp_marker.txt"
+  grep -qx 'from-sp-1' "$WT_SP1/sp_marker.txt"
+  grep -qx 'from-sp-2' "$WT_SP2/sp_marker.txt"
+  test ! -e "$BASE/sp_marker.txt"
+
+  SP_PID="$(python3 - "$BASE" "$WT_SP1" "$WT_SP2" "$SP_SOCK" "$COWGIT" << 'PYSP'
+import glob, json, os, subprocess, sys
+base, wt1, wt2, sp_sock, cowgit = sys.argv[1:6]
+out = subprocess.check_output([cowgit, "-C", base, "--json", "worktree", "list"], text=True)
+d = json.loads(out)
+by_path = {w["path"]: w for w in d["worktrees"]}
+assert by_path[wt1]["mounted"] is True, by_path[wt1]
+assert by_path[wt2]["mounted"] is True, by_path[wt2]
+id1, id2 = by_path[wt1]["id"], by_path[wt2]["id"]
+wt_root = os.path.join(os.path.dirname(base), ".cowgit", "worktrees")
+m1 = json.load(open(glob.glob(os.path.join(wt_root, f"*{id1}*", "meta", "mounted.json"))[0]))
+m2 = json.load(open(glob.glob(os.path.join(wt_root, f"*{id2}*", "meta", "mounted.json"))[0]))
+assert m1["pid"] == m2["pid"] and m1["pid"] > 0, (m1, m2)
+assert m1.get("single_process") is True and m2.get("single_process") is True, (m1, m2)
+assert m1.get("daemon_sock") == sp_sock and m2.get("daemon_sock") == sp_sock, (m1, m2)
+print(m1["pid"])
+PYSP
+)"
+  test -n "$SP_PID" && test "$SP_PID" -gt 0
+
+  # Unmounting WT_SP1 must NOT kill the shared daemon or disturb WT_SP2
+  "$COWGIT" -C "$BASE" worktree unmount "$WT_SP1" >/dev/null
+  kill -0 "$SP_PID"
+  grep -qx 'from-sp-2' "$WT_SP2/sp_marker.txt"
+
+  "$COWGIT" -C "$BASE" worktree remove --force --purge "$WT_SP1" >/dev/null
+  "$COWGIT" -C "$BASE" worktree remove --force --purge "$WT_SP2" >/dev/null
+  git -C "$BASE" branch -D feat/sp-1 feat/sp-2 >/dev/null
+  kill -TERM "$SP_PID" >/dev/null 2>&1 || true
+fi
+
 echo "=== ALL COWGIT POSIX/MACOS E2E SCENARIOS PASSED ==="

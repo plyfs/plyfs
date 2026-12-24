@@ -42,8 +42,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -87,7 +91,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -352,7 +356,7 @@ private:
 
 } // namespace
 
-int main(int argc, char **argv) {
+struct OverlayMountArgs {
     std::string lower_path;
     std::string lower_type = "auto";
     std::string upper_dir;
@@ -378,80 +382,732 @@ int main(int argc, char **argv) {
     bool allow_remote = false;
     bool allow_other = false;
     bool single_thread = false;
+    bool single_thread_explicit = false;
+    int max_threads = 0;
+    std::string daemon_sock;
+    bool exit_when_empty = false;
     bool debug = false;
+};
 
-    for (int i = 1; i < argc; ++i) {
-        const char *arg = argv[i];
-        if (std::strcmp(arg, "--lower") == 0 && i + 1 < argc) {
-            lower_path = argv[++i];
-        } else if (std::strcmp(arg, "--lower-type") == 0 && i + 1 < argc) {
-            lower_type = argv[++i];
-        } else if (std::strcmp(arg, "--upper") == 0 && i + 1 < argc) {
-            upper_dir = argv[++i];
-        } else if (std::strcmp(arg, "--upper-backend") == 0 && i + 1 < argc) {
-            upper_backend = argv[++i];
-        } else if (std::strcmp(arg, "--mount") == 0 && i + 1 < argc) {
-            mount_dir = argv[++i];
-        } else if (std::strcmp(arg, "--snapshots") == 0 && i + 1 < argc) {
-            snapshots_dir = argv[++i];
-        } else if (std::strcmp(arg, "--cache-dir") == 0 && i + 1 < argc) {
-            cache_dir = argv[++i];
-        } else if (std::strcmp(arg, "--cache-file") == 0 && i + 1 < argc) {
-            cache_file = argv[++i];
-        } else if (std::strcmp(arg, "--http-cache") == 0 && i + 1 < argc) {
-            http_cache_mode = argv[++i];
-        } else if (std::strcmp(arg, "--fallback-download") == 0) {
-            fallback_download = true;
-        } else if (std::strcmp(arg, "--ready-file") == 0 && i + 1 < argc) {
-            ready_file = argv[++i];
-        } else if (std::strcmp(arg, "--control-sock") == 0 && i + 1 < argc) {
-            control_sock = argv[++i];
-        } else if (std::strcmp(arg, "--exclude-top") == 0 && i + 1 < argc) {
-            exclude_top.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--extra-lower") == 0 && i + 1 < argc) {
-            extra_lowers.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--extra-include") == 0 && i + 1 < argc) {
-            extra_includes.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--submount") == 0 && i + 1 < argc) {
-            submount_specs.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--scratch") == 0 && i + 1 < argc) {
-            scratch_specs.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--cow-lower") == 0 && i + 1 < argc) {
-            cow_lowers.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "--gitfile-target") == 0 && i + 1 < argc) {
-            gitfile_target = argv[++i];
-        } else if (std::strcmp(arg, "--lower-index") == 0 && i + 1 < argc) {
-            lower_index_path = argv[++i];
-        } else if (std::strcmp(arg, "--symlink-policy") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            if (std::strcmp(v, "reject-escape") == 0) {
-                symlink_policy = plyfs_fuse::SymlinkPolicy::RejectEscape;
-            } else if (std::strcmp(v, "raw") == 0) {
-                symlink_policy = plyfs_fuse::SymlinkPolicy::Raw;
+static bool parse_overlay_args(const std::vector<std::string> &args,
+                               OverlayMountArgs *out,
+                               std::string *err_out,
+                               bool *help_out) {
+    if (help_out) *help_out = false;
+    OverlayMountArgs cfg;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        auto need_val = [&]() -> bool { return i + 1 < args.size(); };
+        if (arg == "--lower" && need_val()) {
+            cfg.lower_path = args[++i];
+        } else if (arg == "--lower-type" && need_val()) {
+            cfg.lower_type = args[++i];
+        } else if (arg == "--upper" && need_val()) {
+            cfg.upper_dir = args[++i];
+        } else if (arg == "--upper-backend" && need_val()) {
+            cfg.upper_backend = args[++i];
+        } else if (arg == "--mount" && need_val()) {
+            cfg.mount_dir = args[++i];
+        } else if (arg == "--snapshots" && need_val()) {
+            cfg.snapshots_dir = args[++i];
+        } else if (arg == "--cache-dir" && need_val()) {
+            cfg.cache_dir = args[++i];
+        } else if (arg == "--cache-file" && need_val()) {
+            cfg.cache_file = args[++i];
+        } else if (arg == "--http-cache" && need_val()) {
+            cfg.http_cache_mode = args[++i];
+        } else if (arg == "--fallback-download") {
+            cfg.fallback_download = true;
+        } else if (arg == "--ready-file" && need_val()) {
+            cfg.ready_file = args[++i];
+        } else if (arg == "--control-sock" && need_val()) {
+            cfg.control_sock = args[++i];
+        } else if (arg == "--exclude-top" && need_val()) {
+            cfg.exclude_top.emplace_back(args[++i]);
+        } else if (arg == "--extra-lower" && need_val()) {
+            cfg.extra_lowers.emplace_back(args[++i]);
+        } else if (arg == "--extra-include" && need_val()) {
+            cfg.extra_includes.emplace_back(args[++i]);
+        } else if (arg == "--submount" && need_val()) {
+            cfg.submount_specs.emplace_back(args[++i]);
+        } else if (arg == "--scratch" && need_val()) {
+            cfg.scratch_specs.emplace_back(args[++i]);
+        } else if (arg == "--cow-lower" && need_val()) {
+            cfg.cow_lowers.emplace_back(args[++i]);
+        } else if (arg == "--gitfile-target" && need_val()) {
+            cfg.gitfile_target = args[++i];
+        } else if (arg == "--lower-index" && need_val()) {
+            cfg.lower_index_path = args[++i];
+        } else if (arg == "--symlink-policy" && need_val()) {
+            const std::string &v = args[++i];
+            if (v == "reject-escape") {
+                cfg.symlink_policy = plyfs_fuse::SymlinkPolicy::RejectEscape;
+            } else if (v == "raw") {
+                cfg.symlink_policy = plyfs_fuse::SymlinkPolicy::Raw;
             } else {
-                std::fprintf(stderr, "Invalid --symlink-policy: %s\n", v);
-                return 2;
+                if (err_out) *err_out = "Invalid --symlink-policy: " + v;
+                return false;
             }
-        } else if (std::strcmp(arg, "--allow-remote") == 0) {
-            allow_remote = true;
-        } else if (std::strcmp(arg, "--allow-other") == 0) {
-            allow_other = true;
-        } else if (std::strcmp(arg, "--single-thread") == 0) {
-            single_thread = true;
-        } else if (std::strcmp(arg, "--debug") == 0) {
-            debug = true;
-        } else if (std::strcmp(arg, "-h") == 0 ||
-                   std::strcmp(arg, "--help") == 0) {
-            print_usage(argv[0]);
-            return 0;
+        } else if (arg == "--allow-remote") {
+            cfg.allow_remote = true;
+        } else if (arg == "--allow-other") {
+            cfg.allow_other = true;
+        } else if (arg == "--single-thread") {
+            cfg.single_thread = true;
+            cfg.single_thread_explicit = true;
+        } else if (arg == "--max-threads" && need_val()) {
+            const int v = std::atoi(args[++i].c_str());
+            if (v < 0) {
+                if (err_out) *err_out = "Invalid --max-threads value";
+                return false;
+            }
+            cfg.max_threads = v;
+            if (v == 1) {
+                cfg.single_thread = true;
+                cfg.single_thread_explicit = true;
+            }
+        } else if (arg == "--daemon-sock" && need_val()) {
+            cfg.daemon_sock = args[++i];
+        } else if (arg == "--exit-when-empty") {
+            cfg.exit_when_empty = true;
+        } else if (arg == "--debug") {
+            cfg.debug = true;
+        } else if (arg == "-h" || arg == "--help") {
+            if (help_out) *help_out = true;
+            return true;
         } else {
-            std::fprintf(stderr, "Unknown argument: %s\n", arg);
-            print_usage(argv[0]);
-            return 2;
+            if (err_out) *err_out = "Unknown argument: " + arg;
+            return false;
         }
     }
+    *out = std::move(cfg);
+    return true;
+}
 
-    if (lower_path.empty() || upper_dir.empty() || mount_dir.empty()) {
+static int run_overlay_fuse_loop(struct fuse *fuse, bool single_thread, int max_threads) {
+    if (single_thread || max_threads == 1) {
+        return fuse_loop(fuse);
+    }
+    return fuse_loop_mt(fuse, 0);
+}
+
+struct MountedOverlayInstance {
+    std::string mount_dir;
+    bool single_thread = false;
+    int max_threads = 0;
+    std::shared_ptr<plyfs_fuse::LowerSource> lower;
+    std::unique_ptr<plyfs_fuse::OverlayStore> store;
+    std::unique_ptr<OverlayControlThread> ctl;
+    plyfs_fuse::FuseOverlayContext ctx{};
+    struct fuse *fuse = nullptr;
+    std::thread loop_thread;
+    std::atomic<bool> exited{false};
+    int loop_rc = 0;
+
+    ~MountedOverlayInstance() { stop_and_close(); }
+
+    bool open_and_mount(const OverlayMountArgs &cfg,
+                        const char *prog_name,
+                        std::string *err_out) {
+        if (cfg.lower_path.empty() || cfg.upper_dir.empty() || cfg.mount_dir.empty()) {
+            if (err_out) *err_out = "missing required --lower, --upper, or --mount";
+            return false;
+        }
+        mount_dir = cfg.mount_dir;
+        single_thread = cfg.single_thread;
+        max_threads = cfg.max_threads;
+
+        auto starts_with_ci = [](const std::string &s, const char *prefix) -> bool {
+            const size_t n = std::strlen(prefix);
+            if (s.size() < n) return false;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::tolower(static_cast<unsigned char>(s[i])) !=
+                    std::tolower(static_cast<unsigned char>(prefix[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool is_http_src =
+            starts_with_ci(cfg.lower_path, "http://") || starts_with_ci(cfg.lower_path, "https://") ||
+            starts_with_ci(cfg.lower_path, "s3://") || starts_with_ci(cfg.lower_path, "dav://") ||
+            starts_with_ci(cfg.lower_path, "davs://") || starts_with_ci(cfg.lower_path, "webdav://") ||
+            starts_with_ci(cfg.lower_path, "webdavs://") || starts_with_ci(cfg.lower_path, "ftp://") ||
+            starts_with_ci(cfg.lower_path, "ftps://");
+        if (is_http_src && !cfg.allow_remote) {
+            if (err_out) *err_out = "remote network lower requires explicit --allow-remote";
+            return false;
+        }
+
+        const bool has_specifier =
+            (cfg.lower_path.find("#part=") != std::string::npos ||
+             cfg.lower_path.find("#slot=") != std::string::npos ||
+             cfg.lower_path.find("#img=") != std::string::npos);
+
+        struct stat lower_st{};
+        bool lower_is_dir = false;
+        if (!is_http_src && !has_specifier) {
+            if (::stat(cfg.lower_path.c_str(), &lower_st) != 0) {
+                if (err_out) *err_out = std::string("stat lower failed: ") + std::strerror(errno);
+                return false;
+            }
+            lower_is_dir = S_ISDIR(lower_st.st_mode);
+        }
+
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+        auto has_archive_ext = [](const std::string &p) -> bool {
+            auto ends_ci = [&](const char *sfx) -> bool {
+                const size_t n = std::strlen(sfx);
+                if (p.size() < n) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(p[p.size() - n + i])));
+                    if (a != sfx[i]) return false;
+                }
+                return true;
+            };
+            return ends_ci(".tar") || ends_ci(".tar.gz") ||
+                   ends_ci(".tgz") || ends_ci(".tar.zst") || ends_ci(".tzst");
+        };
+#endif
+
+        std::string lower_err;
+        const bool use_git = (cfg.lower_type == "git");
+        const bool use_dir =
+            !use_git && ((cfg.lower_type == "dir") || (cfg.lower_type == "auto" && lower_is_dir));
+        const bool use_explicit_arcfmt =
+#ifndef PLYFS_FUSE_HAS_FA14_BACKENDS
+            (cfg.lower_type == "zip" || cfg.lower_type == "tar" ||
+             cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst");
+#else
+            (cfg.lower_type == "tar" || cfg.lower_type == "tar.gz" || cfg.lower_type == "tar.zst");
+#endif
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+        const bool use_image =
+            !use_git && !use_dir && !use_explicit_arcfmt &&
+            (plyfs_fuse::PosixImageLowerSource::is_supported_format_hint(cfg.lower_type) ||
+             (cfg.lower_type == "auto" && (is_http_src || has_specifier || !has_archive_ext(cfg.lower_path))));
+#else
+        [[maybe_unused]] const bool use_image = false;
+        (void)utf8_to_wstring_cli;
+#endif
+        if (use_git) {
+            auto git_low = std::make_shared<plyfs_fuse::GitLowerSource>();
+            git_low->set_symlink_policy(cfg.symlink_policy);
+            if (!git_low->open(cfg.lower_path, &lower_err)) {
+                if (err_out) *err_out = "open git lower failed: " + lower_err;
+                return false;
+            }
+            lower = git_low;
+        } else if (use_dir) {
+            auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+            if (!dir_low->open_root(cfg.lower_path, &lower_err)) {
+                if (err_out) *err_out = "open dir lower failed: " + lower_err;
+                return false;
+            }
+            lower = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+            if (!cfg.lower_index_path.empty()) {
+                auto idx = std::make_shared<plyfs_fuse::PlyIdx02Index>();
+                if (!idx->open(cfg.lower_index_path, true, &lower_err)) {
+                    if (err_out) *err_out = "open --lower-index failed: " + lower_err;
+                    return false;
+                }
+                lower = std::make_shared<plyfs_fuse::IndexedLowerSource>(lower, idx);
+            }
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+        } else if (use_image) {
+            unionfs_backends::HttpRangeOptions http_opts =
+                unionfs_backends::HttpRangeBlockImagePort::default_options_from_env();
+            if (!cfg.http_cache_mode.empty()) {
+                unionfs_backends::HttpCacheMode parsed_mode = http_opts.cache_mode;
+                if (!unionfs_backends::HttpRangeBlockImagePort::parse_cache_mode(cfg.http_cache_mode, &parsed_mode)) {
+                    if (err_out) *err_out = "Invalid --http-cache value: " + cfg.http_cache_mode;
+                    return false;
+                }
+                http_opts.cache_mode = parsed_mode;
+            }
+            if (!cfg.cache_file.empty()) http_opts.sparse_cache_path = utf8_to_wstring_cli(cfg.cache_file);
+            if (!cfg.cache_dir.empty()) http_opts.cache_dir = utf8_to_wstring_cli(cfg.cache_dir);
+            if (cfg.fallback_download) http_opts.fallback_download = true;
+            if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Full) {
+                http_opts.fallback_download = true;
+            } else if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Sparse &&
+                       http_opts.sparse_cache_path.empty() && http_opts.cache_dir.empty() &&
+                       is_http_src) {
+                http_opts.cache_dir = unionfs_backends::HttpRangeBlockImagePort::default_cache_directory();
+            }
+            auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
+            img_low->set_symlink_policy(cfg.symlink_policy);
+            if (!img_low->open(cfg.lower_path, cfg.lower_type, &lower_err, &http_opts)) {
+                if (err_out) *err_out = "open image lower failed: " + lower_err;
+                return false;
+            }
+            lower = img_low;
+#endif
+        } else {
+#ifdef PLYFS_FUSE_HAS_ARCFMT
+            plyfs_fuse::ArchiveKind ak = plyfs_fuse::ArchiveKind::Auto;
+            if (cfg.lower_type == "zip") ak = plyfs_fuse::ArchiveKind::Zip;
+            else if (cfg.lower_type == "tar") ak = plyfs_fuse::ArchiveKind::Tar;
+            else if (cfg.lower_type == "tar.gz") ak = plyfs_fuse::ArchiveKind::TarGz;
+            else if (cfg.lower_type == "tar.zst") ak = plyfs_fuse::ArchiveKind::TarZst;
+            else if (cfg.lower_type != "auto") {
+                if (err_out) *err_out = "Unsupported --lower-type: " + cfg.lower_type;
+                return false;
+            }
+            auto arc_low = std::make_shared<plyfs_fuse::ArcfmtLowerSource>();
+            arc_low->set_symlink_policy(cfg.symlink_policy);
+            if (!arc_low->open(cfg.lower_path, ak, cfg.cache_dir, &lower_err)) {
+                if (err_out) *err_out = "open archive lower failed: " + lower_err;
+                return false;
+            }
+            lower = arc_low;
+#else
+            if (err_out) *err_out = "Unsupported --lower-type: " + cfg.lower_type;
+            return false;
+#endif
+        }
+
+        if (!cfg.exclude_top.empty()) {
+            lower = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
+                std::move(lower), cfg.exclude_top);
+        }
+        if (!cfg.submount_specs.empty()) {
+            std::vector<std::string> sm_prefixes;
+            std::vector<std::pair<std::string, std::string>> sm_pairs;
+            for (const auto &spec : cfg.submount_specs) {
+                const std::size_t eq = spec.find('=');
+                if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                    if (err_out) *err_out = "invalid --submount spec: " + spec;
+                    return false;
+                }
+                const std::string prefix = spec.substr(0, eq);
+                const std::string src = spec.substr(eq + 1);
+                sm_prefixes.push_back(prefix);
+                sm_pairs.emplace_back(prefix, src);
+            }
+            lower = std::make_shared<plyfs_fuse::ExcludePrefixLowerSource>(
+                std::move(lower), sm_prefixes);
+
+            std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+            for (const auto &kv : sm_pairs) {
+                struct stat st{};
+                std::shared_ptr<plyfs_fuse::LowerSource> sm_src;
+                if (::stat(kv.second.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                    auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+                    if (!dir_low->open_root(kv.second, &lower_err)) {
+                        if (err_out) *err_out = "open submount dir failed (" + kv.second + "): " + lower_err;
+                        return false;
+                    }
+                    dir_low->set_symlink_policy(cfg.symlink_policy);
+                    sm_src = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+                } else {
+#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
+                    auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
+                    img_low->set_symlink_policy(cfg.symlink_policy);
+                    if (!img_low->open(kv.second, "image", &lower_err)) {
+                        if (err_out) *err_out = "open submount image failed (" + kv.second + "): " + lower_err;
+                        return false;
+                    }
+                    sm_src = std::move(img_low);
+#else
+                    if (err_out) *err_out = "submount image requires plyfs-backends (" + kv.second + ")";
+                    return false;
+#endif
+                }
+                layers.push_back(std::make_shared<plyfs_fuse::SubmountLowerSource>(
+                    std::move(sm_src), kv.first));
+            }
+            layers.push_back(std::move(lower));
+            lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
+        }
+        if (!cfg.extra_lowers.empty()) {
+            std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
+            layers.push_back(std::move(lower));
+            for (const auto &edir : cfg.extra_lowers) {
+                auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
+                if (!dir_low->open_root(edir, &lower_err)) {
+                    if (err_out) *err_out = "open extra lower failed (" + edir + "): " + lower_err;
+                    return false;
+                }
+                dir_low->set_symlink_policy(cfg.symlink_policy);
+                std::shared_ptr<plyfs_fuse::LowerSource> extra_src =
+                    std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
+                if (!cfg.extra_includes.empty()) {
+                    extra_src = std::make_shared<plyfs_fuse::IncludePrefixLowerSource>(
+                        std::move(extra_src), cfg.extra_includes);
+                } else if (!cfg.exclude_top.empty()) {
+                    extra_src = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
+                        std::move(extra_src), cfg.exclude_top);
+                }
+                layers.push_back(std::move(extra_src));
+            }
+            lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
+        }
+        for (const auto &cdir : cfg.cow_lowers) {
+            auto cow_low = std::make_shared<plyfs_fuse::OverlayLowerSource>(
+                std::move(lower), cdir, cfg.symlink_policy);
+            std::string cow_err;
+            if (!cow_low->open(&cow_err)) {
+                if (err_out) *err_out = "open cow lower failed (" + cdir + "): " + cow_err;
+                return false;
+            }
+            lower = std::move(cow_low);
+        }
+        if (!cfg.gitfile_target.empty()) {
+            lower = std::make_shared<plyfs_fuse::VirtualGitfileLowerSource>(
+                std::move(lower), cfg.gitfile_target);
+        }
+
+        store = std::make_unique<plyfs_fuse::OverlayStore>();
+        std::string store_err;
+        if (!store->open(lower, cfg.upper_dir, cfg.symlink_policy, &store_err, false, cfg.upper_backend)) {
+            if (err_out) *err_out = "open OverlayStore failed: " + store_err;
+            store.reset();
+            return false;
+        }
+        for (const auto &spec : cfg.scratch_specs) {
+            const std::size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                if (err_out) *err_out = "invalid --scratch spec: " + spec;
+                store->close();
+                store.reset();
+                return false;
+            }
+            std::string sc_err;
+            if (!store->add_scratch_mount(spec.substr(0, eq), spec.substr(eq + 1), &sc_err)) {
+                if (err_out) *err_out = "add scratch mount failed (" + spec + "): " + sc_err;
+                store->close();
+                store.reset();
+                return false;
+            }
+        }
+
+        ctl = std::make_unique<OverlayControlThread>(
+            cfg.control_sock, cfg.snapshots_dir, cfg.mount_dir, lower, store.get());
+        std::string ctl_err;
+        if (!ctl->start(&ctl_err)) {
+            if (err_out) *err_out = "control socket start failed: " + ctl_err;
+            ctl.reset();
+            store->close();
+            store.reset();
+            return false;
+        }
+
+        ctx.store = store.get();
+        ctx.ready_file_path = cfg.ready_file;
+
+        struct fuse_operations ops{};
+        plyfs_fuse::fill_overlay_fuse_operations(&ops);
+
+        struct fuse_args fargs = FUSE_ARGS_INIT(0, nullptr);
+        fuse_opt_add_arg(&fargs, prog_name ? prog_name : "plyfs-fuse-overlay");
+        std::string opts = "rw,default_permissions,fsname=plyfs-fuse-overlay";
+        if (cfg.allow_other) opts += ",allow_other";
+        fuse_opt_add_arg(&fargs, "-o");
+        fuse_opt_add_arg(&fargs, opts.c_str());
+        if (cfg.debug) fuse_opt_add_arg(&fargs, "-d");
+
+        fuse = fuse_new(&fargs, &ops, sizeof(ops), &ctx);
+        fuse_opt_free_args(&fargs);
+        if (!fuse || fuse_mount(fuse, cfg.mount_dir.c_str()) != 0) {
+            if (err_out) *err_out = "fuse_mount failed for " + cfg.mount_dir;
+            if (fuse) {
+                fuse_destroy(fuse);
+                fuse = nullptr;
+            }
+            ctl->stop();
+            ctl.reset();
+            store->close();
+            store.reset();
+            return false;
+        }
+        return true;
+    }
+
+    void start_loop_thread() {
+        loop_thread = std::thread([this]() {
+            loop_rc = run_overlay_fuse_loop(fuse, single_thread, max_threads);
+            exited.store(true);
+        });
+    }
+
+    void stop_and_close() {
+        if (fuse) {
+            struct fuse_session *se = fuse_get_session(fuse);
+            if (se) fuse_session_exit(se);
+            fuse_unmount(fuse);
+        }
+        if (loop_thread.joinable()) {
+            loop_thread.join();
+        }
+        if (fuse) {
+            fuse_destroy(fuse);
+            fuse = nullptr;
+        }
+        if (ctl) {
+            ctl->stop();
+            ctl.reset();
+        }
+        if (store) {
+            store->close();
+            store.reset();
+        }
+        lower.reset();
+    }
+};
+
+static std::atomic<bool> g_multi_daemon_stop{false};
+
+static void multi_daemon_sig_handler(int) {
+    g_multi_daemon_stop.store(true);
+}
+
+static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char *prog_name) {
+    using namespace plyfs_fuse::control;
+
+    struct sockaddr_un addr{};
+    if (daemon_cfg.daemon_sock.size() >= sizeof(addr.sun_path)) {
+        std::fprintf(stderr, "daemon-sock path too long: %s\n", daemon_cfg.daemon_sock.c_str());
+        return 2;
+    }
+    struct stat sst{};
+    if (::lstat(daemon_cfg.daemon_sock.c_str(), &sst) == 0) {
+        if (!S_ISSOCK(sst.st_mode)) {
+            std::fprintf(stderr, "daemon-sock exists and is not socket: %s\n", daemon_cfg.daemon_sock.c_str());
+            return 1;
+        }
+        ::unlink(daemon_cfg.daemon_sock.c_str());
+    }
+
+    const int listen_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0) {
+        std::fprintf(stderr, "daemon socket() failed: %s\n", std::strerror(errno));
+        return 1;
+    }
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, daemon_cfg.daemon_sock.data(), daemon_cfg.daemon_sock.size());
+
+    const mode_t old_um = ::umask(0177);
+    const int brc = ::bind(listen_fd, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr));
+    const int berr = errno;
+    ::umask(old_um);
+    if (brc != 0) {
+        std::fprintf(stderr, "daemon bind(%s) failed: %s\n", daemon_cfg.daemon_sock.c_str(), std::strerror(berr));
+        ::close(listen_fd);
+        return 1;
+    }
+    ::chmod(daemon_cfg.daemon_sock.c_str(), 0600);
+    if (::listen(listen_fd, 32) != 0) {
+        std::fprintf(stderr, "daemon listen() failed: %s\n", std::strerror(errno));
+        ::close(listen_fd);
+        ::unlink(daemon_cfg.daemon_sock.c_str());
+        return 1;
+    }
+
+    g_multi_daemon_stop.store(false);
+    std::signal(SIGTERM, multi_daemon_sig_handler);
+    std::signal(SIGINT, multi_daemon_sig_handler);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // Default to single-thread per mount in multi-mount daemon mode unless explicitly configured.
+    const bool default_single_thread = daemon_cfg.single_thread_explicit
+        ? daemon_cfg.single_thread
+        : (daemon_cfg.max_threads <= 1);
+    const int default_max_threads = daemon_cfg.max_threads;
+
+    std::map<std::string, std::unique_ptr<MountedOverlayInstance>> mounts;
+    bool ever_mounted = false;
+
+    auto reap_exited_mounts = [&]() {
+        for (auto it = mounts.begin(); it != mounts.end(); ) {
+            if (it->second->exited.load()) {
+                it->second->stop_and_close();
+                it = mounts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
+    while (!g_multi_daemon_stop.load()) {
+        reap_exited_mounts();
+        if (daemon_cfg.exit_when_empty && ever_mounted && mounts.empty()) {
+            break;
+        }
+        struct pollfd pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0 || !(pfd.revents & POLLIN)) {
+            continue;
+        }
+        const int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd < 0) continue;
+
+        set_socket_timeouts(cfd, 15000);
+        PeerIdentity peer;
+        if (!query_peer_credentials(cfd, &peer) || !peer.same_uid) {
+            ControlResponse err;
+            err.ok = false;
+            err.error_code = "EACCES";
+            err.error_errno = EACCES;
+            err.message = "peer_uid_mismatch";
+            send_response(cfd, err);
+            ::close(cfd);
+            continue;
+        }
+        ControlRequest req;
+        if (!recv_request(cfd, &req)) {
+            ControlResponse err;
+            err.ok = false;
+            err.error_code = "EINVAL";
+            err.error_errno = EINVAL;
+            err.message = "invalid_request";
+            send_response(cfd, err);
+            ::close(cfd);
+            continue;
+        }
+
+        reap_exited_mounts();
+        ControlResponse resp;
+        resp.ok = true;
+        resp.error_code = "OK";
+
+        if (req.cmd == "PING") {
+            resp.fields["pid"] = std::to_string(static_cast<long long>(::getpid()));
+            resp.fields["mounts"] = std::to_string(mounts.size());
+            resp.fields["mode"] = "multi-mount";
+        } else if (req.cmd == "LIST") {
+            resp.fields["pid"] = std::to_string(static_cast<long long>(::getpid()));
+            resp.fields["count"] = std::to_string(mounts.size());
+            std::size_t idx = 0;
+            for (const auto &kv : mounts) {
+                resp.fields["m." + std::to_string(idx++)] = kv.first;
+            }
+        } else if (req.cmd == "MOUNT") {
+            int m_argc = 0;
+            auto it_argc = req.fields.find("argc");
+            if (it_argc != req.fields.end()) {
+                m_argc = std::atoi(it_argc->second.c_str());
+            }
+            if (m_argc <= 0 || m_argc > 256) {
+                resp.ok = false;
+                resp.error_code = "EINVAL";
+                resp.error_errno = EINVAL;
+                resp.message = "invalid mount argc";
+            } else {
+                std::vector<std::string> m_args;
+                m_args.reserve(static_cast<std::size_t>(m_argc));
+                for (int i = 0; i < m_argc; ++i) {
+                    auto it = req.fields.find("arg." + std::to_string(i));
+                    if (it == req.fields.end()) break;
+                    m_args.push_back(it->second);
+                }
+                OverlayMountArgs m_cfg;
+                std::string parse_err;
+                bool help_flag = false;
+                if (!parse_overlay_args(m_args, &m_cfg, &parse_err, &help_flag) || help_flag) {
+                    resp.ok = false;
+                    resp.error_code = "EINVAL";
+                    resp.error_errno = EINVAL;
+                    resp.message = parse_err.empty() ? "invalid mount args" : parse_err;
+                } else {
+                    if (!m_cfg.single_thread_explicit && m_cfg.max_threads == 0) {
+                        m_cfg.single_thread = default_single_thread;
+                        m_cfg.max_threads = default_max_threads;
+                    }
+                    auto existing = mounts.find(m_cfg.mount_dir);
+                    if (existing != mounts.end() && !existing->second->exited.load()) {
+                        resp.fields["pid"] = std::to_string(static_cast<long long>(::getpid()));
+                        resp.fields["mount"] = m_cfg.mount_dir;
+                        resp.fields["already_mounted"] = "1";
+                    } else {
+                        if (existing != mounts.end()) {
+                            existing->second->stop_and_close();
+                            mounts.erase(existing);
+                        }
+                        auto inst_ptr = std::make_unique<MountedOverlayInstance>();
+                        std::string m_err;
+                        if (!inst_ptr->open_and_mount(m_cfg, prog_name, &m_err)) {
+                            resp.ok = false;
+                            resp.error_code = "EIO";
+                            resp.error_errno = EIO;
+                            resp.message = m_err;
+                        } else {
+                            inst_ptr->start_loop_thread();
+                            const std::string mp = m_cfg.mount_dir;
+                            mounts[mp] = std::move(inst_ptr);
+                            ever_mounted = true;
+                            resp.fields["pid"] = std::to_string(static_cast<long long>(::getpid()));
+                            resp.fields["mount"] = mp;
+                            resp.fields["mounts"] = std::to_string(mounts.size());
+                        }
+                    }
+                }
+            }
+        } else if (req.cmd == "UNMOUNT") {
+            const std::string mp = req.fields["mount"];
+            auto it = mounts.find(mp);
+            if (it == mounts.end()) {
+                resp.fields["not_found"] = "1";
+            } else {
+                it->second->stop_and_close();
+                mounts.erase(it);
+                resp.fields["unmounted"] = mp;
+            }
+            resp.fields["mounts"] = std::to_string(mounts.size());
+        } else if (req.cmd == "STOP") {
+            g_multi_daemon_stop.store(true);
+            resp.fields["stopping"] = "1";
+        } else {
+            resp.ok = false;
+            resp.error_code = "EINVAL";
+            resp.error_errno = EINVAL;
+            resp.message = "unknown_cmd";
+        }
+
+        send_response(cfd, resp);
+        ::close(cfd);
+    }
+
+    // Shield graceful teardown (SlabUpper Footer/ECC flush & fsync) from follow-up signals
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
+    for (auto &kv : mounts) {
+        kv.second->stop_and_close();
+    }
+    mounts.clear();
+    ::close(listen_fd);
+    ::unlink(daemon_cfg.daemon_sock.c_str());
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    std::vector<std::string> raw_args;
+    raw_args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0u);
+    for (int i = 1; i < argc; ++i) {
+        raw_args.emplace_back(argv[i]);
+    }
+    OverlayMountArgs cfg;
+    std::string parse_err;
+    bool show_help = false;
+    if (!parse_overlay_args(raw_args, &cfg, &parse_err, &show_help)) {
+        std::fprintf(stderr, "%s\n", parse_err.c_str());
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (show_help) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    if (cfg.daemon_sock.empty() &&
+        (cfg.lower_path.empty() || cfg.upper_dir.empty() || cfg.mount_dir.empty())) {
         print_usage(argv[0]);
         return 2;
     }
@@ -484,410 +1140,30 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    auto starts_with_ci = [](const std::string &s, const char *prefix) -> bool {
-        const size_t n = std::strlen(prefix);
-        if (s.size() < n) return false;
-        for (size_t i = 0; i < n; ++i) {
-            if (std::tolower(static_cast<unsigned char>(s[i])) !=
-                std::tolower(static_cast<unsigned char>(prefix[i]))) {
-                return false;
-            }
-        }
-        return true;
-    };
-    const bool is_http_src =
-        starts_with_ci(lower_path, "http://") || starts_with_ci(lower_path, "https://") ||
-        starts_with_ci(lower_path, "s3://") || starts_with_ci(lower_path, "dav://") ||
-        starts_with_ci(lower_path, "davs://") || starts_with_ci(lower_path, "webdav://") ||
-        starts_with_ci(lower_path, "webdavs://") || starts_with_ci(lower_path, "ftp://") ||
-        starts_with_ci(lower_path, "ftps://");
-    if (is_http_src && !allow_remote) {
-        std::fprintf(stderr,
-                     "remote network lower (http(s)://, s3://, dav(s)://, webdav(s)://, ftp://) requires explicit --allow-remote\n");
-        plyfs_instance_close(inst);
-        plyfs_instance_release(inst);
-        plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-        return 2;
-    }
-
-    const bool has_specifier =
-        (lower_path.find("#part=") != std::string::npos ||
-         lower_path.find("#slot=") != std::string::npos ||
-         lower_path.find("#img=") != std::string::npos);
-
-    struct stat lower_st{};
-    bool lower_is_dir = false;
-    if (!is_http_src && !has_specifier) {
-        if (::stat(lower_path.c_str(), &lower_st) != 0) {
-            std::fprintf(stderr, "stat lower failed: %s\n", std::strerror(errno));
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower_is_dir = S_ISDIR(lower_st.st_mode);
-    }
-
-#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-    auto has_archive_ext = [](const std::string &p) -> bool {
-        auto ends_ci = [&](const char *sfx) -> bool {
-            const size_t n = std::strlen(sfx);
-            if (p.size() < n) return false;
-            for (size_t i = 0; i < n; ++i) {
-                const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(p[p.size() - n + i])));
-                if (a != sfx[i]) return false;
-            }
-            return true;
-        };
-        return ends_ci(".tar") || ends_ci(".tar.gz") ||
-               ends_ci(".tgz") || ends_ci(".tar.zst") || ends_ci(".tzst");
-    };
-#endif
-
-    std::shared_ptr<plyfs_fuse::LowerSource> lower;
-    std::string lower_err;
-    const bool use_git = (lower_type == "git");
-    const bool use_dir =
-        !use_git && ((lower_type == "dir") || (lower_type == "auto" && lower_is_dir));
-    const bool use_explicit_arcfmt =
-#ifndef PLYFS_FUSE_HAS_FA14_BACKENDS
-        (lower_type == "zip" || lower_type == "tar" ||
-         lower_type == "tar.gz" || lower_type == "tar.zst");
-#else
-        (lower_type == "tar" || lower_type == "tar.gz" || lower_type == "tar.zst");
-#endif
-#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-    const bool use_image =
-        !use_git && !use_dir && !use_explicit_arcfmt &&
-        (plyfs_fuse::PosixImageLowerSource::is_supported_format_hint(lower_type) ||
-         (lower_type == "auto" && (is_http_src || has_specifier || !has_archive_ext(lower_path))));
-#else
-    [[maybe_unused]] const bool use_image = false;
-    (void)utf8_to_wstring_cli;
-    (void)cache_file;
-    (void)http_cache_mode;
-    (void)fallback_download;
-#endif
-    if (use_git) {
-        auto git_low = std::make_shared<plyfs_fuse::GitLowerSource>();
-        git_low->set_symlink_policy(symlink_policy);
-        if (!git_low->open(lower_path, &lower_err)) {
-            std::fprintf(stderr, "open git lower failed: %s\n",
-                         lower_err.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower = git_low;
-    } else if (use_dir) {
-        auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
-        if (!dir_low->open_root(lower_path, &lower_err)) {
-            std::fprintf(stderr, "open dir lower failed: %s\n",
-                         lower_err.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
-        if (!lower_index_path.empty()) {
-            auto idx = std::make_shared<plyfs_fuse::PlyIdx02Index>();
-            if (!idx->open(lower_index_path, true, &lower_err)) {
-                std::fprintf(stderr, "open --lower-index failed: %s\n", lower_err.c_str());
-                plyfs_instance_close(inst);
-                plyfs_instance_release(inst);
-                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                return 1;
-            }
-            lower = std::make_shared<plyfs_fuse::IndexedLowerSource>(lower, idx);
-        }
-#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-    } else if (use_image) {
-        unionfs_backends::HttpRangeOptions http_opts =
-            unionfs_backends::HttpRangeBlockImagePort::default_options_from_env();
-        if (!http_cache_mode.empty()) {
-            unionfs_backends::HttpCacheMode parsed_mode = http_opts.cache_mode;
-            if (!unionfs_backends::HttpRangeBlockImagePort::parse_cache_mode(http_cache_mode, &parsed_mode)) {
-                std::fprintf(stderr, "Invalid --http-cache value '%s' (expected sparse|none|full)\n",
-                             http_cache_mode.c_str());
-                plyfs_instance_close(inst);
-                plyfs_instance_release(inst);
-                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                return 2;
-            }
-            http_opts.cache_mode = parsed_mode;
-        }
-        if (!cache_file.empty()) http_opts.sparse_cache_path = utf8_to_wstring_cli(cache_file);
-        if (!cache_dir.empty()) http_opts.cache_dir = utf8_to_wstring_cli(cache_dir);
-        if (fallback_download) http_opts.fallback_download = true;
-        if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Full) {
-            http_opts.fallback_download = true;
-        } else if (http_opts.cache_mode == unionfs_backends::HttpCacheMode::Sparse &&
-                   http_opts.sparse_cache_path.empty() && http_opts.cache_dir.empty() &&
-                   is_http_src) {
-            http_opts.cache_dir = unionfs_backends::HttpRangeBlockImagePort::default_cache_directory();
-        }
-        auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
-        img_low->set_symlink_policy(symlink_policy);
-        if (!img_low->open(lower_path, lower_type, &lower_err, &http_opts)) {
-            std::fprintf(stderr, "open image lower failed: %s\n",
-                         lower_err.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower = img_low;
-#endif
+    int exit_rc = 0;
+    if (!cfg.daemon_sock.empty()) {
+        exit_rc = run_multi_mount_daemon(cfg, argv[0]);
     } else {
-#ifdef PLYFS_FUSE_HAS_ARCFMT
-        plyfs_fuse::ArchiveKind ak = plyfs_fuse::ArchiveKind::Auto;
-        if (lower_type == "zip") ak = plyfs_fuse::ArchiveKind::Zip;
-        else if (lower_type == "tar") ak = plyfs_fuse::ArchiveKind::Tar;
-        else if (lower_type == "tar.gz") ak = plyfs_fuse::ArchiveKind::TarGz;
-        else if (lower_type == "tar.zst") ak = plyfs_fuse::ArchiveKind::TarZst;
-        else if (lower_type != "auto") {
-            std::fprintf(stderr, "Unsupported --lower-type: %s\n",
-                         lower_type.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 2;
-        }
-
-        auto arc_low = std::make_shared<plyfs_fuse::ArcfmtLowerSource>();
-        arc_low->set_symlink_policy(symlink_policy);
-        if (!arc_low->open(lower_path, ak, cache_dir, &lower_err)) {
-            std::fprintf(stderr, "open archive lower failed: %s\n",
-                         lower_err.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower = arc_low;
-#else
-        if (lower_type != "auto" && !use_explicit_arcfmt) {
-            std::fprintf(stderr, "Unsupported --lower-type: %s\n",
-                         lower_type.c_str());
+        MountedOverlayInstance single;
+        std::string open_err;
+        if (!single.open_and_mount(cfg, argv[0], &open_err)) {
+            std::fprintf(stderr, "%s\n", open_err.c_str());
+            exit_rc = 1;
         } else {
-            std::fprintf(stderr,
-                         "TAR archives (.tar/.tar.gz/.tar.zst) are not yet supported by the Linux FUSE3 CLI; "
-                         "supported types: dir, git"
-#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-                         ", zip, image/iso/udf/asar/wim/ext2/ext4/exfat/erofs/f2fs/apfs/btrfs/xfs"
-#endif
-                         "\n");
-        }
-        plyfs_instance_close(inst);
-        plyfs_instance_release(inst);
-        plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-        return 2;
-#endif
-    }
-
-    if (!exclude_top.empty()) {
-        lower = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
-            std::move(lower), exclude_top);
-    }
-    if (!submount_specs.empty()) {
-        std::vector<std::string> sm_prefixes;
-        std::vector<std::pair<std::string, std::string>> sm_pairs;
-        for (const auto &spec : submount_specs) {
-            const std::size_t eq = spec.find('=');
-            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
-                std::fprintf(stderr, "invalid --submount spec (expected prefix=source): %s\n",
-                             spec.c_str());
-                plyfs_instance_close(inst);
-                plyfs_instance_release(inst);
-                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                return 2;
-            }
-            const std::string prefix = spec.substr(0, eq);
-            const std::string src = spec.substr(eq + 1);
-            sm_prefixes.push_back(prefix);
-            sm_pairs.emplace_back(prefix, src);
-        }
-        lower = std::make_shared<plyfs_fuse::ExcludePrefixLowerSource>(
-            std::move(lower), sm_prefixes);
-
-        std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
-        // Higher priority submounts first in StackedLowerSource (index 0 = highest)
-        for (const auto &kv : sm_pairs) {
-            struct stat st{};
-            std::shared_ptr<plyfs_fuse::LowerSource> sm_src;
-            if (::stat(kv.second.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-                auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
-                if (!dir_low->open_root(kv.second, &lower_err)) {
-                    std::fprintf(stderr, "open submount dir failed (%s): %s\n",
-                                 kv.second.c_str(), lower_err.c_str());
-                    plyfs_instance_close(inst);
-                    plyfs_instance_release(inst);
-                    plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                    return 1;
-                }
-                dir_low->set_symlink_policy(symlink_policy);
-                sm_src = std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
-            } else {
-#ifdef PLYFS_FUSE_HAS_FA14_BACKENDS
-                auto img_low = std::make_shared<plyfs_fuse::PosixImageLowerSource>();
-                img_low->set_symlink_policy(symlink_policy);
-                if (!img_low->open(kv.second, "image", &lower_err)) {
-                    std::fprintf(stderr, "open submount image failed (%s): %s\n",
-                                 kv.second.c_str(), lower_err.c_str());
-                    plyfs_instance_close(inst);
-                    plyfs_instance_release(inst);
-                    plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                    return 1;
-                }
-                sm_src = std::move(img_low);
-#else
-                std::fprintf(stderr, "submount image requires plyfs-backends (%s)\n",
-                             kv.second.c_str());
-                plyfs_instance_close(inst);
-                plyfs_instance_release(inst);
-                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                return 2;
-#endif
-            }
-            layers.push_back(std::make_shared<plyfs_fuse::SubmountLowerSource>(
-                std::move(sm_src), kv.first));
-        }
-        layers.push_back(std::move(lower));
-        lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
-    }
-    if (!extra_lowers.empty()) {
-        std::vector<std::shared_ptr<plyfs_fuse::LowerSource>> layers;
-        layers.push_back(std::move(lower));
-        for (const auto &edir : extra_lowers) {
-            auto dir_low = std::make_shared<plyfs_fuse::ReadonlyLower>();
-            if (!dir_low->open_root(edir, &lower_err)) {
-                std::fprintf(stderr, "open extra lower failed (%s): %s\n",
-                             edir.c_str(), lower_err.c_str());
-                plyfs_instance_close(inst);
-                plyfs_instance_release(inst);
-                plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-                return 1;
-            }
-            dir_low->set_symlink_policy(symlink_policy);
-            std::shared_ptr<plyfs_fuse::LowerSource> extra_src =
-                std::make_shared<plyfs_fuse::DirLowerSource>(dir_low);
-            if (!extra_includes.empty()) {
-                extra_src = std::make_shared<plyfs_fuse::IncludePrefixLowerSource>(
-                    std::move(extra_src), extra_includes);
-            } else if (!exclude_top.empty()) {
-                extra_src = std::make_shared<plyfs_fuse::ExcludeTopLowerSource>(
-                    std::move(extra_src), exclude_top);
-            }
-            layers.push_back(std::move(extra_src));
-        }
-        lower = std::make_shared<plyfs_fuse::StackedLowerSource>(std::move(layers));
-    }
-    for (const auto &cdir : cow_lowers) {
-        auto cow_low = std::make_shared<plyfs_fuse::OverlayLowerSource>(
-            std::move(lower), cdir, symlink_policy);
-        std::string cow_err;
-        if (!cow_low->open(&cow_err)) {
-            std::fprintf(stderr, "open cow lower failed (%s): %s\n",
-                         cdir.c_str(), cow_err.c_str());
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
-        }
-        lower = std::move(cow_low);
-    }
-    if (!gitfile_target.empty()) {
-        lower = std::make_shared<plyfs_fuse::VirtualGitfileLowerSource>(
-            std::move(lower), gitfile_target);
-    }
-
-    plyfs_fuse::OverlayStore store;
-    std::string store_err;
-    if (!store.open(lower, upper_dir, symlink_policy, &store_err, false, upper_backend)) {
-        std::fprintf(stderr, "open OverlayStore failed: %s\n",
-                     store_err.c_str());
-        plyfs_instance_close(inst);
-        plyfs_instance_release(inst);
-        plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-        return 1;
-    }
-    for (const auto &spec : scratch_specs) {
-        const std::size_t eq = spec.find('=');
-        if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
-            std::fprintf(stderr, "invalid --scratch spec (expected prefix=host_dir): %s\n", spec.c_str());
-            store.close();
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 2;
-        }
-        std::string sc_err;
-        if (!store.add_scratch_mount(spec.substr(0, eq), spec.substr(eq + 1), &sc_err)) {
-            std::fprintf(stderr, "add scratch mount failed (%s): %s\n", spec.c_str(), sc_err.c_str());
-            store.close();
-            plyfs_instance_close(inst);
-            plyfs_instance_release(inst);
-            plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-            return 1;
+            struct fuse_session *se = fuse_get_session(single.fuse);
+            const bool sig_ok = (se != nullptr && fuse_set_signal_handlers(se) == 0);
+            const int loop_rc = run_overlay_fuse_loop(single.fuse, single.single_thread, single.max_threads);
+            if (sig_ok) fuse_remove_signal_handlers(se);
+            // Shield graceful teardown (SlabUpper Footer/ECC flush & fsync) from follow-up SIGTERM/SIGINT
+            std::signal(SIGTERM, SIG_IGN);
+            std::signal(SIGINT, SIG_IGN);
+            single.stop_and_close();
+            exit_rc = (loop_rc == 0) ? 0 : 1;
         }
     }
 
-    OverlayControlThread ctl(control_sock, snapshots_dir, mount_dir, lower,
-                             &store);
-    std::string ctl_err;
-    if (!ctl.start(&ctl_err)) {
-        std::fprintf(stderr, "control socket start failed: %s\n",
-                     ctl_err.c_str());
-        store.close();
-        plyfs_instance_close(inst);
-        plyfs_instance_release(inst);
-        plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-        return 1;
-    }
-
-    plyfs_fuse::FuseOverlayContext ctx;
-    ctx.store = &store;
-    ctx.ready_file_path = ready_file;
-
-    struct fuse_operations ops{};
-    plyfs_fuse::fill_overlay_fuse_operations(&ops);
-
-    struct fuse_args args = FUSE_ARGS_INIT(0, nullptr);
-    fuse_opt_add_arg(&args, argv[0]);
-    std::string opts = "rw,default_permissions,fsname=plyfs-fuse-overlay";
-    if (allow_other) opts += ",allow_other";
-    fuse_opt_add_arg(&args, "-o");
-    fuse_opt_add_arg(&args, opts.c_str());
-    if (debug) fuse_opt_add_arg(&args, "-d");
-
-    struct fuse *fuse = fuse_new(&args, &ops, sizeof(ops), &ctx);
-    fuse_opt_free_args(&args);
-    if (!fuse || fuse_mount(fuse, mount_dir.c_str()) != 0) {
-        if (fuse) fuse_destroy(fuse);
-        ctl.stop();
-        store.close();
-        plyfs_instance_close(inst);
-        plyfs_instance_release(inst);
-        plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-        return 1;
-    }
-
-    struct fuse_session *se = fuse_get_session(fuse);
-    const bool sig_ok = (se != nullptr && fuse_set_signal_handlers(se) == 0);
-    const int loop_rc = single_thread ? fuse_loop(fuse) : fuse_loop_mt(fuse, 0);
-    if (sig_ok) fuse_remove_signal_handlers(se);
-    // Shield graceful teardown (SlabUpper Footer/ECC flush & fsync) from follow-up SIGTERM/SIGINT
-    std::signal(SIGTERM, SIG_IGN);
-    std::signal(SIGINT, SIG_IGN);
-    fuse_unmount(fuse);
-    fuse_destroy(fuse);
-
-    ctl.stop();
-    store.close();
     plyfs_instance_close(inst);
     plyfs_instance_release(inst);
     plyfs_fuse::unregister_plyfs_fuse_overlay_impl();
-    return loop_rc == 0 ? 0 : 1;
+    return exit_rc;
 }

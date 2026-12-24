@@ -10,6 +10,7 @@
 #include "cowgit_git.h"
 #include "cowgit_json.h"
 
+#include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -18,8 +19,12 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <map>
 #include <sstream>
+#include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -42,6 +47,237 @@ std::string find_overlay_binary() {
         if (::access(sibling.c_str(), X_OK) == 0) return sibling.string();
     }
     return "plyfs-fuse-overlay";
+}
+
+bool env_is_truthy(const char *val) {
+    if (!val || !*val) return false;
+    std::string s(val);
+    for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+
+bool single_process_mode_enabled() {
+    if (env_is_truthy(std::getenv("COWGIT_SINGLE_PROCESS"))) return true;
+    if (const char *mode = std::getenv("COWGIT_MOUNT_MODE"); mode && *mode) {
+        std::string s(mode);
+        for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "single-process" || s == "single_process" || s == "daemon") return true;
+    }
+    return false;
+}
+
+int configured_fuse_threads() {
+    if (const char *v = std::getenv("COWGIT_FUSE_THREADS"); v && *v) {
+        const int n = std::atoi(v);
+        if (n >= 1 && n <= 128) return n;
+    }
+    return 0;
+}
+
+fs::path resolve_linux_runtime_dir() {
+    std::error_code ec;
+    fs::path base_dir;
+    if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg && std::strlen(xdg) <= 64) {
+        fs::path cand = fs::path(xdg) / "plyfs";
+        fs::create_directories(cand, ec);
+        if (!ec && ::access(cand.c_str(), W_OK | X_OK) == 0) {
+            base_dir = cand;
+        }
+    }
+    if (base_dir.empty()) {
+        base_dir = fs::path("/tmp") / ("plyfs-uid-" + std::to_string(static_cast<unsigned long long>(::geteuid())));
+        ec.clear();
+        fs::create_directories(base_dir, ec);
+        ::chmod(base_dir.c_str(), 0700);
+    }
+    return base_dir;
+}
+
+fs::path resolve_linux_daemon_sock() {
+    if (const char *env = std::getenv("COWGIT_DAEMON_SOCK"); env && *env) {
+        return fs::path(env);
+    }
+    return resolve_linux_runtime_dir() / "cowgit-daemon.sock";
+}
+
+// Wire-compatible client for plyfs_fuse::control protocol (4-byte BE length prefix + key=value lines).
+std::string ctl_escape(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '=') out += "\\=";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string ctl_unescape(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            const char n = in[++i];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else if (n == '=') out.push_back('=');
+            else out.push_back(n);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+
+bool write_all_fd(int fd, const void *buf, std::size_t len) {
+    const char *p = static_cast<const char *>(buf);
+    std::size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool read_all_fd(int fd, void *buf, std::size_t len) {
+    char *p = static_cast<char *>(buf);
+    std::size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::recv(fd, p + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool send_daemon_rpc(const fs::path &sock_path,
+                     const std::string &cmd,
+                     const std::map<std::string, std::string> &fields,
+                     std::map<std::string, std::string> *resp_fields_out,
+                     std::string *err_out,
+                     int timeout_ms = 15000) {
+    if (resp_fields_out) resp_fields_out->clear();
+    const std::string sp = sock_path.string();
+    struct sockaddr_un addr{};
+    if (sp.empty() || sp.size() >= sizeof(addr.sun_path)) {
+        if (err_out) *err_out = "daemon socket path invalid or too long: " + sp;
+        return false;
+    }
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (err_out) *err_out = "socket() failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+
+    struct timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sp.data(), sp.size());
+    if (::connect(fd, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        if (err_out) *err_out = "connect(" + sp + ") failed: " + std::string(std::strerror(errno));
+        ::close(fd);
+        return false;
+    }
+
+    std::string payload = "version=1\ncmd=" + ctl_escape(cmd) + "\n";
+    for (const auto &kv : fields) {
+        payload += kv.first + "=" + ctl_escape(kv.second) + "\n";
+    }
+    if (payload.size() > 65536u) {
+        if (err_out) *err_out = "daemon RPC payload exceeds 64 KiB";
+        ::close(fd);
+        return false;
+    }
+
+    const uint32_t net_len = htonl(static_cast<uint32_t>(payload.size()));
+    if (!write_all_fd(fd, &net_len, sizeof(net_len)) ||
+        !write_all_fd(fd, payload.data(), payload.size())) {
+        if (err_out) *err_out = "failed writing daemon RPC request";
+        ::close(fd);
+        return false;
+    }
+
+    uint32_t resp_net_len = 0;
+    if (!read_all_fd(fd, &resp_net_len, sizeof(resp_net_len))) {
+        if (err_out) *err_out = "failed reading daemon RPC response header";
+        ::close(fd);
+        return false;
+    }
+    const uint32_t resp_len = ntohl(resp_net_len);
+    if (resp_len == 0 || resp_len > 65536u) {
+        if (err_out) *err_out = "invalid daemon RPC response length";
+        ::close(fd);
+        return false;
+    }
+
+    std::string resp_buf(resp_len, '\0');
+    if (!read_all_fd(fd, &resp_buf[0], resp_len)) {
+        if (err_out) *err_out = "failed reading daemon RPC response body";
+        ::close(fd);
+        return false;
+    }
+    ::close(fd);
+
+    std::map<std::string, std::string> parsed;
+    std::size_t pos = 0;
+    while (pos < resp_buf.size()) {
+        std::size_t nl = resp_buf.find('\n', pos);
+        if (nl == std::string::npos) nl = resp_buf.size();
+        const std::string line = resp_buf.substr(pos, nl - pos);
+        pos = nl + 1;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        parsed[line.substr(0, eq)] = ctl_unescape(line.substr(eq + 1));
+    }
+
+    if (resp_fields_out) *resp_fields_out = parsed;
+    const auto it_status = parsed.find("status");
+    if (it_status == parsed.end() || it_status->second != "ok") {
+        if (err_out) {
+            const auto it_msg = parsed.find("msg");
+            const auto it_code = parsed.find("code");
+            *err_out = (it_msg != parsed.end() && !it_msg->second.empty())
+                ? it_msg->second
+                : (it_code != parsed.end() ? it_code->second : "daemon RPC failed");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool ping_daemon(const fs::path &sock_path, long long *pid_out) {
+    std::map<std::string, std::string> resp;
+    if (!send_daemon_rpc(sock_path, "PING", {}, &resp, nullptr, 2000)) {
+        return false;
+    }
+    if (pid_out) {
+        *pid_out = -1;
+        auto it = resp.find("pid");
+        if (it != resp.end() && !it->second.empty()) {
+            try {
+                *pid_out = std::stoll(it->second);
+            } catch (...) {
+                *pid_out = -1;
+            }
+        }
+    }
+    return true;
 }
 
 // /proc/mounts encodes spaces (\040), tabs (\011), newlines (\012), and backslashes (\134) as 3-digit octal escapes.
@@ -122,9 +358,13 @@ bool proc_cmdline_is_overlay_worker(long long pid) {
     return raw.find("plyfs-fuse-overlay") != std::string::npos;
 }
 
-bool read_mounted_info(const fs::path &meta_dir, long long *pid_out, long long *start_ticks_out) {
+bool read_mounted_info(const fs::path &meta_dir,
+                       long long *pid_out,
+                       long long *start_ticks_out,
+                       std::string *daemon_sock_out = nullptr) {
     if (pid_out) *pid_out = -1;
     if (start_ticks_out) *start_ticks_out = -1;
+    if (daemon_sock_out) daemon_sock_out->clear();
     std::string txt;
     if (!read_text_file(meta_dir / "mounted.json", &txt)) return false;
     long long pid = -1;
@@ -133,6 +373,12 @@ bool read_mounted_info(const fs::path &meta_dir, long long *pid_out, long long *
     long long ticks = -1;
     if (start_ticks_out && json::get_int64(txt, "start_ticks", &ticks) && ticks > 0) {
         *start_ticks_out = ticks;
+    }
+    if (daemon_sock_out) {
+        std::string ds;
+        if (json::get_string(txt, "daemon_sock", &ds)) {
+            *daemon_sock_out = ds;
+        }
     }
     return true;
 }
@@ -212,23 +458,108 @@ fs::path resolve_linux_control_sock(const StoreEntry &entry) {
     }
     char hex[32];
     std::snprintf(hex, sizeof(hex), "cg-%016llx.sock", static_cast<unsigned long long>(h));
+    return resolve_linux_runtime_dir() / hex;
+}
+
+bool ensure_multi_mount_daemon(const std::string &overlay_bin,
+                               const fs::path &daemon_sock,
+                               int fuse_threads,
+                               long long *daemon_pid_out,
+                               std::string *err_out) {
+    if (ping_daemon(daemon_sock, daemon_pid_out)) {
+        return true;
+    }
 
     std::error_code ec;
-    fs::path base_dir;
-    if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && *xdg && std::strlen(xdg) <= 64) {
-        fs::path cand = fs::path(xdg) / "plyfs";
-        fs::create_directories(cand, ec);
-        if (!ec && ::access(cand.c_str(), W_OK | X_OK) == 0) {
-            base_dir = cand;
+    if (daemon_sock.has_parent_path()) {
+        fs::create_directories(daemon_sock.parent_path(), ec);
+    }
+
+    const fs::path lock_path = daemon_sock.string() + ".lock";
+    const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock_fd >= 0) {
+        ::flock(lock_fd, LOCK_EX);
+    }
+    struct LockGuard {
+        int fd;
+        ~LockGuard() {
+            if (fd >= 0) {
+                ::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
         }
+    } lock_guard{lock_fd};
+
+    // Re-check after acquiring startup lock in case a concurrent cowgit just started it.
+    if (ping_daemon(daemon_sock, daemon_pid_out)) {
+        return true;
     }
-    if (base_dir.empty()) {
-        base_dir = fs::path("/tmp") / ("plyfs-uid-" + std::to_string(static_cast<unsigned long long>(::geteuid())));
-        ec.clear();
-        fs::create_directories(base_dir, ec);
-        ::chmod(base_dir.c_str(), 0700);
+
+    const fs::path daemon_log = daemon_sock.string() + ".log";
+    std::vector<std::string> dargv = {
+        overlay_bin,
+        "--daemon-sock", daemon_sock.string(),
+    };
+    if (fuse_threads == 1) {
+        dargv.push_back("--single-thread");
+    } else if (fuse_threads > 1) {
+        dargv.push_back("--max-threads");
+        dargv.push_back(std::to_string(fuse_threads));
     }
-    return base_dir / hex;
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        if (err_out) *err_out = "fork failed starting single-process daemon: " + std::string(std::strerror(errno));
+        return false;
+    }
+    if (pid == 0) {
+        if (lock_fd >= 0) ::close(lock_fd);
+        ::setsid();
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        const int logfd = ::open(daemon_log.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (logfd >= 0) {
+            ::dup2(logfd, STDOUT_FILENO);
+            ::dup2(logfd, STDERR_FILENO);
+            if (logfd > 2) ::close(logfd);
+        }
+        std::vector<char *> cargv;
+        cargv.reserve(dargv.size() + 1);
+        for (const auto &a : dargv) cargv.push_back(const_cast<char *>(a.c_str()));
+        cargv.push_back(nullptr);
+        ::execvp(cargv[0], cargv.data());
+        std::fprintf(stderr, "exec %s --daemon-sock failed: %s\n", cargv[0], std::strerror(errno));
+        _exit(127);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ping_daemon(daemon_sock, daemon_pid_out)) {
+            return true;
+        }
+        int wstatus = 0;
+        const pid_t w = ::waitpid(pid, &wstatus, WNOHANG);
+        if (w == pid) {
+            if (err_out) {
+                const std::string log_tail = tail_file(daemon_log);
+                *err_out = "plyfs-fuse-overlay single-process daemon exited prematurely" +
+                           (log_tail.empty() ? "" : (": " + log_tail));
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    ::kill(pid, SIGTERM);
+    if (err_out) {
+        const std::string log_tail = tail_file(daemon_log);
+        *err_out = "timed out waiting for plyfs-fuse-overlay single-process daemon" +
+                   (log_tail.empty() ? "" : (": " + log_tail));
+    }
+    return false;
 }
 
 } // namespace
@@ -252,6 +583,9 @@ EngineDoctorInfo engine_doctor() {
         info.available_frontends.push_back("fuse3");
         info.ready = true;
         info.detail = "FUSE3 (/dev/fuse) and " + ovl_bin + " ready";
+        if (single_process_mode_enabled()) {
+            info.detail += " (single-process daemon: " + resolve_linux_daemon_sock().string() + ")";
+        }
     } else if (!fuse_dev) {
         info.detail = "/dev/fuse is not accessible (install fuse3 or add user to fuse group)";
     } else {
@@ -424,6 +758,77 @@ bool engine_mount(const StoreEntry &entry,
         "--symlink-policy", "raw",
     });
 
+    const int fuse_threads = configured_fuse_threads();
+    if (fuse_threads == 1) {
+        argv.push_back("--single-thread");
+    } else if (fuse_threads > 1) {
+        argv.push_back("--max-threads");
+        argv.push_back(std::to_string(fuse_threads));
+    }
+
+    if (single_process_mode_enabled()) {
+        const fs::path daemon_sock = resolve_linux_daemon_sock();
+        long long daemon_pid = -1;
+        if (!ensure_multi_mount_daemon(overlay_bin, daemon_sock, fuse_threads, &daemon_pid, err_out)) {
+            return false;
+        }
+
+        std::map<std::string, std::string> req_fields;
+        const std::size_t n_args = argv.size() > 1 ? (argv.size() - 1) : 0;
+        req_fields["argc"] = std::to_string(n_args);
+        for (std::size_t i = 0; i < n_args; ++i) {
+            req_fields["arg." + std::to_string(i)] = argv[i + 1];
+        }
+        std::map<std::string, std::string> resp_fields;
+        std::string rpc_err;
+        if (!send_daemon_rpc(daemon_sock, "MOUNT", req_fields, &resp_fields, &rpc_err,
+                             std::max(opts.timeout_ms, 15000))) {
+            if (err_out) *err_out = "single-process daemon MOUNT failed: " + rpc_err;
+            return false;
+        }
+        auto it_pid = resp_fields.find("pid");
+        if (it_pid != resp_fields.end() && !it_pid->second.empty()) {
+            try {
+                daemon_pid = std::stoll(it_pid->second);
+            } catch (...) {}
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(opts.timeout_ms);
+        bool ready = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (fs::exists(ready_file, ec) || is_mounted_in_proc(mp)) {
+                ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!ready) {
+            std::map<std::string, std::string> ufields;
+            ufields["mount"] = entry.mount_point_abs;
+            send_daemon_rpc(daemon_sock, "UNMOUNT", ufields, nullptr, nullptr, 5000);
+            if (err_out) *err_out = "timed out waiting for single-process FUSE3 mount readiness";
+            return false;
+        }
+
+        long long start_ticks = -1;
+        read_proc_stat_fields(daemon_pid, nullptr, &start_ticks);
+
+        std::ostringstream mj;
+        mj << "{\n"
+           << "  \"pid\": " << daemon_pid << ",\n";
+        if (start_ticks > 0) {
+            mj << "  \"start_ticks\": " << start_ticks << ",\n";
+        }
+        mj << "  \"frontend\": \"fuse3\",\n"
+           << "  \"mount_point\": " << json::quote(entry.mount_point_abs) << ",\n"
+           << "  \"control_sock\": " << json::quote(control_sock.string()) << ",\n"
+           << "  \"daemon_sock\": " << json::quote(daemon_sock.string()) << ",\n"
+           << "  \"single_process\": true\n"
+           << "}\n";
+        write_text_file_atomic(meta / "mounted.json", mj.str());
+        return true;
+    }
+
     const pid_t pid = ::fork();
     if (pid < 0) {
         if (err_out) *err_out = "fork failed: " + std::string(std::strerror(errno));
@@ -507,8 +912,10 @@ bool engine_unmount(const StoreEntry &entry,
 
     long long pid = -1;
     long long start_ticks = -1;
-    const bool has_pid = read_mounted_info(meta, &pid, &start_ticks);
+    std::string daemon_sock;
+    const bool has_pid = read_mounted_info(meta, &pid, &start_ticks, &daemon_sock);
     const bool alive = has_pid && worker_pid_alive(pid, start_ticks);
+    const bool is_shared_daemon = !daemon_sock.empty();
 
     if (is_mounted_in_proc(mp) || is_mountpoint_enotconn(mp)) {
         if (!alive || is_mountpoint_enotconn(mp)) {
@@ -544,7 +951,15 @@ bool engine_unmount(const StoreEntry &entry,
                     }
                     return false;
                 }
-                if (worker_pid_alive(pid, start_ticks)) {
+                if (is_shared_daemon) {
+                    // Never SIGTERM the shared daemon (would tear down sibling worktrees).
+                    std::map<std::string, std::string> ufields;
+                    ufields["mount"] = entry.mount_point_abs;
+                    send_daemon_rpc(fs::path(daemon_sock), "UNMOUNT", ufields, nullptr, nullptr, 10000);
+                    for (int i = 0; i < 40 && is_mounted_in_proc(mp); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                } else if (worker_pid_alive(pid, start_ticks)) {
                     ::kill(static_cast<pid_t>(pid), SIGTERM);
                     for (int i = 0; i < 40 && is_mounted_in_proc(mp); ++i) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -571,7 +986,15 @@ bool engine_unmount(const StoreEntry &entry,
         }
     }
 
-    if (alive && worker_pid_alive(pid, start_ticks)) {
+    if (is_shared_daemon) {
+        // Tell the shared daemon to join the mount's FUSE thread and flush SlabUpper cleanly
+        // without terminating the daemon process or disturbing sibling worktrees.
+        if (alive) {
+            std::map<std::string, std::string> ufields;
+            ufields["mount"] = entry.mount_point_abs;
+            send_daemon_rpc(fs::path(daemon_sock), "UNMOUNT", ufields, nullptr, nullptr, 10000);
+        }
+    } else if (alive && worker_pid_alive(pid, start_ticks)) {
         // Wait for graceful exit after fusermount3 -u so SlabUpper finishes flushing P+Q stripes & RS Footer
         for (int i = 0; i < 60 && worker_pid_alive(pid, start_ticks); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));

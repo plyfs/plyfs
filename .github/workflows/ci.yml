@@ -175,6 +175,16 @@ jobs:
           if [ "$(uname -s)" = "Linux" ] && [ -r /dev/fuse ] && [ -w /dev/fuse ]; then
             "$PY" tools/verify_slab_ecc_and_cowgit_fuzz.py
           fi
+      - name: Upload Linux x64 CowGit & FUSE3 overlay binaries
+        if: matrix.os == 'ubuntu-24.04'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plyfs-linux-x64-cowgit
+          retention-days: 7
+          path: |
+            /tmp/plyfs-stg/bin/cowgit
+            /tmp/plyfs-stg/bin/plyfs-fuse-overlay
+            /tmp/plyfs-stg/lib/libplyfs*.so*
 
   windows:
     runs-on: windows-latest
