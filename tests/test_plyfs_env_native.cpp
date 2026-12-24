@@ -315,6 +315,80 @@ int main() {
         fs::remove_all(tmp, ec);
     }
 
+    // 14. prune_incremental_cache (keep newest N + preserve parent mtime) & park guard/level
+    {
+        fs::path tmp = fs::temp_directory_path() / ("plyfs-prune-inc-" + random_hex(6));
+        fs::path inc = tmp / "target" / "debug" / "incremental";
+        fs::create_directories(inc / "mycrate-aaaa1111");
+        fs::create_directories(inc / "mycrate-bbbb2222");
+        fs::create_directories(inc / "mycrate-cccc3333");
+        write_file_bytes(inc / "mycrate-aaaa1111" / "dep-graph.bin", "old1-payload-0000", 17);
+        write_file_bytes(inc / "mycrate-bbbb2222" / "dep-graph.bin", "old2-payload-1111", 17);
+        write_file_bytes(inc / "mycrate-cccc3333" / "dep-graph.bin", "new3-payload-2222", 17);
+
+        auto now_ft = fs::file_time_type::clock::now();
+        fs::last_write_time(inc / "mycrate-aaaa1111" / "dep-graph.bin", now_ft - std::chrono::hours(72));
+        fs::last_write_time(inc / "mycrate-aaaa1111", now_ft - std::chrono::hours(72));
+        fs::last_write_time(inc / "mycrate-bbbb2222" / "dep-graph.bin", now_ft - std::chrono::hours(48));
+        fs::last_write_time(inc / "mycrate-bbbb2222", now_ft - std::chrono::hours(48));
+        fs::last_write_time(inc / "mycrate-cccc3333" / "dep-graph.bin", now_ft - std::chrono::hours(24));
+        fs::last_write_time(inc / "mycrate-cccc3333", now_ft - std::chrono::hours(24));
+        auto saved_inc_ft = now_ft - std::chrono::hours(24);
+        fs::last_write_time(inc, saved_inc_ft);
+        fs::last_write_time(tmp / "target" / "debug", saved_inc_ft);
+        fs::last_write_time(tmp / "target", saved_inc_ft);
+
+        // Dry-run sees 2 stale dirs, keeps 1, removes 0
+        PruneIncOptions popts;
+        popts.target = tmp / "target";
+        popts.keep = 1;
+        popts.dry_run = true;
+        Json dr = prune_incremental_cache(popts);
+        CHECK(dr.get("stale_dirs")->as_int() == 2);
+        CHECK(dr.get("kept_dirs")->as_int() == 1);
+        CHECK(dr.get("removed_dirs")->as_int() == 0);
+
+        // Apply removes 2 oldest, keeps newest, and preserves parent incremental/ mtime
+        popts.dry_run = false;
+        popts.apply = true;
+        Json ap = prune_incremental_cache(popts);
+        CHECK(ap.get("removed_dirs")->as_int() == 2);
+        CHECK(!fs::exists(inc / "mycrate-aaaa1111"));
+        CHECK(!fs::exists(inc / "mycrate-bbbb2222"));
+        CHECK(fs::exists(inc / "mycrate-cccc3333"));
+
+        auto guard_after = check_active_directory(tmp / "target", 3600.0);
+        CHECK(guard_after.active == false);
+
+        // Freshly written file triggers min_idle_sec guard in park_directory
+        write_file_bytes(inc / "mycrate-cccc3333" / "fresh.bin", "fresh", 5);
+        ParkOptions pk_opts;
+        pk_opts.min_idle_sec = 3600.0;
+        pk_opts.keep_source = true;
+        pk_opts.zstd_level = 3;
+        bool blocked = false;
+        try {
+            park_directory(tmp / "target", pk_opts, tmp / "store");
+        } catch (const EnvError &e) {
+            blocked = (e.exit_code() == 3);
+        }
+        CHECK(blocked == true);
+
+        // Force bypasses guard and records compression_level=3 (when mksquashfs present)
+        pk_opts.force = true;
+        Json pk = park_directory(tmp / "target", pk_opts, tmp / "store");
+        CHECK(pk.has("archive"));
+        if (pk.get("format")->as_string() == "squashfs-zstd") {
+            CHECK(pk.get("compression_level")->as_int() == 3);
+        }
+        Json wk = wake_archive(path_from_utf8(pk.get("archive")->as_string()), tmp / "restored", "");
+        CHECK(wk.get("ok")->as_bool() == true);
+        CHECK(read_file_bytes(tmp / "restored" / "debug" / "incremental" / "mycrate-cccc3333" / "fresh.bin") == "fresh");
+
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
     std::cout << "test_plyfs_env_native: ALL " << g_passed << " CHECKS PASSED\n";
     return 0;
 }

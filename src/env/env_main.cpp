@@ -41,6 +41,7 @@ void print_usage() {
         << "  npm-proxy            Run root-path HTTP/1.1 npm CAS registry proxy\n"
         << "  npm-ci [cmd...]      Run npm command through local CAS proxy\n"
         << "  park-scan <root>     Scan and optionally auto-park idle env directories\n"
+        << "  prune-inc <target>   Prune stale Rust incremental/ sessions (keeps newest N)\n"
         << "  container unpack|repack|verify-preflate  Bit-exact ZIP/JAR/APK tools\n"
         << "  devdrive status|plan Detect filesystem and plan PlyDevDrive tiers\n"
         << "  fingerprint [path]   Static host envelope & clone fallback chain probe\n"
@@ -349,25 +350,34 @@ int dispatch(const std::vector<std::string> &args) {
     }
 
     if (cmd == "park") {
-        std::optional<fs::path> out_override;
-        bool keep_source = false, force_tar = false, as_json = false;
+        ParkOptions opts;
+        bool as_json = false;
         std::vector<std::string> pos;
         for (size_t i = 1; i < args.size(); ++i) {
             const auto &a = args[i];
-            if (a == "--out") out_override = path_from_utf8(need_arg(args, i, a));
-            else if (a == "--keep-source") keep_source = true;
-            else if (a == "--tar") force_tar = true;
+            if (a == "--out") opts.out_override = path_from_utf8(need_arg(args, i, a));
+            else if (a == "--keep-source") opts.keep_source = true;
+            else if (a == "--tar") opts.force_tar = true;
+            else if (a == "--level") opts.zstd_level = std::stoi(need_arg(args, i, a));
+            else if (a == "--min-idle-sec") opts.min_idle_sec = std::stod(need_arg(args, i, a));
+            else if (a == "--force") opts.force = true;
+            else if (a == "--prune-inc") opts.prune_inc = true;
+            else if (a == "--keep-inc") opts.keep_inc = std::stoi(need_arg(args, i, a));
             else if (a == "--json") as_json = true;
             else if (starts_with(a, "-")) throw EnvError("unknown flag: " + a, 2);
             else pos.push_back(a);
         }
         if (pos.empty()) throw EnvError("park requires <source>", 2);
-        Json r = park_directory(path_from_utf8(pos[0]), out_override, store, keep_source, force_tar);
+        Json r = park_directory(path_from_utf8(pos[0]), opts, store);
         if (as_json) {
             std::cout << r.dump(2) << "\n";
         } else {
             std::cout << "Parked " << r.get("source")->as_string() << " -> "
-                      << r.get("archive")->as_string() << " (" << r.get("format")->as_string() << ")\n";
+                      << r.get("archive")->as_string() << " (" << r.get("format")->as_string();
+            if (r.has("compression_level")) {
+                std::cout << " L" << r.get("compression_level")->as_int();
+            }
+            std::cout << ")\n";
         }
         return 0;
     }
@@ -481,6 +491,11 @@ int dispatch(const std::vector<std::string> &args) {
             else if (a == "--apply") opts.apply = true;
             else if (a == "--tar") opts.force_tar = true;
             else if (a == "--keep-source") opts.keep_source = true;
+            else if (a == "--level") opts.zstd_level = std::stoi(need_arg(args, i, a));
+            else if (a == "--min-idle-sec") opts.min_idle_sec = std::stod(need_arg(args, i, a));
+            else if (a == "--force") opts.force = true;
+            else if (a == "--prune-inc") opts.prune_inc = true;
+            else if (a == "--keep-inc") opts.keep_inc = std::stoi(need_arg(args, i, a));
             else if (a == "--json") as_json = true;
             else if (starts_with(a, "-")) throw EnvError("unknown flag: " + a, 2);
             else pos.push_back(a);
@@ -494,6 +509,42 @@ int dispatch(const std::vector<std::string> &args) {
             std::cout << "park-scan " << r.get("root")->as_string() << ": "
                       << r.get("candidates_count")->as_int() << " candidate(s), "
                       << r.get("parked_count")->as_int() << " parked, reclaimed "
+                      << r.get("reclaimed_human")->as_string() << "\n";
+        }
+        return 0;
+    }
+
+
+    if (cmd == "prune-inc") {
+        PruneIncOptions opts;
+        bool as_json = false;
+        std::vector<std::string> pos;
+        for (size_t i = 1; i < args.size(); ++i) {
+            const auto &a = args[i];
+            if (a == "--keep") opts.keep = std::stoi(need_arg(args, i, a));
+            else if (a == "--apply") opts.apply = true;
+            else if (a == "--dry-run") opts.dry_run = true;
+            else if (a == "--min-idle-sec") opts.min_idle_sec = std::stod(need_arg(args, i, a));
+            else if (a == "--force") opts.force = true;
+            else if (a == "--json") as_json = true;
+            else if (starts_with(a, "-")) throw EnvError("unknown flag: " + a, 2);
+            else pos.push_back(a);
+        }
+        if (pos.empty()) throw EnvError("prune-inc requires <target>", 2);
+        opts.target = path_from_utf8(pos[0]);
+        Json r = prune_incremental_cache(opts);
+        if (as_json) {
+            std::cout << r.dump(2) << "\n";
+        } else if (r.get("skipped_active") && r.get("skipped_active")->as_bool()) {
+            std::cout << "Skipped active target " << r.get("target")->as_string()
+                      << ": " << r.get("active_reason")->as_string() << "\n";
+        } else {
+            std::cout << "prune-inc " << r.get("target")->as_string()
+                      << (r.get("dry_run")->as_bool() ? " (dry-run): " : ": ")
+                      << r.get("stale_dirs")->as_int() << " stale ("
+                      << r.get("removed_dirs")->as_int() << " removed), kept "
+                      << r.get("kept_dirs")->as_int() << ", "
+                      << (r.get("dry_run")->as_bool() ? "reclaimable " : "reclaimed ")
                       << r.get("reclaimed_human")->as_string() << "\n";
         }
         return 0;
