@@ -1344,8 +1344,8 @@ if [ "$(uname -s)" = "Linux" ]; then
   SP_SOCK="$WORK/sp-daemon.sock"
   WT_SP1="$WORK/wt_single_proc_1"
   WT_SP2="$WORK/wt_single_proc_2"
-  COWGIT_SINGLE_PROCESS=1 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP1" -b feat/sp-1 >/dev/null
-  COWGIT_SINGLE_PROCESS=1 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP2" -b feat/sp-2 >/dev/null
+  COWGIT_SINGLE_PROCESS=1 COWGIT_CACHE_TIMEOUT_SEC=5 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP1" -b feat/sp-1 >/dev/null
+  COWGIT_SINGLE_PROCESS=1 COWGIT_CACHE_TIMEOUT_SEC=5 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" worktree add "$WT_SP2" -b feat/sp-2 >/dev/null
 
   printf 'from-sp-1\n' > "$WT_SP1/sp_marker.txt"
   printf 'from-sp-2\n' > "$WT_SP2/sp_marker.txt"
@@ -1372,6 +1372,22 @@ print(m1["pid"])
 PYSP
 )"
   test -n "$SP_PID" && test "$SP_PID" -gt 0
+
+  # Verify folded 1+N thread count (1 main/control poll thread + 2 FUSE loop threads = 3 threads)
+  SP_THREADS="$(awk '/^Threads:/ {print $2}' "/proc/$SP_PID/status" 2>/dev/null || echo 0)"
+  echo "single-process daemon threads (2 mounts): $SP_THREADS"
+  test "$SP_THREADS" -eq 3
+
+  # Verify control-socket SNAP_ROLLBACK works over multiplexed poll() AND invalidates kernel cache (TTL=5s)
+  SB_SP_JSON="$(COWGIT_SINGLE_PROCESS=1 COWGIT_CACHE_TIMEOUT_SEC=5 COWGIT_DAEMON_SOCK="$SP_SOCK" "$COWGIT" -C "$BASE" --json sandbox create --name sb-sp-cache)"
+  SB_SP_ID="$(printf '%s' "$SB_SP_JSON" | json_field id)"
+  SB_SP_VIEW="$(printf '%s' "$SB_SP_JSON" | json_field view_path)"
+  "$COWGIT" -C "$BASE" sandbox snapshot "$SB_SP_ID" --label sp-ckpt1 >/dev/null
+  rm -rf "$SB_SP_VIEW/src/sub"
+  test ! -d "$SB_SP_VIEW/src/sub"
+  "$COWGIT" -C "$BASE" sandbox reset "$SB_SP_ID" --snapshot sp-ckpt1 >/dev/null
+  test -f "$SB_SP_VIEW/src/sub/mod.js"
+  "$COWGIT" -C "$BASE" sandbox destroy "$SB_SP_ID" --force --purge >/dev/null
 
   # Unmounting WT_SP1 must NOT kill the shared daemon or disturb WT_SP2
   "$COWGIT" -C "$BASE" worktree unmount "$WT_SP1" >/dev/null

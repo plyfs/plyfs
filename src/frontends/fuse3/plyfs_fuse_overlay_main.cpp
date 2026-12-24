@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -45,6 +46,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -91,7 +93,7 @@ void print_usage(const char *prog) {
         "[--cow-lower <dir>] [--gitfile-target <gitdir>] "
         "[--symlink-policy reject-escape|raw] [--allow-remote] "
         "[--ready-file <path>] [--control-sock <path>] "
-        "[--allow-other] [--single-thread] [--max-threads <N>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
+        "[--allow-other] [--single-thread] [--max-threads <N>] [--cache-timeout <sec>] [--daemon-sock <path>] [--exit-when-empty] [--debug]\n",
         prog ? prog : "plyfs-fuse-overlay");
 }
 
@@ -110,7 +112,11 @@ public:
 
     ~OverlayControlThread() { stop(); }
 
-    bool start(std::string *err_out) {
+    void set_fuse(struct fuse *f) { fuse_.store(f, std::memory_order_release); }
+
+    int listen_fd() const { return listen_fd_; }
+
+    bool bind_only(std::string *err_out) {
         if (sock_path_.empty()) return true;
         struct sockaddr_un addr{};
         if (sock_path_.size() >= sizeof(addr.sun_path)) {
@@ -154,6 +160,12 @@ public:
             listen_fd_ = -1;
             return false;
         }
+        return true;
+    }
+
+    bool start(std::string *err_out) {
+        if (sock_path_.empty()) return true;
+        if (!bind_only(err_out)) return false;
         if (::pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
             if (err_out) *err_out = std::strerror(errno);
             ::close(listen_fd_);
@@ -163,6 +175,15 @@ public:
         }
         th_ = std::thread(&OverlayControlThread::run, this);
         return true;
+    }
+
+    void accept_and_handle_one() {
+        if (listen_fd_ < 0) return;
+        const int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            handle_client(cfd);
+            ::close(cfd);
+        }
     }
 
     void stop() {
@@ -285,6 +306,13 @@ private:
             }
         } else if (req.cmd == "SNAP_ROLLBACK") {
             const std::string name = req.fields["name"];
+#if defined(FUSE_MAJOR_VERSION) && (FUSE_MAJOR_VERSION > 3 || (FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 2))
+            std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> before_dirty;
+            struct fuse *f = fuse_.load(std::memory_order_acquire);
+            if (f) {
+                store_->list_upper_dirty(&before_dirty, 65536, nullptr, nullptr);
+            }
+#endif
             const int rc = store_->rollback_snapshot(snapshots_dir_, name);
             if (rc != 0) {
                 resp.ok = false;
@@ -292,6 +320,34 @@ private:
                 resp.error_code = "ERR";
                 resp.message = std::strerror(-rc);
             } else {
+#if defined(FUSE_MAJOR_VERSION) && (FUSE_MAJOR_VERSION > 3 || (FUSE_MAJOR_VERSION == 3 && FUSE_MINOR_VERSION >= 2))
+                if (f) {
+                    std::vector<plyfs_fuse::OverlayStore::UpperDirtyEntry> after_dirty;
+                    store_->list_upper_dirty(&after_dirty, 65536, nullptr, nullptr);
+                    std::set<std::string> inv_paths;
+                    inv_paths.insert("/");
+                    auto add_with_ancestors = [&](const std::string &raw) {
+                        if (raw.empty()) return;
+                        std::string p = (raw[0] == '/') ? raw : ("/" + raw);
+                        while (p.size() > 1 && p.back() == '/') p.pop_back();
+                        while (!p.empty()) {
+                            inv_paths.insert(p);
+                            if (p == "/") break;
+                            const std::size_t slash = p.rfind('/');
+                            if (slash == std::string::npos || slash == 0) {
+                                inv_paths.insert("/");
+                                break;
+                            }
+                            p.resize(slash);
+                        }
+                    };
+                    for (const auto &e : before_dirty) add_with_ancestors(e.path);
+                    for (const auto &e : after_dirty) add_with_ancestors(e.path);
+                    for (const auto &p : inv_paths) {
+                        ::fuse_invalidate_path(f, p.c_str());
+                    }
+                }
+#endif
                 resp.fields["name"] = name;
             }
         } else if (req.cmd == "SNAP_DELETE") {
@@ -348,6 +404,7 @@ private:
     std::string mount_dir_;
     std::shared_ptr<plyfs_fuse::LowerSource> lower_;
     plyfs_fuse::OverlayStore *store_ = nullptr;
+    std::atomic<struct fuse *> fuse_{nullptr};
     int listen_fd_ = -1;
     int wake_pipe_[2]{-1, -1};
     std::atomic<bool> stop_{false};
@@ -384,6 +441,7 @@ struct OverlayMountArgs {
     bool single_thread = false;
     bool single_thread_explicit = false;
     int max_threads = 0;
+    double cache_timeout_sec = -1.0;
     std::string daemon_sock;
     bool exit_when_empty = false;
     bool debug = false;
@@ -466,6 +524,15 @@ static bool parse_overlay_args(const std::vector<std::string> &args,
                 cfg.single_thread = true;
                 cfg.single_thread_explicit = true;
             }
+        } else if (arg == "--cache-timeout" && need_val()) {
+            const std::string &v = args[++i];
+            char *end = nullptr;
+            const double parsed = std::strtod(v.c_str(), &end);
+            if (!end || end == v.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0) {
+                if (err_out) *err_out = "Invalid --cache-timeout value: " + v;
+                return false;
+            }
+            cfg.cache_timeout_sec = parsed;
         } else if (arg == "--daemon-sock" && need_val()) {
             cfg.daemon_sock = args[++i];
         } else if (arg == "--exit-when-empty") {
@@ -508,7 +575,8 @@ struct MountedOverlayInstance {
 
     bool open_and_mount(const OverlayMountArgs &cfg,
                         const char *prog_name,
-                        std::string *err_out) {
+                        std::string *err_out,
+                        bool spawn_ctl_thread = true) {
         if (cfg.lower_path.empty() || cfg.upper_dir.empty() || cfg.mount_dir.empty()) {
             if (err_out) *err_out = "missing required --lower, --upper, or --mount";
             return false;
@@ -785,7 +853,8 @@ struct MountedOverlayInstance {
         ctl = std::make_unique<OverlayControlThread>(
             cfg.control_sock, cfg.snapshots_dir, cfg.mount_dir, lower, store.get());
         std::string ctl_err;
-        if (!ctl->start(&ctl_err)) {
+        const bool ctl_ok = spawn_ctl_thread ? ctl->start(&ctl_err) : ctl->bind_only(&ctl_err);
+        if (!ctl_ok) {
             if (err_out) *err_out = "control socket start failed: " + ctl_err;
             ctl.reset();
             store->close();
@@ -795,6 +864,7 @@ struct MountedOverlayInstance {
 
         ctx.store = store.get();
         ctx.ready_file_path = cfg.ready_file;
+        ctx.kernel_cache_timeout_sec = cfg.cache_timeout_sec;
 
         struct fuse_operations ops{};
         plyfs_fuse::fill_overlay_fuse_operations(&ops);
@@ -821,6 +891,9 @@ struct MountedOverlayInstance {
             store.reset();
             return false;
         }
+        if (ctl) {
+            ctl->set_fuse(fuse);
+        }
         return true;
     }
 
@@ -832,6 +905,9 @@ struct MountedOverlayInstance {
     }
 
     void stop_and_close() {
+        if (ctl) {
+            ctl->set_fuse(nullptr);
+        }
         if (fuse) {
             fuse_exit(fuse);
             fuse_unmount(fuse);
@@ -914,6 +990,7 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
         ? daemon_cfg.single_thread
         : (daemon_cfg.max_threads <= 1);
     const int default_max_threads = daemon_cfg.max_threads;
+    const double default_cache_timeout_sec = daemon_cfg.cache_timeout_sec;
 
     std::map<std::string, std::unique_ptr<MountedOverlayInstance>> mounts;
     bool ever_mounted = false;
@@ -934,15 +1011,32 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
         if (daemon_cfg.exit_when_empty && ever_mounted && mounts.empty()) {
             break;
         }
-        struct pollfd pfd{};
-        pfd.fd = listen_fd;
-        pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1, 200);
+        // Multiplex daemon RPC socket + all per-mount control sockets in this single thread (1 + N threads total).
+        std::vector<struct pollfd> pfds;
+        std::vector<OverlayControlThread *> ctl_ptrs;
+        pfds.reserve(1 + mounts.size());
+        ctl_ptrs.reserve(mounts.size());
+        pfds.push_back(struct pollfd{listen_fd, POLLIN, 0});
+        for (const auto &kv : mounts) {
+            if (kv.second && kv.second->ctl && kv.second->ctl->listen_fd() >= 0) {
+                pfds.push_back(struct pollfd{kv.second->ctl->listen_fd(), POLLIN, 0});
+                ctl_ptrs.push_back(kv.second->ctl.get());
+            }
+        }
+        const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0 || !(pfd.revents & POLLIN)) {
+        if (pr == 0) {
+            continue;
+        }
+        for (std::size_t i = 1; i < pfds.size(); ++i) {
+            if (pfds[i].revents & POLLIN) {
+                ctl_ptrs[i - 1]->accept_and_handle_one();
+            }
+        }
+        if (!(pfds[0].revents & POLLIN)) {
             continue;
         }
         const int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -1020,6 +1114,9 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
                         m_cfg.single_thread = default_single_thread;
                         m_cfg.max_threads = default_max_threads;
                     }
+                    if (m_cfg.cache_timeout_sec < 0.0 && default_cache_timeout_sec >= 0.0) {
+                        m_cfg.cache_timeout_sec = default_cache_timeout_sec;
+                    }
                     auto existing = mounts.find(m_cfg.mount_dir);
                     if (existing != mounts.end() && !existing->second->exited.load()) {
                         resp.fields["pid"] = std::to_string(static_cast<long long>(::getpid()));
@@ -1032,7 +1129,7 @@ static int run_multi_mount_daemon(const OverlayMountArgs &daemon_cfg, const char
                         }
                         auto inst_ptr = std::make_unique<MountedOverlayInstance>();
                         std::string m_err;
-                        if (!inst_ptr->open_and_mount(m_cfg, prog_name, &m_err)) {
+                        if (!inst_ptr->open_and_mount(m_cfg, prog_name, &m_err, /*spawn_ctl_thread=*/false)) {
                             resp.ok = false;
                             resp.error_code = "EIO";
                             resp.error_errno = EIO;
