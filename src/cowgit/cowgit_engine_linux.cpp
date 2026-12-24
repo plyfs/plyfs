@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -72,6 +73,19 @@ int configured_fuse_threads() {
         if (n >= 1 && n <= 128) return n;
     }
     return 0;
+}
+
+double configured_cache_timeout_sec() {
+    for (const char *var : {"COWGIT_CACHE_TIMEOUT_SEC", "PLYFS_FUSE_CACHE_TIMEOUT_SEC"}) {
+        if (const char *v = std::getenv(var); v && *v) {
+            char *end = nullptr;
+            const double parsed = std::strtod(v, &end);
+            if (end && end != v && *end == '\0' && std::isfinite(parsed) && parsed >= 0.0) {
+                return parsed;
+            }
+        }
+    }
+    return -1.0;
 }
 
 fs::path resolve_linux_runtime_dir() {
@@ -464,6 +478,7 @@ fs::path resolve_linux_control_sock(const StoreEntry &entry) {
 bool ensure_multi_mount_daemon(const std::string &overlay_bin,
                                const fs::path &daemon_sock,
                                int fuse_threads,
+                               double cache_timeout_sec,
                                long long *daemon_pid_out,
                                std::string *err_out) {
     if (ping_daemon(daemon_sock, daemon_pid_out)) {
@@ -505,6 +520,12 @@ bool ensure_multi_mount_daemon(const std::string &overlay_bin,
     } else if (fuse_threads > 1) {
         dargv.push_back("--max-threads");
         dargv.push_back(std::to_string(fuse_threads));
+    }
+    if (cache_timeout_sec >= 0.0) {
+        dargv.push_back("--cache-timeout");
+        std::ostringstream oss;
+        oss << cache_timeout_sec;
+        dargv.push_back(oss.str());
     }
 
     const pid_t pid = ::fork();
@@ -766,10 +787,18 @@ bool engine_mount(const StoreEntry &entry,
         argv.push_back(std::to_string(fuse_threads));
     }
 
+    const double cache_timeout_sec = configured_cache_timeout_sec();
+    if (cache_timeout_sec >= 0.0) {
+        argv.push_back("--cache-timeout");
+        std::ostringstream oss;
+        oss << cache_timeout_sec;
+        argv.push_back(oss.str());
+    }
+
     if (single_process_mode_enabled()) {
         const fs::path daemon_sock = resolve_linux_daemon_sock();
         long long daemon_pid = -1;
-        if (!ensure_multi_mount_daemon(overlay_bin, daemon_sock, fuse_threads, &daemon_pid, err_out)) {
+        if (!ensure_multi_mount_daemon(overlay_bin, daemon_sock, fuse_threads, cache_timeout_sec, &daemon_pid, err_out)) {
             return false;
         }
 

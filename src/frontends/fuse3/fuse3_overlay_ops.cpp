@@ -57,12 +57,31 @@ void write_ready_atomic(const std::string &path) {
 }
 
 void *op_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
-    (void)conn;
     FuseOverlayContext *ctx = current_ctx();
+    if (conn) {
+#ifdef FUSE_CAP_ASYNC_READ
+        if (conn->capable & FUSE_CAP_ASYNC_READ) {
+            conn->want |= FUSE_CAP_ASYNC_READ;
+        }
+#endif
+#ifdef FUSE_CAP_SPLICE_READ
+        if (conn->capable & FUSE_CAP_SPLICE_READ) {
+            conn->want |= FUSE_CAP_SPLICE_READ;
+        }
+#endif
+#ifdef FUSE_CAP_AUTO_INVAL_DATA
+        if (conn->capable & FUSE_CAP_AUTO_INVAL_DATA) {
+            conn->want |= FUSE_CAP_AUTO_INVAL_DATA;
+        }
+#endif
+    }
     if (cfg) {
         apply_fuse_kernel_cache_config(
             cfg, ctx ? ctx->kernel_cache_timeout_sec : -1.0);
         cfg->use_ino = 0;
+        if (cfg->attr_timeout > 0.0) {
+            cfg->auto_cache = 1;
+        }
     }
     if (ctx && !ctx->ready_file_path.empty() &&
         !ctx->ready_written.exchange(true)) {
