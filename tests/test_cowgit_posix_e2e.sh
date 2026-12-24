@@ -278,6 +278,8 @@ expected = {
     "sandbox_diff", "sandbox_apply", "sandbox_promote", "sandbox_destroy",
     "sandbox_reset_env", "sandbox_exec", "cowgit_doctor",
     "worktree_add", "worktree_list", "worktree_remove", "worktree_mount", "recover", "plyfs_inspect", "plyfs_ls", "plyfs_cat", "plyfs_doctor", "env_status",
+    "env_status_du", "env_park", "env_wake", "env_npm_ci", "env_dedup",
+    "plaza_status", "plaza_post", "plaza_claim", "plaza_release",
 }
 assert names == expected, f"tool mismatch: missing={expected - names} extra={names - expected}"
 
