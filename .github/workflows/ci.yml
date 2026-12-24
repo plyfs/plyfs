@@ -338,3 +338,43 @@ jobs:
             throw "Expected installer output missing: $setupExe"
           }
           Write-Host "ISCC compiled successfully: $setupExe ($((Get-Item -LiteralPath $setupExe).Length) bytes)"
+
+  linux-compat-bin:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: plyfs/plyfs-backends
+          path: _ci-backends
+      - name: Install build and FUSE3 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             cmake ninja-build pkg-config libfuse3-dev fuse3 zlib1g-dev libzstd-dev liblz4-dev
+      - name: Build glibc-2.35 compatible cowgit and plyfs-fuse-overlay
+        run: |
+          set -euo pipefail
+          STG="/tmp/plyfs-stg"
+          rm -rf "$STG"
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release             -DPLYFS_BUILD_SHARED=ON -DCMAKE_INSTALL_PREFIX="$STG"
+          cmake --build build --parallel
+          cmake --install build
+          cmake -G Ninja -S _ci-backends -B build-backends -DCMAKE_BUILD_TYPE=Release             -DCMAKE_PREFIX_PATH="$STG" -DCMAKE_INSTALL_PREFIX="$STG"
+          cmake --build build-backends --parallel
+          cmake --install build-backends
+          cmake -G Ninja -S cmake/plyfs-fuse-only -B build-fuse -DCMAKE_BUILD_TYPE=Release             -DPLYFS_FUSE_REQUIRE_BACKENDS=ON -DCMAKE_PREFIX_PATH="$STG"
+          cmake --build build-fuse --target plyfs-fuse-overlay --parallel
+          mkdir -p "$STG/bin"
+          cp build-fuse/plyfs-fuse-overlay "$STG/bin/plyfs-fuse-overlay"
+          cmake -G Ninja -S cmake/cowgit-only -B build-cowgit -DCMAKE_BUILD_TYPE=Release             -DCMAKE_INSTALL_PREFIX="$STG"
+          cmake --build build-cowgit --parallel
+          cmake --install build-cowgit
+      - name: Upload glibc-2.35 Linux x64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: plyfs-linux-x64-glibc235
+          retention-days: 7
+          path: |
+            /tmp/plyfs-stg/bin/cowgit
+            /tmp/plyfs-stg/bin/plyfs-fuse-overlay
+            /tmp/plyfs-stg/lib/libplyfs*.so*
