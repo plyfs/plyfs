@@ -16,6 +16,7 @@
 #include <string>
 
 #include <windows.h>
+#include <commctrl.h>
 
 namespace {
 
@@ -224,6 +225,77 @@ int main() {
         const auto rt = probe_settings_runtime_summary(fake_bin.wstring());
         check(rt.autoupdate_task_registered,
               "probe_settings_runtime_summary detects elevated_updater_registered from install-meta.json");
+
+        // 4b. CLI error JSON contract matrix (must never leak raw JSON to UI)
+        UpdateCheckResult r_nokeys;
+        const std::string j_nokeys =
+            "{\"ok\":false,\"command\":\"update\",\"error\":\"no_trusted_keys\","
+            "\"message\":\"\xe5\xbd\x93\xe5\x89\x8d\xe6\x9e\x84\xe5\xbb\xba\xe6\x9c\xaa\xe5\x86\x85\xe7\xbd\xae\xe5\x8f\x91\xe5\xb8\x83\xe9\xaa\x8c\xe7\xad\xbe\xe5\x85\xac\xe9\x92\xa5\xef\xbc\x88PLYFS_UPDATE_RELEASE_PUBKEY_HEX\xef\xbc\x89\"}\n";
+        check(parse_update_check_json(j_nokeys, &r_nokeys) &&
+              !r_nokeys.ok && r_nokeys.decision == "error" &&
+              !r_nokeys.reason.empty() && r_nokeys.reason[0] != '{' &&
+              r_nokeys.reason.find("PLYFS_UPDATE_RELEASE_PUBKEY_HEX") != std::string::npos,
+              "parse_update_check_json extracts readable message for no_trusted_keys without raw JSON");
+
+        UpdateCheckResult r_fetch;
+        const std::string j_fetch =
+            "{\"ok\":false,\"command\":\"update\",\"error\":\"fetch_failed\","
+            "\"message\":\"WinHttpSendRequest failed (12007)\"}";
+        check(parse_update_check_json(j_fetch, &r_fetch) &&
+              !r_fetch.ok && r_fetch.decision == "error" &&
+              r_fetch.reason == "WinHttpSendRequest failed (12007)",
+              "parse_update_check_json extracts readable message for fetch_failed");
+
+        UpdateCheckResult r_erronly;
+        const std::string j_erronly =
+            "{\"ok\":false,\"command\":\"update\",\"error\":\"invalid_manifest_url\"}";
+        check(parse_update_check_json(j_erronly, &r_erronly) &&
+              !r_erronly.ok && r_erronly.decision == "error" &&
+              r_erronly.reason == "invalid_manifest_url",
+              "parse_update_check_json falls back to error code when message is absent");
+    }
+
+    // 5. Headless Win32 WC_TABCONTROLW Unicode readback self-test (catches ANSI TCM_INSERTITEMA garbling)
+    {
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES};
+        InitCommonControlsEx(&icc);
+        const auto verify_tabs = [&](bool zh, const wchar_t *expected[4], const char *label) {
+            HWND htab = CreateWindowExW(
+                0, WC_TABCONTROLW, L"", WS_POPUP,
+                0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+            check(htab != nullptr, (std::string("CreateWindowExW(WC_TABCONTROLW) succeeded: ") + label).c_str());
+            if (!htab) return;
+            check(populate_settings_tab_headers(htab, zh),
+                  (std::string("populate_settings_tab_headers returned true: ") + label).c_str());
+            const int count = static_cast<int>(SendMessageW(htab, TCM_GETITEMCOUNT, 0, 0));
+            check(count == 4, (std::string("Tab control has 4 items: ") + label).c_str());
+            for (int i = 0; i < 4; ++i) {
+                wchar_t buf[128]{};
+                TCITEMW got{};
+                got.mask = TCIF_TEXT;
+                got.pszText = buf;
+                got.cchTextMax = 128;
+                const BOOL ok = static_cast<BOOL>(SendMessageW(
+                    htab, TCM_GETITEMW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&got)));
+                check(ok && std::wstring(buf) == expected[i],
+                      (std::string("Tab ") + std::to_string(i) + " Unicode readback exact match: " + label).c_str());
+            }
+            DestroyWindow(htab);
+        };
+        const wchar_t *zh_exp[4] = {
+            L"\u5e38\u89c4\u4e0e\u5f15\u64ce",
+            L"\u7f13\u5b58\u4e0e\u5386\u53f2",
+            L"\u66f4\u65b0\u4e0e\u5b89\u5168",
+            L"\u6d3b\u8dc3\u6302\u8f7d",
+        };
+        const wchar_t *en_exp[4] = {
+            L"General && Engine",
+            L"Cache && History",
+            L"Updates && Security",
+            L"Active Mounts",
+        };
+        verify_tabs(true, zh_exp, "zh-CN");
+        verify_tabs(false, en_exp, "en-US");
     }
 
     fs::remove_all(tmp, ec);

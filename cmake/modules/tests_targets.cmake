@@ -3703,6 +3703,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_settings_and_adjacent_mount.cp
 add_executable(test_settings_and_adjacent_mount
     tests/test_settings_and_adjacent_mount.cpp
     src/shell/settings_dialog.cpp
+    src/shell/quick_mount_dialog.cpp
 )
 target_include_directories(test_settings_and_adjacent_mount PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
