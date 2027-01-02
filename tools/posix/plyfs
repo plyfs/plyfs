@@ -61,6 +61,8 @@ Commands:
       List files/directories inside a disk or filesystem image without mounting.
   cat <image|url> <path> [--allow-remote]
       Stream a file from inside a disk or filesystem image to stdout without mounting.
+  extract <image|url> <inner-path> -o <out> [--inner <wim>] [--img <N>] [--cache-dir <dir>] [--allow-remote] [--json]
+      Extract file(s) on demand over local or HTTP Range (supports nested ISO/UDF -> non-solid WIM).
   doctor [--json]
       Check Linux FUSE3 readiness (/dev/fuse, fusermount3, binaries, libc).
   ctl <args...>
@@ -150,6 +152,20 @@ usage: plyfs cat <image|url> <path> [--allow-remote]
 
 Stream a file from inside a disk or filesystem image to stdout without mounting.
   --allow-remote  Allow reading from remote http(s):// URLs
+EOF
+            ;;
+        extract)
+            cat <<'EOF'
+usage: plyfs extract <image|url> [<inner-path> -o <out>] [--file <inner>=<out>]...
+                     [--inner <nested-wim>] [--img <N>] [--cache-dir <dir>] [--allow-remote] [--json]
+
+Extract file(s) on demand without mounting (uses true HTTP/1.1 Range with L2 sparse cache).
+  --inner <path>   Nested container inside outer image (e.g. sources/install.wim inside an ISO)
+  --img <N>        1-based WIM image index (default: 1)
+  --file <in>=<o>  Batch-extract multiple files sharing the same Range cache
+  --cache-dir <d>  Persist L2 sparse cache for 0 B warm re-extraction
+  --allow-remote   Allow extracting from remote http(s):// URLs
+  --json           Output structured JSON telemetry (sha256, range_requests, network_bytes_downloaded)
 EOF
             ;;
         doctor)
@@ -386,6 +402,17 @@ EOF
         esac
 
         exec "$BIN_DIR/plyfs-inspect" "$CMD" "$@"
+        ;;
+    extract)
+        if [ "$#" -eq 0 ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+            print_command_help extract
+            exit 0
+        fi
+        if [ ! -x "$BIN_DIR/plyfs-inspect" ]; then
+            echo "plyfs: plyfs-inspect binary not found next to $BIN_DIR/plyfs" >&2
+            exit 1
+        fi
+        exec "$BIN_DIR/plyfs-inspect" extract "$@"
         ;;
     doctor)
         run_doctor "$@"
