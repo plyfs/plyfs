@@ -263,12 +263,12 @@ int main() {
             HWND htab = CreateWindowExW(
                 0, WC_TABCONTROLW, L"", WS_POPUP,
                 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-            check(htab != nullptr, std::string("CreateWindowExW(WC_TABCONTROLW) succeeded: ") + label);
+            check(htab != nullptr, (std::string("CreateWindowExW(WC_TABCONTROLW) succeeded: ") + label).c_str());
             if (!htab) return;
             check(populate_settings_tab_headers(htab, zh),
-                  std::string("populate_settings_tab_headers returned true: ") + label);
+                  (std::string("populate_settings_tab_headers returned true: ") + label).c_str());
             const int count = static_cast<int>(SendMessageW(htab, TCM_GETITEMCOUNT, 0, 0));
-            check(count == 4, std::string("Tab control has 4 items: ") + label);
+            check(count == 4, (std::string("Tab control has 4 items: ") + label).c_str());
             for (int i = 0; i < 4; ++i) {
                 wchar_t buf[128]{};
                 TCITEMW got{};
@@ -278,7 +278,7 @@ int main() {
                 const BOOL ok = static_cast<BOOL>(SendMessageW(
                     htab, TCM_GETITEMW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&got)));
                 check(ok && std::wstring(buf) == expected[i],
-                      std::string("Tab ") + std::to_string(i) + " Unicode readback exact match: " + label);
+                      (std::string("Tab ") + std::to_string(i) + " Unicode readback exact match: " + label).c_str());
             }
             DestroyWindow(htab);
         };
