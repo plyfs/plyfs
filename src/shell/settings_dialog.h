@@ -15,6 +15,7 @@
 #define FASTFS_SHELL_SETTINGS_DIALOG_H
 
 #include <string>
+#include <windows.h>
 
 namespace fastfs::shell {
 
@@ -70,6 +71,9 @@ SettingsRuntimeSummary probe_settings_runtime_summary(const std::wstring &produc
 
 /// 解析 `plyfs update --check --json` 的单行 JSON 输出。
 bool parse_update_check_json(const std::string &json_output, UpdateCheckResult *out);
+
+/// 使用显式宽字符消息（TCM_INSERTITEMW）填充设置窗口 4 个 Tab 标题，供对话框与无头控件回读自测复用。
+bool populate_settings_tab_headers(HWND htab, bool zh);
 
 /// 获取用户级 Dokany 熔断标记路径（%LOCALAPPDATA%\PlyFS\dokan-quarantine.json）。
 std::wstring resolve_user_dokan_quarantine_path();

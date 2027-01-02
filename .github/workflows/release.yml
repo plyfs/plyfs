@@ -353,7 +353,7 @@ jobs:
           $casOut = Join-Path (Resolve-Path 'stage-mit').Path 'plugins.d\plyfs-cas.toml'
           cmake "-DLIB_PATH=$casDll" "-DVERSION=$ver" "-DOUT_PATH=$casOut" -P plyfs/cmake/generate_cas_manifest.cmake
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly
+          pwsh -ExecutionPolicy Bypass -File plyfs/tools/release/package-windows-wave1.ps1 -MitInstallPrefix stage-mit -OutDir dist -Version $ver -WithoutArcfmt -MitOnly -RequireUpdateKeys
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $mitZip = "dist\plyfs-windows-x64-mit-$ver.zip"
           $mitZipSha = "$mitZip.sha256"

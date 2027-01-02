@@ -15,6 +15,13 @@ jobs:
             exit 1
           fi
           echo "LEAK_SCAN_ZERO_HITS"
+      - name: Win32 Unicode commctrl hygiene gate
+        run: |
+          if git grep -nE '\b(TabCtrl_(InsertItem|SetItem|GetItem)|ListView_(InsertItem|InsertColumn|SetItemText|GetItemText)|ComboBox_(AddString|InsertString|FindString))\s*\(' -- 'src/shell/*.cpp'; then
+            echo "ERROR: ANSI-sensitive commctrl macro detected in src/shell/*.cpp; use explicit SendMessageW(..., *W, ...) instead!"
+            exit 1
+          fi
+          echo "WIN32_UNICODE_GUI_HYGIENE_PASS"
 
   posix:
     strategy:

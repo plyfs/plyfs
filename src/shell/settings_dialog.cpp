@@ -1606,16 +1606,7 @@ LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             hwnd, WC_TABCONTROLW, L"",
             WS_TABSTOP | WS_CLIPSIBLINGS, 0,
             pad, pad, tab_w, tab_h, IDC_TAB_MAIN, st->font);
-        TCITEMW tie{};
-        tie.mask = TCIF_TEXT;
-        std::wstring t0 = zh ? L"\u5e38\u89c4\u4e0e\u5f15\u64ce" : L"General && Engine";
-        std::wstring t1 = zh ? L"\u7f13\u5b58\u4e0e\u5386\u53f2" : L"Cache && History";
-        std::wstring t2 = zh ? L"\u66f4\u65b0\u4e0e\u5b89\u5168" : L"Updates && Security";
-        std::wstring t3 = zh ? L"\u6d3b\u8dc3\u6302\u8f7d" : L"Active Mounts";
-        tie.pszText = t0.data(); TabCtrl_InsertItem(htab, 0, &tie);
-        tie.pszText = t1.data(); TabCtrl_InsertItem(htab, 1, &tie);
-        tie.pszText = t2.data(); TabCtrl_InsertItem(htab, 2, &tie);
-        tie.pszText = t3.data(); TabCtrl_InsertItem(htab, 3, &tie);
+        (void)populate_settings_tab_headers(htab, zh);
 
         const int px = pad + S(12);
         const int py = pad + S(34);
@@ -2351,7 +2342,40 @@ bool parse_update_check_json(const std::string &json_output, UpdateCheckResult *
     json_extract_bool_field(obj, "requires_driver_upgrade", &out->requires_driver_upgrade);
     json_extract_string_field(obj, "release_notes_url", &out->release_notes_url);
     json_extract_string_field(obj, "reason", &out->reason);
+    if (out->decision.empty() && !ok_val) {
+        std::string msg, err_code;
+        json_extract_string_field(obj, "message", &msg);
+        json_extract_string_field(obj, "error", &err_code);
+        if (!msg.empty() || !err_code.empty()) {
+            out->decision = "error";
+            if (out->reason.empty()) {
+                out->reason = !msg.empty() ? msg : err_code;
+            }
+            return true;
+        }
+    }
     return !out->decision.empty();
+}
+
+bool populate_settings_tab_headers(HWND htab, bool zh) {
+    if (!htab) return false;
+    std::wstring titles[4] = {
+        zh ? L"\u5e38\u89c4\u4e0e\u5f15\u64ce" : L"General && Engine",
+        zh ? L"\u7f13\u5b58\u4e0e\u5386\u53f2" : L"Cache && History",
+        zh ? L"\u66f4\u65b0\u4e0e\u5b89\u5168" : L"Updates && Security",
+        zh ? L"\u6d3b\u8dc3\u6302\u8f7d" : L"Active Mounts",
+    };
+    bool all_ok = true;
+    for (int i = 0; i < 4; ++i) {
+        TCITEMW tie{};
+        tie.mask = TCIF_TEXT;
+        tie.pszText = titles[i].data();
+        if (SendMessageW(htab, TCM_INSERTITEMW, static_cast<WPARAM>(i),
+                         reinterpret_cast<LPARAM>(&tie)) == -1) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
 }
 
 bool apply_system_config_from_temp_file(const std::wstring &temp_toml_path,

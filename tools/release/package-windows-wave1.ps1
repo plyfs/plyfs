@@ -15,7 +15,8 @@ param(
     [switch] $ExpectDwarfsSectionReader,
     [string] $DwarfsSectionReaderDll = '',
     [string] $PluginsGplRoot = '',
-    [switch] $RequireSigned
+    [switch] $RequireSigned,
+    [switch] $RequireUpdateKeys
 )
 
 Set-StrictMode -Version Latest
@@ -176,6 +177,9 @@ if (-not $FullOnly) {
     }
     if ($RequireSigned) {
         $verifyParams['RequireSigned'] = $true
+    }
+    if ($RequireUpdateKeys) {
+        $verifyParams['RequireUpdateKeys'] = $true
     }
     & (Join-Path $repoRoot 'tests\verify_fastfs_install.ps1') @verifyParams
     Assert-Condition ($LASTEXITCODE -eq 0) "verify_fastfs_install.ps1 校验 MIT 安装前缀失败"
@@ -412,6 +416,7 @@ if (-not [string]::IsNullOrWhiteSpace($FullInstallPrefix)) {
     if ($bundleDwarfsReader) { $fullVerifyParams['ExpectDwarfsSectionReader'] = $true }
     if ($excludeArcfmt) { $fullVerifyParams['WithoutArcfmt'] = $true }
     if ($RequireSigned) { $fullVerifyParams['RequireSigned'] = $true }
+    if ($RequireUpdateKeys) { $fullVerifyParams['RequireUpdateKeys'] = $true }
     & (Join-Path $repoRoot 'tests\verify_fastfs_install.ps1') @fullVerifyParams
     Assert-Condition ($LASTEXITCODE -eq 0) "verify_fastfs_install.ps1 校验 Full 安装前缀失败"
 
