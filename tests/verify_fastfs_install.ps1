@@ -182,7 +182,8 @@ $expectedPlugins = @(
     'wim-backend.dll',
     'apfs-backend.dll',
     'btrfs-backend.dll',
-    'xfs-backend.dll'
+    'xfs-backend.dll',
+    'rclone-backend.dll'
 )
 if ($ExpectWinFsp) { $expectedPlugins += 'winfsp-frontend.dll' }
 if ($ExpectDokan) { $expectedPlugins += 'dokany-frontend.dll' }
