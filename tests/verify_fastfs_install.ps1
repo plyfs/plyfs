@@ -242,7 +242,7 @@ Assert-Condition ($LASTEXITCODE -eq 0 -and $plyfsVer -like 'plyfs *') "安装后
 
 if ($RequireUpdateKeys) {
     $updStatusRaw = (& $plyfsExe update --status --json 2>&1 | Out-String).Trim()
-    Assert-Condition ($LASTEXITCODE -eq 0) "安装后的 plyfs.exe update --status --json 返回 $LASTEXITCODE: $updStatusRaw"
+    Assert-Condition ($LASTEXITCODE -eq 0) "安装后的 plyfs.exe update --status --json 返回 ${LASTEXITCODE}: $updStatusRaw"
     $updObj = $updStatusRaw | ConvertFrom-Json
     Assert-Condition ($updObj.ok -eq $true -and [int]$updObj.trusted_key_count -ge 1) `
         "正式发布包未内置 Ed25519 更新验签公钥 (trusted_key_count=$($updObj.trusted_key_count)): $updStatusRaw"
