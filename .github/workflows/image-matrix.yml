@@ -80,7 +80,7 @@ jobs:
           cmake -S plyfs/cmake/plyfs-fuse-only -B bld-fuse -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$PWD/stg"
           cmake --build bld-fuse --parallel --target plyfs-fuse-overlay
-      - name: Run Linux FUSE3 live image matrix (12 formats: squashfs-lz4, erofs, wim-lzx, ext4, iso, zip, tar, tar-zst, btrfs, fat32, vhdx-ext4, qcow2-ext4)
+      - name: "Run Linux FUSE3 live image matrix (12 formats: squashfs-lz4, erofs, wim-lzx, ext4, iso, zip, tar, tar-zst, btrfs, fat32, vhdx-ext4, qcow2-ext4)"
         env:
           MATRIX_MODE: ${{ inputs.mode || 'all' }}
         run: |
