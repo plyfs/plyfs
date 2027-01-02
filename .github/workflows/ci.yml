@@ -324,13 +324,13 @@ jobs:
           cmake --build bld-cowgit --target \
             cowgit git-cow plyfs-sdk plyfs plyfs-rescue plyfs-svc fastfs-shell-open smb-frontend \
             hello_fuse3 hello_fuse2 memfs_fuse3 passthrough_fuse3 tarfs_fuse3 hello_ll_fuse3 memfs_ll_fuse3 \
-            test_slab_backend test_slab_fuzz test_cow_cli_safety test_unmount_dump test_doctor_smoke test_unmount_history_model test_win_ux_helpers test_plyfs_rescue_cli test_cowgit_submount_isolation test_cowgit_disk_usage test_plyrun_interop \
+            test_slab_backend test_slab_fuzz test_cow_cli_safety test_unmount_dump test_doctor_smoke test_unmount_history_model test_win_ux_helpers test_settings_and_adjacent_mount test_plyfs_rescue_cli test_cowgit_submount_isolation test_cowgit_disk_usage test_plyrun_interop \
             test_plyfs_sdk_c11 test_trust_boundary_guard_win test_fa15_06_http_range test_zip_deflate_checkpoint test_nfs3_loopback test_fuse_wire_engine test_fuse3_dropin_abi \
             --parallel
 
           ccache -s || true
           PATH="$PATH:/c/Program Files/Git/cmd" ctest --test-dir bld-cowgit --output-on-failure \
-            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_unmount_dump|test_doctor_smoke|test_unmount_history_model|test_win_ux_helpers|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_cowgit_disk_usage|test_plyrun_interop|test_plyfs_sdk_c11|test_trust_boundary_guard_win|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
+            -R "^(fastfs_layer_boundary|test_slab_backend|test_slab_fuzz|test_cow_cli_safety|test_unmount_dump|test_doctor_smoke|test_unmount_history_model|test_win_ux_helpers|test_settings_and_adjacent_mount|test_plyfs_rescue_cli|test_cowgit_submount_isolation|test_cowgit_disk_usage|test_plyrun_interop|test_plyfs_sdk_c11|test_trust_boundary_guard_win|test_fa15_06_http_range|test_zip_deflate_checkpoint|test_nfs3_loopback|test_fuse_wire_engine|test_fuse3_dropin_abi)$"
 
           "$PWD/bld-cowgit/hello_fuse3.exe" --version
           "$PWD/bld-cowgit/hello_fuse2.exe" --version
