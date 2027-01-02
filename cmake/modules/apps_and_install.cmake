@@ -190,6 +190,12 @@ foreach(_opt_backend_src
         endif()
     endif()
 endforeach()
+if(EXISTS "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_image_extract.cpp")
+    target_sources(plyfs-sdk PRIVATE
+        "${PLYFS_BACKENDS_DIR}/src/backends/common/posix_image_extract.cpp"
+    )
+    target_compile_definitions(plyfs-sdk PRIVATE PLYFS_SDK_HAS_EXTRACT=1)
+endif()
 target_include_directories(plyfs-sdk PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plyfs_fuse3

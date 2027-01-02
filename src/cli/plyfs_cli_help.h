@@ -103,6 +103,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "常用挂载与浏览:\n"
             "  inspect <source>          免驱动/免权限穿透查看压缩包、磁盘镜像、分区与 WIM 内部结构\n"
+            "  extract <source> ...      免驱动按需精确提取本地或 HTTP Range 远程镜像（含嵌套 ISO->WIM）内部文件\n"
             "  mount <source> [<dir|X:>] 挂载虚拟文件夹或盘符（默认只读；-d/--direct 免服务直挂，可加 --rw）\n"
             "  sshfs <host:/path> <dst>  OpenSSH/sshfs 风格挂载远程 SFTP（默认只读，--rw 可写；支持盘符）\n"
             "  probe <source>            探测目录、镜像或 sftp:///rclone:///torrent:// 格式及对应后端，不启动服务\n"
@@ -140,6 +141,7 @@ inline void print_level1_usage(FILE *stream, bool plyfs_brand, bool zh)
             "\n"
             "Mount & Browse:\n"
             "  inspect <source>          Driverless inspection of archives, disk images, partitions, and WIM\n"
+            "  extract <source> ...      Driverless on-demand extraction from local or HTTP Range images (including ISO->WIM)\n"
             "  mount <source> [<dir|X:>] Mount a folder or drive (read-only by default; -d/--direct, optional --rw)\n"
             "  sshfs <host:/path> <dst>  OpenSSH/sshfs-compatible SFTP mount (read-only default, --rw writable)\n"
             "  probe <source>            Detect source format (local, image, or sftp://) without starting the service\n"
@@ -763,6 +765,50 @@ inline bool print_command_or_topic_help(FILE *stream,
             : "usage: plyfs stats [--mount-id <32-hex>] [--plugins-dir <dir>] [-j|--json]\n\n"
               "Show control-plane and I/O diagnostic statistics.\n",
             stream);
+        return true;
+    }
+
+    if (cmd == L"extract") {
+        if (zh) {
+            std::fputs(
+                "用法: plyfs extract <image|url> <inner-path> -o <out> [options]\n"
+                "      plyfs extract <image|url> --file <inner>=<out> [--file ...] [options]\n\n"
+                "说明:\n"
+                "  免驱动、免管理员权限按需提取本地镜像或远程 HTTP Range 镜像中的单个或多个文件。\n"
+                "  支持嵌套容器（如 ISO-9660/UDF -> sources/install.wim）与 L2 稀疏块缓存（热提取 0 B 流量）。\n\n"
+                "选项:\n"
+                "  -o, --out <path>        单文件模式输出路径（与位置参数 <inner-path> 配合）\n"
+                "  --file <inner>=<out>    批量提取映射（可重复）\n"
+                "  --inner <path>          嵌套镜像路径（例如 sources/install.wim）\n"
+                "  --img <N>               WIM 镜像索引（1-based，默认 1）\n"
+                "  --format <fmt>          显式指定外层镜像格式\n"
+                "  --inner-format <fmt>    显式指定嵌套镜像格式\n"
+                "  --cache-dir <dir>       启用 L2 稀疏块缓存目录\n"
+                "  --block-size <bytes>    HTTP Range 分块大小（默认 65536）\n"
+                "  --allow-remote          允许访问 http(s):// 远程源（默认 fail-closed 拒绝）\n"
+                "  -j, --json              以 JSON 格式输出完整提取与 Range 流量遥测\n"
+                "  -h, --help              显示此帮助\n",
+                stream);
+        } else {
+            std::fputs(
+                "usage: plyfs extract <image|url> <inner-path> -o <out> [options]\n"
+                "       plyfs extract <image|url> --file <inner>=<out> [--file ...] [options]\n\n"
+                "Driverless on-demand file extraction from local or HTTP Range remote images\n"
+                "(supports nested ISO/UDF -> WIM and L2 sparse block caching for 0 B warm extracts).\n\n"
+                "Options:\n"
+                "  -o, --out <path>        Output file path for single-file mode\n"
+                "  --file <inner>=<out>    Batch extraction pair (repeatable)\n"
+                "  --inner <path>          Nested container path (e.g. sources/install.wim)\n"
+                "  --img <N>               1-based WIM image index (default 1)\n"
+                "  --format <fmt>          Explicit outer image format hint\n"
+                "  --inner-format <fmt>    Explicit nested image format hint\n"
+                "  --cache-dir <dir>       Enable L2 sparse cache directory\n"
+                "  --block-size <bytes>    HTTP Range block size in bytes (default 65536)\n"
+                "  --allow-remote          Allow http(s):// remote sources (fail-closed by default)\n"
+                "  -j, --json              Output JSON with SHA-256 and HTTP Range telemetry\n"
+                "  -h, --help              Show this help\n",
+                stream);
+        }
         return true;
     }
 

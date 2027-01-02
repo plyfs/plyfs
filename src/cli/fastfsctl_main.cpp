@@ -1651,6 +1651,213 @@ int print_inspect_error(bool json,
     return static_cast<int>(ExitCode::SourceRejected);
 }
 
+int run_extract(int argc, wchar_t **argv)
+{
+    bool json = false;
+    bool allow_remote = false;
+    std::wstring source_w;
+    std::wstring single_inner_w;
+    std::wstring single_out_w;
+    std::wstring nested_w;
+    std::wstring format_w;
+    std::wstring inner_format_w;
+    std::wstring cache_dir_w;
+    uint32_t wim_img_idx = 1u;
+    uint32_t block_size = 64u * 1024u;
+    std::vector<std::pair<std::string, std::string>> items;
+
+    for (int i = 0; i < argc; ++i) {
+        const wchar_t *a = argv[i];
+        if (plyfs_cli::is_help_flag(a)) {
+            print_subcommand_help(stdout, L"extract");
+            return static_cast<int>(ExitCode::Ok);
+        }
+        if (plyfs_cli::is_json_flag(a)) {
+            json = true;
+            continue;
+        }
+        if (std::wcscmp(a, L"--allow-remote") == 0) {
+            allow_remote = true;
+            continue;
+        }
+        if ((std::wcscmp(a, L"-o") == 0 || std::wcscmp(a, L"--out") == 0 || std::wcscmp(a, L"--output") == 0) &&
+            i + 1 < argc) {
+            single_out_w = argv[++i];
+            continue;
+        }
+        if ((std::wcscmp(a, L"--inner") == 0 || std::wcscmp(a, L"--inner-wim") == 0) && i + 1 < argc) {
+            nested_w = argv[++i];
+            continue;
+        }
+        if (std::wcscmp(a, L"--img") == 0 && i + 1 < argc) {
+            wchar_t *endp = nullptr;
+            const unsigned long v = std::wcstoul(argv[++i], &endp, 10);
+            if (!endp || *endp != L'\0' || v == 0 || v > 0xFFFFFFFFUL) {
+                std::fprintf(stderr, PLYFS_CLI_PREFIX "extract --img must be a positive 1-based integer\n");
+                return static_cast<int>(ExitCode::Usage);
+            }
+            wim_img_idx = static_cast<uint32_t>(v);
+            continue;
+        }
+        if (std::wcscmp(a, L"--format") == 0 && i + 1 < argc) {
+            format_w = argv[++i];
+            continue;
+        }
+        if (std::wcscmp(a, L"--inner-format") == 0 && i + 1 < argc) {
+            inner_format_w = argv[++i];
+            continue;
+        }
+        if (std::wcscmp(a, L"--cache-dir") == 0 && i + 1 < argc) {
+            cache_dir_w = argv[++i];
+            continue;
+        }
+        if (std::wcscmp(a, L"--block-size") == 0 && i + 1 < argc) {
+            wchar_t *endp = nullptr;
+            const unsigned long v = std::wcstoul(argv[++i], &endp, 10);
+            if (!endp || *endp != L'\0' || v < 4096UL) {
+                std::fprintf(stderr, PLYFS_CLI_PREFIX "extract --block-size must be >= 4096\n");
+                return static_cast<int>(ExitCode::Usage);
+            }
+            block_size = static_cast<uint32_t>(v);
+            continue;
+        }
+        if (std::wcscmp(a, L"--file") == 0 && i + 1 < argc) {
+            std::string pair_u8;
+            to_utf8(argv[++i], &pair_u8);
+            const size_t eq = pair_u8.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= pair_u8.size()) {
+                std::fprintf(stderr, PLYFS_CLI_PREFIX "extract --file expects <inner_path>=<output_path>\n");
+                return static_cast<int>(ExitCode::Usage);
+            }
+            items.emplace_back(pair_u8.substr(0, eq), pair_u8.substr(eq + 1));
+            continue;
+        }
+        if (a[0] == L'-') {
+            std::string a_u8;
+            to_utf8(a, &a_u8);
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract unknown option '%s'\n", a_u8.c_str());
+            return static_cast<int>(ExitCode::Usage);
+        }
+        if (source_w.empty()) {
+            source_w = a;
+        } else if (single_inner_w.empty()) {
+            single_inner_w = a;
+        } else {
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract unexpected positional argument\n");
+            return static_cast<int>(ExitCode::Usage);
+        }
+    }
+
+    if (!single_inner_w.empty()) {
+        if (single_out_w.empty()) {
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract single-file mode requires -o <output_path>\n");
+            return static_cast<int>(ExitCode::Usage);
+        }
+        std::string in_u8, out_u8;
+        to_utf8(single_inner_w, &in_u8);
+        to_utf8(single_out_w, &out_u8);
+        items.emplace_back(std::move(in_u8), std::move(out_u8));
+    }
+
+    if (source_w.empty() || items.empty()) {
+        std::fprintf(stderr, PLYFS_CLI_PREFIX "extract requires <image|url> and (<inner-path> -o <out> | --file <in>=<out>)\n");
+        return static_cast<int>(ExitCode::Usage);
+    }
+
+    // Load sibling plyfs-sdk.dll dynamically to avoid adding a static DLL import to plyfs.exe
+    HMODULE sdk_mod = nullptr;
+    {
+        wchar_t exe_buf[32768]{};
+        const DWORD n = GetModuleFileNameW(nullptr, exe_buf, 32768);
+        if (n > 0 && n < 32768) {
+            std::wstring dir(exe_buf, n);
+            const size_t slash = dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                const std::wstring sibling = dir.substr(0, slash + 1) + L"plyfs-sdk.dll";
+                sdk_mod = LoadLibraryW(sibling.c_str());
+            }
+        }
+        if (!sdk_mod) {
+            sdk_mod = LoadLibraryW(L"plyfs-sdk.dll");
+        }
+    }
+    if (!sdk_mod) {
+        if (json) {
+            std::printf("{\"ok\":false,\"error\":\"failed to load plyfs-sdk.dll\"}\n");
+        } else {
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract failed: could not load plyfs-sdk.dll\n");
+        }
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    using ExtractExecFn = int (*)(
+        const char *, const char *, const char *, const char *,
+        uint32_t, int, const char *, uint32_t,
+        const char *const *, const char *const *, size_t, char **);
+    using FreeStrFn = void (*)(char *);
+
+    auto *exec_fn = reinterpret_cast<ExtractExecFn>(
+        GetProcAddress(sdk_mod, "plyfs_sdk_extract_exec_v1"));
+    auto *free_fn = reinterpret_cast<FreeStrFn>(
+        GetProcAddress(sdk_mod, "plyfs_sdk_free_string"));
+    if (!exec_fn || !free_fn) {
+        FreeLibrary(sdk_mod);
+        if (json) {
+            std::printf("{\"ok\":false,\"error\":\"plyfs-sdk.dll does not export plyfs_sdk_extract_exec_v1\"}\n");
+        } else {
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract failed: plyfs-sdk.dll missing extract ABI\n");
+        }
+        return static_cast<int>(ExitCode::SourceRejected);
+    }
+
+    std::string source_u8, nested_u8, format_u8, inner_format_u8, cache_dir_u8;
+    to_utf8(source_w, &source_u8);
+    if (!nested_w.empty()) to_utf8(nested_w, &nested_u8);
+    if (!format_w.empty()) to_utf8(format_w, &format_u8);
+    if (!inner_format_w.empty()) to_utf8(inner_format_w, &inner_format_u8);
+    if (!cache_dir_w.empty()) to_utf8(cache_dir_w, &cache_dir_u8);
+
+    std::vector<const char *> inner_ptrs;
+    std::vector<const char *> output_ptrs;
+    inner_ptrs.reserve(items.size());
+    output_ptrs.reserve(items.size());
+    for (const auto &kv : items) {
+        inner_ptrs.push_back(kv.first.c_str());
+        output_ptrs.push_back(kv.second.c_str());
+    }
+
+    char *result_json = nullptr;
+    const int rc = exec_fn(
+        source_u8.c_str(),
+        nested_u8.empty() ? nullptr : nested_u8.c_str(),
+        format_u8.empty() ? nullptr : format_u8.c_str(),
+        inner_format_u8.empty() ? nullptr : inner_format_u8.c_str(),
+        wim_img_idx,
+        allow_remote ? 1 : 0,
+        cache_dir_u8.empty() ? nullptr : cache_dir_u8.c_str(),
+        block_size,
+        inner_ptrs.data(),
+        output_ptrs.data(),
+        items.size(),
+        &result_json);
+
+    if (result_json) {
+        if (json) {
+            std::fputs(result_json, stdout);
+        } else if (rc != 0) {
+            std::fprintf(stderr, PLYFS_CLI_PREFIX "extract failed: %s", result_json);
+        } else {
+            std::fputs(result_json, stdout);
+        }
+        free_fn(result_json);
+    } else if (rc != 0) {
+        std::fprintf(stderr, PLYFS_CLI_PREFIX "extract failed\n");
+    }
+
+    FreeLibrary(sdk_mod);
+    return rc == 0 ? static_cast<int>(ExitCode::Ok) : static_cast<int>(ExitCode::SourceRejected);
+}
+
 int run_inspect(int argc, wchar_t **argv)
 {
     bool json = false;

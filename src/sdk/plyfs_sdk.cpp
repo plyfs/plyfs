@@ -20,6 +20,9 @@
 #include <common/http_range_port.h>
 #include <common/network_url_auth.h>
 #include <common/posix_image_factory.h>
+#if defined(PLYFS_SDK_HAS_EXTRACT) || !defined(_WIN32)
+#include <common/posix_image_extract.h>
+#endif
 #endif
 
 #ifdef _WIN32
@@ -3115,6 +3118,128 @@ PLYFS_SDK_API int plyfs_fuse_main_real(
     size_t ops_size,
     void *user_data) {
     return plyfs_fuse_main_real_ex(argc, argv, ops, ops_size, user_data, nullptr, nullptr);
+}
+
+PLYFS_SDK_API void plyfs_sdk_free_string(char *s) {
+    std::free(s);
+}
+
+PLYFS_SDK_API int plyfs_sdk_extract_exec_v1(
+    const char *source_spec,
+    const char *nested_image_path,
+    const char *format_hint,
+    const char *nested_format_hint,
+    uint32_t wim_img_idx,
+    int allow_remote,
+    const char *cache_dir,
+    uint32_t http_block_size,
+    const char *const *inner_paths,
+    const char *const *output_paths,
+    size_t item_count,
+    char **json_out) {
+    auto json_escape = [](const std::string &in) -> std::string {
+        std::string out;
+        out.reserve(in.size() + 8);
+        out.push_back('"');
+        for (unsigned char c : in) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20u) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                        out += buf;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+        out.push_back('"');
+        return out;
+    };
+    auto set_json_out = [&](const std::string &s) {
+        if (!json_out) return;
+        char *buf = static_cast<char *>(std::malloc(s.size() + 1));
+        if (buf) {
+            std::memcpy(buf, s.data(), s.size());
+            buf[s.size()] = '\0';
+        }
+        *json_out = buf;
+    };
+
+#if defined(PLYFS_SDK_HAS_BACKENDS) && (defined(PLYFS_SDK_HAS_EXTRACT) || !defined(_WIN32))
+    unionfs_backends::PosixExtractRequest req;
+    if (source_spec) req.source_spec = source_spec;
+    if (nested_image_path) req.nested_image_path = nested_image_path;
+    if (format_hint) req.format_hint = format_hint;
+    if (nested_format_hint) req.nested_format_hint = nested_format_hint;
+    if (wim_img_idx > 0) req.wim_img_idx = wim_img_idx;
+    req.allow_remote = (allow_remote != 0);
+    if (cache_dir) req.cache_dir = cache_dir;
+    if (http_block_size >= 4096u) req.http_block_size = http_block_size;
+    if (inner_paths && output_paths) {
+        req.items.reserve(item_count);
+        for (size_t i = 0; i < item_count; ++i) {
+            req.items.push_back({
+                inner_paths[i] ? std::string(inner_paths[i]) : std::string(),
+                output_paths[i] ? std::string(output_paths[i]) : std::string()
+            });
+        }
+    }
+
+    const auto r = unionfs_backends::extract_from_posix_image(req);
+    char numbuf[64];
+    std::string js;
+    js.reserve(512 + r.files.size() * 192);
+    js += "{\n";
+    js += std::string("  \"ok\": ") + (r.ok ? "true" : "false") + ",\n";
+    js += "  \"outer_format\": " + json_escape(r.outer_format) + ",\n";
+    js += "  \"inner_format\": " + json_escape(r.inner_format) + ",\n";
+    js += std::string("  \"is_remote\": ") + (r.is_remote ? "true" : "false") + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.total_bytes_written));
+    js += std::string("  \"total_bytes_written\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.range_requests));
+    js += std::string("  \"range_requests\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.network_bytes_downloaded));
+    js += std::string("  \"network_bytes_downloaded\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.cache_hits));
+    js += std::string("  \"cache_hits\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.l1_cache_hits));
+    js += std::string("  \"l1_cache_hits\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(r.l2_cache_hits));
+    js += std::string("  \"l2_cache_hits\": ") + numbuf + ",\n";
+    std::snprintf(numbuf, sizeof(numbuf), "%.2f", r.elapsed_ms);
+    js += std::string("  \"elapsed_ms\": ") + numbuf + ",\n";
+    js += "  \"files\": [";
+    for (size_t i = 0; i < r.files.size(); ++i) {
+        const auto &f = r.files[i];
+        if (i > 0) js += ", ";
+        std::snprintf(numbuf, sizeof(numbuf), "%llu", static_cast<unsigned long long>(f.bytes_written));
+        js += "{\"inner_path\": " + json_escape(f.inner_path) +
+              ", \"resolved_path\": " + json_escape(f.resolved_path) +
+              ", \"output_path\": " + json_escape(f.output_path) +
+              ", \"bytes_written\": " + numbuf +
+              ", \"sha256\": " + json_escape(f.sha256_hex) + "}";
+    }
+    js += "],\n";
+    js += "  \"error\": " + json_escape(r.error) + "\n";
+    js += "}\n";
+    set_json_out(js);
+    return r.ok ? 0 : 1;
+#else
+    (void)source_spec; (void)nested_image_path; (void)format_hint; (void)nested_format_hint;
+    (void)wim_img_idx; (void)allow_remote; (void)cache_dir; (void)http_block_size;
+    (void)inner_paths; (void)output_paths; (void)item_count;
+    set_json_out("{\"ok\":false,\"error\":\"plyfs-sdk built without extract support\"}\n");
+    return 1;
+#endif
 }
 
 } // extern "C"
